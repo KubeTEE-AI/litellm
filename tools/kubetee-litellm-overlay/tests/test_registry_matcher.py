@@ -145,16 +145,19 @@ def main() -> int:
 
         def signed_registry(records: list[dict]) -> dict:
             reg = _registry(records)
+            reg["key_id"] = "kubetee-measurements-2026-11-25"
             sig = priv.sign(ka._jcs({k: v for k, v in reg.items() if k != "signature"}))
             import base64 as _b
 
-            reg["signature"] = {"alg": "ed25519", "sig": _b.b64encode(sig).decode("ascii")}
+            # Publisher bytes: RFC7515 base64url without padding; including
+            # key_id catches a verifier that silently drops it before signing.
+            reg["signature"] = {"alg": "ed25519", "sig": _b.urlsafe_b64encode(sig).decode("ascii").rstrip("=")}
             return reg
 
         saved_key = ka._REGISTRY_PUBLIC_KEY_B64
         import base64 as _b
 
-        ka._REGISTRY_PUBLIC_KEY_B64 = _b.b64encode(pub).decode("ascii")
+        ka._REGISTRY_PUBLIC_KEY_B64 = _b.urlsafe_b64encode(pub).decode("ascii").rstrip("=")
 
         good = signed_registry([_record("mimo-1")])
         check("signed registry verifies", ka._verify_registry_signature(good), "")

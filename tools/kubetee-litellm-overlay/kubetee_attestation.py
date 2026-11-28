@@ -778,14 +778,21 @@ def _verify_registry_signature(registry: dict[str, Any]) -> bool:
     """
     import base64 as _b64
 
+    def _b64url_decode(value: str) -> bytes:
+        # Publisher emits RFC7515 base64url WITHOUT padding. Normalize rather
+        # than ignore invalid characters; accept the earlier padded output too.
+        if not value or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=" for c in value):
+            raise ValueError("signature/key not base64url")
+        return _b64.b64decode(value.replace("-", "+").replace("_", "/") + "=" * (-len(value) % 4), validate=True)
+
     sig_block = registry.get("signature")
     if not isinstance(sig_block, dict):
         return False
     if not _REGISTRY_PUBLIC_KEY_B64:
         return True  # no pinned key: match records, skip signature check
     try:
-        key_bytes = _b64.b64decode(_REGISTRY_PUBLIC_KEY_B64 + "=" * (-len(_REGISTRY_PUBLIC_KEY_B64) % 4))
-        sig = _b64.b64decode(str(sig_block.get("sig", "")) + "=" * (-len(str(sig_block.get("sig", ""))) % 4))
+        key_bytes = _b64url_decode(_REGISTRY_PUBLIC_KEY_B64)
+        sig = _b64url_decode(str(sig_block.get("sig", "")))
         unsigned = {k: v for k, v in registry.items() if k != "signature"}
         preimage = _jcs(unsigned)
     except Exception:
@@ -806,6 +813,78 @@ def _verify_registry_signature(registry: dict[str, Any]) -> bool:
 
 def _registry_records(registry: dict[str, Any]) -> list[dict[str, Any]]:
     return [r for r in (registry.get("records") or []) if isinstance(r, dict)]
+
+
+# --- Registry anti-rollback (Phase 6 §3.2) -----------------------------------
+# Chain content excludes chain + signature; signature covers chain as well.
+_REGISTRY_TRANSITION_TAG: Final[bytes] = b"kubetee.registry.transition/1"
+_REGISTRY_CHAIN_GENESIS: Final[str] = "00" * 32
+
+
+def _chain_content_hash(registry: dict[str, Any]) -> str:
+    unsigned = {k: v for k, v in registry.items() if k not in ("signature", "chain")}
+    return hashlib.sha256(_jcs(unsigned)).hexdigest()
+
+
+def _chain_transition_hash(content_hex: str, previous_hex: str) -> str:
+    def framed(part: bytes) -> bytes:
+        return len(part).to_bytes(8, "big") + part
+    return hashlib.sha256(
+        _REGISTRY_TRANSITION_TAG + framed(content_hex.encode()) + framed(previous_hex.encode())
+    ).hexdigest()
+
+
+_registry_chain_floor: int = 0  # highest ACCEPTED `version`; never ratchet on invalid input
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _registry_min_revision_env() -> int | None:
+    """Explicit configured floor; malformed configuration fails closed."""
+    value = os.environ.get("KUBETEE_REGISTRY_MIN_REVISION", "").strip()
+    if not value:
+        return None
+    try:
+        revision = int(value, 10)
+    except ValueError:
+        return 2**63 - 1
+    return revision if revision >= 0 else 2**63 - 1
+
+
+def _verify_registry_chain(registry: dict[str, Any], min_revision: int | None = None) -> tuple[bool, str]:
+    """Validate signed history + floor. Only valid input may advance the floor."""
+    global _registry_chain_floor
+    floor = max(_registry_chain_floor, min_revision or 0)
+    chain = registry.get("chain")
+    if not isinstance(chain, dict):
+        version = registry.get("version")
+        if isinstance(version, int) and floor and version < floor:
+            return False, f"registry-anti-rollback: chain-less revision {version} below floor {floor}"
+        return True, "registry-anti-rollback: chain-absent (pre-Phase-6 doc, not yet chained)"
+    if chain.get("algorithm") != "sha256":
+        return False, "registry-anti-rollback: chain.algorithm must be sha256"
+    for key in ("content_hash", "previous_transition_hash", "transition_hash"):
+        if not _is_hex64(chain.get(key)):
+            return False, f"registry-anti-rollback: chain.{key} missing or not 64 hex"
+    computed = _chain_content_hash(registry)
+    if computed != chain["content_hash"]:
+        return False, "registry-anti-rollback: chain.content_hash mismatch"
+    expected = _chain_transition_hash(chain["content_hash"], chain["previous_transition_hash"])
+    if expected != chain["transition_hash"]:
+        return False, "registry-anti-rollback: chain.transition_hash mismatch"
+    version = registry.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        return False, "registry-anti-rollback: chained revision missing integer version"
+    if floor and version < floor:
+        return False, f"registry-anti-rollback: revision {version} below accepted floor {floor}"
+    previous_version = chain.get("previous_version")
+    if previous_version is not None and version != previous_version + 1:
+        return False, "registry-anti-rollback: previous_version must be version-1"
+    if version > _registry_chain_floor:
+        _registry_chain_floor = version
+    return True, f"registry-anti-rollback: chain-links revision {version} floor {floor}"
 
 
 def _match_registry_record(
@@ -880,6 +959,11 @@ async def _load_registry(force: bool = False) -> dict[str, Any] | None:
         return _registry_cache  # stale-ok; None if never loaded
     if not isinstance(registry, dict) or not _verify_registry_signature(registry):
         return _registry_cache  # reject tampered/unsigned doc; keep last good
+    chain_ok, chain_reason = _verify_registry_chain(registry, _registry_min_revision_env())
+    if not chain_ok:
+        import logging
+        logging.getLogger("kubetee.attestation").warning("registry rejected: %s", chain_reason)
+        return _registry_cache  # reject rolled-back/spliced doc; keep last good
     _registry_cache = registry
     _registry_cache_monotonic = time.monotonic()
     return registry
