@@ -781,8 +781,8 @@ def _verify_registry_signature(registry: dict[str, Any]) -> bool:
     def _b64url_decode(value: str) -> bytes:
         # Publisher emits RFC7515 base64url WITHOUT padding. Normalize rather
         # than ignore invalid characters; accept the earlier padded output too.
-        if not value or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_=" for c in value):
-            raise ValueError("signature/key not base64url")
+        if not value or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/=" for c in value):
+            raise ValueError("signature/key not base64 or base64url")
         return _b64.b64decode(value.replace("-", "+").replace("_", "/") + "=" * (-len(value) % 4), validate=True)
 
     sig_block = registry.get("signature")
