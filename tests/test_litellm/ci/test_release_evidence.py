@@ -1,0 +1,297 @@
+"""Tests for .github/scripts/kubetee_release_evidence.py and the release workflow's invariants.
+
+The helper drives the build workflow's two riskiest pieces of shell: the GHCR
+tag auto-increment (a wrong answer re-tags a released image) and the release
+manifest (the record of what was signed). The workflow-invariant tests pin the
+publish-safety properties so a later edit cannot quietly reintroduce a
+workflow_dispatch publish, a hardcoded evidence artifact name, or a privileged
+token scope.
+
+Runnable standalone (stdlib only, no pytest needed on the runner):
+
+    python3 tests/test_litellm/ci/test_release_evidence.py
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Final
+from unittest import mock
+
+_REPO_ROOT: Final = Path(__file__).resolve().parents[3]
+_MODULE_PATH: Final = _REPO_ROOT / ".github" / "scripts" / "kubetee_release_evidence.py"
+_WORKFLOW_PATH: Final = _REPO_ROOT / ".github" / "workflows" / "build-litellm-overlay.yaml"
+_spec: Final = importlib.util.spec_from_file_location("kubetee_release_evidence", _MODULE_PATH)
+release_evidence: Final = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = release_evidence
+_spec.loader.exec_module(release_evidence)
+
+
+def _version(tag: str) -> dict[str, Any]:
+    return {"metadata": {"container": {"tags": [tag]}}}
+
+
+class NextTagTests(unittest.TestCase):
+    """The auto-increment must see every issued counter or it re-issues a live tag."""
+
+    def test_first_counter_is_one_when_no_versions_match(self) -> None:
+        self.assertEqual(release_evidence.next_tag("1.110.2", []), "1.110.2-kubetee.1")
+
+    def test_next_counter_is_above_the_maximum_issued(self) -> None:
+        self.assertEqual(release_evidence.next_tag("1.110.2", [2, 9, 5]), "1.110.2-kubetee.10")
+
+    def test_counters_ignore_other_bases_and_non_release_tags(self) -> None:
+        versions = [
+            _version("1.110.2-kubetee.3"),
+            _version("1.110.20-kubetee.40"),  # different base must not match
+            _version("1.110.2-kubetee.9-rc1"),  # not a release counter
+            {"metadata": {"container": {"tags": []}}},  # untagged version
+            {"metadata": {}},
+        ]
+        self.assertEqual(release_evidence.counters_in_versions(versions, "1.110.2"), [3])
+
+    def test_all_pages_are_scanned_not_just_the_first(self) -> None:
+        # Regression: the old inline grep read one page (100 versions). Once the
+        # package passed that, the highest counter was invisible and publish
+        # re-issued an existing tag. The maximum here sits on page 2.
+        pages: dict[int, list[dict[str, Any]]] = {
+            1: [_version("1.110.2-kubetee." + str(n)) for n in range(1, 101)],
+            2: [_version("1.110.2-kubetee.250"), _version("1.110.2-kubetee.7")],
+            3: [],
+        }
+        requested: list[int] = []
+
+        def fetch_page(page: int, per_page: int) -> Any:
+            self.assertEqual(per_page, 100)
+            requested.append(page)
+            return pages.get(page, [])
+
+        counters = release_evidence.fetch_counters_across_pages(fetch_page, "1.110.2")
+        self.assertEqual(release_evidence.next_tag("1.110.2", counters), "1.110.2-kubetee.251")
+        self.assertEqual(requested, [1, 2, 3])
+
+    def test_scan_stops_at_the_first_empty_page(self) -> None:
+        requested: list[int] = []
+
+        def fetch_page(page: int, per_page: int) -> Any:
+            requested.append(page)
+            return [_version("1.110.2-kubetee.4")] if page == 1 else []
+
+        counters = release_evidence.fetch_counters_across_pages(fetch_page, "1.110.2")
+        self.assertEqual(counters, [4])
+        self.assertEqual(requested, [1, 2])
+
+    def test_exhausted_pagination_refuses_to_guess(self) -> None:
+        def fetch_page(page: int, per_page: int) -> Any:
+            return [_version("1.110.2-kubetee." + str(page))]
+
+        with self.assertRaises(release_evidence.ReleaseEvidenceError):
+            release_evidence.fetch_counters_across_pages(fetch_page, "1.110.2", max_pages=3)
+
+    def test_a_non_list_api_response_fails_closed(self) -> None:
+        def fetch_page(page: int, per_page: int) -> Any:
+            return {"message": "Bad credentials"}
+
+        with self.assertRaises(release_evidence.ReleaseEvidenceError):
+            release_evidence.fetch_counters_across_pages(fetch_page, "1.110.2")
+
+    def test_pages_are_requested_with_pagination_parameters(self) -> None:
+        captured_urls: list[str] = []
+
+        def fake_urlopen(request: Any, timeout: int = 0) -> Any:
+            captured_urls.append(request.full_url)
+            raise release_evidence.ReleaseEvidenceError("stop after first request")
+
+        with mock.patch.object(release_evidence.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(release_evidence.ReleaseEvidenceError):
+                release_evidence.resolve_next_tag(
+                    base_tag="1.110.2",
+                    org="KubeTEE-AI",
+                    package="litellm-database",
+                    token="***",
+                )
+        self.assertEqual(len(captured_urls), 1)
+        self.assertRegex(
+            captured_urls[0],
+            r"/orgs/KubeTEE-AI/packages/container/litellm-database/versions\?per_page=100&page=1\Z",
+        )
+
+    def test_api_failure_exits_non_zero(self) -> None:
+        with mock.patch.object(
+            release_evidence.urllib.request, "urlopen", side_effect=OSError("network down")
+        ):
+            code = release_evidence.main(
+                ["next-tag", "--base-tag", "1.110.2", "--org", "KubeTEE-AI", "--package", "litellm-database"]
+            )
+        self.assertEqual(code, 1)
+
+
+def _trivy_report() -> dict[str, Any]:
+    return {
+        "ArtifactName": "ghcr.io/kubetee-ai/litellm-database:1.110.2-kubetee.2",
+        "Results": [
+            {
+                "Target": "python3.13/site-packages",
+                "Vulnerabilities": [
+                    {"VulnerabilityID": "CVE-1", "Severity": "HIGH"},
+                    {"VulnerabilityID": "CVE-2", "Severity": "critical"},
+                    {"VulnerabilityID": "CVE-3", "Severity": "HIGH"},
+                ],
+            },
+            {"Target": "wolfi", "Vulnerabilities": None},
+        ],
+    }
+
+
+def _manifest_arguments(tmp: Path, published: bool) -> list[str]:
+    arguments = [
+        "manifest",
+        "--output", str(tmp / "release-manifest.json"),
+        "--repository", "KubeTEE-AI/litellm",
+        "--source-sha", "abc123",
+        "--ref", "refs/heads/kubetee-prod",
+        "--event-name", "push",
+        "--run-url", "https://github.com/KubeTEE-AI/litellm/actions/runs/42",
+        "--base-tag", "1.110.2",
+        "--base-digest", "sha256:3b239acc",
+        "--tag", "1.110.2-kubetee.2",
+        "--image-repo", "ghcr.io/kubetee-ai/litellm-database",
+        "--image-digest", "sha256:deadbeef",
+        "--trivy-report", str(tmp / "kubetee-trivy-report.json"),
+        "--certificate-identity", "https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*",
+        "--certificate-oidc-issuer", "https://token.actions.githubusercontent.com",
+    ]
+    if published:
+        arguments += [
+            "--published",
+            "--cosign-bundle", str(tmp / "kubetee-cosign-bundle.json"),
+            "--cosign-verification", str(tmp / "kubetee-cosign-verification.json"),
+            "--provenance", str(tmp / "kubetee-overlay-provenance.json"),
+            "--provenance-verification", str(tmp / "kubetee-overlay-provenance-verification.json"),
+        ]
+    return arguments
+
+
+def _write_evidence(tmp: Path) -> None:
+    (tmp / "kubetee-trivy-report.json").write_text(json.dumps(_trivy_report()), encoding="utf-8")
+    for name in (
+        "kubetee-cosign-bundle.json",
+        "kubetee-cosign-verification.json",
+        "kubetee-overlay-provenance.json",
+        "kubetee-overlay-provenance-verification.json",
+    ):
+        (tmp / name).write_text("{}", encoding="utf-8")
+
+
+class ReleaseManifestTests(unittest.TestCase):
+    def _run(self, published: bool) -> tuple[int, dict[str, Any]]:
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            _write_evidence(tmp)
+            code = release_evidence.main(_manifest_arguments(tmp, published))
+            manifest = json.loads((tmp / "release-manifest.json").read_text(encoding="utf-8"))
+        return code, manifest
+
+    def test_signed_build_manifest_carries_every_audit_field(self) -> None:
+        code, manifest = self._run(published=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(manifest["published"])
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["missing"], [])
+        self.assertEqual(manifest["source"]["sha"], "abc123")
+        self.assertEqual(manifest["run"]["url"], "https://github.com/KubeTEE-AI/litellm/actions/runs/42")
+        self.assertEqual(manifest["base"], {"tag": "1.110.2", "digest": "sha256:3b239acc"})
+        self.assertEqual(manifest["image"]["tag"], "1.110.2-kubetee.2")
+        self.assertEqual(manifest["image"]["digest"], "sha256:deadbeef")
+        cosign = manifest["cosign"]
+        self.assertEqual(cosign["signatureBundle"], "kubetee-cosign-bundle.json")
+        self.assertEqual(cosign["provenancePredicate"], "kubetee-overlay-provenance.json")
+        self.assertEqual(cosign["provenancePredicateType"], "slsaprovenance")
+        self.assertEqual(cosign["signedImage"], "ghcr.io/kubetee-ai/litellm-database@sha256:deadbeef")
+        self.assertEqual(cosign["certificateOidcIssuer"], "https://token.actions.githubusercontent.com")
+        summary = manifest["trivy"]["summary"]
+        self.assertEqual(summary["findingsBySeverity"], {"CRITICAL": 1, "HIGH": 2})
+        self.assertEqual(summary["totalFindings"], 3)
+        self.assertEqual(manifest["trivy"]["report"], "kubetee-trivy-report.json")
+
+    def test_validation_build_records_null_cosign_and_still_succeeds(self) -> None:
+        code, manifest = self._run(published=False)
+        self.assertEqual(code, 0)
+        self.assertFalse(manifest["published"])
+        self.assertTrue(manifest["complete"])
+        self.assertIsNone(manifest["cosign"]["signatureBundle"])
+        self.assertIsNone(manifest["cosign"]["provenancePredicate"])
+        self.assertIsNone(manifest["cosign"]["signedImage"])
+
+    def test_signed_build_without_cosign_evidence_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "kubetee-trivy-report.json").write_text(json.dumps(_trivy_report()), encoding="utf-8")
+            code = release_evidence.main(_manifest_arguments(tmp, published=True))
+            manifest = json.loads((tmp / "release-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertFalse(manifest["complete"])
+        self.assertIn("cosign.signatureBundle", manifest["missing"])
+        self.assertIn("cosign.provenancePredicate", manifest["missing"])
+
+    def test_trivy_summary_tolerates_an_empty_report(self) -> None:
+        summary = release_evidence.trivy_summary({"Results": None})
+        self.assertEqual(summary["findingsBySeverity"], {})
+        self.assertEqual(summary["totalFindings"], 0)
+
+    def test_unreadable_trivy_report_fails_the_manifest_step(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "kubetee-trivy-report.json").write_text("not json", encoding="utf-8")
+            code = release_evidence.main(_manifest_arguments(tmp, published=False))
+        self.assertEqual(code, 1)
+
+
+class WorkflowInvariantTests(unittest.TestCase):
+    """Publish-safety properties of build-litellm-overlay.yaml, pinned."""
+
+    workflow: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.workflow = _WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    def test_production_publish_requires_a_push_event(self) -> None:
+        publish_line = next(
+            line for line in self.workflow.splitlines() if line.strip().startswith("PUBLISH:")
+        )
+        self.assertIn("github.event_name == 'push'", publish_line)
+        self.assertIn("refs/heads/kubetee-prod", publish_line)
+        self.assertNotIn("'pull_request'", publish_line)
+
+    def test_no_actions_write_permission(self) -> None:
+        self.assertIsNone(re.search(r"(?m)^\s*actions:\s*write\s*$", self.workflow))
+
+    def test_concurrent_runs_are_serialized_and_never_cancelled_mid_publish(self) -> None:
+        self.assertRegex(self.workflow, r"(?m)^concurrency:\s*$")
+        self.assertIn("cancel-in-progress: false", self.workflow)
+
+    def test_evidence_artifact_name_is_derived_from_the_resolved_tag(self) -> None:
+        self.assertIn("name: ${{ steps.resolve-tag.outputs.evidence_name }}", self.workflow)
+        self.assertNotIn("litellm-1.110.2-kubetee-release", self.workflow)
+
+    def test_release_manifest_is_emitted_and_archived(self) -> None:
+        self.assertIn("kubetee_release_evidence.py manifest", self.workflow)
+        self.assertIn("/tmp/kubetee-release-manifest.json", self.workflow)
+
+    def test_scan_and_provenance_gates_are_preserved(self) -> None:
+        self.assertIn("cosign attest --yes --type slsaprovenance", self.workflow)
+        self.assertIn("cosign sign --yes", self.workflow)
+        self.assertIn("trivy image", self.workflow)
+        self.assertIn("--exit-code 1", self.workflow)
+        self.assertIn("cosign verify", self.workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()

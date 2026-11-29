@@ -17,11 +17,21 @@ on:
     paths:
       - "tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/tools/kubetee-litellm-overlay/**"
+      - "tests/test_litellm/ci/**"
+      - ".github/scripts/kubetee_release_evidence.py"
       - ".github/workflows/build-litellm-overlay.yaml"
 
   pull_request:
     branches:
       - kubetee-prod
+
+# Serialize every run sharing a ref. The GHCR tag auto-increment and the tag
+# push are separate steps, so two publishes racing here can resolve the same
+# next tag and clobber each other. Queued, never cancelled: a publish already
+# in flight must not be torn down halfway through signing.
+concurrency:
+  group: build-litellm-overlay-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -101,10 +111,16 @@ jobs:
       contents: read
       packages: write
       id-token: write
-      actions: write
+      # actions: write was deliberately removed (audit): actions/upload-artifact
+      # publishes through the run-scoped ACTIONS_RUNTIME_TOKEN, not GITHUB_TOKEN,
+      # and the only GITHUB_TOKEN actions-scope capabilities (cancel runs,
+      # delete artifacts) are never used here.
     env:
       PR_NUMBER: ${{ github.event.number }}
-      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/kubetee-prod' }}
+      # Publish ONLY from a push to kubetee-prod (audit): a workflow_dispatch is
+      # a manual, unreviewed trigger and must never move the production tag —
+      # it builds and validates only. pull_request runs never publish either.
+      PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/kubetee-prod' }}
     steps:
       - name: Clean root-owned leftovers from prior runs
         run: |
@@ -116,42 +132,65 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test release-evidence helper (tag pagination + release manifest)
+        run: python3 tests/test_litellm/ci/test_release_evidence.py
+
       - name: Install Cosign
         uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
 
       - name: Require production source branch for publishing
         run: |
           if [ "$PUBLISH" = "true" ]; then
+            # Publishing is a push-only path (audit): never workflow_dispatch.
+            test "${GITHUB_EVENT_NAME}" = "push"
             test "${GITHUB_REF_NAME}" = "kubetee-prod"
           else
-            test "${GITHUB_EVENT_NAME}" = "pull_request"
+            case "${GITHUB_EVENT_NAME}" in
+              pull_request|workflow_dispatch) ;;
+              *)
+                echo "unexpected non-publishing event ${GITHUB_EVENT_NAME}" >&2
+                exit 1
+                ;;
+            esac
           fi
 
       - name: Resolve tag
+        id: resolve-tag
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_BASE_TAG: ${{ inputs.base_tag }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           BASE_TAG="$INPUT_BASE_TAG"
           [ -z "$BASE_TAG" ] && BASE_TAG="${DEFAULT_BASE_TAG}"
 
           TAG="$INPUT_TAG"
           if [ -z "$TAG" ] && [ "$PUBLISH" != "true" ]; then
-            TAG="pr-${PR_NUMBER}-validation"
+            if [ -n "$PR_NUMBER" ]; then
+              TAG="pr-${PR_NUMBER}-validation"
+            else
+              TAG="manual-${GITHUB_RUN_ID}-validation"
+            fi
           fi
           if [ -z "$TAG" ]; then
-            MAX_N=$(curl -fsSL \
-                -H "Accept: application/vnd.github+json" \
-                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-                "https://api.github.com/orgs/KubeTEE-AI/packages/container/${IMAGE_NAME#*/}/versions?per_page=100" \
-              | grep -oE "\"${BASE_TAG}-kubetee\.[0-9]+\"" \
-              | sed -E 's/.*-kubetee\.([0-9]+)"/\1/' \
-              | sort -n | tail -1)
-            TAG="${BASE_TAG}-kubetee.$((${MAX_N:-0} + 1))"
+            # Paginated, fail-closed auto-increment (audit). The previous inline
+            # grep read only the first 100 package versions, so past that point
+            # the counter stalled and a publish re-issued a live tag; a failed
+            # request silently fell back to kubetee.1. The helper scans every
+            # page and exits non-zero rather than guessing.
+            TAG="$(python3 .github/scripts/kubetee_release_evidence.py next-tag \
+              --base-tag "$BASE_TAG" \
+              --org "${IMAGE_NAME%%/*}" \
+              --package "${IMAGE_NAME#*/}" \
+              --token "$GHCR_TOKEN")"
           fi
 
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "BASE_TAG=$BASE_TAG" >> "$GITHUB_ENV"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # Evidence artifact name parameterized by the resolved tag (audit); it
+          # used to hardcode 1.110.2 and needed a manual edit on every base bump.
+          echo "evidence_name=litellm-${TAG}-release-evidence" >> "$GITHUB_OUTPUT"
           echo "Resolved TAG=${TAG} BASE_TAG=${BASE_TAG}"
 
       - name: Verify stable v1.110.2 core matches the packaged release
@@ -587,15 +626,18 @@ jobs:
             -t ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             ${OUTPUT} \
             .
+          IMAGE_DIGEST="$(python3 -c 'import json; print(json.load(open("/tmp/kubetee-image-metadata.json"))["containerimage.digest"])')"
+          echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> "$GITHUB_ENV"
           echo "Built ${REGISTRY}/${IMAGE_NAME}:${TAG} (PUBLISH=${PUBLISH})"
 
       - name: Record and sign immutable digest
         if: ${{ env.PUBLISH == 'true' }}
         run: |
-          IMAGE_DIGEST=$(python3 -c 'import json; print(json.load(open("/tmp/kubetee-image-metadata.json"))["containerimage.digest"])')
+          set -o pipefail
           echo "IMAGE_REF=${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" >> "$GITHUB_ENV"
-          echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> "$GITHUB_ENV"
-          cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+          # --bundle writes everything required to verify the signature; it is
+          # kept as release evidence next to the manifest.
+          cosign sign --yes --bundle /tmp/kubetee-cosign-bundle.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
           python3 - <<'PY' > /tmp/kubetee-overlay-provenance.json
           import json, os
           print(json.dumps({
@@ -611,7 +653,16 @@ jobs:
           cosign attest --yes --type slsaprovenance --predicate /tmp/kubetee-overlay-provenance.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
           cosign verify --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*' \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+            "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            | tee /tmp/kubetee-cosign-verification.json
+          # The attached provenance must round-trip through verification; the
+          # verified envelope is the provenance reference the release manifest
+          # records.
+          cosign verify-attestation --type slsaprovenance \
+            --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            | tee /tmp/kubetee-overlay-provenance-verification.json
 
       - name: Resolve local or published scan target
         id: scan-target
@@ -638,19 +689,58 @@ jobs:
           else
             IMAGE_SOURCE="docker"
           fi
+          # Report path is version-neutral (audit): it used to hardcode 11000.
           trivy image --image-src "${IMAGE_SOURCE}" --scanners vuln --severity HIGH,CRITICAL \
-            --ignore-unfixed --format json --output /tmp/kubetee-11000-trivy.json \
+            --ignore-unfixed --format json --output /tmp/kubetee-trivy-report.json \
             --exit-code 1 "${SCAN_IMAGE}"
+
+      - name: Write release manifest
+        if: always()
+        run: |
+          # release-manifest.json (audit): source SHA, run URL, base tag/digest,
+          # resolved tag, image digest, cosign bundle/provenance references and a
+          # Trivy summary for this build. Emitted after the signed build and the
+          # scan so it records what actually shipped; --published makes missing
+          # signed-build evidence a hard failure.
+          if [ "$PUBLISH" = "true" ]; then
+            set -- --published \
+              --cosign-bundle /tmp/kubetee-cosign-bundle.json \
+              --cosign-verification /tmp/kubetee-cosign-verification.json \
+              --provenance /tmp/kubetee-overlay-provenance.json \
+              --provenance-verification /tmp/kubetee-overlay-provenance-verification.json
+          else
+            set --
+          fi
+          python3 .github/scripts/kubetee_release_evidence.py manifest \
+            --output /tmp/kubetee-release-manifest.json \
+            --repository "$GITHUB_REPOSITORY" \
+            --source-sha "$GITHUB_SHA" \
+            --ref "$GITHUB_REF" \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --base-tag "${BASE_TAG:-${DEFAULT_BASE_TAG}}" \
+            --base-digest "${DEFAULT_BASE_DIGEST}" \
+            --tag "${TAG:-}" \
+            --image-repo "${REGISTRY}/${IMAGE_NAME}" \
+            --image-digest "${IMAGE_DIGEST:-}" \
+            --certificate-identity 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            --trivy-report /tmp/kubetee-trivy-report.json \
+            "$@"
 
       - name: Save supply-chain evidence
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v6.0.0
         if: always()
         with:
-          name: litellm-1.110.2-kubetee-release
+          name: ${{ steps.resolve-tag.outputs.evidence_name }}
           path: |
+            /tmp/kubetee-release-manifest.json
             /tmp/kubetee-image-metadata.json
             /tmp/kubetee-overlay-provenance.json
-            /tmp/kubetee-11000-trivy.json
+            /tmp/kubetee-overlay-provenance-verification.json
+            /tmp/kubetee-cosign-bundle.json
+            /tmp/kubetee-cosign-verification.json
+            /tmp/kubetee-trivy-report.json
           if-no-files-found: error
           retention-days: 90
 
