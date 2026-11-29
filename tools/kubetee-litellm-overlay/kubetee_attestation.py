@@ -6,7 +6,7 @@
 #               "kubetee_attestation.kubetee_attestation_logger"]
 #
 # The surface (kubetee-subnet/docs/ATTESTATION-PHASE6-TRUST-BOOTSTRAP.md is
-# the v2 contract; ATTESTATION-SPEC-v1.md is retired history)
+# the v2 contract; the legacy v1 section is retired history)
 # ---------------------------------------------------------------------------
 # GET /v1/attestation?nonce=<64 hex> returns the v2 bundle:
 #
