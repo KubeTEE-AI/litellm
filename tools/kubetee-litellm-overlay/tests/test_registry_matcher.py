@@ -15,6 +15,7 @@ Exit 0 = all pass. This mirrors tests/test_breaker.py (run both).
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import sys
 import types
@@ -74,15 +75,56 @@ GOOD_REGS = {
 }
 
 
-def _record(rec_id: str, *, status: str = "active", valid_until: str = "2099-01-01T00:00:00Z", role: str = "image-gen", model: str = "xiaomi/mimo-v2.6-pro", meas: dict | None = None) -> dict:
-    return {
+def _quote(regs: dict | None = None) -> str:
+    """A v4 TDX quote (48-byte header + TDReport10) carrying `regs`.
+
+    The gateway reads registers from these bytes only, so the fixtures put them
+    here; filler bytes differ per field so a wrong offset cannot alias one.
+    """
+    r = dict(GOOD_REGS if regs is None else regs)
+    header = (4).to_bytes(2, "little") + (2).to_bytes(2, "little") + (0x81).to_bytes(4, "little") + bytes(40)
+    body = (
+        bytes([0x10]) * 16 + bytes([0x20]) * 48 + bytes([0x30]) * 48
+        + bytes([0x40]) * 8 + bytes([0x50]) * 8 + bytes([0x60]) * 8
+        + bytes.fromhex(r["mrtd"]) + bytes.fromhex(r["mrconfigid"])
+        + bytes([0x70]) * 48 + bytes([0x80]) * 48
+        + bytes.fromhex(r["rtmr0"]) + bytes.fromhex(r["rtmr1"])
+        + bytes.fromhex(r["rtmr2"]) + bytes.fromhex(r["rtmr3"])
+        + bytes([0x90]) * 64
+    )
+    assert len(header) == 48 and len(body) == 584
+    return base64.b64encode(header + body).decode("ascii")
+
+
+def _record(rec_id: str, *, status: str = "active", valid_until: str = "2099-01-01T00:00:00Z", role: str = "image-gen", model: str = "xiaomi/mimo-v2.6-pro", meas: dict | None = None, with_identity: bool = True) -> dict:
+    record = {
         "id": rec_id,
         "model": model,
         "role": role,
+        "tee": "tdx",
         "status": status,
         "valid_until": valid_until,
         "measurements": dict(meas or GOOD_REGS),
     }
+    if with_identity:
+        record["machine_identity"] = {
+            "schema": "kubetee.tdx-instance-identities/1",
+            "policy": "required",
+            "active": [{"type": "intel-tdx-platform-instance-id", "platform_instance_id": "5eed" * 8}],
+            "revoked": [],
+            "capture": {
+                "captured_at": "2026-11-01T00:00:00Z",
+                "source": "verified-intel-pck-collateral",
+                "pck_ca": "platform-ca",
+                "quote_sha256": "sha256:" + "00" * 32,
+                "verifier": "intel-dcap",
+            },
+        }
+        record["machine_custody"] = {
+            "custodian": "synthetic-test-custodian",
+            "inventory_ref": "https://inventory.example.test/lux/test",
+        }
+    return record
 
 
 def _registry(records: list[dict]) -> dict:
@@ -171,9 +213,9 @@ def main() -> int:
         ka._REGISTRY_PUBLIC_KEY_B64 = _b.b64encode(other.public_key().public_bytes_raw()).decode("ascii")
         check("wrong-key signature rejected", not ka._verify_registry_signature(good), "")
 
-        # no pinned key -> matching still runs (signature not checked)
+        # no pinned key -> fail closed (never silently skip signature verification)
         ka._REGISTRY_PUBLIC_KEY_B64 = ""
-        check("no pinned key -> signature not enforced", ka._verify_registry_signature(good), "")
+        check("no pinned key -> registry rejected", not ka._verify_registry_signature(good), "")
 
         ka._REGISTRY_PUBLIC_KEY_B64 = saved_key
 
@@ -184,12 +226,10 @@ def main() -> int:
     ok, rid = ka._match_registry_record(dict(GOOD_REGS), [_record("wrong-role", role="llm-gen")])
     check("role record structurally matches registers", ok, f"(register gate alone: {rid})")
     trips, _ = ka._verify_backend_evidence(
-        {"tee": "tdx", "role": "llm-gen", "claims": {"quote": {"body": {
-            "mr_td": GOOD_REGS["mrtd"], "mr_config_id": CFG,
-            "rtmr_0": GOOD_REGS["rtmr0"], "rtmr_1": GOOD_REGS["rtmr1"],
-            "rtmr_2": GOOD_REGS["rtmr2"], "rtmr_3": GOOD_REGS["rtmr3"]}}}}
+        {"tee": "tdx", "role": "llm-gen", "quote": _quote()},
+        registry=_registry([_record("approved")]),
     )
-    check("wrong role trips the verifier (role gate)", any("role-mismatch" in t for t in trips), f"trips={trips}")
+    check("wrong role is the one trip (role gate)", len(trips) == 1 and "role-mismatch" in trips[0], f"trips={trips}")
 
     # 10. full verify with a matching registry record -> no trips (approved).
     async def _reg():
@@ -200,20 +240,31 @@ def main() -> int:
         await ka._observe_backend_evidence("ep-reg", ev)
 
     ka._breakers.clear()
-    # a TDX envelope carries a `quote` (the extractor reads `claims` only after a
-    # quote is present) — add a dummy base64 quote so the claims path runs.
-    import base64 as _b64mod
+    # The registers are read from the quote bytes themselves.
+    ev_ok = {"tee": "tdx", "role": "image-gen", "quote": _quote(),
+             "epoch": {"id": "e", "valid_until": "2099-01-01T00:05:00Z"}}
+    asyncio.run(_observe(ev_ok))
+    state = ka.breaker_state("ep-reg")
+    check("registry match keeps breaker CLOSED without a gap", not state["open"] and state["last_degrade_reason"] is None,
+          state["state"])
 
-    dummy_quote = _b64mod.b64encode(b"\x00" * 48 + b"\x11" * 584).decode("ascii")
-    ev_ok = {"tee": "tdx", "role": "image-gen", "quote": dummy_quote,
-             "claims": {"quote": {"body": {
+    # 10b. a quote that matches no active record OPENS the breaker, even when
+    #      the backend also relays parsed claims naming the approved registers.
+    ka._BREAKER_ENFORCE = False
+    ev_drift = {"tee": "tdx", "role": "image-gen", "quote": _quote(dict(GOOD_REGS, rtmr1="ee" * 48)),
+                "claims": {"quote": {"body": {
         "mr_td": GOOD_REGS["mrtd"], "mr_config_id": CFG,
         "rtmr_0": GOOD_REGS["rtmr0"], "rtmr_1": GOOD_REGS["rtmr1"],
         "rtmr_2": GOOD_REGS["rtmr2"], "rtmr_3": GOOD_REGS["rtmr3"]}}},
         "epoch": {"id": "e", "valid_until": "2099-01-01T00:05:00Z"}}
-    asyncio.run(_observe(ev_ok))
-    check("registry match keeps breaker CLOSED", not ka.breaker_state("ep-reg")["open"],
-          ka.breaker_state("ep-reg")["state"])
+
+    async def _observe_drift():
+        await ka._observe_backend_evidence("ep-drift", ev_drift)
+
+    asyncio.run(_observe_drift())
+    drift_state = ka.breaker_state("ep-drift")
+    check("relayed claims cannot keep a drifted quote CLOSED",
+          drift_state["open"] and "registry-no-match" in str(drift_state["last_reason"]), str(drift_state["last_reason"]))
 
     print("== _backend_attest_url /v1 path fix ==")
     # 11. api_base ending in /v1 -> the /v1 is STRIPPED (backend route is root).

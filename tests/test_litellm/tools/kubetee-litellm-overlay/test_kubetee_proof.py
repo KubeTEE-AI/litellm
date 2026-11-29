@@ -345,3 +345,54 @@ def test_pre_call_proof_and_noop_not_limited() -> None:
         assert asyncio.run(lg.async_pre_call_hook(_Key(), None, d, "acompletion")) is None
     d = {"proxy_server_request": {"headers": {}}}
     assert asyncio.run(lg.async_pre_call_hook(_Key(), None, d, "acompletion")) is None
+
+
+def test_shared_epoch_cache_hit_remains_the_proof_tier(monkeypatch: pytest.MonkeyPatch) -> None:
+    endpoint = "https://pod.example/kubetee/evidence"
+    cached = {"quote": "AA", "_minted_monotonic": ka.time.monotonic(), "_source": "fetch"}
+    monkeypatch.setattr(ka, "_backend_quotes", {endpoint: cached})
+
+    async def _unexpected_fetch(*_args, **_kwargs):
+        raise AssertionError("shared epoch cache hit must not refetch")
+
+    async def _observe(*_args):
+        return None
+
+    monkeypatch.setattr(ka, "_fetch_backend_evidence", _unexpected_fetch)
+    monkeypatch.setattr(ka, "_observe_backend_evidence", _observe)
+    evidence = asyncio.run(ka._backend_evidence("https://pod.example/v1"))
+    assert evidence is cached
+    assert evidence["_source"] == "cache"
+
+
+def test_fresh_nonce_bypasses_and_preserves_epoch_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    endpoint = "https://pod.example/kubetee/evidence"
+    cached = {"quote": "shared", "_minted_monotonic": ka.time.monotonic(), "_source": "fetch"}
+    monkeypatch.setattr(ka, "_backend_quotes", {endpoint: cached})
+    seen: list[str | None] = []
+
+    async def _fresh_fetch(_url: str, nonce: str | None = None):
+        seen.append(nonce)
+        return {
+            "tee": "tdx",
+            "role": "image-gen",
+            "quote": base64.b64encode(b"\x11" * 100).decode("ascii"),
+            "epoch_id": "epoch-fresh",
+            "issued_at": "2099-01-01T00:00:00Z",
+            "valid_until": "2099-01-01T00:05:00Z",
+            "nonce": _NONCE,
+            "fresh": True,
+        }
+
+    async def _observe(*_args):
+        return None
+
+    monkeypatch.setattr(ka, "_fetch_backend_evidence", _fresh_fetch)
+    monkeypatch.setattr(ka, "_observe_backend_evidence", _observe)
+    evidence = asyncio.run(ka._backend_evidence("https://pod.example/v1", nonce=_NONCE))
+    assert seen == [_NONCE]
+    assert evidence is not None and evidence["_source"] == "fresh-nonce"
+    assert ka._backend_quotes[endpoint] is cached
+    assert evidence["nonce_echoed"] == _NONCE

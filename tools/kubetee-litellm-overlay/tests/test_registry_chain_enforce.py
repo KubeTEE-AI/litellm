@@ -1,9 +1,10 @@
 """Gateway matcher anti-rollback enforcement (Phase 6 §3.2) — wiring tests.
 
 The registry `chain` (transition-hash chain + monotonic floor) must be enforced
-in `_load_registry` before a doc is ever matched or cached. These pin the
-downgrade-aware floor: a chain-less pre-Phase-6 doc is tolerated *until* a
-chained revision is accepted, after which it is a rollback and is rejected.
+in `_load_registry` before a doc is ever matched or cached. V2 rejects a
+chain-less document on first sight; there is no pre-chain grandfather window.
+The monotonic floor additionally rejects every document below an accepted
+revision.
 
 Also pins cross-language agreement with the publisher
 (`kubetee-website/scripts/build-tee-measurements-registry.py`) and the Rust
@@ -72,14 +73,13 @@ def main():
     ok, reason = ka._verify_registry_chain(copy.deepcopy(v1))
     check("chained doc verifies", ok, reason)
 
-    print("== chain-less doc behavior (downgrade-aware) ==")
+    print("== chain-less doc behavior (v2 fail-closed) ==")
     reset_floor()
     chainless = copy.deepcopy(KAT_DOC)
     ok, reason = ka._verify_registry_chain(copy.deepcopy(chainless), None)
-    check("pre-Phase-6 chain-less doc tolerated (flagged)", ok and "chain-absent" in reason, reason)
-    # But below a caller-persisted floor it is a rollback -> reject.
+    check("chain-less doc rejected immediately", (not ok) and "chain-absent" in reason, reason)
     ok, reason = ka._verify_registry_chain(copy.deepcopy(chainless), 2)
-    check("chain-less below floor rejected", (not ok) and "rollback" in reason, reason)
+    check("chain-less below floor also rejected", not ok, reason)
 
     print("== monotonic floor ratchets ==")
     reset_floor()
@@ -118,7 +118,7 @@ def main():
     reset_floor()
     os.environ["KUBETEE_REGISTRY_MIN_REVISION"] = "abc"
     ok, reason = ka._verify_registry_chain(copy.deepcopy(chainless), ka._registry_min_revision_env())
-    check("garbage env rejects chain-less pre-Phase-6 doc", not ok, reason)
+    check("garbage env rejects chain-less doc", not ok, reason)
     os.environ.pop("KUBETEE_REGISTRY_MIN_REVISION", None)
     reset_floor()
 
@@ -181,6 +181,23 @@ def main():
     Client.current = load_sign(KAT_DOC)
     asyncio.run(ka._load_registry(force=True))
     check("signed chain-less rollback cannot replace cache", ka._registry_cache["version"] == 1)
+
+    malformed_v2 = chained(2, signed_v1)
+    malformed_v2["records"] = [{
+        "id": "active-legacy",
+        "tee": "tdx",
+        "status": "active",
+        "measurements": {"mrtd": "aa" * 48},
+    }]
+    content = ka._chain_content_hash(malformed_v2)
+    malformed_v2["chain"]["content_hash"] = content
+    malformed_v2["chain"]["transition_hash"] = ka._chain_transition_hash(
+        content, signed_v1["chain"]["transition_hash"]
+    )
+    Client.current = load_sign(malformed_v2)
+    asyncio.run(ka._load_registry(force=True))
+    check("active identity-less record rejects whole registry", ka._registry_cache["version"] == 1)
+    check("malformed registry does not ratchet floor", ka._registry_chain_floor == 1)
     ka._backend_quotes = saved_evidence
     os.environ.pop("KUBETEE_REGISTRY_URL", None)
     ka._REGISTRY_PUBLIC_KEY_B64, ka._REGISTRY_URL = saved_key, saved_url

@@ -20,6 +20,7 @@ import base64
 import copy
 import os
 import sys
+import time
 import types
 
 # --- minimal litellm stub (import surface only) -----------------------------
@@ -63,7 +64,7 @@ def _b64(buf: bytes) -> str:
 
 
 def _tdx_body(mrtd, cfg, r0, r1, r2, r3) -> bytes:
-    """AUTHORITATIVE TDReport10 body (584 bytes) for the raw-quote fallback.
+    """AUTHORITATIVE TDReport10 body (584 bytes), the only register source.
 
     Field offsets (body-relative) match dcap-qvl's ``TDReport10`` — the struct
     the validated gm-miner/attestd ``kubetee_verify`` reads. Each non-register
@@ -95,24 +96,33 @@ def _tdx_body(mrtd, cfg, r0, r1, r2, r3) -> bytes:
     )
 
 
+def _quote(*, version: int = 4, tee_type: int = 0x81, **over) -> str:
+    """A TDX quote: 48-byte header (version, key type, TEE type) + TDReport10.
+
+    Registers reach the verifier only through these bytes, so drift is
+    expressed here and nowhere else.
+    """
+    regs = {
+        "mrtd": "aa" * 48,
+        "cfg": ka._EXPECTED_BACKEND["mrconfigid"],
+        "r0": "11" * 48,
+        "r1": "22" * 48,
+        "r2": "33" * 48,
+        "r3": "44" * 48,
+    }
+    regs.update(over)
+    header = version.to_bytes(2, "little") + (2).to_bytes(2, "little") + tee_type.to_bytes(4, "little") + bytes(40)
+    return _b64(header + _tdx_body(**regs))
+
+
 def _good_evidence(**over):
     """A healthy TDX backend envelope matching every pinned expectation."""
-    mrconfigid = ka._EXPECTED_BACKEND["mrconfigid"]
-    body = _tdx_body(
-        mrtd="aa" * 48,
-        cfg=mrconfigid,
-        r0="11" * 48,
-        r1="22" * 48,
-        r2="33" * 48,
-        r3="44" * 48,
-    )
-    quote = _b64(b"\x00" * 48 + body)  # 48-byte quote header + TDReport10 body
     ev = {
         "subject": "nim-terminator",
         "tee": "tdx",
         "role": "image-gen",
         "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
-        "quote": quote,
+        "quote": _quote(),
         "quote_sha256": "d" * 64,
         "epoch": {
             "id": "epoch-abc",
@@ -124,18 +134,59 @@ def _good_evidence(**over):
     return ev
 
 
-def _regs(**over):
-    mrconfigid = ka._EXPECTED_BACKEND["mrconfigid"]
-    regs = {
+def _approved_claims():
+    """Parsed claims a backend might relay next to its quote (never trusted)."""
+    return {"claims": {"quote": {"body": {
         "mr_td": "aa" * 48,
-        "mr_config_id": mrconfigid,
+        "mr_config_id": ka._EXPECTED_BACKEND["mrconfigid"],
         "rtmr_0": "11" * 48,
         "rtmr_1": "22" * 48,
         "rtmr_2": "33" * 48,
         "rtmr_3": "44" * 48,
+    }}}}
+
+
+def _good_registry(*, measurements=None):
+    return {
+        "records": [{
+            "id": "synthetic-lux-record",
+            "tee": "tdx",
+            "status": "active",
+            "valid_until": "2099-01-01T00:00:00Z",
+            "measurements": measurements or {
+                "mrtd": "aa" * 48,
+                "mrconfigid": ka._EXPECTED_BACKEND["mrconfigid"],
+                "rtmr0": "11" * 48,
+                "rtmr1": "22" * 48,
+                "rtmr2": "33" * 48,
+                "rtmr3": "44" * 48,
+            },
+            "machine_identity": {
+                "schema": "kubetee.tdx-instance-identities/1",
+                "policy": "required",
+                "active": [{"type": "intel-tdx-platform-instance-id", "platform_instance_id": "5eed" * 8}],
+                "revoked": [],
+                "capture": {
+                    "captured_at": "2026-11-01T00:00:00Z",
+                    "source": "verified-intel-pck-collateral",
+                    "pck_ca": "platform-ca",
+                    "quote_sha256": "sha256:" + "00" * 32,
+                    "verifier": "intel-dcap",
+                },
+            },
+            "machine_custody": {
+                "custodian": "synthetic-test-custodian",
+                "inventory_ref": "https://inventory.example.test/lux/test",
+            },
+        }]
     }
-    regs.update(over)
-    return {"claims": {"quote": {"body": regs}}}
+
+
+def _cache_registry(registry) -> None:
+    """Install `registry` as the process cache the way `_load_registry` does:
+    the document together with the time it was verified."""
+    ka._registry_cache = registry
+    ka._registry_cache_monotonic = time.monotonic()
 
 
 _results: list[tuple[str, bool, str]] = []
@@ -159,6 +210,7 @@ def expect_no_trips(ev, label):
 
 def main() -> int:
     print("== measurement-drift circuit breaker ==")
+    _cache_registry(_good_registry())
 
     # 1. healthy envelope -> no trips, no gaps
     trips, gaps = ka._verify_backend_evidence(_good_evidence())
@@ -167,34 +219,32 @@ def main() -> int:
     # 2. role mismatch -> trip
     expect_trips(_good_evidence(role="llm-gen"), "role-mismatch", "(1) role-mismatch trips")
 
-    # 3. initdata (mrconfigid) drift -> trip  (via parsed claims path)
-    drifted = _good_evidence(**_regs(mr_config_id="ee" * 48))
+    # 3. initdata (mrconfigid) drift -> trip
+    drifted = _good_evidence(quote=_quote(cfg="ee" * 48))
     expect_trips(drifted, "mrconfigid-drift", "(2) mrconfigid drift trips")
 
-    # 4..8 + 10: register drift trips. These registers are PENDING-CAPTURE in
-    # the reference record (None -> cannot trip by design, #13 below), so pin
-    # them here to the verified-good values first, then drift the evidence —
-    # exactly the capture-then-drift sequence in production.
-    saved_refs = {n: ka._EXPECTED_BACKEND[n] for n in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")}
-    ka._EXPECTED_BACKEND.update({"mrtd": "aa" * 48, "rtmr0": "11" * 48, "rtmr1": "22" * 48, "rtmr2": "33" * 48, "rtmr3": "44" * 48})
+    # 4..8 + 10: each changed register makes the complete signed record no
+    # longer match. The generic no-match trip replaces the retired env-pin
+    # per-register fallback.
 
-    expect_trips(_good_evidence(**_regs(mr_td="ee" * 48)), "mrtd-drift", "(3) mrtd drift trips")
+    expect_trips(_good_evidence(quote=_quote(mrtd="ee" * 48)), "registry-no-match", "(3) mrtd drift trips")
 
-    # 5-8. rtmr0..3 drift -> trip (parsed claims)
+    # 5-8. rtmr0..3 drift -> trip
     for i in range(4):
-        key = f"rtmr_{i}"
         expect_trips(
-            _good_evidence(**_regs(**{key: "ee" * 48})),
-            f"rtmr{i}-drift",
+            _good_evidence(quote=_quote(**{f"r{i}": "ee" * 48})),
+            "registry-no-match",
             f"({4 + i}) rtmr{i} drift trips",
         )
 
-    # 10. fallback register reconstruction (raw quote, no parsed claims)
-    fallback_ev = _good_evidence()
-    fallback_ev["quote"] = _b64(b"\x00" * 48 + _tdx_body("ee" * 48, ka._EXPECTED_BACKEND["mrconfigid"], "11" * 48, "22" * 48, "33" * 48, "44" * 48))
-    expect_trips(fallback_ev, "mrtd-drift", "(10) raw-quote fallback reconstruction trips on mrtd drift")
-
-    ka._EXPECTED_BACKEND.update(saved_refs)  # restore to PENDING (None) state
+    # 10. relayed claims are unauthenticated JSON: a backend whose quote has
+    # drifted cannot hide it by also relaying claims that name approved registers.
+    disguised = _good_evidence(quote=_quote(mrtd="ee" * 48), **_approved_claims())
+    expect_trips(disguised, "registry-no-match", "(10) relayed claims cannot hide a drifted quote")
+    check(
+        "(10) registers are read from the quote, not relayed claims",
+        ka._extract_registers(disguised)["mrtd"] == "ee" * 48,
+    )
 
     # 9. ovmf drift -> trip
     expect_trips(
@@ -203,12 +253,15 @@ def main() -> int:
         "(9) ovmf drift trips",
     )
 
-    # 10 covered above (fallback reconstruction).
-
-    # 11. TDX evidence with no readable MRCONFIGID -> trip (fail closed, opaque guest)
-    opaque = _good_evidence(**_regs(mr_config_id=None))
-    del opaque["claims"]["quote"]["body"]["mr_config_id"]
-    expect_trips(opaque, "mrconfigid-absent", "(11) opaque TDX guest trips")
+    # 11. TDX evidence whose quote is not a readable v4 TDX quote -> trip
+    # (fail closed, opaque guest). A v5 quote shifts the report by 6 bytes, so
+    # it is refused rather than read at the v4 offsets.
+    for label, opaque_quote in (
+        ("version 5", _quote(version=5)),
+        ("non-TDX TEE type", _quote(tee_type=0)),
+        ("truncated", _quote()[:-8]),
+    ):
+        expect_trips(_good_evidence(quote=opaque_quote), "mrconfigid-absent", f"(11) opaque TDX guest trips: {label}")
 
     # 12. freshness gap -> DEGRADE, never trip
     stale = _good_evidence(
@@ -221,11 +274,12 @@ def main() -> int:
     trips, gaps = ka._verify_backend_evidence(no_epoch)
     check("absent epoch degrades, does not trip", trips == [] and any("epoch-absent" in g for g in gaps), f"gaps={gaps}")
 
-    # 13. None expectation cannot trip (unset register refs)
-    saved = ka._EXPECTED_BACKEND["mrtd"]
-    ka._EXPECTED_BACKEND["mrtd"] = None
-    expect_no_trips(_good_evidence(**_regs(mr_td="ee" * 48)), "(13) unset mrtd expectation cannot trip")
-    ka._EXPECTED_BACKEND["mrtd"] = saved  # restore
+    # 13. An undeclared registry expectation cannot trip.
+    _cache_registry(_good_registry(
+        measurements={"mrconfigid": ka._EXPECTED_BACKEND["mrconfigid"]}
+    ))
+    expect_no_trips(_good_evidence(quote=_quote(mrtd="ee" * 48)), "(13) undeclared mrtd expectation cannot trip")
+    _cache_registry(_good_registry())
 
     # 14. SNP evidence -> register trip conditions cannot fire (by design)
     snp_ev = {
@@ -234,7 +288,9 @@ def main() -> int:
         "snp": {"measurement": "aa" * 64},
         "epoch": {"id": "e", "valid_until": "2099-01-01T00:05:00Z"},
     }
+    _cache_registry(None)
     expect_no_trips(snp_ev, "(14) SNP guest never trips on TDX registers")
+    _cache_registry(_good_registry())
 
     # --- state machine + enforce (monkeypatched, no network) ----------------
     print("== breaker state machine + enforcement ==")
@@ -248,17 +304,14 @@ def main() -> int:
             ka._breakers.clear()
             ka._breaker_notified.clear()
 
-        # Hermetic: this suite exercises the BREAKER on synthetic measurements,
-        # not the reference REGISTRY. Stub the registry loader (its own suite is
-        # test_registry_matcher.py) so the env _EXPECTED_BACKEND fallback — the
-        # per-field drift gate — is what runs. Otherwise a live registry fetch
-        # would treat the synthetic 0xeeee regs as "no active record" drift.
-        async def _no_registry():
-            return None
+        # Hermetic signed reference fixture; no network. Healthy samples match
+        # the same identity-bearing record while drifted samples do not.
+        async def _registry():
+            return _good_registry()
 
-        ka._load_registry = _no_registry
+        ka._load_registry = _registry
 
-        ev = _good_evidence(**_regs(mr_config_id="ee" * 48))
+        ev = _good_evidence(quote=_quote(cfg="ee" * 48))
         await ka._observe_backend_evidence("ep1", ev)
 
         # a healthy observation after a trip must NOT auto-clear (no auto-reset)
