@@ -80,7 +80,7 @@ import re
 import socket
 import time
 from typing import Any, Final
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import kubetee_binding
 import kubetee_ea
@@ -220,23 +220,40 @@ _LAYER2_SIGNATURE_INPUT: Final[str] = (
 # own `valid_until` (90-day horizon) so a record outside its window is treated
 # as deprecated and the matcher moves to the next — matching the client-facing
 # `policy.match = any-active-record` contract in CLIENT-FACING-ATTESTATION.md.
-# The registry is Ed25519-signed (RFC 8785 over the doc minus `signature`); the
-# pinned PUBLIC key lives here (public keys are not secrets). With the default
-# verification PUBLIC key unset, the registry is still matched but the
-# signature is not checked.
+# The registry is Ed25519-signed (RFC 8785 over the doc minus `signature`).
+# Its PUBLIC key is pinned by default to the independently published raw key
+# (tee-measurements-signing-key-2026.json public_key.x; public, not secret).
+# An empty explicit override fails closed; it never disables verification.
 _REGISTRY_URL: Final[str] = os.environ.get(
     "KUBETEE_REGISTRY_URL",
     "https://kubetee.ai/.well-known/tee-measurements-registry.json",
 )
-_REGISTRY_PUBLIC_KEY_B64: Final[str] = os.environ.get("KUBETEE_REGISTRY_PUBLIC_KEY", "")
+_DEFAULT_REGISTRY_PUBLIC_KEY_B64: Final[str] = "FekS2fBdTq91Xe6IIUoGWot_ig7uybpX9vhO5WN_1Wc"
+_REGISTRY_PUBLIC_KEY_B64: Final[str] = os.environ.get(
+    "KUBETEE_REGISTRY_PUBLIC_KEY", _DEFAULT_REGISTRY_PUBLIC_KEY_B64
+)
 _REGISTRY_CACHE_TTL_S: Final[float] = float(os.environ.get("KUBETEE_REGISTRY_CACHE_TTL_S", "300"))
 _REGISTRY_TIMEOUT_S: Final[float] = float(os.environ.get("KUBETEE_REGISTRY_TIMEOUT_S", "15"))
-_RECORD_FIELDS: Final[tuple[str, ...]] = (
-    "mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3", "mrconfigid",
-)
+# How long a verified registry may keep being served while every refresh fails
+# before that is reported as a gap. The cached allowlist stays in use past this
+# point (a network blip must not flap the allowlist); it just stops being silent.
+_REGISTRY_MAX_STALE_S: Final[float] = float(os.environ.get("KUBETEE_REGISTRY_MAX_STALE_S", "3600"))
 
 _registry_cache: dict[str, Any] | None = None
 _registry_cache_monotonic: float = 0.0
+
+
+def _registry_cache_stale_s(registry: dict[str, Any]) -> float | None:
+    """Seconds since `registry` was last verified, when that exceeds the limit.
+
+    Only the process cache has an age; a document handed in directly returns
+    None. The clock is the time of the last successful fetch + verification,
+    so a refresh that is rejected or unreachable keeps it running.
+    """
+    if registry is not _registry_cache:
+        return None
+    age = time.monotonic() - _registry_cache_monotonic
+    return age if age > _REGISTRY_MAX_STALE_S else None
 
 _backend_quotes: dict[str, dict[str, Any]] = {}
 _backend_quote_locks: dict[str, asyncio.Lock] = {}
@@ -599,7 +616,12 @@ BREAKER_CLOSED: Final[int] = 1
 BREAKER_OPEN: Final[int] = 2
 BREAKER_HALF_OPEN: Final[int] = 3
 
-_HEX_RE: Final = re.compile(r"[0-9a-f]{2,}")
+# Quote layout the register reader accepts: Intel TDX quote version 4, TEE type
+# 0x81, a 48-byte header followed by the 584-byte TDReport10 body.
+_TDX_QUOTE_VERSION: Final[int] = 4
+_TDX_TEE_TYPE: Final[int] = 0x81
+_TDX_QUOTE_HEADER_LEN: Final[int] = 48
+_TDX_REPORT_BODY_LEN: Final[int] = 584
 
 
 class _Breaker:
@@ -631,20 +653,28 @@ def _breaker_for(endpoint: str) -> _Breaker:
 
 
 def _extract_registers(evidence: dict[str, Any]) -> dict[str, str | None]:
-    """Pull MRTD/RTMR0-3/MRCONFIGID from the TDX quote body, hex -> lower.
+    """Pull MRTD/RTMR0-3/MRCONFIGID out of the raw TDX quote, hex -> lower.
 
-    Verifies against the quote a client reads, not self-declared summary text.
+    The registers are read from the quote bytes and from nothing else. Those
+    bytes are what a client verifies against Intel, so the gateway judges the
+    same thing the client will. Parsed claims that a backend relays next to its
+    quote are never consulted: they are unauthenticated JSON, and a backend
+    whose quote carries unapproved registers could otherwise name approved ones.
+
     An SNP backend has no TDX registers (its composition is `measurement`/
     `host_data`), so it returns all-None here and the register trip conditions
     cannot fire for it (by design — enforce an SNP reference in the SNP twin).
 
+    Only a version 4 quote whose header names the TDX TEE type is parsed. A
+    version 5 quote puts a 6-byte body descriptor before the report, so reading
+    it at these offsets would return shifted bytes; any other version or TEE
+    type yields no registers, which the caller treats as an unreadable guest.
+
     Byte offsets are the AUTHORITATIVE `TDReport10` layout (Intel TDX
     attestation; the same struct the validated `gm-miner/attestd`
     `kubetee_verify::Measurements::of` reads via `dcap_qvl::quote::TDReport10`).
-    The report body starts at quote byte 48 (the quote header), and
-    `TDReport10` is the base of BOTH TDX Quote v4 (TD10) and v5 (TD15) report
-    bodies — the first 584 bytes (the fields below) are identical, so these
-    offsets hold across versions. Field/offset table (body-relative):
+    The report body starts at quote byte 48 (the quote header). Field/offset
+    table (body-relative):
 
         tee_tcb_svn     [  0: 16]   mr_td           [136:184]
         mr_seam         [ 16: 64]   mr_config_id    [184:232]
@@ -669,30 +699,17 @@ def _extract_registers(evidence: dict[str, Any]) -> dict[str, str | None]:
     if not isinstance(quote, str) or not quote:
         return out
     try:
-        raw = base64.b64decode(quote + "=" * (-len(quote) % 4), validate=False)
+        raw = base64.b64decode(quote + "=" * (-len(quote) % 4), validate=True)
     except Exception:
         return out
-    # Prefer RELAYED parsed claims when the backend carries them (evidence.tdx
-    # or evidence.claims.quote.body.*) — byte-exact from an attester/verifier.
-    claims = _tdx_body_claims(evidence)
-    if claims:
-        for src, dst in (
-            ("mr_td", "mrtd"),
-            ("rtmr_0", "rtmr0"),
-            ("rtmr_1", "rtmr1"),
-            ("rtmr_2", "rtmr2"),
-            ("rtmr_3", "rtmr3"),
-            ("mr_config_id", "mrconfigid"),
-        ):
-            v = claims.get(src)
-            if isinstance(v, str) and _HEX_RE.fullmatch(v.strip().lower()):
-                out[dst] = v.strip().lower()
+    if len(raw) < _TDX_QUOTE_HEADER_LEN + _TDX_REPORT_BODY_LEN:
         return out
-    # Raw-quote reconstruction: quote header is 48 bytes, then the TDReport10
-    # body at the offsets above. Requires the full TDReport10 body present.
-    if len(raw) < 48 + 584:
+    if (
+        int.from_bytes(raw[0:2], "little") != _TDX_QUOTE_VERSION
+        or int.from_bytes(raw[4:8], "little") != _TDX_TEE_TYPE
+    ):
         return out
-    body = raw[48:]
+    body = raw[_TDX_QUOTE_HEADER_LEN : _TDX_QUOTE_HEADER_LEN + _TDX_REPORT_BODY_LEN]
 
     def reg(a: int, b: int) -> str:
         return body[a:b].hex()
@@ -704,23 +721,6 @@ def _extract_registers(evidence: dict[str, Any]) -> dict[str, str | None]:
     out["rtmr2"] = reg(424, 472)      # rt_mr2
     out["rtmr3"] = reg(472, 520)      # rt_mr3
     return out
-
-
-def _tdx_body_claims(evidence: dict[str, Any]) -> dict[str, Any]:
-    """Parsed TDX quote-body claims if the evidence carries them.
-
-    The relayed backend envelope may carry parsed claims (evidence.tdx.* or a
-    claims tree) alongside the raw quote. When present they are authoritative
-    (byte-exact from the attester/verifier), so prefer them over offset
-    reconstruction. Returns {} when absent.
-    """
-    for key in ("tdx", "claims", "quote_claims"):
-        node = evidence.get(key)
-        if isinstance(node, dict):
-            body = node.get("quote", node).get("body") if isinstance(node.get("quote", node), dict) else None
-            if isinstance(body, dict) and any(k in body for k in ("mr_td", "rtmr_0", "mr_config_id")):
-                return body
-    return None
 
 
 def _jcs(obj: Any) -> bytes:
@@ -762,11 +762,11 @@ def _iso_now() -> datetime.datetime:
 
 
 def _parse_ts(value: Any) -> datetime.datetime | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     try:
-        ts = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return ts if ts.tzinfo else ts.replace(tzinfo=datetime.timezone.utc)
+        ts = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return ts if ts.tzinfo is not None and ts.utcoffset() is not None else None
     except Exception:
         return None
 
@@ -774,9 +774,9 @@ def _parse_ts(value: Any) -> datetime.datetime | None:
 def _verify_registry_signature(registry: dict[str, Any]) -> bool:
     """True iff the registry's Ed25519 `signature` verifies against the pinned key.
 
-    Fails closed on any structural/verification problem EXCEPT an absent pinned
-    key (no key -> signature not checked, but matching still runs). Uses only
-    the stdlib Ed25519 (`cryptography` is not a gateway dependency).
+    Fails closed on an absent pinned key, absent signature, or any other
+    structural/verification problem. Uses the public half of the offline
+    registry signing key through ``cryptography``; no secret key is read.
     """
     import base64 as _b64
 
@@ -790,8 +790,10 @@ def _verify_registry_signature(registry: dict[str, Any]) -> bool:
     sig_block = registry.get("signature")
     if not isinstance(sig_block, dict):
         return False
+    if not isinstance(sig_block.get("alg"), str) or sig_block["alg"].lower() != "ed25519":
+        return False
     if not _REGISTRY_PUBLIC_KEY_B64:
-        return True  # no pinned key: match records, skip signature check
+        return False  # an explicit empty key never disables authentication
     try:
         key_bytes = _b64url_decode(_REGISTRY_PUBLIC_KEY_B64)
         sig = _b64url_decode(str(sig_block.get("sig", "")))
@@ -811,10 +813,6 @@ def _verify_registry_signature(registry: dict[str, Any]) -> bool:
         return True
     except Exception:
         return False
-
-
-def _registry_records(registry: dict[str, Any]) -> list[dict[str, Any]]:
-    return [r for r in (registry.get("records") or []) if isinstance(r, dict)]
 
 
 # --- Registry anti-rollback (Phase 6 §3.2) -----------------------------------
@@ -861,10 +859,7 @@ def _verify_registry_chain(registry: dict[str, Any], min_revision: int | None = 
     floor = max(_registry_chain_floor, min_revision or 0)
     chain = registry.get("chain")
     if not isinstance(chain, dict):
-        version = registry.get("version")
-        if isinstance(version, int) and floor and version < floor:
-            return False, f"registry-anti-rollback: chain-less revision {version} below floor {floor}"
-        return True, "registry-anti-rollback: chain-absent (pre-Phase-6 doc, not yet chained)"
+        return False, "registry-anti-rollback: chain-absent (v2 requires signed history)"
     if chain.get("algorithm") != "sha256":
         return False, "registry-anti-rollback: chain.algorithm must be sha256"
     for key in ("content_hash", "previous_transition_hash", "transition_hash"):
@@ -889,47 +884,171 @@ def _verify_registry_chain(registry: dict[str, Any], min_revision: int | None = 
     return True, f"registry-anti-rollback: chain-links revision {version} floor {floor}"
 
 
+_TDX_IDENTITY_SCHEMA: Final[str] = "kubetee.tdx-instance-identities/1"
+_TDX_PIID_TYPE: Final[str] = "intel-tdx-platform-instance-id"
+
+
+def _valid_piid(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def _validate_registry_record(rec: dict[str, Any]) -> str | None:
+    """Strictly parse one selection-bearing registry record before filtering."""
+    if not isinstance(rec.get("id"), str) or not rec["id"]:
+        return "registry-record-malformed: id must be a nonempty string"
+    rec_id = rec["id"]
+    if rec.get("tee") != "tdx":
+        return f"registry-record-malformed: {rec_id} tee must be tdx"
+    if rec.get("status") not in ("active", "deprecated", "revoked", "retired"):
+        return f"registry-record-malformed: {rec_id} has invalid status"
+    if "valid_until" in rec and _parse_ts(rec.get("valid_until")) is None:
+        return f"registry-record-malformed: {rec_id} valid_until must be RFC3339 with a timezone"
+    measurements = rec.get("measurements")
+    if not isinstance(measurements, dict) or not measurements:
+        return f"registry-record-malformed: {rec_id} measurements must be a nonempty object"
+    for name, expectation in measurements.items():
+        if not isinstance(name, str) or not isinstance(expectation, str) or not expectation.strip():
+            return f"registry-record-malformed: {rec_id} has an empty measurement expectation"
+        if not name.startswith("_") and not expectation.removeprefix("hex:").strip():
+            return f"registry-record-malformed: {rec_id}.{name} normalizes to an empty expectation"
+    return None
+
+
+def _validate_active_tdx_identity(rec: dict[str, Any]) -> str | None:
+    """Validate signed identity/custody shape, never claim PIID verification.
+
+    The gateway selects measurement references carrying complete typed identity
+    metadata. Independent client verifiers still authenticate the Intel quote,
+    PCK chain and current PIID. Structural presence is not that verification.
+    """
+    rec_id = rec["id"]
+    identity = rec.get("machine_identity")
+    custody = rec.get("machine_custody")
+    if not isinstance(identity, dict) or not isinstance(custody, dict):
+        return f"tdx-identity-required: active record {rec_id} needs direct machine_identity and machine_custody"
+    if "attestation" in rec:
+        return f"tdx-identity-required: active record {rec_id} uses obsolete nested attestation metadata"
+    if set(identity) != {"schema", "policy", "active", "revoked", "capture"}:
+        return f"tdx-identity-malformed: active record {rec_id} identity fields must be exact"
+    if identity.get("schema") != _TDX_IDENTITY_SCHEMA:
+        return f"tdx-identity-malformed: active record {rec_id} has wrong schema"
+    if identity.get("policy") != "required":
+        return f"tdx-identity-policy: active record {rec_id} must require a PIID match"
+    active = identity.get("active")
+    if not isinstance(active, list) or not active:
+        return f"tdx-identity-required: active record {rec_id} needs a nonempty active PIID allowlist"
+    for entry in active:
+        if not isinstance(entry, dict) or set(entry) != {"type", "platform_instance_id"}:
+            return f"tdx-identity-malformed: active record {rec_id} has malformed active identity"
+        if entry.get("type") != _TDX_PIID_TYPE or not _valid_piid(entry.get("platform_instance_id")):
+            return f"tdx-identity-malformed: active record {rec_id} has invalid active PIID metadata"
+    revoked = identity.get("revoked")
+    if not isinstance(revoked, list):
+        return f"tdx-identity-malformed: active record {rec_id} revoked must be a list"
+    for entry in revoked:
+        if not isinstance(entry, dict) or set(entry) != {"type", "platform_instance_id", "revoked_at", "reason"}:
+            return f"tdx-identity-malformed: active record {rec_id} has malformed revoked identity"
+        if (
+            entry.get("type") != _TDX_PIID_TYPE
+            or not _valid_piid(entry.get("platform_instance_id"))
+            or _parse_ts(entry.get("revoked_at")) is None
+            or not isinstance(entry.get("reason"), str)
+            or not entry["reason"].strip()
+        ):
+            return f"tdx-identity-malformed: active record {rec_id} has invalid revoked PIID metadata"
+    active_piids = {entry["platform_instance_id"] for entry in active}
+    if any(entry["platform_instance_id"] in active_piids for entry in revoked):
+        return f"tdx-identity-malformed: active record {rec_id} lists a PIID as both active and revoked"
+    capture = identity.get("capture")
+    if not isinstance(capture, dict) or set(capture) != {"captured_at", "source", "pck_ca", "quote_sha256", "verifier"}:
+        return f"tdx-identity-malformed: active record {rec_id} capture fields must be exact"
+    if (
+        _parse_ts(capture.get("captured_at")) is None
+        or capture.get("source") != "verified-intel-pck-collateral"
+        or capture.get("pck_ca") != "platform-ca"
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", str(capture.get("quote_sha256", ""))) is None
+        or capture.get("verifier") not in ("intel-dcap", "intel-trust-authority")
+    ):
+        return f"tdx-identity-malformed: active record {rec_id} needs valid Platform CA verified-PCK capture metadata"
+    if set(custody) != {"custodian", "inventory_ref"}:
+        return f"tdx-custody-malformed: active record {rec_id} custody fields must be exact"
+    if not isinstance(custody.get("custodian"), str) or not custody["custodian"].strip():
+        return f"tdx-custody-malformed: active record {rec_id} custodian must be nonempty"
+    inventory_ref = custody.get("inventory_ref")
+    if not isinstance(inventory_ref, str) or not inventory_ref or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in inventory_ref):
+        return f"tdx-custody-malformed: active record {rec_id} inventory_ref must be an absolute URI"
+    try:
+        parsed = urlparse(inventory_ref)
+    except ValueError:
+        return f"tdx-custody-malformed: active record {rec_id} inventory_ref must be an absolute URI"
+    if not parsed.scheme or (parsed.scheme.lower() in ("http", "https") and not parsed.netloc):
+        return f"tdx-custody-malformed: active record {rec_id} inventory_ref must be an absolute URI"
+    return None
+
+
 def _match_registry_record(
     regs: dict[str, str | None], records: list[dict[str, Any]]
 ) -> tuple[bool, str | None]:
-    """(approved, reason) — match live regs against ANY active (non-expired) record.
+    """(reference_match, reason) — match regs against ANY active unexpired record.
 
     A record matches when every field it declares is present and equal in the
-    observed registers (None/absent expected fields are not enforced). A record
-    outside its `valid_until` window is deprecated and skipped (the next record
-    is tried), mirroring the 90-day deprecation lifecycle. Returns (True,
-    record_id) on the first active match; (False, reason) when no active record
-    matches.
+    observed registers (None/absent expected fields are not enforced). All
+    active records are parsed before lifecycle filtering, and every active
+    measurement match is checked for exact identity/custody agreement.
+    Returns (True, record_id) for one unambiguous matching reference set;
+    this approves only the measurement reference, never machine identity.
     """
     now = _iso_now()
     active_checked = 0
+    matches: list[dict[str, Any]] = []
     for rec in records:
-        rec_id = str(rec.get("id") or rec.get("model") or "")
-        status = str(rec.get("status") or "active").lower()
+        rejection = _validate_registry_record(rec)
+        if rejection is not None:
+            return False, rejection
+        rec_id = rec["id"]
+        status = rec["status"]
         if status in ("deprecated", "revoked", "retired"):
             continue
         valid_until = _parse_ts(rec.get("valid_until"))
         if valid_until is not None and valid_until <= now:
             continue  # expired/deprecated — never match
         active_checked += 1
-        expected = rec.get("measurements") if isinstance(rec.get("measurements"), dict) else {}
+        rejection = _validate_active_tdx_identity(rec)
+        if rejection is not None:
+            return False, rejection
         mismatches: list[str] = []
         compared = 0
-        for name in _RECORD_FIELDS:
-            exp = expected.get(name)
-            if not exp:
-                continue  # a None/absent expectation can never trip
+        # Every name the record declares is an expectation, exactly as in the
+        # reference verifier. A name this gateway cannot observe (a typo, or a
+        # register it does not read) is absent from the evidence, so the record
+        # cannot match: it is never silently left unenforced.
+        for name, exp in rec["measurements"].items():
+            if name.startswith("_"):
+                continue  # capture note, not an expectation
+            exp_norm = exp.removeprefix("hex:").lower()
             got = regs.get(name)
+            if not got:
+                mismatches.append(f"{name}-absent: record {rec_id} declares it but evidence has none")
+                continue
             compared += 1
-            exp_norm = str(exp).lower().replace("hex:", "")
-            if got and got != exp_norm:
+            if got != exp_norm:
                 mismatches.append(f"{name}-drift: got {got[:24]} expected {exp_norm[:24]}")
-            elif got is None:
-                mismatches.append(f"{name}-absent: record {rec_id or '<unlabeled>'} declares it but evidence has none")
         if compared == 0:
-            continue  # record declares no enforced fields — not a usable match
+            continue  # record declares no observable field — not a usable match
         if not mismatches:
-            return True, rec_id or "<unlabeled>"
+            matches.append(rec)
+    if matches:
+        first = matches[0]
+        for candidate in matches[1:]:
+            if (
+                candidate.get("machine_identity") != first.get("machine_identity")
+                or candidate.get("machine_custody") != first.get("machine_custody")
+            ):
+                return False, (
+                    "registry-ambiguous-match: active measurement-matching records "
+                    "carry different identity/custody metadata"
+                )
+        return True, first["id"]
     if active_checked == 0:
         return False, "registry-no-active-record: every record is deprecated/expired"
     return False, (
@@ -938,13 +1057,31 @@ def _match_registry_record(
     )
 
 
+def _validate_registry_document(registry: dict[str, Any]) -> str | None:
+    """Reject the whole signed document if any record is unusable for v2."""
+    records = registry.get("records")
+    if not isinstance(records, list):
+        return "registry-record-malformed: records must be an array"
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            return f"registry-record-malformed: records[{index}] must be an object"
+        rejection = _validate_registry_record(rec)
+        if rejection is not None:
+            return rejection
+        if rec["status"] == "active":
+            rejection = _validate_active_tdx_identity(rec)
+            if rejection is not None:
+                return rejection
+    return None
+
+
 async def _load_registry(force: bool = False) -> dict[str, Any] | None:
     """Fetch + verify + cache the reference registry; None on failure.
 
     Caches a verified registry for < TTL. A stale cache is served on a refetch
     failure (the allowlist does not flap to deny on a transient network blip);
-    an empty cache with a failed fetch returns None and the fallback below
-    applies.
+    an empty cache with a failed fetch returns None, which becomes an explicit
+    measurement-evidence gap rather than an env-pin approval.
     """
     global _registry_cache, _registry_cache_monotonic
     if not force and _registry_cache is not None:
@@ -961,6 +1098,11 @@ async def _load_registry(force: bool = False) -> dict[str, Any] | None:
         return _registry_cache  # stale-ok; None if never loaded
     if not isinstance(registry, dict) or not _verify_registry_signature(registry):
         return _registry_cache  # reject tampered/unsigned doc; keep last good
+    record_rejection = _validate_registry_document(registry)
+    if record_rejection is not None:
+        import logging
+        logging.getLogger("kubetee.attestation").warning("registry rejected: %s", record_rejection)
+        return _registry_cache  # reject malformed v2 records; keep last good
     chain_ok, chain_reason = _verify_registry_chain(registry, _registry_min_revision_env())
     if not chain_ok:
         import logging
@@ -977,8 +1119,8 @@ def _verify_backend_evidence(
     """(trip_conditions, freshness_gaps) for one normalized backend envelope.
 
     `registry` is a pre-fetched verified reference registry (the async caller
-    loads it). When None, the in-process cache is used (may be None — e.g. the
-    sync unit tests, where the env `_EXPECTED_BACKEND` fallback applies).
+    loads it). When None, the in-process cache is used. No cached document means
+    a freshness/degrade gap; the retired env register-pin path is never used.
 
     Returns the list of METADATA/drift trip conditions (measurement drift —
     safe to trip on) and the list of FRESHNESS gaps (degrade, never trip).
@@ -1000,25 +1142,37 @@ def _verify_backend_evidence(
         # rather than silently trusting an opaque guest.
         trips.append("mrconfigid-absent: TDX evidence carries no readable MRCONFIGID")
 
-    # (3..7) — the five TDX launch registers + OVMF. Primary gate is the SIGNED
-    # reference REGISTRY (any-active-record match); the env `_EXPECTED_BACKEND`
-    # per-field pins are the FALLBACK when no registry is reachable. A registry
-    # match that approves the whole record replaces the per-field trips — that
-    # is the `policy.match = any-active-record` contract. Enforced ONLY when a
-    # reference is captured (None = not captured = cannot trip).
-    reg_trip_names = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
+    # (3..7) — the five TDX launch registers + OVMF. Selection requires the
+    # signed, chained registry; the old `_EXPECTED_BACKEND` register fallback is
+    # retired. Unverifiable registry input is an evidence gap, NOT a PIID or
+    # measurement-drift verdict and NOT an auto-block. A loaded registry that
+    # matches no active record remains a measurement-drift trip.
     registry = registry if registry is not None else _registry_cache
-    records = _registry_records(registry) if registry else []
-    if records:
-        approved, match_reason = _match_registry_record(regs, records)
-        if not approved:
-            trips.append(match_reason)  # no active record matches -> drift
+    if registry is None:
+        gaps.append("registry-unavailable: signed chained reference registry could not be loaded")
     else:
-        for name in reg_trip_names:
-            expected = _EXPECTED_BACKEND.get(name)
-            got = regs.get(name)
-            if expected and got and got != expected:
-                trips.append(f"{name}-drift: got {got[:24]} expected {expected[:24]}")
+        # The whole document is validated, never a filtered subset of it: one
+        # unusable record makes the registry unusable rather than invisible.
+        rejection = _validate_registry_document(registry)
+        if rejection is not None:
+            gaps.append(f"registry-unavailable: {rejection}")
+        else:
+            approved, match_reason = _match_registry_record(regs, registry["records"])
+            if not approved:
+                reason = match_reason or "registry selection failed"
+                if reason.startswith(("registry-record-malformed", "registry-ambiguous-match", "tdx-identity", "tdx-custody")):
+                    gaps.append(f"registry-unavailable: {reason}")
+                else:
+                    trips.append(reason)  # no active record matches -> drift
+        stale_for = _registry_cache_stale_s(registry)
+        if stale_for is not None:
+            # Still the last allowlist this process verified, so it keeps
+            # selecting; but a refresh that has failed this long may be hiding
+            # a newer revision (a retirement or revocation), and that is said.
+            gaps.append(
+                f"registry-stale: last verified {int(stale_for)}s ago, refresh is failing "
+                f"(limit {int(_REGISTRY_MAX_STALE_S)}s)"
+            )
     ovmf_exp = _EXPECTED_BACKEND.get("ovmf_fd_sha256")
     ovmf_got = str(evidence.get("ovmf_fd_sha256") or evidence.get("ovmf_sha256") or "").strip().lower()
     if ovmf_exp and ovmf_got and ovmf_got != ovmf_exp:
@@ -1118,6 +1272,10 @@ async def _observe_backend_evidence(endpoint: str, evidence: dict[str, Any] | No
             breaker.degradations += 1
             breaker.last_degrade_reason = "; ".join(gaps)
             _breaker_stats["degraded"] += 1
+        else:
+            # The label describes this observation, not history: once evidence
+            # verifies cleanly again the earlier gap is no longer reported.
+            breaker.last_degrade_reason = None
 
 
 def breaker_state(endpoint: str | None) -> dict[str, Any]:

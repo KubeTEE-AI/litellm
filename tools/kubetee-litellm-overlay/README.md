@@ -35,10 +35,73 @@ into an image built from this repo closes that gap.
 |---|---|
 | `kubetee_route_guard.py` | Blocks `GET /v1/videos` (list) for every key incl. admin. The backend (`vllm-omni`) serves the list from a global in-memory store with no per-key scoping — any authenticated key could enumerate every tenant's video jobs. `CustomLogger.async_pre_call_hook` fires on `call_type="avideo_list"` before routing; raising `HTTPException(404)` there converts to a clean client-facing `ProxyException`. Create/status/content by unguessable ID remain open. **kubetee.8 (2026-10-07):** also 404s (`video_not_found`) `avideo_status`/`avideo_content` polls whose `video_id` does not decode to provider+model_id (raw backend ids, foreign ids, garbage). Without it the proxy defaults the provider to `openai` and dials `api.openai.com` from the TDX pod (east-west-only CA trust) → 148× 500 `SSLCertVerificationError` for Belarel on 2026-10-06 20:10-20:20 UTC. Gateway-issued ids still poll normally. |
 | `kubetee_attestation.py` | Client-facing TDX attestation (`GET /v1/attestation?nonce=`, inline `X-KubeTEE-Nonce` on chat, TLS-possession proof). Identical bytes to the root repo's `nim/eastwest/kubetee_attestation.py` at the time of the first build. |
-| `kubetee_binding.py` | The `kubetee.attestation.v1` `report_data` construction (fixed-template JCS statement -> SHA-256, zero-padded to 64 B) plus the served keyset built from the TLS leaf, AND the legacy `SHA512(nonce)` construction (the wire default). Conformance vectors pinned in `tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_binding.py` against `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` section 4. **Wire default stays legacy** (`report_data_input: "sha512(nonce)"`, no `keyset`/`bindings`) until the gm-miner switch PR is accepted upstream and gm-miner is redeployed; `KUBETEE_ATTESTATION_V1=1` flips the quote binding to the v1 statement and adds the v1 bundle atomically. |
+| `kubetee_binding.py` | The `kubetee.attestation.v2` `report_data` construction: fixed-template JCS statement, SHA-384 over the framed per-boot evidence public key/nonce/context, zero-padded to 64 B, plus the served keyset. Legacy v1 and `SHA512(nonce)` gateway binding paths are hard-retired; there are no env toggles. Cross-language conformance vectors are pinned in `tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_binding.py` against `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` §3.4. |
 | `sitecustomize.py` | Loads the east-west client chain into the shared SSLContext when `ssl.create_default_context` is called with the east-west CA. |
 | `kubetee_health_latest.py` | Replaces both latest-health SQL constants with name-first ordering. The public model hub keys health by model name, so the newest row must win even when legacy and UUID deployment IDs coexist. Retained: upstream v1.108.9 still uses `DISTINCT ON ("model_id", "model_name")`. |
 | `kubetee_glm_effort.py` | Validates/maps `reasoning_effort` for GLM models (Belarel audit item 10). `CustomLogger.async_pre_call_hook` before provider routing. GLM-5.3/Flash are always-on reasoners: `low`/`high`/`max` pass through, `none` gets a 400 (`reasoning_effort_not_supported`) because the client expects thinking OFF and the model cannot (v0.5.20 degenerate-loops on `none`), and `medium`/`minimal`/unknown **map to `max`** — the official card semantics ("defaults to max if… set to any other value"), so SDKs defaulting to `medium` keep working. GLM-5.2 keeps the native `enable_thinking` toggle: `none` → `chat_template_kwargs={"enable_thinking": false}`, `high`/`max` pass, and `low`/`medium`/`minimal`/unknown **map to `high`** (kubetee.7) — the template accepts high/max only and coerces everything else to `max`, so `high` is the only faithful downgrade path for clients asking for less thinking (kubetee.6's 400 broke a live client sending `effort=low`). Verified live 2026-10-06 at temperature 0 + unit table in the module header. |
+
+## Backend registry selection (v2 cutover)
+
+The backend's **shared-epoch and fresh-nonce `kubetee.attestation.v1` statements
+are the current backend contract inside protocol spec v2** (§3.2/§3.3). They
+are distinct from the gateway's `kubetee.attestation.v2` per-boot evidence-key
+binding. `X-KubeTEE-Proof` remains the unlimited cached-epoch
+proof-of-inference tier; `X-KubeTEE-Nonce` remains the rate-limited fresh mint.
+Layer 2 remains optional: its absence weakens caller binding but is not an
+invalid envelope. This cutover does not add nonce requirements or change either
+path, header, statement, or signature handling.
+
+The registry defaults are fail-closed:
+
+- The published Ed25519 public key
+  `FekS2fBdTq91Xe6IIUoGWot_ig7uybpX9vhO5WN_1Wc` is the built-in default.
+  Missing/invalid signatures and chain-absent registries are rejected.
+- Every **active** TDX record must carry direct, exact
+  `machine_identity` + `machine_custody` metadata with `policy: "required"`, a
+  nonempty active PIID allowlist, and `platform-ca` verified-PCK capture
+  metadata. A malformed active record rejects the whole registry for v2.
+  Retired/revoked/deprecated legacy records are audit-only and never selected.
+- All active records are validated before measurement selection. Every active
+  measurement match is evaluated; a match cannot hide a later malformed or
+  conflicting identity-bearing record. A PIID cannot be both active and
+  revoked in the same record.
+- Registers are read from the raw quote that clients verify, never from
+  backend-relayed `claims.quote.body` JSON. The quote must be a complete strict
+  base64 Intel TDX quote version 4 with TEE type `0x81`; a version 5 quote puts
+  a body descriptor before the report and is refused rather than read at the
+  v4 offsets. Only a v4 quote can select an active measurement record.
+- Every non-underscore measurement name a record declares is an expectation.
+  A name the gateway cannot observe, including a typo or a register it does not
+  read, makes that record nonmatching instead of silently weakening the pin.
+  An empty validly signed registry approves nothing. A non-object record or a
+  malformed active record rejects the whole document rather than disappearing
+  through pre-validation filtering.
+- The former `_EXPECTED_BACKEND` per-register env fallback is retired; the role
+  and other composition gates described in the module still apply. A first
+  registry-load failure cannot approve measurements. It is a freshness/degrade
+  gap, not a measurement-drift trip or automatic model block. A previously
+  verified registry may continue serving within the existing cache semantics,
+  including retention after a rejected refresh, but past
+  `KUBETEE_REGISTRY_MAX_STALE_S` (default 3600 seconds) that is reported as a
+  `registry-stale` gap rather than treated as current. A successful clean
+  observation clears the earlier degrade label; it does not reopen a tripped
+  breaker.
+
+Enforcement is separate from detection: `KUBETEE_BREAKER_ENFORCE` defaults to
+off. While off, a tripped backend is labelled through response headers and can
+still serve inference; the current auto-block request targets the single
+configured `KUBETEE_BREAKER_BACKEND` row. Enabling it for multiple backends
+requires routing that block to the endpoint that actually tripped. This source
+change does not enable it or change any Fleet configuration.
+
+This is only reference selection for the gateway's **measurement-drift**
+breaker. Metadata presence is **not PIID verification** and the gateway emits no
+claim that PIID or machine identity was verified. Client-side verifiers (the
+Rust reference verifier and gm-miner `attestd`) own real Intel quote/PCK
+verification and current PIID matching using the exact presented-quote
+collateral. The historical signed `capture.quote_sha256` is capture provenance,
+not an equality requirement against a newly minted quote. This overlay neither
+invents an Intel PCK reader nor shells out to an unpackaged helper.
 
 ## Registration
 
