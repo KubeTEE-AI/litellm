@@ -483,6 +483,7 @@ jobs:
           expected='kubetee_attestation.py
           kubetee_binding.py
           kubetee_bootstrap.py
+          kubetee_ea.py
           kubetee_ear.py
           kubetee_eastwest.py
           kubetee_ephemeral.py
