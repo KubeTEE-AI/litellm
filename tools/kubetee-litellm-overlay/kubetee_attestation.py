@@ -83,9 +83,11 @@ from typing import Any, Final
 from urllib.parse import urlencode
 
 import kubetee_binding
+import kubetee_ea
 import kubetee_ear
 import kubetee_ephemeral
 import kubetee_proof
+
 from litellm.integrations.custom_logger import CustomLogger
 
 # kubetee.attestation.v2 only (zero-operator trust). The report_data binds a
@@ -1628,7 +1630,11 @@ def _latin1_headers(headers: dict[str, str]) -> dict[str, str]:
     return safe
 
 
-def _attestation_headers(payload: dict[str, Any], nonce: str) -> dict[str, str]:
+def _attestation_headers(
+    payload: dict[str, Any],
+    nonce: str,
+    connection_binding: object | None = None,
+) -> dict[str, str]:
     """Same evidence as /v1/attestation, expressed as inline HTTP headers."""
     tee = payload["tee"]
     out = {
@@ -1671,6 +1677,7 @@ def _attestation_headers(payload: dict[str, Any], nonce: str) -> dict[str, str]:
         out["X-KubeTEE-Key-Possession-Input"] = kp["input"]
         out["X-KubeTEE-Key-Possession-Alg"] = kp["alg"]
         out["X-KubeTEE-Key-Possession-Signature"] = kp["signature_b64"]
+    out.update(kubetee_ea.connection_binding_headers(connection_binding))
     return out
 
 
@@ -1774,7 +1781,7 @@ async def _proof_headers(
     return out
 
 
-async def get_attestation_payload(nonce: str | None) -> dict | None:
+async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
     """Mint fresh AMD SEV-SNP v2 evidence for this gateway request.
 
     Zero-operator trust (v2 only): the key is generated in-guest per boot and
@@ -2039,6 +2046,7 @@ def _mount_attestation_route():
     """
     from fastapi import Query
     from fastapi.responses import JSONResponse
+
     from litellm.proxy.proxy_server import app
 
     path = "/v1/attestation"
@@ -2161,7 +2169,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         user_api_key_dict: Any,
         response: Any,
         request_headers: dict[str, str] | None = None,
-        litellm_call_info: dict[str, str] | None = None,
+        litellm_call_info: dict[str, Any] | None = None,
     ) -> dict[str, str] | None:
         """Opt-in inline AMD SEV-SNP evidence on chat responses.
 
@@ -2189,7 +2197,13 @@ class KubeTEEAttestationLogger(CustomLogger):
                     return _latin1_headers(
                         {"X-KubeTEE-Attestation-Error": "invalid nonce (need 64 hex)"}
                     )
-                out.update(_attestation_headers(payload, raw_nonce))
+                out.update(
+                    _attestation_headers(
+                        payload,
+                        raw_nonce,
+                        (litellm_call_info or {}).get("kubetee_connection_binding"),
+                    )
+                )
         except Exception as e:
             # The exception text is free-form and may not be latin-1; sanitize.
             return _latin1_headers(
