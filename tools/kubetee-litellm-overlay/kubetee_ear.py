@@ -65,12 +65,17 @@ import base64
 import gzip
 import hashlib
 import json
+import math
 import os
-import tomllib
+import time
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+import tomllib
 from kubetee_binding import jcs
+from pydantic import TypeAdapter
+from typing_extensions import TypeAliasType
 
 KBS_BASE: Final = os.environ.get("KUBETEE_KBS_BASE", "https://kbs.kubetee.ai")
 KBS_PROTOCOL_VERSION: Final = os.environ.get("KUBETEE_KBS_PROTOCOL_VERSION", "0.4.0")
@@ -285,9 +290,10 @@ def vm_config() -> dict[str, Any] | None:
         # sev-snp-guest host-data. Do not confuse it with SNP's SHA-256
         # CCAAcertificateDigest policy claim or report_data binding.
         from kubetee_attestation import TEE_TYPE
-        out["runtime_class"] = os.environ.get("KUBETEE_RUNTIME_CLASS", {
-            "tdx": "kata-qemu-tdx-runtime-rs", "snp": "kata-qemu-snp-runtime-rs"
-        }[TEE_TYPE])
+
+        out["runtime_class"] = os.environ.get(
+            "KUBETEE_RUNTIME_CLASS", {"tdx": "kata-qemu-tdx-runtime-rs", "snp": "kata-qemu-snp-runtime-rs"}[TEE_TYPE]
+        )
         if TEE_TYPE == "snp":
             text = load_initdata_text()
             if text is None:
@@ -305,68 +311,396 @@ def vm_config() -> dict[str, Any] | None:
 
 # --- EAR parsing (the EAR is a JWS; signature checks belong to the verifier) -
 
+_EarJson = TypeAliasType(  # rebind-ok: TypeAliasType requires an unannotated assignment
+    "_EarJson", str | int | float | bool | None | list["_EarJson"] | Mapping[str, "_EarJson"]
+)
 
-def decode_ear_claims(ear_token: str) -> dict[str, Any]:
+
+_EAR_JSON_ADAPTER: Final[TypeAdapter[_EarJson]] = TypeAdapter(  # pyright: ignore[reportUnknownVariableType]  # Pydantic stub
+    _EarJson  # pyright: ignore[reportArgumentType]  # Pydantic accepts named recursive aliases
+)
+_EAR_OBJECT_ADAPTER: Final = TypeAdapter(dict[str, _EarJson])
+
+
+def decode_ear_claims(ear_token: str) -> dict[str, _EarJson]:
     """Decode the EAR JWT payload claims."""
     try:
         _header, payload, _sig = ear_token.split(".")
     except ValueError as error:
         raise EarError("EAR token is not a JWS compact serialization") from error
     try:
-        return json.loads(_b64u_decode(payload))
+        claims: Final = _EAR_JSON_ADAPTER.validate_python(json.loads(_b64u_decode(payload)))
     except Exception as error:
         raise EarError("EAR payload is not JSON") from error
+    if not isinstance(claims, dict):
+        raise EarError("EAR payload is not a JSON object")
+    return claims
 
 
-def ar4si(claims: dict[str, Any]) -> dict[str, Any] | None:
-    """The AR4SI trustworthiness vector plus the partner claim mapping.
-
-    Trustee v0.23.0 (EAR **draft-04**) renames the dotted claim keys to
-    underscored forms and flattens them onto the submodule
-    (``submods.<tee>.ear_status``), per the AS ``ear_token`` migration
-    ("rename dotted claims to underscored forms"). The pre-draft-04 dotted
-    spellings are still accepted so older captures parse too. This is
-    claim-name normalization in a *display* parser (the appraisal is additive
-    and never gates authorization). AR4SI group names inside the vector
-    (``executables``, ``configuration``, …) are unchanged.
-    """
-    vector: dict[str, Any] = {}
-    status: str | None = None
-
-    def walk(node: Any) -> None:
-        nonlocal status
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key in ("ear_trustworthiness_vector", "ear.trustworthiness-vector") and isinstance(value, dict):
-                    vector.update(value)
-                elif key in ("ear_status", "ear.status") and isinstance(value, str):
-                    status = value
-                else:
-                    walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(claims)
-    if not vector and status is None:
-        return None
-    mapped = {
-        AR4SI_CLAIM_MAP[group]: vector[group]
-        for group in AR4SI_CLAIM_MAP
-        if group in vector
+_EAR_STATUS_KEYS: Final = ("ear_status", "ear.status")
+_EAR_VECTOR_KEYS: Final = ("ear_trustworthiness_vector", "ear.trustworthiness-vector")
+_EAR_KNOWN_STATUSES: Final = frozenset({"affirming", "warning", "contraindicated", "none", "conflicting"})
+_AR4SI_VECTOR_MEMBERS: Final = frozenset(
+    {
+        "instance-identity",
+        "configuration",
+        "executables",
+        "file-system",
+        "hardware",
+        "runtime-opaque",
+        "storage-opaque",
+        "sourced-data",
     }
-    out: dict[str, Any] = {}
-    if status is not None:
-        out["status"] = status
-    if vector:
-        out["trustworthiness_vector"] = vector
-    if mapped:
-        out["claims"] = mapped
-    return out or None
+)
+
+
+def _json_strings(values: Iterable[_EarJson]) -> Iterator[str]:
+    for value in values:
+        if isinstance(value, str):
+            yield value
+
+
+def _json_objects(values: Iterable[_EarJson]) -> Iterator[Mapping[str, _EarJson]]:
+    for value in values:
+        if isinstance(value, dict):
+            yield _EAR_OBJECT_ADAPTER.validate_python(value)
+
+
+def _ar4si_parent_status(node: Mapping[str, _EarJson]) -> Mapping[str, _EarJson]:
+    """The top-level EAR verdict: derived label + non-lossy raw alias verdicts.
+
+    Labels follow the aggregate level's ``distinct_known`` semantics: only
+    two distinct known verdicts are ``"conflicting"``; a disagreement that
+    involves an unknown-enum verdict is ``"unknown"``. Whenever the derived
+    label does not capture the raw verdicts outright, they are kept under
+    ``statuses`` so ``ar4si()`` publishes them verbatim instead of leaving
+    them only inside the error text.
+    """
+    statuses: Final = tuple(_json_strings(node.get(key) for key in _EAR_STATUS_KEYS))
+    if not any(key in node for key in _EAR_STATUS_KEYS):
+        return {"status": "unknown", "error": "missing direct top-level EAR status"}
+    if any(key in node and not isinstance(node[key], str) for key in _EAR_STATUS_KEYS):
+        return {
+            "status": "unknown",
+            **({"statuses": list(statuses)} if statuses else {}),
+            "error": "malformed direct top-level EAR status",
+        }
+
+    unique_statuses: Final = tuple(dict.fromkeys(statuses))
+    if len(unique_statuses) > 1:
+        distinct_known: Final = tuple(s for s in unique_statuses if s in _EAR_KNOWN_STATUSES and s != "conflicting")
+        genuine: Final = "conflicting" in unique_statuses or len(distinct_known) > 1
+        return {
+            "status": "conflicting" if genuine else "unknown",
+            "statuses": list(statuses),
+            "error": (
+                "conflicting direct top-level EAR statuses"
+                if genuine
+                else "disagreeing direct top-level EAR statuses"
+            ),
+        }
+    status: Final = statuses[0]
+    if status != "affirming":
+        label: Final = status if status in _EAR_KNOWN_STATUSES else "unknown"
+        return {
+            "status": label,
+            **({"statuses": list(statuses)} if label != status else {}),
+            "error": f"top-level EAR status is not affirming: {status}",
+        }
+    return {"status": status}
+
+
+def _merge_agreeing(sources: Iterable[Mapping[str, _EarJson]]) -> tuple[dict[str, _EarJson], frozenset[str]]:
+    """Merge JSON objects key-by-key — the union of asserted keys, minus conflicts.
+
+    Every key asserted by any source survives with its agreeing value: a
+    source that omits a key never vetoes it (this is union, not
+    intersection), and equal re-assertions are fine (first discovered value
+    wins). A key asserted with differing values is excluded from the merge
+    and reported in the conflict set so the caller surfaces the disagreement
+    instead of silently keeping one value — never ``dict.update``-style
+    last-wins.
+    """
+    first_seen: dict[str, _EarJson] = {}
+    conflicts: set[str] = set()
+    for source in sources:
+        for key, value in source.items():
+            if key in first_seen and first_seen[key] != value:
+                conflicts.add(key)
+            else:
+                first_seen.setdefault(key, value)
+    return ({key: value for key, value in first_seen.items() if key not in conflicts}, frozenset(conflicts))
+
+
+def _valid_ar4si_vector(vector: _EarJson) -> bool:
+    if not isinstance(vector, dict) or not vector:
+        return False
+    return all(
+        key in _AR4SI_VECTOR_MEMBERS and isinstance(value, int) and not isinstance(value, bool) and -128 <= value <= 127
+        for key, value in vector.items()
+    )
+
+
+def _ar4si_result(node: _EarJson) -> Mapping[str, _EarJson]:
+    if not isinstance(node, dict):
+        return {"status": "unknown", "error": "submodule must be a JSON object"}
+    statuses: Final = tuple(_json_strings(node.get(key) for key in _EAR_STATUS_KEYS))
+    alias_vectors: Final = {key: node[key] for key in _EAR_VECTOR_KEYS if key in node}
+    # Only VALID AR4SI vectors take part in agreement checks: a malformed or
+    # empty alias is unassessed evidence, never a dissenting value, so a
+    # valid+malformed or malformed+malformed pair reads unknown/malformed —
+    # never "conflicting". Genuine vector disagreement needs two valid
+    # vectors with differing values.
+    vectors: Final = tuple(v for v in _json_objects(alias_vectors.values()) if _valid_ar4si_vector(v))
+    vector, vector_conflicts = _merge_agreeing(vectors)
+    malformed_status: Final = any(key in node and not isinstance(node[key], str) for key in _EAR_STATUS_KEYS)
+    missing_status: Final = not any(key in node for key in _EAR_STATUS_KEYS)
+    missing_vector: Final = not alias_vectors
+    empty_vector: Final = any(isinstance(value, dict) and not value for value in alias_vectors.values())
+    malformed_vector: Final = any(
+        not isinstance(value, dict) or (bool(value) and not _valid_ar4si_vector(value)) for value in alias_vectors.values()
+    )
+    invalid_vector: Final = missing_vector or empty_vector or malformed_vector or bool(vector_conflicts)
+    partner_claims: Final = (
+        {}
+        if invalid_vector
+        else {AR4SI_CLAIM_MAP[group]: vector[group] for group in AR4SI_CLAIM_MAP if group in vector}
+    )
+    unique_statuses: Final = tuple(dict.fromkeys(statuses))
+    # Verdict labels mirror the aggregate level's distinct_known semantics:
+    # "conflicting" names a genuine disagreement (disputed values, a
+    # reported conflict, or two distinct known verdicts); malformed/missing
+    # evidence and any verdict disagreement involving an unknown-enum
+    # verdict are "unknown" — unassessed, never conflated with contested.
+    # A lone unknown-enum verdict stays verbatim (contract).
+    distinct_known: Final = tuple(s for s in unique_statuses if s in _EAR_KNOWN_STATUSES and s != "conflicting")
+    status: str
+    if vector_conflicts or "conflicting" in unique_statuses or len(distinct_known) > 1:
+        status = "conflicting"
+    elif (
+        len(unique_statuses) > 1
+        or malformed_status
+        or missing_status
+        or missing_vector
+        or empty_vector
+        or malformed_vector
+    ):
+        status = "unknown"
+    else:
+        status = statuses[0]
+    error: str | None
+    if missing_status:
+        error = "missing EAR status"
+    elif malformed_status:
+        error = "malformed EAR status"
+    elif missing_vector:
+        error = "missing EAR trustworthiness vector"
+    elif malformed_vector:
+        error = "malformed EAR trustworthiness vector"
+    elif empty_vector:
+        error = "empty EAR trustworthiness vector"
+    elif vector_conflicts:
+        error = "conflicting EAR trustworthiness vectors"
+    else:
+        error = None
+    # Normalization never forges or overwrites a value: the singular
+    # trustworthiness_vector is published only when every discovered alias is
+    # a valid vector and they agree; otherwise each discovered vector is
+    # preserved verbatim, keyed by its original claim spelling. Every
+    # discovered verdict likewise survives verbatim: whenever the derived
+    # status does not capture the verdicts outright (a masked verdict, or
+    # several disagreeing ones), the raw statuses list is kept — a missing,
+    # empty or malformed trustworthiness vector must never make it disappear.
+    normalized_vector: Final = bool(vector) and not invalid_vector
+    return {
+        "status": status,
+        **(
+            {"statuses": list(statuses)}
+            if statuses and (len(unique_statuses) > 1 or status != statuses[0])
+            else {}
+        ),
+        **({"error": error} if error else {}),
+        **({"trustworthiness_vector": dict(vector)} if normalized_vector else {}),
+        **({"trustworthiness_vectors": dict(alias_vectors)} if alias_vectors and not normalized_vector else {}),
+        **({"claims": partner_claims} if partner_claims else {}),
+    }
+
+
+def ar4si(claims: dict[str, Any]) -> dict[str, Any]:
+    """The direct AR4SI trust vector plus the partner claim mapping.
+
+    Approval uses only a direct, affirming top-level EAR status and a present,
+    nonempty ``submods`` object whose every direct submodule has a direct
+    affirming status and a direct, nonempty valid AR4SI vector. Trustee's
+    draft-04 underscored claim names and the legacy dotted spellings are
+    accepted only at those two levels. Compatible duplicate aliases must
+    agree — but only valid AR4SI vectors take part in agreement checks: a
+    malformed or empty alias is unassessed evidence (``"unknown"`` with a
+    malformed/empty error), never a dissenting value, so a valid+malformed
+    or malformed+malformed pairing is never ``"conflicting"``. Arbitrary
+    metadata and extensions are never searched for approval.
+
+    Normalization is non-lossy: per-submodule records under ``submodules``
+    keep each verdict, vector and claim mapping verbatim (the raw
+    ``statuses`` list survives whenever the derived status does not capture
+    the verdicts outright — a missing, empty or malformed trustworthiness
+    vector never erases it), the parent's raw verdict aliases survive the
+    same way under the top-level ``statuses`` list, and merges never use
+    ``dict.update`` last-wins. A key asserted with differing values — across
+    alias spellings or across submodules — forces ``status: "conflicting"``,
+    non-approval, and an error naming the disputed keys; disputed keys stay
+    out of the normalized top-level aggregates while every discovered value
+    survives (the ``trustworthiness_vectors`` per-alias map and the
+    ``submodules`` records). Per-submodule errors are also surfaced at top
+    level, prefixed with the submodule name.
+
+    Verdict labels stay truthful at every level (parent, submodule,
+    aggregate): ``"conflicting"`` names a genuine disagreement (disputed
+    values, a submodule-reported conflict, or two distinct known verdicts)
+    while malformed or missing evidence and any verdict disagreement that
+    involves an unknown-enum verdict label as ``"unknown"`` — unassessed,
+    never conflated with contested (a lone unknown-enum submodule verdict
+    stays verbatim).
+
+    This appraisal remains additive and never gates authorization. Individual
+    records and their errors remain under ``submodules`` for inspection, and
+    every invalid parent or submodule forces both non-approval and a
+    non-affirming aggregate result.
+    """
+    decoded: Final = _EAR_JSON_ADAPTER.validate_python(claims)
+    if not isinstance(decoded, dict):
+        return {
+            "status": "unknown",
+            "approved": False,
+            "error": "EAR claims must be a JSON object",
+        }
+
+    parent: Final = _ar4si_parent_status(decoded)
+    submods: Final = decoded.get("submods")
+    results: tuple[tuple[str, Mapping[str, _EarJson]], ...]
+    valid_submods: bool
+    if isinstance(submods, dict) and submods:
+        valid_submods = True
+        results = tuple((name, _ar4si_result(node)) for name, node in submods.items())
+    else:
+        valid_submods = False
+        results = ()
+    statuses: Final = tuple(_json_strings(result.get("status") for _name, result in results))
+    vectors: Final = tuple(_json_objects(result.get("trustworthiness_vector") for _name, result in results))
+    vector, vector_conflicts = _merge_agreeing(vectors)
+    claim_sets: Final = tuple(_json_objects(result.get("claims") for _name, result in results))
+    mapped, claim_conflicts = _merge_agreeing(claim_sets)
+    submodules: Final = {name: result for name, result in results}
+    unique_statuses: Final = tuple(dict.fromkeys(statuses))
+    parent_status: Final = str(parent["status"])
+    cross_conflict: Final = bool(vector_conflicts or claim_conflicts)
+    # Aggregate labels stay truthful: "conflicting" names a genuine
+    # disagreement (disputed values across submodules, a submodule-reported
+    # conflict, or two distinct known verdicts), while malformed or missing
+    # evidence aggregates to "unknown" — unassessed, never conflated with
+    # contested.
+    distinct_known: Final = tuple(s for s in unique_statuses if s in _EAR_KNOWN_STATUSES and s != "conflicting")
+    status: str
+    if cross_conflict or "conflicting" in unique_statuses or len(distinct_known) > 1:
+        status = "conflicting"
+    elif not statuses:
+        status = parent_status if parent_status != "affirming" else "unknown"
+    elif any(s not in _EAR_KNOWN_STATUSES for s in unique_statuses):
+        status = "unknown"
+    else:
+        # reaching here: one single known verdict across all submodules
+        status = statuses[0]
+    valid_parent: Final = parent_status == "affirming" and "error" not in parent
+    approved: Final = (
+        valid_parent
+        and valid_submods
+        and bool(results)
+        and not cross_conflict
+        and all(result.get("status") == "affirming" for _name, result in results)
+    )
+    aggregate_status: str
+    if status == "affirming" and not approved:
+        aggregate_status = parent_status if parent_status != "affirming" else "unknown"
+    else:
+        aggregate_status = status
+    errors: list[str] = []
+    if "error" in parent:
+        errors.append(str(parent["error"]))
+    if not valid_submods:
+        errors.append("EAR submods must be a nonempty JSON object")
+    if vector_conflicts:
+        errors.append("conflicting trustworthiness vector values across submodules: " + ", ".join(sorted(vector_conflicts)))
+    if claim_conflicts:
+        errors.append("conflicting claim values across submodules: " + ", ".join(sorted(claim_conflicts)))
+    for name, result in results:
+        if "error" in result:
+            errors.append(f"{name}: {result['error']}")
+    return {
+        "status": aggregate_status,
+        "approved": approved,
+        **({"error": "; ".join(errors)} if errors else {}),
+        # Non-lossy: the parent's raw verdict aliases survive verbatim
+        # whenever the derived label does not capture them outright (a
+        # conflict, an unknown-enum disagreement, or a masked verdict) — not
+        # only inside the error text.
+        **({"statuses": parent["statuses"]} if "statuses" in parent else {}),
+        **({"trustworthiness_vector": vector} if vector else {}),
+        **({"claims": mapped} if mapped else {}),
+        **({"submodules": submodules} if submodules else {}),
+    }
+
+
+def _numeric_date(claims: Mapping[str, _EarJson], key: str) -> int | float | None:
+    """A JSON NumericDate (RFC 7519): nonnegative, finite, never a boolean.
+
+    None when the claim is absent or malformed — the display-side twin of
+    ``numeric_date`` in kubetee-attestation-verifier ear.rs.
+    """
+    value = claims.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _unambiguously_current(claims: Mapping[str, _EarJson]) -> bool:
+    """The EAR's validity window is well formed and open right now.
+
+    Mirrors ``verify_times`` in kubetee-attestation-verifier ear.rs: ``iat``
+    and ``exp`` must both be present NumericDates with ``iat <= now < exp``,
+    and an optional ``nbf`` must not be in the future. Anything else cannot
+    be presented as a current appraisal — in particular an expired historical
+    boot EAR, or one whose window is missing or malformed.
+    """
+    iat = _numeric_date(claims, "iat")
+    exp = _numeric_date(claims, "exp")
+    if iat is None or exp is None:
+        return False
+    now = time.time()  # one read: nbf and the window judged at the same instant
+    if "nbf" in claims:
+        nbf = _numeric_date(claims, "nbf")
+        if nbf is None or nbf > now:
+            return False
+    return iat <= now < exp
 
 
 def appraisal(ear_token: str | None) -> dict[str, Any] | None:
-    """The bundle's ``appraisal`` block, or None when no EAR was captured."""
+    """The bundle's ``appraisal`` block — served only for a current EAR.
+
+    The block is emitted only when the EAR is **unambiguously current**
+    (``_unambiguously_current``: an open ``iat``/``exp`` window, mirroring the
+    verifier's ``verify_times``). A cached historical boot EAR — expired, or
+    missing/malformed ``iat``/``exp`` — is never presented as a current
+    affirmative appraisal: it is omitted entirely. An undecodable token
+    passes through as bare ``ear_token`` material with no appraisal content.
+
+    The appraisal stays additive: it never gates authorization, never clears
+    the evidence breaker, never mints or re-mints, and never replaces the v2
+    possession proof (``kubetee_attestation.get_attestation_payload``).
+    """
     if not ear_token:
         return None
     block: dict[str, Any] = {"ear_token": ear_token}
@@ -374,9 +708,9 @@ def appraisal(ear_token: str | None) -> dict[str, Any] | None:
         claims = decode_ear_claims(ear_token)
     except EarError:
         return block
-    vector = ar4si(claims)
-    if vector is not None:
-        block["ar4si"] = vector
+    if not _unambiguously_current(claims):
+        return None
+    block["ar4si"] = ar4si(claims)
     return block
 
 
@@ -439,9 +773,7 @@ async def mint_boot_ear(tee_pubkey: dict[str, str]) -> BootEar:
         if initdata_text is not None:
             attestation["init-data"] = {"format": "toml", "body": initdata_text}
 
-        resp = await http.post(
-            f"{KBS_BASE}/kbs/v0/attest", json=attestation, cookies=cookies
-        )
+        resp = await http.post(f"{KBS_BASE}/kbs/v0/attest", json=attestation, cookies=cookies)
         resp.raise_for_status()
         token = resp.json().get("token")
         if not token:
@@ -451,9 +783,10 @@ async def mint_boot_ear(tee_pubkey: dict[str, str]) -> BootEar:
 
 async def _aa_evidence(report_data: bytes) -> dict[str, Any]:
     """Mint native AMD SEV-SNP report_data evidence for this gateway."""
+    from urllib.parse import urlencode
+
     import httpx
 
-    from urllib.parse import urlencode
     url = f"{CDH_BASE}/aa/evidence?{urlencode({'runtime_data': _b64u(report_data), 'encoding': 'base64'})}"
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(url)
@@ -476,9 +809,14 @@ async def bootstrap_ear(tee_pubkey: dict[str, str]) -> str | None:
         return None
     try:
         os.makedirs(os.path.dirname(EAR_CACHE_PATH), mode=0o700, exist_ok=True)
-        with open(EAR_CACHE_PATH, "w", encoding="utf-8") as f:
-            f.write(boot.token)
-        os.chmod(EAR_CACHE_PATH, 0o600)
+        fd = os.open(EAR_CACHE_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            # Owner-only BEFORE any token bytes land: a pre-existing loose
+            # file must never hold the token while readable beyond the owner.
+            os.fchmod(fd, 0o600)
+            os.write(fd, boot.token.encode("utf-8"))
+        finally:
+            os.close(fd)
     except OSError:
         pass
     return boot.token
