@@ -15,10 +15,6 @@ else:
     LitellmLoggingObject = Any
 
 
-class MCPResponseCostError(ValueError):
-    """A configured provider response cannot supply trustworthy billing cost."""
-
-
 class MCPCostCalculator:
     @staticmethod
     def calculate_mcp_tool_call_cost(

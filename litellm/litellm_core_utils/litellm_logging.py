@@ -1980,7 +1980,6 @@ class Logging(LiteLLMLoggingBaseClass):
         """Apply ordered MCP content callbacks to the result returned to the caller."""
         from litellm.types.llms.base import HiddenParams
         from litellm.types.mcp import MCPPostCallResponseObject
-        from litellm.proxy.mcp_server.cost_calculator import MCPResponseCostError
 
         callbacks: Final = self.get_combined_callback_list(
             dynamic_success_callbacks=self.dynamic_success_callbacks,
@@ -2009,8 +2008,6 @@ class Logging(LiteLLMLoggingBaseClass):
                         )
                         if response is not None:
                             hidden_params = response.hidden_params
-                    except MCPResponseCostError:
-                        raise
                     except Exception as e:
                         verbose_logger.exception(
                             "LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e
@@ -2033,8 +2030,6 @@ class Logging(LiteLLMLoggingBaseClass):
                     ):
                         response_obj.structured_content = None
                         response_obj.is_error = True
-            except MCPResponseCostError:
-                raise
             except Exception as e:
                 verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
         return response_obj
