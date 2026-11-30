@@ -18,6 +18,7 @@ on:
       - "tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/ci/**"
+      - "scripts/type_check_gate.py"
       - ".github/scripts/kubetee_release_evidence.py"
       - ".github/workflows/build-litellm-overlay.yaml"
 
