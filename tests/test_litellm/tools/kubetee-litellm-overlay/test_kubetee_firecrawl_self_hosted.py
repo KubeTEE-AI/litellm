@@ -105,10 +105,12 @@ def test_cloud_without_a_credential_preserves_the_original_failure(
     monkeypatch.delenv("FIRECRAWL_API_BASE", raising=False)
     headers: Final = {"X-Client-Header": "preserved"}
 
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(
+        ValueError,
+        match=r"^FIRECRAWL_API_KEY is not set\. Set `FIRECRAWL_API_KEY` environment variable\.$",
+    ):
         _provider().validate_environment(headers=headers, api_base=api_base)
 
-    assert str(error.value) == "FIRECRAWL_API_KEY is not set. Set `FIRECRAWL_API_KEY` environment variable."
     assert headers == {"X-Client-Header": "preserved"}
 
 
