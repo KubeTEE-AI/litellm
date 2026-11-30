@@ -29,3 +29,5 @@ def _create_default_context(*args, **kwargs):
 
 
 ssl.create_default_context = _create_default_context
+
+import kubetee_firecrawl_self_hosted  # noqa: E402,F401

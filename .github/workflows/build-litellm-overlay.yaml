@@ -18,6 +18,7 @@ on:
       - "tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/ci/**"
+      - "scripts/type_check_gate.py"
       - ".github/scripts/kubetee_release_evidence.py"
       - ".github/workflows/build-litellm-overlay.yaml"
 
@@ -132,14 +133,40 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test release-evidence helper (tag pagination + release manifest)
-        run: python3 tests/test_litellm/ci/test_release_evidence.py
+      - name: Test release helpers, including type-gate environment isolation
+        run: |
+          python3 tests/test_litellm/ci/test_release_evidence.py
+          python3 tests/test_litellm/ci/test_type_check_gate.py
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
         with:
           # Installer default v3.0.2 rejects sign --bundle. v3.1.6 restores it.
           cosign-release: v3.1.6
+
+      - name: Check the pinned signer interface before building
+        run: |
+          python3 - <<'PY'
+          import subprocess
+
+          # Cosign 3.1.6 writes --bundle='' for the empty default, so strip
+          # help's default-value suffix. Online verify commands do not consume --bundle.
+          for subcommand in ("sign", "attest", "verify", "verify-attestation"):
+              help_text = subprocess.check_output(
+                  ["cosign", subcommand, "--help"],
+                  text=True,
+              )
+              flags = {
+                  line.strip().split(maxsplit=1)[0].split("=", 1)[0]
+                  for line in help_text.splitlines()
+                  if line.strip()
+              }
+              if subcommand in {"sign", "attest"}:
+                  assert "--bundle" in flags, f"cosign {subcommand} does not support --bundle"
+                  print(f"Cosign {subcommand} --bundle interface verified")
+              else:
+                  print(f"Cosign {subcommand} CLI available")
+          PY
 
       - name: Require production source branch for publishing
         run: |
@@ -379,6 +406,26 @@ jobs:
               "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_header_latin1.py",
           ]))
           '
+          # Firecrawl self-hosted authentication and sitecustomize worker loader.
+          # NO -k filter: the broad selection above deselects every test here.
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e LITELLM_MASTER_KEY=unit-test-key \
+            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
+            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
+            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
+            --entrypoint /app/.venv/bin/python \
+            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            -c '
+          import sys
+          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
+          import pytest
+          raise SystemExit(pytest.main([
+              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
+              "-o", "asyncio_mode=auto",
+              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_firecrawl_self_hosted.py",
+          ]))
+          '
           # Public checkout and exact packaged enterprise share one import source.
           docker run --rm \
             -e PYTHONDONTWRITEBYTECODE=1 \
@@ -476,7 +523,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_ea.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
+          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -490,6 +537,7 @@ jobs:
           kubetee_ear.py
           kubetee_eastwest.py
           kubetee_ephemeral.py
+          kubetee_firecrawl_self_hosted.py
           kubetee_glm_effort.py
           kubetee_health_latest.py
           kubetee_mcp_provider_costs.py
@@ -504,6 +552,10 @@ jobs:
             exit 1
           fi
           grep -q 'COPY.*kubetee_health_latest' Dockerfile
+          grep -q 'COPY.*kubetee_firecrawl_self_hosted' Dockerfile
+          grep -q 'resolve_server_api_key' kubetee_firecrawl_self_hosted.py
+          grep -q 'get_complete_url' kubetee_firecrawl_self_hosted.py
+          grep -q 'import kubetee_firecrawl_self_hosted' sitecustomize.py
           test "$BASE_TAG" = "1.110.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
           test "$DEFAULT_BASE_DIGEST" = "sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff"
           # Route guard must block the video list call type.
@@ -603,6 +655,7 @@ jobs:
           import kubetee_glm_effort  # noqa - request-path validation
           import kubetee_health_latest
           import kubetee_mcp_provider_costs
+          import kubetee_firecrawl_self_hosted
           assert importlib.util.find_spec('kubetee_pricing') is None
           from litellm.integrations.custom_logger import CustomLogger as _CL
           import kubetee_health_latest  # noqa - patches health_check_latest SQL at import
@@ -660,7 +713,10 @@ jobs:
           }))
           PY
           cosign attest --yes --type slsaprovenance --predicate /tmp/kubetee-overlay-provenance.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
-          cosign verify --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*' \
+          cosign verify --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod' \
+            --certificate-github-workflow-ref "${GITHUB_REF}" \
+            --certificate-github-workflow-sha "${GITHUB_SHA}" \
+            --certificate-github-workflow-trigger "${GITHUB_EVENT_NAME}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" \
             | tee /tmp/kubetee-cosign-verification.json
@@ -668,7 +724,10 @@ jobs:
           # verified envelope is the provenance reference the release manifest
           # records.
           cosign verify-attestation --type slsaprovenance \
-            --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*' \
+            --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod' \
+            --certificate-github-workflow-ref "${GITHUB_REF}" \
+            --certificate-github-workflow-sha "${GITHUB_SHA}" \
+            --certificate-github-workflow-trigger "${GITHUB_EVENT_NAME}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" \
             | tee /tmp/kubetee-overlay-provenance-verification.json
@@ -761,13 +820,13 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
+            -c "import kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
+          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_firecrawl_self_hosted.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')

@@ -200,14 +200,15 @@ def test_v2_report_data_is_64_bytes_with_16_zero_padding() -> None:
 
 
 def test_v2_rejects_malformed_inputs_fails_closed() -> None:
-    with pytest.raises(ValueError):
-        kb.report_data_v2(b"short", V2_NONCE, V2_CONTEXT)
-    with pytest.raises(ValueError):
-        kb.report_data_v2(V2_PKIX, b"short", V2_CONTEXT)
-    with pytest.raises(ValueError):
-        kb.report_data_v2(V2_PKIX, V2_NONCE, "context\nwith-newline")
-    with pytest.raises(ValueError):
-        kb.report_data_v2(V2_PKIX, V2_NONCE, "x" * 129)
+    cases: Final = (
+        (b"short", V2_NONCE, V2_CONTEXT, r"pkix_pubkey must be 32\.\.512 DER bytes \(SubjectPublicKeyInfo\)"),
+        (V2_PKIX, b"short", V2_CONTEXT, r"nonce must be 16\.\.128 raw bytes"),
+        (V2_PKIX, V2_NONCE, "context\nwith-newline", r"context must be 1\.\.128 printable ASCII characters"),
+        (V2_PKIX, V2_NONCE, "x" * 129, r"context must be 1\.\.128 printable ASCII characters"),
+    )
+    for pkix_pubkey, nonce, context, message in cases:
+        with pytest.raises(ValueError, match=message):
+            kb.report_data_v2(pkix_pubkey, nonce, context)
 
 
 def test_v2_binding_served_inputs_reproduce_report_data() -> None:
@@ -284,7 +285,9 @@ def test_v2_ephemeral_key_possession_signature_verifies_under_bound_key() -> Non
     assert (
         bound_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo) == eph.pkix_pubkey
     )
-    with pytest.raises(Exception):
-        other = ke._generate("llm.kubetee.ai")
-        other_key = load_der_public_key(other.pkix_pubkey)
+    from cryptography.exceptions import InvalidSignature
+
+    other = ke._generate("llm.kubetee.ai")
+    other_key = load_der_public_key(other.pkix_pubkey)
+    with pytest.raises(InvalidSignature):
         other_key.verify(sig, rd, ec.ECDSA(hashes.SHA256()))

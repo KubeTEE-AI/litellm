@@ -35,7 +35,7 @@ second basedpyright run over a detached worktree at the merge-base, under the
 same environment so import resolution matches, and scripts/lint_base_counts.py
 spares it whenever it can: the per-rule counts are cached under the repo's git
 common dir keyed by merge-base commit, ``pyrightconfig.json``, ``uv.lock``,
-the Prisma schema, and the dependency-group set, and on a disk-cache miss the
+the Prisma schema, this gate's source, and the dependency-group set, and on a disk-cache miss the
 artifact publish-lint-base-counts.yml uploaded for the merge-base is
 downloaded through the ``gh`` CLI (``--emit-counts-dir`` is the publisher's
 entry point); any fetch failure falls back silently to the local base pass, so
@@ -202,14 +202,16 @@ def run_basedpyright(cwd: Path = REPO_ROOT, env_dir: Path = TYPECHECK_ENV_DIR) -
     """One basedpyright pass over `cwd` from the gate-owned venv, with the
     raised node heap exported.
 
-    `--pythonpath` pins import resolution to the owned env's interpreter; it is
-    the only pin that works, because basedpyright auto-detects a `.venv` in the
-    project root and that beats both PATH order and VIRTUAL_ENV, silently
-    measuring the caller's fatter venv (whose extra typed packages flip
-    diagnostics) whenever the repo has one. Exit 0 (clean) and 1 (errors
-    found) are both output-bearing runs; anything else is a crash and fails
-    loudly instead of reading as zero errors."""
+    ``--pythonpath`` pins import resolution to the owned env's interpreter,
+    rather than letting basedpyright auto-detect a different project venv.
+    Caller-provided ``PYTHON*`` environment variables are removed as well:
+    otherwise PYTHONPATH can insert another runtime's packages ahead of the
+    pinned environment and silently change type diagnostics and cache counts.
+    Exit 0 (clean) and 1 (errors found) are both output-bearing runs; anything
+    else is a crash and fails loudly instead of reading as zero errors."""
     bin_dir: Final = env_dir / "bin"
+    child_env: Final[dict[str, str]] = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+    child_env["NODE_OPTIONS"] = node_options_with_heap(child_env)
     proc = subprocess.run(
         [
             str(bin_dir / "basedpyright"),
@@ -220,7 +222,7 @@ def run_basedpyright(cwd: Path = REPO_ROOT, env_dir: Path = TYPECHECK_ENV_DIR) -
         cwd=cwd,
         capture_output=True,
         text=True,
-        env={**os.environ, "NODE_OPTIONS": node_options_with_heap(os.environ)},
+        env=child_env,
     )
     if proc.returncode not in (0, 1):
         sys.stderr.write(proc.stderr)
@@ -263,6 +265,9 @@ def environment_fingerprints(
             for path in (PYRIGHT_CONFIG, UV_LOCK, PRISMA_SCHEMA)
             if path.exists()
         ),
+        # The counting and launch logic are measured inputs too. This also
+        # retires caches produced before child-environment isolation.
+        "gate:" + hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest(),
         "groups:" + ",".join(dep_groups),
     )
 

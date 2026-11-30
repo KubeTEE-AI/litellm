@@ -14,11 +14,16 @@ Runnable standalone (stdlib only, no pytest needed on the runner):
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import importlib.util
+import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from typing import Any, Final
@@ -291,6 +296,54 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("trivy image", self.workflow)
         self.assertIn("--exit-code 1", self.workflow)
         self.assertIn("cosign verify", self.workflow)
+
+    def test_bundle_interfaces_are_checked_before_build(self) -> None:
+        checker = "- name: Check the pinned signer interface before building\n"
+        builder = "- name: Build and push overlay image (publish only from kubetee-prod)\n"
+        self.assertEqual(self.workflow.count(checker), 1)
+        check_start = self.workflow.index(checker)
+        build_start = self.workflow.index(builder)
+        self.assertLess(check_start, build_start)
+        step = self.workflow[check_start:build_start]
+        prefix = "python3 - <<'PY'\n"
+        code_start = step.index(prefix) + len(prefix)
+        code_end = step.index("\n          PY", code_start)
+        script = textwrap.dedent(step[code_start:code_end])
+        ast.parse(script, filename="cosign preflight")
+        commands = ("sign", "attest", "verify", "verify-attestation")
+
+        def run_preflight(bad_command: str | None = None, missing_bundle: str | None = None) -> list[list[str]]:
+            def fake_help(arguments: list[str], *, text: bool) -> str:
+                self.assertEqual(arguments[0], "cosign")
+                self.assertEqual(len(arguments), 3)
+                self.assertEqual(arguments[2], "--help")
+                self.assertTrue(text)
+                command = arguments[1]
+                if command == bad_command:
+                    raise subprocess.CalledProcessError(2, arguments)
+                if command == missing_bundle:
+                    return "--output FILE\n"
+                # Cosign 3.1.6 renders its empty default as --bundle=''.
+                if command in {"sign", "attest"}:
+                    return "--bundle=''\n"
+                # These verification commands use online bundle discovery here.
+                return "--output FILE\n"
+
+            with mock.patch("subprocess.check_output", side_effect=fake_help) as help_calls:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    exec(compile(script, "cosign-preflight.py", "exec"), {})
+            return [call.args[0] for call in help_calls.call_args_list]
+
+        expected = [["cosign", command, "--help"] for command in commands]
+        self.assertEqual(run_preflight(), expected)
+        for command in ("sign", "attest"):
+            with self.subTest(missing_bundle=command):
+                with self.assertRaisesRegex(AssertionError, command):
+                    run_preflight(missing_bundle=command)
+        for command in commands:
+            with self.subTest(bad_command=command):
+                with self.assertRaisesRegex(subprocess.CalledProcessError, command):
+                    run_preflight(bad_command=command)
 
 
 if __name__ == "__main__":
