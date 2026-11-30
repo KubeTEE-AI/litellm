@@ -137,6 +137,9 @@ jobs:
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          # Installer default v3.0.2 rejects sign --bundle. v3.1.6 restores it.
+          cosign-release: v3.1.6
 
       - name: Require production source branch for publishing
         run: |
@@ -599,6 +602,7 @@ jobs:
           import importlib.util
           import kubetee_glm_effort  # noqa - request-path validation
           import kubetee_health_latest
+          import kubetee_mcp_provider_costs
           assert importlib.util.find_spec('kubetee_pricing') is None
           from litellm.integrations.custom_logger import CustomLogger as _CL
           import kubetee_health_latest  # noqa - patches health_check_latest SQL at import
@@ -757,13 +761,13 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
+            -c "import kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_proof.py'):
+          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
