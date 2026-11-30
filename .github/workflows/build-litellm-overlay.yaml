@@ -473,7 +473,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_ea.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
+          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_ea.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -489,6 +489,7 @@ jobs:
           kubetee_ephemeral.py
           kubetee_glm_effort.py
           kubetee_health_latest.py
+          kubetee_mcp_provider_costs.py
           kubetee_mcp_trust.py
           kubetee_proof.py
           kubetee_route_guard.py
@@ -537,6 +538,9 @@ jobs:
           from kubetee_route_guard import KubeTEERouteGuard
           from kubetee_attestation import KubeTEEAttestationLogger
           from kubetee_glm_effort import KubeTEEGlmEffort
+          from kubetee_mcp_provider_costs import MCPResponseCostLogger
+          assert inspect.iscoroutinefunction(MCPResponseCostLogger.async_post_mcp_tool_call_hook), \
+              'provider-cost hook must be async def'
           assert inspect.iscoroutinefunction(KubeTEERouteGuard.async_pre_call_hook), \
               'async_pre_call_hook must be async def (awaited by proxy dispatch)'
           assert inspect.iscoroutinefunction(KubeTEEGlmEffort.async_pre_call_hook), \
