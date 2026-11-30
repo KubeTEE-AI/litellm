@@ -20,6 +20,7 @@ import importlib.util
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -311,15 +312,22 @@ class WorkflowInvariantTests(unittest.TestCase):
         ast.parse(script, filename="cosign preflight")
         commands = ("sign", "attest", "verify", "verify-attestation")
 
-        def run_preflight(legacy_command: str | None = None) -> list[list[str]]:
+        def run_preflight(bad_command: str | None = None, missing_bundle: str | None = None) -> list[list[str]]:
             def fake_help(arguments: list[str], *, text: bool) -> str:
-                self.assertEqual(len(arguments), 3)
                 self.assertEqual(arguments[0], "cosign")
+                self.assertEqual(len(arguments), 3)
                 self.assertEqual(arguments[2], "--help")
                 self.assertTrue(text)
-                if arguments[1] == legacy_command:
+                command = arguments[1]
+                if command == bad_command:
+                    raise subprocess.CalledProcessError(2, arguments)
+                if command == missing_bundle:
                     return "--output FILE\n"
-                return "--bundle FILE\n"
+                # Cosign 3.1.6 renders its empty default as --bundle=''.
+                if command in {"sign", "attest"}:
+                    return "--bundle=''\n"
+                # These verification commands use online bundle discovery here.
+                return "--output FILE\n"
 
             with mock.patch("subprocess.check_output", side_effect=fake_help) as help_calls:
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -328,10 +336,14 @@ class WorkflowInvariantTests(unittest.TestCase):
 
         expected = [["cosign", command, "--help"] for command in commands]
         self.assertEqual(run_preflight(), expected)
-        for command in commands:
-            with self.subTest(command=command):
+        for command in ("sign", "attest"):
+            with self.subTest(missing_bundle=command):
                 with self.assertRaisesRegex(AssertionError, command):
-                    run_preflight(legacy_command=command)
+                    run_preflight(missing_bundle=command)
+        for command in commands:
+            with self.subTest(bad_command=command):
+                with self.assertRaisesRegex(subprocess.CalledProcessError, command):
+                    run_preflight(bad_command=command)
 
 
 if __name__ == "__main__":

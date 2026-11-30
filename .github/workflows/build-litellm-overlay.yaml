@@ -149,18 +149,23 @@ jobs:
           python3 - <<'PY'
           import subprocess
 
+          # Cosign 3.1.6 writes --bundle='' for the empty default, so strip
+          # help's default-value suffix. Online verify commands do not consume --bundle.
           for subcommand in ("sign", "attest", "verify", "verify-attestation"):
               help_text = subprocess.check_output(
                   ["cosign", subcommand, "--help"],
                   text=True,
               )
               flags = {
-                  line.strip().split(maxsplit=1)[0]
+                  line.strip().split(maxsplit=1)[0].split("=", 1)[0]
                   for line in help_text.splitlines()
                   if line.strip()
               }
-              assert "--bundle" in flags, f"cosign {subcommand} does not support --bundle"
-              print(f"Cosign {subcommand} --bundle interface verified")
+              if subcommand in {"sign", "attest"}:
+                  assert "--bundle" in flags, f"cosign {subcommand} does not support --bundle"
+                  print(f"Cosign {subcommand} --bundle interface verified")
+              else:
+                  print(f"Cosign {subcommand} CLI available")
           PY
 
       - name: Require production source branch for publishing
