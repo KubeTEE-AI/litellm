@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Mapping
 from datetime import datetime
@@ -9,13 +10,13 @@ from typing import Final
 from mcp.types import TextContent
 from pydantic import JsonValue, TypeAdapter
 
-from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.mcp import MCPPostCallResponseObject
 
 _FLOAT: Final = TypeAdapter(float)
 _JSON: Final = TypeAdapter(JsonValue)
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
+_LOGGER: Final = logging.getLogger("litellm.mcp_provider_costs")
 _ERROR: Final = {
     "error": {
         "code": "invalid_provider_cost",
@@ -86,7 +87,7 @@ def _response_cost(response: MCPPostCallResponseObject, field: str) -> float | N
 
 
 def _invoice_error(response_obj: MCPPostCallResponseObject) -> MCPPostCallResponseObject:
-    verbose_logger.error(_ERROR["error"]["message"])
+    _LOGGER.error(_ERROR["error"]["message"])
     content: Final = TextContent(type="text", text=json.dumps(_ERROR, sort_keys=True))
     return response_obj.model_copy(
         update={
