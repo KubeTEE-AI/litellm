@@ -4,11 +4,12 @@ Calls Firecrawl's /search endpoint to search the web.
 Firecrawl API Reference: https://docs.firecrawl.dev/api-reference/endpoint/search
 """
 
-from collections.abc import Iterable, Mapping
-from typing import Final, TypedDict
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Final, Literal, TypedDict
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
+from typing_extensions import ReadOnly
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -36,13 +37,16 @@ class FirecrawlSearchRequest(_FirecrawlSearchRequestRequired, total=False):
     """
 
     limit: int  # Optional - maximum number of results to return (default 5, max 100)
-    sources: list[str]  # Optional - sources to search ('web', 'images', 'news'), default ['web']
-    categories: list[dict[str, str]]  # Optional - categories to filter by (github, research, pdf)
+    sources: ReadOnly[Sequence[str | ReadOnly[Mapping[str, object]]]]  # Optional - source options
+    categories: ReadOnly[Sequence[str | ReadOnly[Mapping[str, object]]]]  # Optional - category filters
     tbs: str  # Optional - time-based search parameter
     location: str  # Optional - location parameter for geo-targeting
     country: str  # Optional - ISO country code (default 'US')
     timeout: int  # Optional - timeout in milliseconds (default 60000)
     ignoreInvalidURLs: bool  # Optional - exclude invalid URLs (default false)
+    includeDomains: ReadOnly[Sequence[str]]  # Optional - domains to include
+    excludeDomains: ReadOnly[Sequence[str]]  # Optional - domains to exclude
+    enterprise: ReadOnly[Sequence[Literal["default", "anon", "zdr"]]]  # Optional - enterprise retention modes
     scrapeOptions: dict  # Optional - options for scraping search results
 
 
@@ -70,9 +74,14 @@ class FirecrawlSearchConfig(BaseSearchConfig):
             base_env_var="FIRECRAWL_API_BASE",
             default_api_base=self.FIRECRAWL_API_BASE,
         )
-        if not api_key:
+        request_api_base: Final = api_base or get_secret_str("FIRECRAWL_API_BASE") or self.FIRECRAWL_API_BASE
+        is_cloud_api: Final = ensure_api_route(request_api_base, "search") == ensure_api_route(
+            self.FIRECRAWL_API_BASE, "search"
+        )
+        if not api_key and is_cloud_api:
             raise ValueError("FIRECRAWL_API_KEY is not set. Set `FIRECRAWL_API_KEY` environment variable.")
-        headers["Authorization"] = f"Bearer {api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         headers["Content-Type"] = "application/json"
         return headers
 
