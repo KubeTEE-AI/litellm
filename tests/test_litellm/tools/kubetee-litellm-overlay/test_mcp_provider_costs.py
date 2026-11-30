@@ -10,9 +10,8 @@ from typing import Final
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.proxy.mcp_server.cost_calculator import MCPCostCalculator, MCPResponseCostError
+from litellm.proxy.mcp_server.cost_calculator import MCPCostCalculator
 from litellm.types.mcp import MCPPostCallResponseObject
 
 _MODULE_PATH: Final = (
@@ -28,12 +27,10 @@ EXAMPLE_COST: Final = 0.003742374
 NOW: Final = datetime.now(timezone.utc)
 METADATA: Final = {
     "mcp_tool_call_metadata": {
-        "mcp_server_cost_info": {
-            "default_cost_per_query": 0.01,
-            "response_cost_field": "cost_usd",
-        }
+        "mcp_server_cost_info": {"default_cost_per_query": 0.01, "response_cost_field": "cost_usd"}
     }
 }
+EXPECTED_ERROR: Final = {"error": {"code": "invalid_provider_cost", "message": module._ERROR["error"]["message"]}}
 
 
 def _kwargs() -> dict[str, object]:
@@ -95,51 +92,69 @@ async def test_duplicate_identical_cost_is_not_added_twice():
         [{"cost_usd": True}],
         [{"cost_usd": "NaN"}],
         [{"cost_usd": None}],
+        [{"cost_usd": float("inf")}],
         [{"cost_usd": 0.001}, {"cost_usd": 0.002}],
     ],
 )
 @pytest.mark.asyncio
-async def test_missing_invalid_or_conflicting_cost_fails_closed(payloads):
-    with pytest.raises(MCPResponseCostError):
-        await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
-            kwargs=_kwargs(), response_obj=_response(payloads), start_time=NOW, end_time=NOW
-        )
-
-
-@pytest.mark.asyncio
-async def test_billing_errors_are_not_logged_and_swallowed():
-    response = CallToolResult(content=_response([{"data": []}]).mcp_tool_call_response)
-    with pytest.raises(MCPResponseCostError):
-        await _logging().async_post_mcp_tool_call_hook(
-            kwargs=_kwargs(), response_obj=response, start_time=NOW, end_time=NOW
-        )
-
-
-class FailingLogger(CustomLogger):
-    async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
-        raise ValueError("unrelated logging failure")
-
-
-@pytest.mark.asyncio
-async def test_unrelated_callbacks_keep_existing_nonblocking_behavior():
-    logging = Logging(
-        model="bedrock/claude-haiku-4-5-20251001-v1:0",
-        messages=[],
-        stream=False,
-        call_type="completion",
-        start_time=NOW.timestamp(),
-        litellm_call_id="other-hook-test",
-        function_id="other-hook-test",
-        dynamic_success_callbacks=[FailingLogger()],
+async def test_missing_invalid_or_conflicting_cost_returns_error(payloads: list[dict[str, object]]) -> None:
+    result = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs=_kwargs(), response_obj=_response(payloads), start_time=NOW, end_time=NOW
     )
-    response = CallToolResult(content=[TextContent(type="text", text="unchanged")])
-    result = await logging.async_post_mcp_tool_call_hook(kwargs={}, response_obj=response, start_time=NOW, end_time=NOW)
-    assert result.content == response.content
+    assert result.hidden_params.response_cost == 0.0
+    content = result.mcp_tool_call_response[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == EXPECTED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_invalid_invoice_is_reported_and_not_billed_through_actual_logger():
+    response = CallToolResult(content=_response([{"data": []}]).mcp_tool_call_response)
+    logging = _logging()
+    forwarded = await logging.async_post_mcp_tool_call_hook(
+        kwargs=_kwargs(), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    content = forwarded.content[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == EXPECTED_ERROR
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_invalid_configured_cost_field_is_reported() -> None:
+    result = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs={"mcp_tool_call_metadata": {"mcp_server_cost_info": {"response_cost_field": ["cost_usd"]}}},
+        response_obj=_response([{"cost_usd": 0.001}]),
+        start_time=NOW,
+        end_time=NOW,
+    )
+    assert result.hidden_params.response_cost == 0.0
+    content = result.mcp_tool_call_response[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == EXPECTED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_malformed_provider_json_is_reported_without_raising() -> None:
+    response = MCPPostCallResponseObject(
+        mcp_tool_call_response=[TextContent(type="text", text="not-json")], hidden_params={}
+    )
+    logging = _logging()
+    forwarded = await logging.async_post_mcp_tool_call_hook(
+        kwargs=_kwargs(),
+        response_obj=CallToolResult(content=response.mcp_tool_call_response),
+        start_time=NOW,
+        end_time=NOW,
+    )
+    content = forwarded.content[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == EXPECTED_ERROR
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == 0.0
 
 
 @pytest.mark.parametrize("cost_info", [{}, {"default_cost_per_query": 0.01}, {"response_cost_field": None}])
 @pytest.mark.asyncio
-async def test_servers_without_cost_field_keep_their_existing_contract(cost_info):
+async def test_servers_without_cost_field_keep_their_existing_contract(cost_info: dict[str, object]) -> None:
     original = _response([{"value": "not an invoice"}])
     result = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
         kwargs={"mcp_tool_call_metadata": {"mcp_server_cost_info": cost_info}},
