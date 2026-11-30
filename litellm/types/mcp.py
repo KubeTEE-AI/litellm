@@ -424,6 +424,11 @@ class MCPServerCostInfo(TypedDict, total=False):
     Granular, set a custom cost for each tool in the MCP server
     """
 
+    response_cost_field: ReadOnly[str | None]
+    """Optional top-level numeric response field whose actual value replaces static MCP pricing. Missing,
+    non-numeric, negative, non-finite, or conflicting values stop the tool call rather than silently charging zero.
+    """
+
 
 class MCPStdioConfig(TypedDict, total=False):
     command: str
