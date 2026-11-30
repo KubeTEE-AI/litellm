@@ -172,3 +172,77 @@ async def test_explicit_zero_cost_is_forwarded():
         kwargs=_kwargs(), response_obj=response, start_time=NOW, end_time=NOW
     )
     assert result.hidden_params.response_cost == 0
+
+
+@pytest.mark.asyncio
+async def test_sdk_meta_cost_is_forwarded_without_modifying_prose_result() -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text="A prose tool result without a JSON invoice")],
+        meta={"cost_usd": EXAMPLE_COST, "usage_count": 2},
+    )
+    logging = _logging()
+    kwargs = _kwargs()
+    original_kwargs = kwargs.copy()
+    forwarded = await logging.async_post_mcp_tool_call_hook(
+        kwargs=kwargs, response_obj=result, start_time=NOW, end_time=NOW
+    )
+    assert forwarded.content == result.content
+    assert forwarded.meta == result.meta
+    assert kwargs == original_kwargs
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == EXAMPLE_COST
+
+
+@pytest.mark.asyncio
+async def test_identical_body_and_meta_costs_are_not_added_twice() -> None:
+    payload = {"rows": [], "cost_usd": EXAMPLE_COST}
+    result = CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload))],
+        meta={"cost_usd": EXAMPLE_COST},
+    )
+    logging = _logging()
+    forwarded = await logging.async_post_mcp_tool_call_hook(
+        kwargs=_kwargs(), response_obj=result, start_time=NOW, end_time=NOW
+    )
+    assert forwarded.content == result.content
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == EXAMPLE_COST
+
+
+@pytest.mark.asyncio
+async def test_zero_meta_cost_is_forwarded() -> None:
+    result = CallToolResult(content=[TextContent(type="text", text="free result")], meta={"cost_usd": 0})
+    logging = _logging()
+    forwarded = await logging.async_post_mcp_tool_call_hook(
+        kwargs=_kwargs(), response_obj=result, start_time=NOW, end_time=NOW
+    )
+    assert forwarded.content == result.content
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_conflicting_body_and_meta_cost_returns_error() -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text='{"cost_usd": 0.001}')],
+        meta={"cost_usd": 0.002},
+    )
+    logging = _logging()
+    forwarded = await logging.async_post_mcp_tool_call_hook(
+        kwargs=_kwargs(), response_obj=result, start_time=NOW, end_time=NOW
+    )
+    assert isinstance(forwarded.content[0], TextContent)
+    assert json.loads(forwarded.content[0].text) == EXPECTED_ERROR
+    assert forwarded.is_error is True
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == 0.0
+
+
+@pytest.mark.parametrize("cost", [None, -0.001, "0.001", True, float("nan"), float("inf")])
+@pytest.mark.asyncio
+async def test_invalid_meta_cost_is_rejected_as_an_mcp_error(cost: object) -> None:
+    result = CallToolResult(content=[TextContent(type="text", text="a result")], meta={"cost_usd": cost})
+    logging = _logging()
+    forwarded = await logging.async_post_mcp_tool_call_hook(
+        kwargs=_kwargs(), response_obj=result, start_time=NOW, end_time=NOW
+    )
+    assert isinstance(forwarded.content[0], TextContent)
+    assert json.loads(forwarded.content[0].text) == EXPECTED_ERROR
+    assert forwarded.is_error is True
+    assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == 0.0
