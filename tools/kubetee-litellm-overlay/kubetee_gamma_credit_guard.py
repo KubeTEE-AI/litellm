@@ -1,0 +1,667 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import inspect
+import json
+import os
+from contextvars import ContextVar
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from functools import wraps
+from typing import Any
+
+from fastapi import HTTPException, Request, Response, status
+from fastapi.dependencies.utils import get_dependant, get_parameterless_sub_dependant
+from fastapi.routing import request_response
+
+import litellm
+from litellm.proxy import proxy_server
+from litellm.proxy.auth.auth_utils import get_model_from_request
+from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.management_endpoints import key_management_endpoints as _native
+from litellm.proxy.spend_tracking import budget_reservation as _budget_reservation
+
+METADATA_SHA256_HEADER = "x-kubetee-gamma-metadata-sha256"
+VERIFIED_METADATA_SHA256_HEADER = "x-kubetee-gamma-metadata-sha256-verified"
+# The one LiteLLM team that holds every Gamma key. Strict budget enforcement
+# is scoped to it, so keys outside the team keep LiteLLM's default behaviour
+# and the proxy-wide ``fail_closed_budget_enforcement`` flag stays unset.
+GAMMA_TEAM_ENV = "KUBETEE_GAMMA_TEAM_ID"
+LOCK_TTL_SECONDS = 60
+UNITS_PER_CREDIT = Decimal(1_000_000_000)
+_ALLOWED_UPDATE_FIELDS = frozenset({"key", "key_alias", "max_budget", "metadata", "blocked"})
+# ``key_type`` is admitted only for an explicit JSON null; non-null values are
+# rejected below so native ``llm_api`` handling cannot replace literal routes.
+_ALLOWED_CREATE_FIELDS = _ALLOWED_UPDATE_FIELDS | {"models", "allowed_routes", "key_type", "team_id"}
+_GAMMA_LITERAL_ROUTES = ("/v1/chat/completions", "/v1/models")
+_GAMMA_BUDGET_SCOPE = "lifetime_gamma_spent"
+_MUTABLE_GAMMA_FIELDS = frozenset({"credit_units", "last_finalized_block", "zero_credit_block"})
+_TEXT_IDENTITY_FIELDS = ("service_namespace", "customer_hotkey", "receiver_hotkey")
+_INTEGER_FIELDS = ("netuid", "service_generation", "last_finalized_block")
+_GAMMA_FIELDS = frozenset(
+    {*_TEXT_IDENTITY_FIELDS, *_INTEGER_FIELDS, "budget_scope", "credit_units", "zero_credit_block"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _UpdateOperation:
+    expected_hash: str
+    data: Any
+    exact_cap: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class _CreateOperation:
+    data: Any
+    exact_cap: Decimal
+    models: tuple[Any, ...]
+    allowed_routes: tuple[Any, ...]
+
+
+_active_update: ContextVar[_UpdateOperation | None] = ContextVar("gamma_credit_update", default=None)
+_active_create: ContextVar[_CreateOperation | None] = ContextVar("gamma_credit_create", default=None)
+_in_flight: set[str] = set()
+_original_row_update = _native._update_key_row
+_original_generate_helper = _native.generate_key_helper_fn
+_original_reserve = _budget_reservation.reserve_budget_for_request
+checked_row_update = _original_row_update
+checked_generate_helper = _original_generate_helper
+
+
+def metadata_sha256(metadata: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _bad_request(message: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": message})
+
+
+def _conflict(message: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": message})
+
+
+def _lock_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"error": "Gamma credit lock unavailable; retry the request"},
+        headers={"Retry-After": "1"},
+    )
+
+
+def _configured_team() -> str | None:
+    team_id = os.environ.get(GAMMA_TEAM_ENV, "").strip()
+    return team_id or None
+
+
+def _required_team() -> str:
+    team_id = _configured_team()
+    if team_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": f"{GAMMA_TEAM_ENV} is not configured; Gamma keys cannot be created or funded"},
+        )
+    return team_id
+
+
+async def _validate_create_team(data: Any) -> None:
+    team_id = _required_team()
+    if data.team_id != team_id:
+        raise _bad_request("A Gamma key must be created in the configured Gamma team")
+    try:
+        # An admin caller may otherwise name a team that does not exist.
+        team = await _native.get_team_object(
+            team_id=team_id,
+            prisma_client=proxy_server.prisma_client,
+            user_api_key_cache=proxy_server.user_api_key_cache,
+            check_db_only=True,
+        )
+    except Exception as error:
+        raise _bad_request("The configured Gamma team does not exist") from error
+    if team is None or team.team_id != team_id:
+        raise _bad_request("The configured Gamma team does not exist")
+
+
+def _expected_hash(request: Request) -> str:
+    value = request.headers.get(METADATA_SHA256_HEADER)
+    if value is None:
+        raise _bad_request(f"{METADATA_SHA256_HEADER} is required for Gamma credit mutations")
+    if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
+        raise _bad_request(f"{METADATA_SHA256_HEADER} must be a lowercase SHA256 hex digest")
+    return value
+
+
+def _current_hash(metadata: dict[str, Any]) -> str:
+    try:
+        return metadata_sha256(metadata)
+    except (TypeError, ValueError) as error:
+        raise _bad_request("Gamma metadata is not canonical monetary JSON") from error
+
+
+def _gamma_state(metadata: object) -> dict[str, Any] | None:
+    if not isinstance(metadata, dict) or "gamma_v1_3" not in metadata:
+        return None
+    state = metadata["gamma_v1_3"]
+    if not isinstance(state, dict):
+        raise _bad_request("metadata.gamma_v1_3 must be a JSON object")
+    return state
+
+
+def _required_gamma_state(metadata: dict[str, Any]) -> dict[str, Any]:
+    state = _gamma_state(metadata)
+    if state is None:
+        raise _bad_request("metadata.gamma_v1_3 is required")
+    if set(state) != _GAMMA_FIELDS:
+        raise _bad_request(f"metadata.gamma_v1_3 must carry exactly {', '.join(sorted(_GAMMA_FIELDS))}")
+    for field in _TEXT_IDENTITY_FIELDS:
+        if not isinstance(state[field], str) or not state[field]:
+            raise _bad_request(f"metadata.gamma_v1_3.{field} must be a non-empty string")
+    for field in _INTEGER_FIELDS:
+        if type(state[field]) is not int or state[field] < 0:
+            raise _bad_request(f"metadata.gamma_v1_3.{field} must be a nonnegative integer")
+    if state["budget_scope"] != _GAMMA_BUDGET_SCOPE:
+        raise _bad_request(f"metadata.gamma_v1_3.budget_scope must be {_GAMMA_BUDGET_SCOPE}")
+    if state["zero_credit_block"] is not (_units(state) == 0):
+        raise _bad_request("metadata.gamma_v1_3.zero_credit_block must state whether credit_units is zero")
+    return state
+
+
+def _units(state: dict[str, Any]) -> int:
+    value = state.get("credit_units")
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit() or str(int(value)) != value:
+        raise _bad_request("metadata.gamma_v1_3.credit_units must be a canonical nonnegative decimal string")
+    return int(value)
+
+
+def _without_credit_version(metadata: dict[str, Any]) -> dict[str, Any]:
+    state = _required_gamma_state(metadata)
+    return {
+        **metadata,
+        "gamma_v1_3": {key: value for key, value in state.items() if key not in _MUTABLE_GAMMA_FIELDS},
+    }
+
+
+def _validate_credit_cap(metadata: dict[str, Any], exact_cap: Decimal) -> int:
+    state = _required_gamma_state(metadata)
+    units = _units(state)
+    try:
+        representable = exact_cap.is_finite() and Decimal(units) == exact_cap * UNITS_PER_CREDIT
+    except InvalidOperation as error:
+        raise _bad_request("max_budget is not representable exactly") from error
+    if not representable:
+        raise _bad_request("max_budget and metadata.gamma_v1_3.credit_units must represent the same exact credit cap")
+    return units
+
+
+def _validate_operator_state(metadata: dict[str, Any], blocked: object, units: int) -> None:
+    hold = metadata.get("kubetee_operator_hold", False)
+    if type(hold) is not bool:
+        raise _bad_request("metadata.kubetee_operator_hold must be a boolean")
+    if blocked is not None and type(blocked) is not bool:
+        raise _bad_request("blocked must be a boolean")
+    if hold and blocked is not True:
+        raise HTTPException(status_code=423, detail={"error": "An operator hold requires blocked=true"})
+    if units == 0 and blocked is not True:
+        raise _bad_request("A zero-credit Gamma key requires blocked=true")
+
+
+def _validate_model_scope(models: object) -> tuple[str, ...]:
+    if not isinstance(models, list) or not models:
+        raise _bad_request("Gamma keys require a nonempty exact model allow-set")
+    if any(not isinstance(model, str) or not model or "*" in model for model in models):
+        raise _bad_request("Gamma model scope must contain only nonempty literal model names")
+    if any(model in {"all-proxy-models", "all-team-models"} for model in models):
+        raise _bad_request("Gamma model scope cannot use proxy-wide model aliases")
+    if len(set(models)) != len(models):
+        raise _bad_request("Gamma model scope cannot contain duplicate entries")
+    return tuple(models)
+
+
+def _validate_route_scope(routes: object) -> tuple[str, ...]:
+    if not isinstance(routes, list):
+        raise _bad_request("Gamma route scope must be an explicit list")
+    scope = tuple(routes)
+    if len(scope) != 2 or set(scope) != set(_GAMMA_LITERAL_ROUTES):
+        raise _bad_request("Gamma route scope must be exactly /v1/chat/completions + /v1/models")
+    return scope
+
+
+def _validate_existing_scope(row: Any) -> None:
+    if row.team_id != _required_team():
+        raise _bad_request("A Gamma key outside the configured Gamma team cannot be funded")
+    _validate_model_scope(row.models)
+    _validate_route_scope(row.allowed_routes)
+    if row.key_type not in (None, "default"):
+        raise _bad_request("Gamma keys must not carry a route-broadening key_type")
+    if row.object_permission_id is not None or row.object_permission is not None or row.permissions:
+        raise _bad_request("Gamma keys cannot preserve permission drift")
+    for field in ("budget_id", "budget_duration", "budget_reset_at", "expires"):
+        if getattr(row, field, None) is not None:
+            raise _bad_request(f"Gamma credit mutations cannot preserve time or linked-budget field {field}")
+    for field in ("budget_limits", "model_max_budget", "budget_fallbacks"):
+        if getattr(row, field, None):
+            raise _bad_request(f"Gamma credit mutations cannot preserve budget-tier field {field}")
+    metadata = row.metadata
+    if metadata.get("throttle_on_budget_exceeded") is True or metadata.get("end_user_budget_id"):
+        raise _bad_request("Gamma credit mutations cannot preserve throttling or end-user budget links")
+    if getattr(row, "deleted_at", None) is not None:
+        raise _conflict("Archived Gamma rows require administrative ledger recovery")
+
+
+def _validate_requested_fields(data: Any, *, creating: bool = False) -> None:
+    fields = set(data.model_fields_set)
+    allowed_fields = _ALLOWED_CREATE_FIELDS if creating else _ALLOWED_UPDATE_FIELDS
+    if not fields <= allowed_fields:
+        description = "key, key_alias, max_budget, metadata and blocked"
+        if creating:
+            description += " plus exact models, allowed_routes and key_type"
+        raise _bad_request(f"Gamma credit mutations permit only {description}")
+    if not {"max_budget", "metadata"} <= fields:
+        raise _bad_request("Gamma credit mutations require max_budget and the complete metadata object")
+    if data.metadata is None or data.max_budget is None:
+        raise _bad_request("Gamma credit mutations require non-null max_budget and metadata")
+    _current_hash(data.metadata)
+
+
+def _validate_update(current: Any, data: Any, exact_cap: Decimal) -> None:
+    _validate_requested_fields(data)
+    current_state = _required_gamma_state(current.metadata)
+    desired_state = _required_gamma_state(data.metadata)
+    if _without_credit_version(current.metadata) != _without_credit_version(data.metadata):
+        raise _bad_request("Gamma owner identity and non-credit metadata are immutable")
+    owner = current_state["customer_hotkey"]
+    if current.key_alias != owner or ("key_alias" in data.model_fields_set and data.key_alias != owner):
+        raise _bad_request("A Gamma key alias must be its customer hotkey")
+
+    if (
+        desired_state["last_finalized_block"] == current_state["last_finalized_block"]
+        and desired_state["credit_units"] != current_state["credit_units"]
+    ):
+        raise _conflict("credit_units cannot change within the same finalized_block")
+    if desired_state["last_finalized_block"] < current_state["last_finalized_block"]:
+        raise _bad_request("Gamma finalized block cannot move backwards")
+    current_units = _units(current_state)
+    desired_units = _validate_credit_cap(data.metadata, exact_cap)
+    if desired_units < current_units:
+        raise _bad_request("Gamma credit cannot decrease within a generation")
+    blocked = data.blocked if "blocked" in data.model_fields_set else current.blocked
+    _validate_operator_state(data.metadata, blocked, desired_units)
+    _validate_existing_scope(current)
+
+
+def _validate_create(data: Any, exact_cap: Decimal) -> None:
+    _validate_requested_fields(data, creating=True)
+    _validate_model_scope(data.models)
+    _validate_route_scope(data.allowed_routes)
+    if "key_type" in data.model_fields_set and data.key_type is not None:
+        raise _bad_request("Gamma creation requires key_type to be unset or null")
+    if not isinstance(data.key, str) or not data.key:
+        raise _bad_request("Gamma creation requires an explicit key")
+    units = _validate_credit_cap(data.metadata, exact_cap)
+    if data.key_alias != data.metadata["gamma_v1_3"]["customer_hotkey"]:
+        raise _bad_request("A Gamma key alias must be its customer hotkey")
+    _validate_operator_state(data.metadata, data.blocked, units)
+
+
+async def _raw_body(request: Request, *, creating: bool = False) -> dict[str, Any]:
+    try:
+        body = json.loads(
+            (await request.body()).decode("utf-8"),
+            parse_float=Decimal,
+            parse_int=Decimal,
+            parse_constant=Decimal,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, InvalidOperation) as error:
+        raise _bad_request("Gamma credit mutation body is not canonical monetary JSON") from error
+    if not isinstance(body, dict):
+        raise _bad_request("Gamma credit mutation body must be a JSON object")
+    allowed_fields = _ALLOWED_CREATE_FIELDS if creating else _ALLOWED_UPDATE_FIELDS
+    if not set(body) <= allowed_fields:
+        raise _bad_request("Gamma credit mutation body contains fields outside the exact credit contract")
+    return body
+
+
+def _exact_cap(body: dict[str, Any], data: Any) -> Decimal:
+    raw_cap = body.get("max_budget")
+    if type(raw_cap) is bool or not isinstance(raw_cap, (Decimal, str, int, float)):
+        raise _bad_request("max_budget must be an exact JSON number")
+    try:
+        exact_cap = raw_cap if isinstance(raw_cap, Decimal) else Decimal(str(raw_cap))
+        parsed_cap = Decimal(str(data.max_budget))
+    except InvalidOperation as error:
+        raise _bad_request("max_budget must be an exact finite JSON number") from error
+    if not exact_cap.is_finite() or parsed_cap != exact_cap:
+        raise _bad_request("max_budget lost precision during JSON parsing; supply an exact integral number of credit units")
+    return exact_cap
+
+
+def _lock_id(token: str) -> str:
+    return f"kubetee-gamma-credit:{token}"
+
+
+def _lock_manager() -> Any:
+    logging = proxy_server.proxy_logging_obj
+    if logging is None:
+        return None
+    writer = getattr(logging, "db_spend_update_writer", None)
+    return getattr(writer, "pod_lock_manager", None)
+
+
+async def _acquire(token: str) -> tuple[Any, str]:
+    manager = _lock_manager()
+    if manager is None:
+        raise _lock_unavailable()
+    lock_id = _lock_id(token)
+    # The shared lock stores the pod id, so it cannot separate two requests in
+    # one process once its lease expires; this set does.
+    if lock_id in _in_flight:
+        raise _lock_unavailable()
+    _in_flight.add(lock_id)
+    try:
+        acquired = await manager.acquire_lock(cronjob_id=lock_id, ttl=LOCK_TTL_SECONDS, allow_reentrant=False)
+    except BaseException:
+        _in_flight.discard(lock_id)
+        raise
+    if not acquired:
+        _in_flight.discard(lock_id)
+        raise _lock_unavailable()
+    return manager, lock_id
+
+
+async def _release(manager: Any, lock_id: str) -> None:
+    try:
+        await manager.release_lock(lock_id)
+    finally:
+        _in_flight.discard(lock_id)
+
+
+async def _existing_for_create(key: str) -> Any | None:
+    try:
+        return await _native._get_and_validate_existing_key(token=key, prisma_client=proxy_server.prisma_client)
+    except _native.ProxyException as error:
+        if str(error.code) != "404":
+            raise
+    return await _native._find_deleted_key_info(
+        prisma_client=proxy_server.prisma_client,
+        hashed_key=_native.hash_token_if_needed(key),
+    )
+
+
+async def _guarded_update(native_update: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    request = kwargs.get("request", args[0] if args else None)
+    data = kwargs.get("data", args[1] if len(args) > 1 else None)
+    if not isinstance(request, Request):
+        raise TypeError("Gamma credit update requires the original Starlette Request")
+    native_kwargs = {key: value for key, value in kwargs.items() if key != "response"}
+    existing = await _native._get_and_validate_existing_key(
+        token=data.key, prisma_client=proxy_server.prisma_client, key_alias=data.key_alias
+    )
+    if _gamma_state(existing.metadata) is None and _gamma_state(data.metadata) is None:
+        return await native_update(*args, **native_kwargs)
+    expected = _expected_hash(request)
+    exact_cap = _exact_cap(await _raw_body(request), data)
+    token = existing.token
+    if not isinstance(token, str):
+        raise _conflict("Gamma key has no stable token; re-read the key")
+    manager, lock_id = await _acquire(token)
+    try:
+        current = await _native._get_and_validate_existing_key(
+            token=data.key, prisma_client=proxy_server.prisma_client, key_alias=data.key_alias
+        )
+        if not hmac.compare_digest(_current_hash(current.metadata), expected):
+            raise _conflict("Gamma metadata changed; re-read the key and retry the credit mutation")
+        _validate_update(current, data, exact_cap)
+        operation = _UpdateOperation(expected_hash=expected, data=data, exact_cap=exact_cap)
+        activation = _active_update.set(operation)
+        try:
+            result = await native_update(*args, **native_kwargs)
+        finally:
+            _active_update.reset(activation)
+        response = kwargs.get("response")
+        if isinstance(response, Response):
+            response.headers[VERIFIED_METADATA_SHA256_HEADER] = expected
+        return result
+    finally:
+        await _release(manager, lock_id)
+
+
+async def _checked_update_key_row(*, prisma_client: Any, key: str, update_values: Any) -> Any:
+    operation = _active_update.get()
+    if operation is None:
+        return await _original_row_update(prisma_client=prisma_client, key=key, update_values=update_values)
+    current = await _native._get_and_validate_existing_key(token=key, prisma_client=prisma_client)
+    if not hmac.compare_digest(_current_hash(current.metadata), operation.expected_hash):
+        raise _conflict("Gamma metadata changed during validation; re-read the key and retry")
+    _validate_update(current, operation.data, operation.exact_cap)
+    allowed_columns = _ALLOWED_UPDATE_FIELDS - {"key"}
+    if not set(update_values) <= allowed_columns:
+        raise _bad_request("Native preparation produced fields outside the Gamma credit mutation")
+    if update_values.get("metadata") != operation.data.metadata:
+        raise _bad_request("Native preparation did not preserve the complete compared metadata payload")
+    if Decimal(str(update_values.get("max_budget"))) != operation.exact_cap:
+        raise _bad_request("Native preparation rounded the exact Gamma credit cap")
+    if all(getattr(current, field, None) == value for field, value in update_values.items()):
+        return {
+            "token": current.token or _native.hash_token_if_needed(operation.data.key),
+            "data": current.model_dump(),
+        }
+    return await _original_row_update(prisma_client=prisma_client, key=key, update_values=update_values)
+
+
+async def _guarded_create(native_create: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    request = kwargs.get("request")
+    data = kwargs.get("data", args[0] if args else None)
+    if _gamma_state(data.metadata) is None:
+        stripped = {key: value for key, value in kwargs.items() if key not in {"request", "response"}}
+        return await native_create(*args, **stripped)
+    if not isinstance(request, Request):
+        raise TypeError("Gamma credit creation requires the original Starlette Request")
+    expected = _expected_hash(request)
+    if not hmac.compare_digest(expected, metadata_sha256({})):
+        raise _conflict("Gamma creation requires the empty-object metadata hash")
+    _validate_requested_fields(data, creating=True)
+    exact_cap = _exact_cap(await _raw_body(request, creating=True), data)
+    _validate_create(data, exact_cap)
+    await _validate_create_team(data)
+    token = _native.hash_token_if_needed(data.key)
+    manager, lock_id = await _acquire(token)
+    try:
+        if await _existing_for_create(data.key) is not None:
+            raise _conflict("Gamma key already exists; re-read it and use conditional update")
+        operation = _CreateOperation(
+            data=data,
+            exact_cap=exact_cap,
+            models=tuple(data.models or ()),
+            allowed_routes=tuple(data.allowed_routes or ()),
+        )
+        activation = _active_create.set(operation)
+        try:
+            stripped = {key: value for key, value in kwargs.items() if key not in {"request", "response"}}
+            result = await native_create(*args, **stripped)
+        finally:
+            _active_create.reset(activation)
+        response = kwargs.get("response")
+        if isinstance(response, Response):
+            response.headers[VERIFIED_METADATA_SHA256_HEADER] = metadata_sha256({})
+        return result
+    finally:
+        await _release(manager, lock_id)
+
+
+async def _checked_generate_key_helper(*args: Any, **kwargs: Any) -> Any:
+    operation = _active_create.get()
+    if operation is None:
+        return await _original_generate_helper(*args, **kwargs)
+    if await _existing_for_create(operation.data.key) is not None:
+        raise _conflict("Gamma key appeared during creation; re-read it and use conditional update")
+    for field in ("duration", "key_budget_duration", "budget_duration", "budget_id", "expires", "soft_budget"):
+        if kwargs.get(field) is not None:
+            raise _bad_request(f"Native creation produced forbidden Gamma time/budget field {field}")
+    for field in ("budget_limits", "model_max_budget", "budget_fallbacks"):
+        if kwargs.get(field):
+            raise _bad_request(f"Native creation produced forbidden Gamma budget-tier field {field}")
+    if tuple(kwargs.get("models") or ()) != operation.models:
+        raise _bad_request("Native creation would broaden the requested Gamma model scope")
+    if kwargs.get("key_type") not in (None, "default"):
+        raise _bad_request("Native creation produced a route-broadening Gamma key_type")
+    if kwargs.get("team_id") != _required_team() or kwargs.get("user_id") is not None:
+        raise _bad_request("Native creation would place the Gamma key outside the Gamma team or under a user")
+    if tuple(kwargs.get("allowed_routes") or ()) != operation.allowed_routes:
+        raise _bad_request("Native creation would broaden the requested Gamma route scope")
+    if kwargs.get("metadata") != operation.data.metadata:
+        raise _bad_request("Native creation did not preserve the complete compared metadata payload")
+    if Decimal(str(kwargs.get("key_max_budget"))) != operation.exact_cap:
+        raise _bad_request("Native creation rounded the exact Gamma credit cap")
+    return await _original_generate_helper(*args, **kwargs)
+
+
+def _is_gamma_token(token: Any) -> bool:
+    team_id = _configured_team()
+    if team_id is not None and getattr(token, "team_id", None) == team_id:
+        return True
+    # A key carrying a Gamma proof stays strict even if it left the team.
+    metadata = getattr(token, "metadata", None)
+    return isinstance(metadata, dict) and "gamma_v1_3" in metadata
+
+
+def _is_billable(arguments: dict[str, Any]) -> bool:
+    route = arguments.get("route")
+    if not RouteChecks.is_llm_api_route(route=route) or RouteChecks.is_unbilled_route(route):
+        return False
+    model = get_model_from_request(arguments.get("request_body"), route, llm_router=arguments.get("llm_router"))
+    return model is not None
+
+
+def _stated_output_caps(body: dict[str, Any]) -> list[Any]:
+    inference_config = body.get("inferenceConfig")
+    stated = [body.get(field) for field in _budget_reservation._OUTPUT_TOKEN_FIELDS]
+    if isinstance(inference_config, dict):
+        stated.append(inference_config.get("maxTokens"))
+    return [value for value in stated if value is not None]
+
+
+def _validate_output_cap(arguments: dict[str, Any]) -> None:
+    """Refuse a request whose output its reservation would not bound.
+
+    LiteLLM reserves the first stated cap, clamped to the model's output
+    ceiling. The upstream may honour a different field or the unclamped
+    value, so anything but one unambiguous cap within the ceiling can cost
+    more than was reserved.
+    """
+    body = arguments.get("request_body")
+    route = arguments.get("route")
+    if not isinstance(body, dict) or _budget_reservation._is_input_only_route(route=route):
+        return
+    stated = _stated_output_caps(body)
+    if not stated or any(type(value) is not int or value != stated[0] for value in stated) or stated[0] <= 0:
+        raise _bad_request("A Gamma request must state exactly one positive integer output token cap")
+    for model in _budget_reservation._get_request_models(body, route, arguments.get("llm_router")):
+        for model_info in _budget_reservation._get_model_cost_infos(model=model, llm_router=arguments.get("llm_router")):
+            reserved = _budget_reservation._estimate_output_tokens(request_body=body, route=route, model_info=model_info)
+            if reserved is not None and reserved < stated[0]:
+                raise _bad_request(f"The output token cap exceeds the {reserved} tokens that can be reserved for this model")
+
+
+async def _gamma_scoped_reserve(*args: Any, **kwargs: Any) -> Any:
+    """Strict, mandatory reservation for Gamma keys; everything else untouched.
+
+    Prepaid credit must never be overspent, so for a Gamma key a request that
+    does not fit is refused rather than admitted with a resized reservation,
+    and a billable request that forms no reservation at all (no positive
+    budget, or a model without a price) is refused rather than left unlimited.
+    """
+    bound = inspect.signature(_original_reserve).bind(*args, **kwargs)
+    token = bound.arguments.get("valid_token")
+    if token is None or not _is_gamma_token(token):
+        return await _original_reserve(*args, **kwargs)
+    billable = _is_billable(bound.arguments)
+    if billable:
+        _validate_output_cap(bound.arguments)
+    bound.arguments["fail_closed_budget_enforcement"] = True
+    reservation = await _original_reserve(*bound.args, **bound.kwargs)
+    if reservation is not None or not billable:
+        return reservation
+    max_budget = getattr(token, "max_budget", None)
+    if max_budget is None or max_budget <= 0:
+        # LiteLLM treats a missing or zero budget as unlimited.
+        raise litellm.BudgetExceededError(
+            current_cost=float(getattr(token, "spend", None) or 0.0),
+            max_budget=0.0,
+            message="Budget has been exceeded! This Gamma key has no credit.",
+        )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={"error": "Gamma budget reservation unavailable: the request could not be priced and reserved"},
+    )
+
+
+def _replace_update_endpoint(endpoint: Any) -> Any:
+    @wraps(endpoint)
+    async def guarded(*args: Any, **kwargs: Any) -> Any:
+        return await _guarded_update(endpoint, args, kwargs)
+
+    original_signature = inspect.signature(endpoint)
+    response_parameter = inspect.Parameter("response", kind=inspect.Parameter.KEYWORD_ONLY, annotation=Response)
+    guarded.__signature__ = original_signature.replace(
+        parameters=[*original_signature.parameters.values(), response_parameter]
+    )
+    return guarded
+
+
+def _replace_create_endpoint(endpoint: Any) -> Any:
+    @wraps(endpoint)
+    async def guarded(*args: Any, **kwargs: Any) -> Any:
+        return await _guarded_create(endpoint, args, kwargs)
+
+    original_signature = inspect.signature(endpoint)
+    request_parameter = inspect.Parameter("request", kind=inspect.Parameter.KEYWORD_ONLY, annotation=Request)
+    response_parameter = inspect.Parameter("response", kind=inspect.Parameter.KEYWORD_ONLY, annotation=Response)
+    guarded.__signature__ = original_signature.replace(
+        parameters=[*original_signature.parameters.values(), request_parameter, response_parameter]
+    )
+    return guarded
+
+
+def _rebuild_key_route_dependant(route: Any) -> None:
+    route.dependant = get_dependant(path=route.path_format, call=route.endpoint, scope="function")
+    for depends in route.dependencies[::-1]:
+        route.dependant.dependencies.insert(
+            0,
+            get_parameterless_sub_dependant(depends=depends, path=route.path_format),
+        )
+    route.app = request_response(route.get_route_handler())
+
+
+def _patch_key_route(route: Any) -> None:
+    path = getattr(route, "path", None)
+    if path == "/key/update":
+        route.endpoint = _native.update_key_fn
+        _rebuild_key_route_dependant(route)
+        return
+    if path != "/key/generate" or getattr(route, "__kubetee_gamma_credit_guard__", False):
+        return
+    route.endpoint = _native.generate_key_fn
+    _rebuild_key_route_dependant(route)
+    route.__kubetee_gamma_credit_guard__ = True
+
+
+def install() -> None:
+    global checked_row_update, checked_generate_helper
+    if not getattr(_native.update_key_fn, "__kubetee_gamma_credit_guard__", False):
+        checked_update = _replace_update_endpoint(_native.update_key_fn)
+        checked_update.__kubetee_gamma_credit_guard__ = True
+        _native.update_key_fn = checked_update
+        checked_create = _replace_create_endpoint(_native.generate_key_fn)
+        checked_create.__kubetee_gamma_credit_guard__ = True
+        _native.generate_key_fn = checked_create
+        checked_row_update = _checked_update_key_row
+        checked_generate_helper = _checked_generate_key_helper
+        _native._update_key_row = checked_row_update
+        _native.generate_key_helper_fn = checked_generate_helper
+        # Looked up on the module at call time by the auth path.
+        _budget_reservation.reserve_budget_for_request = _gamma_scoped_reserve
+    for route in tuple(_native.router.routes) + tuple(proxy_server.app.routes):
+        _patch_key_route(route)
