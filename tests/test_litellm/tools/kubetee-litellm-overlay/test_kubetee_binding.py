@@ -52,6 +52,12 @@ VECTOR_KEYSET: Final = {
     "tls_public_keys": ({"domain": "llm.kubetee.ai", "spki_sha256": "0" * 64},),
 }
 VECTOR_KEYSET_DIGEST: Final = "sha256:7a0aaf897b9ab66db76d186bfcb7f13aaa64f6e7cc3ec6737b07fbaf79be659c"
+V2_KEYSET_BOUND_SHA384: Final = (
+    "1a32beb4a7694118c0faac67059730d602416c4e890c0d6a6ceb8e47b06523977475adef3dd9548d33f6a5325606a0e3"
+)
+V2_OTHER_TLS_KEY_SHA384: Final = (
+    "d0436673fa6fab67c16c0a54faece2c365edbf7c77003dfee28641a57484d2145bef49e7df0035d08a97a0bdae6e02f1"
+)
 
 
 def test_keyset_digest_matches_published_vector() -> None:
@@ -225,7 +231,7 @@ def test_v2_binding_served_inputs_reproduce_report_data() -> None:
     # consumer re-derives it field-by-field and rejects any divergence).
     fields: Final = json.loads(binding.statement)
     assert fields["purpose"] == "kubetee.attestation.v2"
-    assert fields["context"] == V2_CONTEXT
+    assert fields["context"] == V2_CONTEXT + "/" + binding.keyset_digest
     assert fields["nonce"] == V2_NONCE_HEX  # normalized lowercase
     assert fields["keyset_digest"] == binding.keyset_digest
     assert fields["pkix_pubkey_b64url"] == base64.urlsafe_b64encode(V2_PKIX).decode().rstrip("=")
@@ -237,6 +243,21 @@ def test_v2_binding_served_inputs_reproduce_report_data() -> None:
     pkix: Final = base64.urlsafe_b64decode(fields["pkix_pubkey_b64url"] + padding)
     nonce: Final = bytes.fromhex(fields["nonce"])
     assert kb.report_data_v2(pkix, nonce, fields["context"]) == binding.report_data
+
+
+def test_v2_binding_report_data_commits_the_keyset() -> None:
+    """Cross-language KAT, derived by hand: the context carries the keyset digest."""
+    binding: Final = kb.build_binding_v2(V2_PKIX, VECTOR_KEYSET, V2_NONCE_HEX, V2_CONTEXT)
+    assert json.loads(binding.statement)["context"] == V2_CONTEXT + "/" + VECTOR_KEYSET_DIGEST
+    assert binding.report_data == bytes.fromhex(V2_KEYSET_BOUND_SHA384) + b"\x00" * 16
+
+
+def test_v2_binding_report_data_changes_when_only_the_tls_key_changes() -> None:
+    other_tls_key: Final = dict(
+        VECTOR_KEYSET, tls_public_keys=({"domain": "llm.kubetee.ai", "spki_sha256": "1" * 64},)
+    )
+    binding: Final = kb.build_binding_v2(V2_PKIX, other_tls_key, V2_NONCE_HEX, V2_CONTEXT)
+    assert binding.report_data == bytes.fromhex(V2_OTHER_TLS_KEY_SHA384) + b"\x00" * 16
 
 
 def test_v2_statement_matches_rust_jcs_kat() -> None:

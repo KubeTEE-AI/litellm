@@ -122,6 +122,11 @@ def test_stock_coco_json_and_gm_miner_binding_are_preserved(gateway, evidence):
         assert report[field] == evidence["attestation_report"][field]
     statement = response["bindings"]["report_data_statement"]
     assert response["bindings"]["version"] == "kubetee.attestation.v2"
+    served_digest = "sha256:" + hashlib.sha256(
+        json.dumps(response["keyset"], sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert response["bindings"]["keyset_digest"] == served_digest
+    assert json.loads(statement)["context"] == "llm.kubetee.ai/tls-possession/" + served_digest
     # v2: the report_data is SHA-384(framed(pkix, nonce, context)) || 16 zeros,
     # re-derived from the served statement fields (not a hash of the statement).
     expected_rd = gateway._report_data_from_payload(response, "11" * 32)
