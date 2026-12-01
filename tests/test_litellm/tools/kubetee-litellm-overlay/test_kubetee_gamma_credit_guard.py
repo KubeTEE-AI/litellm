@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -1592,12 +1593,9 @@ CHAT = {"model": PRICED_MODEL, "messages": [{"role": "user", "content": "hello t
 MAX_COST = 0.017
 
 
-async def reserve(monkeypatch, token: UserAPIKeyAuth, *, body=CHAT, route="/v1/chat/completions", max_output_tokens=None):
-    from unittest.mock import MagicMock
-
+async def reservation_context(monkeypatch, token: UserAPIKeyAuth, *, max_output_tokens=None, price=0.001):
     import litellm
     from litellm.caching.dual_cache import DualCache
-    from litellm.proxy.spend_tracking import budget_reservation
 
     guard = importlib.import_module("kubetee_gamma_credit_guard")
     guard.install()
@@ -1613,28 +1611,81 @@ async def reserve(monkeypatch, token: UserAPIKeyAuth, *, body=CHAT, route="/v1/c
                 "model_name": PRICED_MODEL,
                 "litellm_params": {
                     # Limits are registered globally under this name: one name per ceiling.
-                    "model": f"openai/gamma-priced-{max_output_tokens}",
+                    "model": f"openai/gamma-priced-{max_output_tokens}-{price}",
                     "api_key": "unit-test-upstream-key",
                     "api_base": "http://127.0.0.1:9",
-                    "input_cost_per_token": 0.001,
-                    "output_cost_per_token": 0.001,
+                    "input_cost_per_token": price,
+                    "output_cost_per_token": price,
                 },
                 "model_info": {} if max_output_tokens is None else {"max_output_tokens": max_output_tokens},
             }
         ]
+    )
+    return router, cache
+
+
+async def reserve(
+    monkeypatch,
+    token: UserAPIKeyAuth,
+    *,
+    body=CHAT,
+    route="/v1/chat/completions",
+    max_output_tokens=None,
+    price=0.001,
+    team_object=None,
+):
+    from unittest.mock import MagicMock
+
+    from litellm.proxy.spend_tracking import budget_reservation
+
+    router, cache = await reservation_context(
+        monkeypatch, token, max_output_tokens=max_output_tokens, price=price
     )
     return await budget_reservation.reserve_budget_for_request(
         request_body=dict(body),
         route=route,
         llm_router=router,
         valid_token=token,
-        team_object=None,
+        team_object=team_object,
         user_object=None,
         prisma_client=None,
         user_api_key_cache=cache,
         proxy_logging_obj=MagicMock(),
         fail_closed_budget_enforcement=False,
     )
+
+
+async def auth_reserve(
+    monkeypatch,
+    token: UserAPIKeyAuth,
+    *,
+    body=CHAT,
+    route="/v1/chat/completions",
+    skip_budget_checks,
+    general_settings,
+    price=0.001,
+):
+    """The real auth-path call, including LiteLLM's own skip branches."""
+    from unittest.mock import MagicMock
+
+    from litellm.proxy.auth import user_api_key_auth as auth_module
+
+    router, cache = await reservation_context(monkeypatch, token, price=price)
+    await auth_module._reserve_budget_after_common_checks(
+        user_api_key_auth_obj=token,
+        request_data=dict(body),
+        route=route,
+        llm_router=router,
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=cache,
+        proxy_logging_obj=MagicMock(),
+        skip_budget_checks=skip_budget_checks,
+        general_settings=general_settings,
+        request=None,
+    )
+    return token.budget_reservation
 
 
 @pytest.mark.asyncio
@@ -1823,3 +1874,330 @@ async def test_output_cap_rule_does_not_apply_outside_the_gamma_team(monkeypatch
     token = UserAPIKeyAuth(token=f"plain-caps-{len(str(caps))}", team_id="another-team", max_budget=1000.0, spend=0.0)
 
     assert await reserve(monkeypatch, token, body=chat_with(**caps)) is not None
+
+
+# --- reservation must be mandatory on the real auth path ----------------------
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_budget_check_still_reserves_a_gamma_request(monkeypatch):
+    token = UserAPIKeyAuth(token="gamma-skip", team_id=GAMMA_TEAM, max_budget=1.0, spend=0.0)
+
+    reservation = await auth_reserve(monkeypatch, token, skip_budget_checks=True, general_settings={})
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(MAX_COST)
+    assert [entry["entity_type"] for entry in reservation["entries"]] == ["Key"]
+
+
+@pytest.mark.asyncio
+async def test_an_unpriced_check_skip_does_not_make_a_zero_priced_gamma_model_free(monkeypatch):
+    token = UserAPIKeyAuth(token="gamma-zero-price", team_id=GAMMA_TEAM, max_budget=1.0, spend=0.0)
+
+    with pytest.raises(HTTPException) as error:
+        await auth_reserve(monkeypatch, token, skip_budget_checks=True, general_settings={}, price=0)
+
+    assert error.value.status_code == 503
+    assert token.budget_reservation is None
+
+
+@pytest.mark.asyncio
+async def test_a_zero_priced_model_outside_gamma_keeps_its_skipped_check(monkeypatch):
+    token = UserAPIKeyAuth(token="plain-zero-price", team_id="another-team", max_budget=1.0, spend=0.0)
+
+    assert (
+        await auth_reserve(monkeypatch, token, skip_budget_checks=True, general_settings={}, price=0)
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_disabling_budget_reservation_refuses_gamma_instead_of_serving_unreserved(monkeypatch):
+    token = UserAPIKeyAuth(token="gamma-disabled", team_id=GAMMA_TEAM, max_budget=1.0, spend=0.0)
+
+    with pytest.raises(HTTPException) as error:
+        await auth_reserve(
+            monkeypatch,
+            token,
+            skip_budget_checks=False,
+            general_settings={"disable_budget_reservation": True},
+        )
+
+    assert error.value.status_code == 503
+    assert token.budget_reservation is None
+
+
+@pytest.mark.asyncio
+async def test_disabling_budget_reservation_still_applies_outside_gamma(monkeypatch):
+    token = UserAPIKeyAuth(token="plain-disabled", team_id="another-team", max_budget=1.0, spend=0.0)
+
+    assert (
+        await auth_reserve(
+            monkeypatch,
+            token,
+            skip_budget_checks=False,
+            general_settings={"disable_budget_reservation": True},
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"messages": CHAT["messages"]}, {"model": "", "messages": CHAT["messages"]}])
+async def test_a_gamma_chat_request_without_one_explicit_model_is_refused_even_with_a_proxy_default_model(
+    monkeypatch, body
+):
+    token = UserAPIKeyAuth(token="gamma-default-model", team_id=GAMMA_TEAM, max_budget=1.0, spend=0.0)
+
+    with pytest.raises(HTTPException) as error:
+        await reserve(monkeypatch, token, body=body)
+
+    assert error.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_a_model_outside_gamma_keeps_default_behaviour(monkeypatch):
+    token = UserAPIKeyAuth(token="plain-no-model", team_id="another-team", max_budget=1.0, spend=0.0)
+
+    assert await reserve(monkeypatch, token, body={"messages": CHAT["messages"]}) is None
+
+
+# --- request-time key contract ------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("budget_duration", "1h"),
+        ("budget_id", "budget-tier"),
+        ("budget_reset_at", "2030-01-01T00:00:00Z"),
+        ("expires", "2030-01-01T00:00:00Z"),
+        ("budget_limits", [{"budget_duration": "1h", "max_budget": 1000.0}]),
+        ("model_max_budget", {"gamma/priced": 1.0}),
+        ("aliases", {"gamma/priced": "a/different-model"}),
+        ("config", {"max_tokens": 1000}),
+        ("user_id", "a-user"),
+        ("key_type", "management"),
+        ("models", ["*"]),
+        ("allowed_routes", ["*"]),
+        ("permissions", {"chat_completions": True}),
+        ("object_permission_id", "permission-row"),
+    ],
+)
+async def test_a_gamma_key_altered_outside_the_guard_cannot_keep_spending_under_the_altered_rules(
+    monkeypatch, field, value
+):
+    from datetime import datetime, timezone
+
+    if field in {"expires", "budget_reset_at"}:
+        value = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    token = UserAPIKeyAuth(
+        token=f"gamma-altered-{field}", team_id=GAMMA_TEAM, max_budget=1000.0, spend=0.0, **{field: value}
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await reserve(monkeypatch, token)
+
+    assert error.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"temp_budget_increase": 1.0},
+        {"end_user_budget_id": "end-user-budget"},
+        {"throttle_on_budget_exceeded": True},
+    ],
+)
+async def test_gamma_metadata_altered_outside_the_guard_is_refused_at_request_time(monkeypatch, metadata):
+    token = UserAPIKeyAuth(
+        token=f"gamma-altered-metadata-{next(iter(metadata))}",
+        team_id=GAMMA_TEAM,
+        max_budget=1000.0,
+        spend=0.0,
+        metadata=metadata,
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await reserve(monkeypatch, token)
+
+    assert error.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_an_altered_key_outside_the_gamma_team_keeps_default_behaviour(monkeypatch):
+    token = UserAPIKeyAuth(
+        token="plain-aliases",
+        team_id="another-team",
+        max_budget=1000.0,
+        spend=0.0,
+        aliases={"gamma/priced": "a/different-model"},
+    )
+
+    assert await reserve(monkeypatch, token) is not None
+
+
+@pytest.mark.asyncio
+async def test_an_operator_hold_refuses_inference_even_if_the_key_is_unblocked(monkeypatch):
+    token = UserAPIKeyAuth(
+        token="gamma-held",
+        team_id=GAMMA_TEAM,
+        max_budget=1000.0,
+        spend=0.0,
+        blocked=False,
+        metadata={"kubetee_operator_hold": True},
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await reserve(monkeypatch, token)
+
+    assert error.value.status_code == 423
+
+
+@pytest.mark.asyncio
+async def test_an_operator_hold_must_be_boolean(monkeypatch):
+    token = UserAPIKeyAuth(
+        token="gamma-bad-hold",
+        team_id=GAMMA_TEAM,
+        max_budget=1000.0,
+        spend=0.0,
+        metadata={"kubetee_operator_hold": "true"},
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await reserve(monkeypatch, token)
+
+    assert error.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_an_operator_can_set_and_clear_a_hold_without_changing_credit(monkeypatch):
+    guard = importlib.import_module("kubetee_gamma_credit_guard")
+    guard.install()
+    original = gamma_metadata(block=150, credits="1500000000")
+    db = MemoryPrisma(existing_row(copy.deepcopy(original)))
+    lock = Lock()
+    install_runtime(monkeypatch, db, lock)
+    caller = UserAPIKeyAuth(user_role="proxy_admin")
+
+    held = update_body(original, block=150, credits="1500000000")
+    held["metadata"]["kubetee_operator_hold"] = True
+    held["blocked"] = True
+    await native.update_key_fn(
+        request=request(held, metadata_hash(original)),
+        data=native.UpdateKeyRequest.model_validate(held),
+        user_api_key_dict=caller,
+        litellm_changed_by=None,
+    )
+    assert db.row.metadata["kubetee_operator_hold"] is True
+    assert db.row.blocked is True
+    assert Decimal(str(db.row.max_budget)) == Decimal("1.5")
+    assert db.row.metadata["gamma_v1_3"]["credit_units"] == "1500000000"
+
+    cleared = update_body(original, block=150, credits="1500000000")
+    cleared["metadata"]["kubetee_operator_hold"] = False
+    cleared["blocked"] = False
+    await native.update_key_fn(
+        request=request(cleared, metadata_hash(held["metadata"])),
+        data=native.UpdateKeyRequest.model_validate(cleared),
+        user_api_key_dict=caller,
+        litellm_changed_by=None,
+    )
+    assert db.row.metadata["kubetee_operator_hold"] is False
+    assert db.row.blocked is False
+    assert db.row.metadata["gamma_v1_3"]["credit_units"] == "1500000000"
+
+
+@pytest.mark.asyncio
+async def test_a_gamma_request_needs_its_own_key_reservation_even_when_another_budget_object_would_reserve(
+    monkeypatch,
+):
+    from litellm.proxy._types import LiteLLM_TeamTableCachedObj
+
+    token = UserAPIKeyAuth(token="gamma-team-only-budget", team_id=GAMMA_TEAM, max_budget=None, spend=0.0)
+    team = LiteLLM_TeamTableCachedObj(team_id=GAMMA_TEAM, max_budget=1000.0)
+
+    with pytest.raises(Exception) as error:
+        await reserve(monkeypatch, token, team_object=team)
+
+    assert getattr(error.value, "max_budget", None) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_without_this_keys_counter_is_not_accepted_for_a_gamma_request(monkeypatch):
+    guard = importlib.import_module("kubetee_gamma_credit_guard")
+    token = UserAPIKeyAuth(token="gamma-other-counter", team_id=GAMMA_TEAM, max_budget=1000.0, spend=0.0)
+    seen = AsyncMock(
+        return_value={"reserved_cost": 0.017, "entries": [{"entity_type": "Team", "entity_id": GAMMA_TEAM}]}
+    )
+    seen.__signature__ = inspect.signature(guard._original_reserve)
+
+    async def call():
+        router, cache = await reservation_context(monkeypatch, token)
+        monkeypatch.setattr(guard, "_original_reserve", seen)
+        return await guard._gamma_scoped_reserve(
+            request_body=dict(CHAT),
+            route="/v1/chat/completions",
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=cache,
+            proxy_logging_obj=SimpleNamespace(),
+        )
+
+    with pytest.raises(HTTPException) as error:
+        await call()
+
+    assert error.value.status_code == 503
+
+
+# --- installation and its edge-visible signal ---------------------------------
+
+
+def test_sitecustomize_installs_the_guard_without_the_health_callback(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    guard = importlib.import_module("kubetee_gamma_credit_guard")
+    install = Mock()
+    monkeypatch.setattr(guard, "install", install)
+    monkeypatch.setitem(sys.modules, "kubetee_gamma_credit_guard", guard)
+    root = Path(__file__).resolve().parents[4]
+    path = root / "tools/kubetee-litellm-overlay/sitecustomize.py"
+    spec = importlib.util.spec_from_file_location("kubetee_sitecustomize_gamma_test", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    install.assert_called_once_with()
+
+
+def test_guard_status_is_served_for_the_edge_and_reports_team_configuration(monkeypatch):
+    guard = importlib.import_module("kubetee_gamma_credit_guard")
+    guard.install()
+    monkeypatch.setenv(TEAM_ENV, GAMMA_TEAM)
+    client = TestClient(proxy_server.app)
+
+    response = client.get(guard.GUARD_STATUS_PATH)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "installed": True,
+        "version": guard.GUARD_VERSION,
+        "team_configured": True,
+    }
+    monkeypatch.delenv(TEAM_ENV)
+    assert client.get(guard.GUARD_STATUS_PATH).json()["team_configured"] is False
+
+
+def test_reinstalling_the_guard_does_not_duplicate_its_status_route(monkeypatch):
+    guard = importlib.import_module("kubetee_gamma_credit_guard")
+    guard.install()
+    guard.install()
+
+    paths = [getattr(route, "path", None) for route in proxy_server.app.routes]
+    assert paths.count(guard.GUARD_STATUS_PATH) == 1
+    assert paths.index(guard.GUARD_STATUS_PATH) == 0
