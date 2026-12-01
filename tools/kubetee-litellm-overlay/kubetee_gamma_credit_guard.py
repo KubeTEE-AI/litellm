@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from functools import wraps
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import HTTPException, Request, Response, status
@@ -21,6 +22,7 @@ from litellm.proxy.auth.auth_utils import get_model_from_request
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints import key_management_endpoints as _native
 from litellm.proxy.spend_tracking import budget_reservation as _budget_reservation
+from litellm.proxy.spend_tracking import spend_management_endpoints as _spend_management
 
 METADATA_SHA256_HEADER = "x-kubetee-gamma-metadata-sha256"
 VERIFIED_METADATA_SHA256_HEADER = "x-kubetee-gamma-metadata-sha256-verified"
@@ -36,6 +38,17 @@ _ALLOWED_UPDATE_FIELDS = frozenset({"key", "key_alias", "max_budget", "metadata"
 _ALLOWED_CREATE_FIELDS = _ALLOWED_UPDATE_FIELDS | {"models", "allowed_routes", "key_type", "team_id"}
 _GAMMA_LITERAL_ROUTES = ("/v1/chat/completions", "/v1/models")
 _GAMMA_BUDGET_SCOPE = "lifetime_gamma_spent"
+_UNRESERVED_REQUEST_FIELDS = frozenset(
+    {
+        "extra_body",
+        "fastest_response",
+        "target_model_names",
+        "fallbacks",
+        "context_window_fallback_dict",
+        "additional_drop_params",
+        "drop_params",
+    }
+)
 _MUTABLE_GAMMA_FIELDS = frozenset({"credit_units", "last_finalized_block", "zero_credit_block"})
 _TEXT_IDENTITY_FIELDS = ("service_namespace", "customer_hotkey", "receiver_hotkey")
 _INTEGER_FIELDS = ("netuid", "service_generation", "last_finalized_block")
@@ -65,6 +78,14 @@ _in_flight: set[str] = set()
 _original_row_update = _native._update_key_row
 _original_generate_helper = _native.generate_key_helper_fn
 _original_reserve = _budget_reservation.reserve_budget_for_request
+_original_single_key_update = _native._process_single_key_update
+_original_key_regeneration = _native._execute_virtual_key_regeneration
+_original_persist_deleted = _native.persist_deleted_verification_tokens
+_original_reset_spend_value = _native._validate_reset_spend_value
+_original_global_spend_reset = _spend_management.global_spend_reset
+_single_key_update_signature = inspect.signature(_original_single_key_update)
+_persist_deleted_signature = inspect.signature(_original_persist_deleted)
+_reset_spend_value_signature = inspect.signature(_original_reset_spend_value)
 checked_row_update = _original_row_update
 checked_generate_helper = _original_generate_helper
 
@@ -82,6 +103,10 @@ def _bad_request(message: str) -> HTTPException:
 
 def _conflict(message: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": message})
+
+
+def _forbidden(message: str) -> HTTPException:
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": message})
 
 
 def _lock_unavailable() -> HTTPException:
@@ -494,6 +519,8 @@ async def _guarded_create(native_create: Any, args: tuple[Any, ...], kwargs: dic
 async def _checked_generate_key_helper(*args: Any, **kwargs: Any) -> Any:
     operation = _active_create.get()
     if operation is None:
+        if _is_gamma_token(SimpleNamespace(team_id=kwargs.get("team_id"), metadata=kwargs.get("metadata"))):
+            raise _forbidden("A key enters the Gamma team only through the guarded Gamma creation")
         return await _original_generate_helper(*args, **kwargs)
     if await _existing_for_create(operation.data.key) is not None:
         raise _conflict("Gamma key appeared during creation; re-read it and use conditional update")
@@ -527,12 +554,76 @@ def _is_gamma_token(token: Any) -> bool:
     return isinstance(metadata, dict) and "gamma_v1_3" in metadata
 
 
+def _refuse_gamma_rows(rows: Any, action: str) -> None:
+    """Credit and spend of a Gamma key change only through the conditional update."""
+    if any(_is_gamma_token(row) for row in rows):
+        raise _forbidden(f"A Gamma key cannot be {action}; use the conditional /key/update")
+
+
+async def _checked_single_key_update(*args: Any, **kwargs: Any) -> Any:
+    bound = _single_key_update_signature.bind(*args, **kwargs)
+    data = bound.arguments["update_key_request"]
+    row = bound.arguments.get("existing_key_row")
+    if row is None:
+        row = await _native._get_and_validate_existing_key(
+            token=data.key, prisma_client=bound.arguments["prisma_client"]
+        )
+        bound.arguments["existing_key_row"] = row
+    _refuse_gamma_rows((row,), "changed in bulk")
+    team_id = _configured_team()
+    if team_id is not None and getattr(data, "team_id", None) == team_id:
+        raise _forbidden("A key enters the Gamma team only through the guarded Gamma creation")
+    return await _original_single_key_update(*bound.args, **bound.kwargs)
+
+
+async def _checked_key_regeneration(**kwargs: Any) -> Any:
+    _refuse_gamma_rows((kwargs.get("key_in_db"),), "regenerated")
+    return await _original_key_regeneration(**kwargs)
+
+
+async def _checked_persist_deleted(*args: Any, **kwargs: Any) -> Any:
+    bound = _persist_deleted_signature.bind(*args, **kwargs)
+    _refuse_gamma_rows(bound.arguments["keys"], "deleted")
+    return await _original_persist_deleted(*args, **kwargs)
+
+
+def _checked_reset_spend_value(*args: Any, **kwargs: Any) -> Any:
+    bound = _reset_spend_value_signature.bind(*args, **kwargs)
+    _refuse_gamma_rows((bound.arguments["key_in_db"],), "given its spend back")
+    return _original_reset_spend_value(*args, **kwargs)
+
+
+async def _checked_global_spend_reset() -> Any:
+    if _configured_team() is not None:
+        raise _forbidden("Spend cannot be reset for every key while a Gamma team is configured")
+    return await _original_global_spend_reset()
+
+
 def _is_billable(arguments: dict[str, Any]) -> bool:
     route = arguments.get("route")
     if not RouteChecks.is_llm_api_route(route=route) or RouteChecks.is_unbilled_route(route):
         return False
     model = get_model_from_request(arguments.get("request_body"), route, llm_router=arguments.get("llm_router"))
     return model is not None
+
+
+def _validate_request_shape(arguments: dict[str, Any]) -> None:
+    """Refuse a request that can be served beyond what is reserved for it.
+
+    One call is reserved, for the stated model and output cap. A list of
+    models is fanned out to one upstream call each, ``extra_body`` is merged
+    into the upstream request after the cap was read, and fallbacks or
+    dropped parameters serve another model or no cap at all.
+    """
+    body = arguments.get("request_body")
+    if not isinstance(body, dict):
+        return
+    refused = sorted(_UNRESERVED_REQUEST_FIELDS.intersection(body))
+    if refused:
+        raise _bad_request(f"A Gamma request cannot carry {refused[0]}")
+    model = body.get("model")
+    if model is not None and (not isinstance(model, str) or "," in model):
+        raise _bad_request("A Gamma request must name exactly one model")
 
 
 def _stated_output_caps(body: dict[str, Any]) -> list[Any]:
@@ -577,6 +668,7 @@ async def _gamma_scoped_reserve(*args: Any, **kwargs: Any) -> Any:
     token = bound.arguments.get("valid_token")
     if token is None or not _is_gamma_token(token):
         return await _original_reserve(*args, **kwargs)
+    _validate_request_shape(bound.arguments)
     billable = _is_billable(bound.arguments)
     if billable:
         _validate_output_cap(bound.arguments)
@@ -637,6 +729,10 @@ def _rebuild_key_route_dependant(route: Any) -> None:
 
 def _patch_key_route(route: Any) -> None:
     path = getattr(route, "path", None)
+    if path == "/global/spend/reset":
+        route.endpoint = _checked_global_spend_reset
+        _rebuild_key_route_dependant(route)
+        return
     if path == "/key/update":
         route.endpoint = _native.update_key_fn
         _rebuild_key_route_dependant(route)
@@ -663,5 +759,11 @@ def install() -> None:
         _native.generate_key_helper_fn = checked_generate_helper
         # Looked up on the module at call time by the auth path.
         _budget_reservation.reserve_budget_for_request = _gamma_scoped_reserve
+        # Looked up on the module at call time by the bulk-update, regenerate,
+        # delete and reset-spend routes.
+        _native._process_single_key_update = _checked_single_key_update
+        _native._execute_virtual_key_regeneration = _checked_key_regeneration
+        _native.persist_deleted_verification_tokens = _checked_persist_deleted
+        _native._validate_reset_spend_value = _checked_reset_spend_value
     for route in tuple(_native.router.routes) + tuple(proxy_server.app.routes):
         _patch_key_route(route)

@@ -1400,6 +1400,188 @@ async def test_gamma_top_up_cannot_move_the_key_to_another_team(monkeypatch):
     assert db.updates == []
 
 
+# --- routes that could change a Gamma key outside the conditional update ------
+# Each of these writes the key row directly. Resetting spend or deleting the
+# key (the adapter would recreate it) hands the whole lifetime credit back.
+
+
+def gamma_row():
+    return existing_row(gamma_metadata(block=150, credits="1500000000"))
+
+
+def plain_row():
+    return existing_row({"customer": "generic"}).model_copy(update={"team_id": "another-team"})
+
+
+def guarded_runtime(monkeypatch, row):
+    guard = importlib.import_module("kubetee_gamma_credit_guard")
+    guard.install()
+    db = MemoryPrisma(row)
+    install_runtime(monkeypatch, db, Lock())
+    return guard, db
+
+
+async def bulk_update(db, **changes):
+    return await native._process_single_key_update(
+        update_key_request=native.UpdateKeyRequest(key=RAW_KEY, **changes),
+        user_api_key_dict=UserAPIKeyAuth(user_role="proxy_admin"),
+        litellm_changed_by=None,
+        prisma_client=db,
+        user_api_key_cache=SimpleNamespace(),
+        proxy_logging_obj=SimpleNamespace(),
+        llm_router=None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [{"max_budget": 1000.0}, {"spend": 0.0}, {"blocked": False}, {"metadata": {}}])
+async def test_bulk_update_cannot_change_a_gamma_key(monkeypatch, changes):
+    _, db = guarded_runtime(monkeypatch, gamma_row())
+
+    with pytest.raises(HTTPException) as error:
+        await bulk_update(db, **changes)
+
+    assert error.value.status_code == 403
+    assert db.updates == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_cannot_move_a_key_into_the_gamma_team(monkeypatch):
+    _, db = guarded_runtime(monkeypatch, plain_row())
+
+    with pytest.raises(HTTPException) as error:
+        await bulk_update(db, team_id=GAMMA_TEAM)
+
+    assert error.value.status_code == 403
+    assert db.updates == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_of_a_key_outside_the_gamma_team_is_untouched(monkeypatch):
+    guard, db = guarded_runtime(monkeypatch, plain_row())
+    seen = AsyncMock(return_value={"updated": True})
+    monkeypatch.setattr(guard, "_original_single_key_update", seen)
+
+    assert await bulk_update(db, max_budget=3.0) == {"updated": True}
+    assert seen.await_args.kwargs["existing_key_row"].token == db.row.token
+
+
+@pytest.mark.asyncio
+async def test_a_gamma_key_cannot_be_regenerated(monkeypatch):
+    guard, db = guarded_runtime(monkeypatch, gamma_row())
+    seen = AsyncMock()
+    monkeypatch.setattr(guard, "_original_key_regeneration", seen)
+
+    with pytest.raises(HTTPException) as error:
+        await native._execute_virtual_key_regeneration(key_in_db=db.row, key=RAW_KEY, data=None)
+
+    assert error.value.status_code == 403
+    seen.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_key_outside_the_gamma_team_is_still_regenerated(monkeypatch):
+    guard, db = guarded_runtime(monkeypatch, plain_row())
+    seen = AsyncMock(return_value="regenerated")
+    monkeypatch.setattr(guard, "_original_key_regeneration", seen)
+
+    assert await native._execute_virtual_key_regeneration(key_in_db=db.row, key=RAW_KEY, data=None) == "regenerated"
+
+
+@pytest.mark.parametrize("reset_to", [0, 0.5])
+def test_the_spend_of_a_gamma_key_cannot_be_reset(monkeypatch, reset_to):
+    guarded_runtime(monkeypatch, gamma_row())
+
+    with pytest.raises(HTTPException) as error:
+        native._validate_reset_spend_value(reset_to, gamma_row().model_copy(update={"spend": 1.0}))
+
+    assert error.value.status_code == 403
+
+
+def test_the_spend_of_a_key_outside_the_gamma_team_can_still_be_reset(monkeypatch):
+    guarded_runtime(monkeypatch, plain_row())
+
+    assert native._validate_reset_spend_value(0, plain_row().model_copy(update={"spend": 1.0})) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_gamma_key_cannot_be_deleted_alone_or_among_others(monkeypatch):
+    guard, db = guarded_runtime(monkeypatch, gamma_row())
+    seen = AsyncMock()
+    monkeypatch.setattr(guard, "_original_persist_deleted", seen)
+
+    for keys in ([db.row], [plain_row(), db.row]):
+        with pytest.raises(HTTPException) as error:
+            await native.persist_deleted_verification_tokens(
+                keys=keys, prisma_client=db, user_api_key_dict=UserAPIKeyAuth(user_role="proxy_admin")
+            )
+        assert error.value.status_code == 403
+    seen.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_key_outside_the_gamma_team_is_still_deleted(monkeypatch):
+    guard, db = guarded_runtime(monkeypatch, plain_row())
+    seen = AsyncMock()
+    monkeypatch.setattr(guard, "_original_persist_deleted", seen)
+
+    await native.persist_deleted_verification_tokens(
+        keys=[db.row], prisma_client=db, user_api_key_dict=UserAPIKeyAuth(user_role="proxy_admin")
+    )
+
+    seen.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"team_id": GAMMA_TEAM, "metadata": {}},
+        {"team_id": "another-team", "metadata": {"gamma_v1_3": {}}},
+    ],
+)
+async def test_no_key_enters_the_gamma_team_except_through_the_guarded_creation(monkeypatch, target):
+    # /key/service-account/generate and every other creation path end here.
+    guard, db = guarded_runtime(monkeypatch, None)
+    seen = AsyncMock()
+    monkeypatch.setattr(guard, "_original_generate_helper", seen)
+
+    with pytest.raises(HTTPException) as error:
+        await native.generate_key_helper_fn(request_type="key", table_name="key", **target)
+
+    assert error.value.status_code == 403
+    seen.assert_not_awaited()
+    assert db.row is None
+
+
+def global_spend_reset_endpoint():
+    [route] = [route for route in proxy_server.app.routes if getattr(route, "path", None) == "/global/spend/reset"]
+    return route.endpoint
+
+
+@pytest.mark.asyncio
+async def test_global_spend_reset_is_refused_while_a_gamma_team_is_configured(monkeypatch):
+    guard, _ = guarded_runtime(monkeypatch, gamma_row())
+    seen = AsyncMock()
+    monkeypatch.setattr(guard, "_original_global_spend_reset", seen)
+
+    with pytest.raises(HTTPException) as error:
+        await global_spend_reset_endpoint()()
+
+    assert error.value.status_code == 403
+    seen.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_global_spend_reset_is_untouched_without_a_gamma_team(monkeypatch):
+    guard, _ = guarded_runtime(monkeypatch, plain_row())
+    monkeypatch.delenv(TEAM_ENV)
+    seen = AsyncMock(return_value={"status": "success"})
+    monkeypatch.setattr(guard, "_original_global_spend_reset", seen)
+
+    assert await global_spend_reset_endpoint()() == {"status": "success"}
+
+
 # --- strict budget enforcement scoped to the Gamma team -----------------------
 # Real ``reserve_budget_for_request`` and spend counters from the base image;
 # the proxy-wide ``fail_closed_budget_enforcement`` flag stays off throughout.
@@ -1430,7 +1612,8 @@ async def reserve(monkeypatch, token: UserAPIKeyAuth, *, body=CHAT, route="/v1/c
             {
                 "model_name": PRICED_MODEL,
                 "litellm_params": {
-                    "model": "openai/gamma-priced",
+                    # Limits are registered globally under this name: one name per ceiling.
+                    "model": f"openai/gamma-priced-{max_output_tokens}",
                     "api_key": "unit-test-upstream-key",
                     "api_base": "http://127.0.0.1:9",
                     "input_cost_per_token": 0.001,
@@ -1597,6 +1780,41 @@ async def test_gamma_output_cap_at_the_ceiling_is_reserved_in_full(monkeypatch, 
     reservation = await reserve(monkeypatch, token, body=chat_with(**caps), max_output_tokens=4)
 
     assert reservation["reserved_cost"] == pytest.approx(MAX_COST - 0.004)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"extra_body": {"max_tokens": 500}},
+        {"extra_body": {}},
+        {"fastest_response": True},
+        {"target_model_names": f"{PRICED_MODEL},{PRICED_MODEL}"},
+        {"fallbacks": [PRICED_MODEL]},
+        {"context_window_fallback_dict": {}},
+        {"additional_drop_params": ["max_tokens"]},
+        {"drop_params": True},
+        {"model": f"{PRICED_MODEL},{PRICED_MODEL}"},
+        {"model": f"{PRICED_MODEL},"},
+        {"model": [PRICED_MODEL]},
+    ],
+)
+async def test_gamma_request_that_can_be_served_beyond_its_reservation_is_refused(monkeypatch, fields):
+    token = UserAPIKeyAuth(token=f"gamma-shape-{len(str(fields))}", team_id=GAMMA_TEAM, max_budget=1000.0, spend=0.0)
+
+    with pytest.raises(HTTPException) as error:
+        await reserve(monkeypatch, token, body={**CHAT, **fields})
+
+    assert error.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{"extra_body": {"max_tokens": 500}}, {"drop_params": True}])
+async def test_request_shape_rule_does_not_apply_outside_the_gamma_team(monkeypatch, fields):
+    name = f"plain-shape-{len(str(fields))}"
+    token = UserAPIKeyAuth(token=name, team_id="another-team", max_budget=1000.0, spend=0.0)
+
+    assert await reserve(monkeypatch, token, body={**CHAT, **fields}) is not None
 
 
 @pytest.mark.asyncio

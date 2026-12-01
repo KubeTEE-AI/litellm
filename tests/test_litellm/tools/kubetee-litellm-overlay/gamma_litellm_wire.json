@@ -221,39 +221,6 @@
           "team_id": "test-gamma-team"
         },
         "status": 200
-      },
-      {
-        "body": "{\"key\":\"sk-kubetee-gamma-v1-c3f651ddee22aa6c99ca1a3c1a04346bf7978acd0511806be7000d9390f663c4\",\"key_alias\":\"5EyDuRaseRrmea78naSGUE5Ei5h9m5rmrSpU6LukkccYA2ii\",\"max_budget\":0.0,\"metadata\":{\"gamma_v1_3\":{\"service_namespace\":\"test-gamma-accounting\",\"customer_hotkey\":\"5EyDuRaseRrmea78naSGUE5Ei5h9m5rmrSpU6LukkccYA2ii\",\"receiver_hotkey\":\"5ECy6c5gdYa1WFmM136Ju2jF1zdovj1r3goZ2kQs18gTMDpX\",\"netuid\":90,\"service_generation\":7,\"last_finalized_block\":101,\"budget_scope\":\"lifetime_gamma_spent\",\"credit_units\":\"0\",\"zero_credit_block\":true}}}",
-        "expected_sha256": "1092f0d9b8000faa46089aaf17591f17cbdfc9028f1df8b9ce11a1815e0e5b41",
-        "kind": "request",
-        "path": "/key/update",
-        "row": {
-          "allowed_routes": [
-            "/v1/chat/completions",
-            "/v1/models"
-          ],
-          "blocked": true,
-          "key_alias": "5EyDuRaseRrmea78naSGUE5Ei5h9m5rmrSpU6LukkccYA2ii",
-          "max_budget": "0.0",
-          "metadata": {
-            "gamma_v1_3": {
-              "budget_scope": "lifetime_gamma_spent",
-              "credit_units": "0",
-              "customer_hotkey": "5EyDuRaseRrmea78naSGUE5Ei5h9m5rmrSpU6LukkccYA2ii",
-              "last_finalized_block": 101,
-              "netuid": 90,
-              "receiver_hotkey": "5ECy6c5gdYa1WFmM136Ju2jF1zdovj1r3goZ2kQs18gTMDpX",
-              "service_generation": 7,
-              "service_namespace": "test-gamma-accounting",
-              "zero_credit_block": true
-            }
-          },
-          "models": [
-            "test-model/paid"
-          ],
-          "team_id": "test-gamma-team"
-        },
-        "status": 200
       }
     ],
     "zero_credit_create_then_fund": [
