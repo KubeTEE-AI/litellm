@@ -23,6 +23,13 @@ ARG BASE_TAG=1.110.2
 ARG BASE_DIGEST=sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
 FROM ghcr.io/berriai/litellm-database@${BASE_DIGEST}
 
+# CVE-2026-140095: replace the inherited semver 3.1.0 with its fixed 3.1.3.
+# Verify the upstream PyPI wheel before installing it with no extra dependencies.
+ADD --checksum=sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835 https://files.pythonhosted.org/packages/6c/9b/62a54478970a9a56b08cef0fb95d8fd1ae22f4859565bcb3fea0395ed92d/semver-3.1.3-py3-none-any.whl /tmp/semver-3.1.3-py3-none-any.whl
+RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --python /app/.venv/bin/python --no-deps --offline /tmp/semver-3.1.3-py3-none-any.whl \
+    && rm -f /tmp/semver-3.1.3-py3-none-any.whl
+
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
 # kubetee_binding.py: the kubetee.attestation.v1 report_data construction
