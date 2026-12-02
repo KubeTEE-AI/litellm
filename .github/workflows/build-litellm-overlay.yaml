@@ -879,4 +879,18 @@ jobs:
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
           "
+          docker run --rm --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'
           echo "image ${REGISTRY}/${IMAGE_NAME}:${TAG} verified"
+
+      - name: Stage the verified release candidate
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.FLEET_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/kubetee_release_evidence.py staging-dispatch \
+            --manifest /tmp/kubetee-release-manifest.json \
+            --output /tmp/kubetee-staging-dispatch.json
+          gh api repos/pamanseau/fleet-kubetee/dispatches --input /tmp/kubetee-staging-dispatch.json

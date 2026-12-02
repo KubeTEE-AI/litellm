@@ -21,9 +21,14 @@
 # The AMD64 build resolves and records the matching child image digest.
 ARG BASE_TAG=1.110.2
 ARG BASE_DIGEST=sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
-FROM ${UV_IMAGE} AS uv-installer
 FROM ghcr.io/berriai/litellm-database@${BASE_DIGEST}
+
+# CVE-2026-140095: replace the inherited semver 3.1.0 with its fixed 3.1.3.
+# Verify the upstream PyPI wheel before installing it with no extra dependencies.
+ADD --checksum=sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835 https://files.pythonhosted.org/packages/6c/9b/62a54478970a9a56b08cef0fb95d8fd1ae22f4859565bcb3fea0395ed92d/semver-3.1.3-py3-none-any.whl /tmp/semver-3.1.3-py3-none-any.whl
+RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --python /app/.venv/bin/python --no-deps --offline /tmp/semver-3.1.3-py3-none-any.whl \
+    && rm -f /tmp/semver-3.1.3-py3-none-any.whl
 
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
@@ -65,22 +70,6 @@ FROM ghcr.io/berriai/litellm-database@${BASE_DIGEST}
 COPY kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_credit_guard.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
-
-# The signed 1.110.2 base carries semver 3.1.0, affected by CVE-2026-140095.
-# Backport the maintained 3.1.3 release within LiteLLM's declared
-# `semver>=3.0.4,<4` range. That release limits version strings to 50
-# characters (including expansions such as bump_build); preserve and test that
-# contract rather than disabling the safeguard. Reassess this backport whenever
-# the immutable BASE_* pin changes: it must not downgrade a fixed newer base.
-# BuildKit mounts uv read-only for this command only; no package manager or
-# download cache is added to the final image. The PyPI wheel URL and its
-# verified SHA-256 below are both pinned and enforced by uv.
-RUN --mount=type=bind,from=uv-installer,source=/uv,target=/tmp/uv,readonly \
-    /tmp/uv pip install --python /app/.venv/bin/python --no-cache --no-deps \
-      --require-hashes \
-      "semver @ https://files.pythonhosted.org/packages/6c/9b/62a54478970a9a56b08cef0fb95d8fd1ae22f4859565bcb3fea0395ed92d/semver-3.1.3-py3-none-any.whl#sha256=3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835" \
-    && /app/.venv/bin/python -c \
-      "from importlib.metadata import version; assert version('semver') == '3.1.3', version('semver')"
 
 # Wrap the base ENTRYPOINT (docker/prod_entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

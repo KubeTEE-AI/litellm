@@ -196,17 +196,20 @@ def build_binding_v2(
     """v2 construction for a per-boot generated key and this request nonce.
 
     The statement's `pkix_pubkey_b64url` is URL-safe base64 without padding
-    (verifier contract); the derivation hashes the raw DER bytes.
+    (verifier contract); the derivation hashes the raw DER bytes. The hashed
+    context ends in the keyset digest, so the quote commits the served keyset
+    and with it the TLS key a verifier matches against the session.
     """
     digest: Final = keyset_digest(keyset)
+    bound_context: Final = f"{context}/{digest}"
     statement: Final = report_data_statement_v2(
-        digest, nonce, _b64url_nopad(pkix_pubkey), context
+        digest, nonce, _b64url_nopad(pkix_pubkey), bound_context
     )
     return BindingV2(
         version=VERSION_V2,
         keyset_digest=digest,
         statement=statement,
-        report_data=report_data_v2(pkix_pubkey, bytes.fromhex(normalize_nonce(nonce)), context),
+        report_data=report_data_v2(pkix_pubkey, bytes.fromhex(normalize_nonce(nonce)), bound_context),
     )
 
 
