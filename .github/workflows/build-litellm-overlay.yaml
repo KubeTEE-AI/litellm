@@ -297,6 +297,9 @@ jobs:
           /tmp/kubetee-test-uv export --format requirements.txt \
             --no-emit-project --frozen --group dev --group e2e-dev \
             --no-hashes | grep -v -E '^litellm(-enterprise|-proxy-extras)([ =@]|$)' > /tmp/litellm-test-requirements.txt
+          # Public signature tests use the SDK only in this isolated test target,
+          # never as a native application import or core dependency.
+          cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> /tmp/litellm-test-requirements.txt
           docker run --rm \
             -v /tmp/kubetee-test-uv:/usr/local/bin/uv:ro \
             -v /tmp/litellm-test-requirements.txt:/tmp/requirements.txt:ro \
@@ -427,6 +430,26 @@ jobs:
               "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_header_latin1.py",
           ]))
           '
+          # Gamma hotkey authentication adapter. NO -k filter: package and test
+          # the reviewed public adapter without enabling its factory or runtime.
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e LITELLM_MASTER_KEY=unit-test-key \
+            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
+            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
+            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
+            --entrypoint /app/.venv/bin/python \
+            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            -c '
+          import sys
+          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
+          import pytest
+          raise SystemExit(pytest.main([
+              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
+              "-o", "asyncio_mode=auto",
+              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_hotkey_auth.py",
+          ]))
+          '
           # Firecrawl self-hosted authentication and sitecustomize worker loader.
           # NO -k filter: the broad selection above deselects every test here.
           docker run --rm \
@@ -544,7 +567,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
+          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_hotkey_auth.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -560,6 +583,7 @@ jobs:
           kubetee_eastwest.py
           kubetee_ephemeral.py
           kubetee_firecrawl_self_hosted.py
+          kubetee_gamma_hotkey_auth.py
           kubetee_glm_effort.py
           kubetee_health_latest.py
           kubetee_mcp_provider_costs.py
@@ -844,12 +868,36 @@ jobs:
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "import kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
+          # The SDK .pth is global at interpreter startup and must follow base
+          # site-packages. Adapter import remains packaging proof, not factory wiring.
+          docker run --rm --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+          assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-gamma-sdk')
+          assert version('bittensor') == '11.3.7'
+          import bittensor
+          import fastapi
+          import httpx
+          import pydantic
+          from bittensor.http_auth import AuthError, Caller, InMemoryNonceStore
+          import kubetee_gamma_hotkey_auth
+          base = Path('/app/.venv/lib/python3.13/site-packages')
+          sdk = Path('/opt/kubetee-gamma-sdk')
+          assert Path(bittensor.__file__).resolve().is_relative_to(sdk)
+          assert Path(kubetee_gamma_hotkey_auth.__file__).resolve().is_relative_to(base)
+          for module in (fastapi, httpx, pydantic):
+              assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
+          print('Gamma SDK 11.3.7 and adapter import with base dependency precedence verified')
+          "
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_firecrawl_self_hosted.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
+          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_hotkey_auth.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
