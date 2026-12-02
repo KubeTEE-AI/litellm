@@ -15,4 +15,8 @@ set -eu
 
 /app/.venv/bin/python -m kubetee_bootstrap
 
+# Python reports a sitecustomize import failure and continues. Do not let that
+# turn a base-image incompatibility into a gateway with no prepaid guard.
+/app/.venv/bin/python -c 'from kubetee_gamma_credit_guard import assert_installed; assert_installed()'
+
 exec /app/docker/prod_entrypoint.sh "$@"

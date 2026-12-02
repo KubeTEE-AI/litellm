@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import ssl
+import sys
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -16,7 +17,10 @@ def load_module(name: str):
     spec = importlib.util.spec_from_file_location(name, module_path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # The image co-locates overlay dependencies on sys.path. Preserve that
+    # actual search path while loading the module by its repository pathname.
+    with patch.object(sys, "path", [str(module_path.parent), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 

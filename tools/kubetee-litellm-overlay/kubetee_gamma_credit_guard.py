@@ -5,6 +5,8 @@ import hmac
 import inspect
 import json
 import os
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -16,20 +18,17 @@ from fastapi import HTTPException, Request, Response, status
 from fastapi.dependencies.utils import get_dependant, get_parameterless_sub_dependant
 from fastapi.routing import APIRoute, request_response
 
-import litellm
 from litellm.proxy import proxy_server
 from litellm.proxy.auth import user_api_key_auth as _user_api_key_auth
-from litellm.proxy.auth.auth_utils import get_model_from_request
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints import key_management_endpoints as _native
-from litellm.proxy.spend_tracking import budget_reservation as _budget_reservation
 from litellm.proxy.spend_tracking import spend_management_endpoints as _spend_management
 
 METADATA_SHA256_HEADER = "x-kubetee-gamma-metadata-sha256"
 VERIFIED_METADATA_SHA256_HEADER = "x-kubetee-gamma-metadata-sha256-verified"
 GUARD_STATUS_PATH = "/gamma/credit-guard/status"
 GUARD_VERSION = 1
-# The one LiteLLM team that holds every Gamma key. Strict budget enforcement
+# The one LiteLLM team that holds every Gamma key. Gamma contract enforcement
 # is scoped to it, so keys outside the team keep LiteLLM's default behaviour
 # and the proxy-wide ``fail_closed_budget_enforcement`` flag stays unset.
 GAMMA_TEAM_ENV = "KUBETEE_GAMMA_TEAM_ID"
@@ -41,7 +40,7 @@ _ALLOWED_UPDATE_FIELDS = frozenset({"key", "key_alias", "max_budget", "metadata"
 _ALLOWED_CREATE_FIELDS = _ALLOWED_UPDATE_FIELDS | {"models", "allowed_routes", "key_type", "team_id"}
 _GAMMA_LITERAL_ROUTES = ("/v1/chat/completions", "/v1/models")
 _GAMMA_BUDGET_SCOPE = "lifetime_gamma_spent"
-_UNRESERVED_REQUEST_FIELDS = frozenset(
+_UNSCOPED_REQUEST_FIELDS = frozenset(
     {
         "extra_body",
         "fastest_response",
@@ -80,14 +79,20 @@ _active_create: ContextVar[_CreateOperation | None] = ContextVar("gamma_credit_c
 _in_flight: set[str] = set()
 _original_row_update = _native._update_key_row
 _original_generate_helper = _native.generate_key_helper_fn
-_original_reserve = _budget_reservation.reserve_budget_for_request
+# There is deliberately no estimate-based reservation wrapper here; the
+# existing LiteLLM budget and actual-cost path remains in charge.
 _original_reserve_after_common_checks = _user_api_key_auth._reserve_budget_after_common_checks
 _reserve_after_common_checks_signature = inspect.signature(_original_reserve_after_common_checks)
+_original_run_centralized_common_checks = _user_api_key_auth.run_centralized_common_checks
+_run_centralized_common_checks_signature = inspect.signature(_original_run_centralized_common_checks)
 _original_single_key_update = _native._process_single_key_update
 _original_key_regeneration = _native._execute_virtual_key_regeneration
 _original_persist_deleted = _native.persist_deleted_verification_tokens
 _original_reset_spend_value = _native._validate_reset_spend_value
 _original_global_spend_reset = _spend_management.global_spend_reset
+# A direct UserAPIKeyAuth custom-auth response returns before this native
+# check. Reuse its actual-spend accounting on the supported custom-auth path.
+_native_budget_check = _user_api_key_auth.virtual_key_max_budget_check
 _single_key_update_signature = inspect.signature(_original_single_key_update)
 _persist_deleted_signature = inspect.signature(_original_persist_deleted)
 _reset_spend_value_signature = inspect.signature(_original_reset_spend_value)
@@ -436,6 +441,12 @@ async def _guarded_update(native_update: Any, args: tuple[Any, ...], kwargs: dic
         token=data.key, prisma_client=proxy_server.prisma_client, key_alias=data.key_alias
     )
     if _gamma_state(existing.metadata) is None and _gamma_state(data.metadata) is None:
+        team = _configured_team()
+        if team is not None and (
+            existing.team_id == team
+            or ("team_id" in data.model_fields_set and data.team_id == team)
+        ):
+            raise _forbidden("A key enters or changes in the Gamma team only through the guarded credit contract")
         return await native_update(*args, **native_kwargs)
     expected = _expected_hash(request)
     exact_cap = _exact_cap(await _raw_body(request), data)
@@ -618,6 +629,8 @@ def _validate_runtime_key_contract(token: Any) -> None:
     rules, so every request repeats the check against the authenticated token.
     """
 
+    if getattr(token, "team_id", None) != _required_team():
+        raise _bad_request("A Gamma key cannot spend outside the configured Gamma team")
     for field in ("budget_id", "budget_duration", "budget_reset_at", "expires"):
         if getattr(token, field, None) is not None:
             raise _bad_request(f"A Gamma key cannot spend with a time or linked-budget field set: {field}")
@@ -630,13 +643,16 @@ def _validate_runtime_key_contract(token: Any) -> None:
         raise _bad_request("A Gamma key cannot spend with a route-broadening key_type")
     if getattr(token, "user_id", None) is not None:
         raise _bad_request("A Gamma key cannot spend under a user")
-    if getattr(token, "models", None):
-        _validate_model_scope(token.models)
-    if getattr(token, "allowed_routes", None):
-        _validate_route_scope(token.allowed_routes)
+    _validate_model_scope(getattr(token, "models", None))
+    _validate_route_scope(getattr(token, "allowed_routes", None))
     metadata = getattr(token, "metadata", None)
     if not isinstance(metadata, dict):
         metadata = {}
+    try:
+        exact_cap = Decimal(str(getattr(token, "max_budget", None)))
+    except InvalidOperation as error:
+        raise _bad_request("A Gamma key requires an exact finite max_budget matching its credit proof") from error
+    _validate_credit_cap(metadata, exact_cap)
     if metadata.get("temp_budget_increase") is not None:
         raise _bad_request("A Gamma key cannot spend with a temporary budget increase")
     if metadata.get("throttle_on_budget_exceeded") is True or metadata.get("end_user_budget_id"):
@@ -651,29 +667,22 @@ def _validate_runtime_key_contract(token: Any) -> None:
         )
 
 
-def _is_billable(arguments: dict[str, Any]) -> bool:
-    route = arguments.get("route")
-    if not RouteChecks.is_llm_api_route(route=route) or RouteChecks.is_unbilled_route(route):
-        return False
-    model = get_model_from_request(arguments.get("request_body"), route, llm_router=arguments.get("llm_router"))
-    return model is not None
-
-
 def _validate_request_shape(arguments: dict[str, Any]) -> None:
-    """Refuse a request that can be served beyond what is reserved for it.
+    """Keep Gamma inference within one explicitly selected model.
 
-    One call is reserved, for the stated model and output cap. A list of
-    models is fanned out to one upstream call each, ``extra_body`` is merged
-    into the upstream request after the cap was read, and fallbacks or
-    dropped parameters serve another model or no cap at all.
+    This is a request-scope check, not a price estimate. Requests that list
+    several upstreams or carry provider-side rerouting overrides can spend
+    outside the key's exact service scope and are not forwarded by Gamma.
     """
     route = arguments.get("route")
     if not RouteChecks.is_llm_api_route(route=route) or RouteChecks.is_unbilled_route(route):
         return
     body = arguments.get("request_body")
+    if body is None:
+        body = arguments.get("request_data")
     if not isinstance(body, dict):
         raise _bad_request("A Gamma request must carry a JSON object body")
-    refused = sorted(_UNRESERVED_REQUEST_FIELDS.intersection(body))
+    refused = sorted(_UNSCOPED_REQUEST_FIELDS.intersection(body))
     if refused:
         raise _bad_request(f"A Gamma request cannot carry {refused[0]}")
     model = body.get("model")
@@ -681,107 +690,51 @@ def _validate_request_shape(arguments: dict[str, Any]) -> None:
         raise _bad_request("A Gamma request must name exactly one model")
 
 
-def _stated_output_caps(body: dict[str, Any]) -> list[Any]:
-    inference_config = body.get("inferenceConfig")
-    stated = [body.get(field) for field in _budget_reservation._OUTPUT_TOKEN_FIELDS]
-    if isinstance(inference_config, dict):
-        stated.append(inference_config.get("maxTokens"))
-    return [value for value in stated if value is not None]
+async def _checked_run_centralized_common_checks(*args: Any, **kwargs: Any) -> Any:
+    """Do not let native custom-auth skipping bypass Gamma admission."""
 
-
-def _validate_output_cap(arguments: dict[str, Any]) -> None:
-    """Refuse a request whose output its reservation would not bound.
-
-    LiteLLM reserves the first stated cap, clamped to the model's output
-    ceiling. The upstream may honour a different field or the unclamped
-    value, so anything but one unambiguous cap within the ceiling can cost
-    more than was reserved.
-    """
-    body = arguments.get("request_body")
-    route = arguments.get("route")
-    if not isinstance(body, dict) or _budget_reservation._is_input_only_route(route=route):
-        return
-    stated = _stated_output_caps(body)
-    if not stated or any(type(value) is not int or value != stated[0] for value in stated) or stated[0] <= 0:
-        raise _bad_request("A Gamma request must state exactly one positive integer output token cap")
-    for model in _budget_reservation._get_request_models(body, route, arguments.get("llm_router")):
-        for model_info in _budget_reservation._get_model_cost_infos(model=model, llm_router=arguments.get("llm_router")):
-            reserved = _budget_reservation._estimate_output_tokens(request_body=body, route=route, model_info=model_info)
-            if reserved is not None and reserved < stated[0]:
-                raise _bad_request(f"The output token cap exceeds the {reserved} tokens that can be reserved for this model")
-
-
-async def _gamma_scoped_reserve(*args: Any, **kwargs: Any) -> Any:
-    """Strict, mandatory reservation for Gamma keys; everything else untouched.
-
-    Prepaid credit must never be overspent, so for a Gamma key a request that
-    does not fit is refused rather than admitted with a resized reservation,
-    and a billable request that forms no reservation at all (no positive
-    budget, or a model without a price) is refused rather than left unlimited.
-    """
-    bound = inspect.signature(_original_reserve).bind(*args, **kwargs)
-    token = bound.arguments.get("valid_token")
-    if token is None or not _is_gamma_token(token):
-        return await _original_reserve(*args, **kwargs)
-    _validate_runtime_key_contract(token)
-    _validate_request_shape(bound.arguments)
-    billable = _is_billable(bound.arguments)
-    if billable:
-        _validate_output_cap(bound.arguments)
-    max_budget = getattr(token, "max_budget", None)
-    if billable and (max_budget is None or max_budget <= 0):
-        # LiteLLM treats a missing or zero budget as unlimited. Refuse before
-        # another budget object can produce a reservation for this call.
-        raise litellm.BudgetExceededError(
-            current_cost=float(getattr(token, "spend", None) or 0.0),
-            max_budget=0.0,
-            message="Budget has been exceeded! This Gamma key has no credit.",
+    bound = _run_centralized_common_checks_signature.bind(*args, **kwargs)
+    token = bound.arguments["user_api_key_auth_obj"]
+    if _is_gamma_token(token) and _custom_auth_enabled(
+        force_virtual_key_checks=bound.arguments.get("force_virtual_key_checks", False)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "Gamma credit cannot be enforced while custom auth skips common checks"},
         )
-    bound.arguments["fail_closed_budget_enforcement"] = True
-    reservation = await _original_reserve(*bound.args, **bound.kwargs)
-    if reservation is not None:
-        if billable and reservation.get("reserved_cost", 0) <= 0:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error": "Gamma models must have a positive price; a free call is not reservable"},
+    # Native custom auth returns a direct UserAPIKeyAuth before the ordinary
+    # scalar max_budget check. Sub-calls already recheck it natively.
+    if (
+        _is_gamma_token(token)
+        and getattr(token, "authenticated_by_custom_auth", False)
+        and not bound.arguments.get("sub_call", False)
+    ):
+        _validate_runtime_key_contract(token)
+        _validate_request_shape(bound.arguments)
+        if RouteChecks.is_llm_api_route(route=bound.arguments.get("route", "")):
+            await _native_budget_check(
+                valid_token=token,
+                proxy_logging_obj=proxy_server.proxy_logging_obj,
             )
-        if billable and not any(
-            entry.get("entity_type") == "Key" and entry.get("entity_id") == getattr(token, "token", None)
-            for entry in reservation.get("entries", [])
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"error": "Gamma reservation did not include this key's own credit counter"},
-            )
-        return reservation
-    if not billable:
-        return None
-    raise HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail={"error": "Gamma budget reservation unavailable: the request could not be priced and reserved"},
-    )
+    return await _original_run_centralized_common_checks(*args, **kwargs)
 
 
 async def _checked_reserve_after_common_checks(*args: Any, **kwargs: Any) -> Any:
-    """Run LiteLLM's real auth hook, without its skip paths for a Gamma key.
+    """Keep the native budget/cost path and add only Gamma contract checks.
 
-    ``_reserve_budget_after_common_checks`` is looked up as a module global at
-    call time, so this wrapper also covers the requests for which LiteLLM
-    skips reservation entirely: a zero-priced model, a sub-call, or a proxy
-    whose ``disable_budget_reservation`` setting is on.
+    LiteLLM enforces the key's lifetime ``max_budget`` from actual spend and
+    rejects when spend reaches it. Gamma deliberately skips its independent
+    estimate-based reservation; actual usage is still settled by LiteLLM.
+    Request and key-contract checks do not depend on reservation being enabled.
     """
 
     bound = _reserve_after_common_checks_signature.bind(*args, **kwargs)
     token = bound.arguments["user_api_key_auth_obj"]
     if not _is_gamma_token(token):
         return await _original_reserve_after_common_checks(*args, **kwargs)
-    settings = bound.arguments.get("general_settings") or {}
-    if settings.get("disable_budget_reservation") is True:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"error": "Gamma credit cannot be enforced while disable_budget_reservation is set"},
-        )
-    bound.arguments["skip_budget_checks"] = False
+    _validate_runtime_key_contract(token)
+    _validate_request_shape(bound.arguments)
+    bound.arguments["skip_budget_checks"] = True
     return await _original_reserve_after_common_checks(*bound.args, **bound.kwargs)
 
 
@@ -824,23 +777,104 @@ def _rebuild_key_route_dependant(route: Any) -> None:
 
 def _patch_key_route(route: Any) -> None:
     path = getattr(route, "path", None)
-    if path == "/global/spend/reset":
-        route.endpoint = _checked_global_spend_reset
-        _rebuild_key_route_dependant(route)
+    if not isinstance(path, str):
         return
-    if path == "/key/update":
-        route.endpoint = _native.update_key_fn
-        _rebuild_key_route_dependant(route)
+    endpoint = {
+        "/global/spend/reset": _checked_global_spend_reset,
+        "/key/update": _native.update_key_fn,
+        "/key/generate": _native.generate_key_fn,
+        GUARD_STATUS_PATH: _status,
+    }.get(path)
+    if endpoint is None:
         return
-    if path != "/key/generate" or getattr(route, "__kubetee_gamma_credit_guard__", False):
-        return
-    route.endpoint = _native.generate_key_fn
+    route.endpoint = endpoint
     _rebuild_key_route_dependant(route)
-    route.__kubetee_gamma_credit_guard__ = True
+    if path == "/key/generate":
+        route.__kubetee_gamma_credit_guard__ = True
+
+
+def _live_routes_are_installed() -> bool:
+    expected = {
+        "/global/spend/reset": _checked_global_spend_reset,
+        "/key/update": _native.update_key_fn,
+        "/key/generate": _native.generate_key_fn,
+        GUARD_STATUS_PATH: _status,
+    }
+    for path, endpoint in expected.items():
+        routes = [route for route in proxy_server.app.routes if getattr(route, "path", None) == path]
+        if len(routes) != 1:
+            return False
+        route = routes[0]
+        if getattr(route, "endpoint", None) is not endpoint:
+            return False
+        # FastAPI captured this callable for its actual ASGI request handler.
+        if getattr(getattr(route, "dependant", None), "call", None) is not endpoint:
+            return False
+    return True
+
+
+def _installed() -> bool:
+    return (
+        _user_api_key_auth.run_centralized_common_checks is _checked_run_centralized_common_checks
+        and _user_api_key_auth._run_centralized_common_checks is _checked_run_centralized_common_checks
+        and _user_api_key_auth._reserve_budget_after_common_checks is _checked_reserve_after_common_checks
+        and _native._update_key_row is _checked_update_key_row
+        and _native.generate_key_helper_fn is checked_generate_helper
+        and _native._process_single_key_update is _checked_single_key_update
+        and _native._execute_virtual_key_regeneration is _checked_key_regeneration
+        and _native.persist_deleted_verification_tokens is _checked_persist_deleted
+        and _native._validate_reset_spend_value is _checked_reset_spend_value
+        and getattr(_native.update_key_fn, "__kubetee_gamma_credit_guard__", False) is True
+        and getattr(_native.generate_key_fn, "__kubetee_gamma_credit_guard__", False) is True
+        and getattr(proxy_server.app.router.lifespan_context, "__kubetee_gamma_credit_guard__", False) is True
+        and _live_routes_are_installed()
+    )
+
+
+def _custom_auth_enabled(*, force_virtual_key_checks: bool = False) -> bool:
+    settings = getattr(proxy_server, "general_settings", {})
+    if not isinstance(settings, Mapping):
+        settings = {}
+    custom_auth = getattr(proxy_server, "user_custom_auth", None) is not None or settings.get("custom_auth") is not None
+    return (
+        not force_virtual_key_checks
+        and custom_auth
+        and settings.get("custom_auth_run_common_checks") is not True
+    )
+
+
+def assert_installed() -> None:
+    """Stop the entrypoint before serving if prepaid enforcement is absent."""
+    if _configured_team() is not None and _custom_auth_enabled():
+        raise RuntimeError("Gamma credit guard cannot enforce its auth path with custom auth")
+    if not _installed():
+        raise RuntimeError("Gamma credit guard is not installed")
+
+
+def _guarded_lifespan(original_lifespan: Any) -> Any:
+    """Check resolved auth settings after native startup, before serving."""
+
+    @asynccontextmanager
+    async def lifespan(app: Any):
+        async with original_lifespan(app) as state:
+            assert_installed()
+            yield state
+
+    lifespan.__kubetee_gamma_credit_guard__ = True
+    return lifespan
+
+
+def _install_lifespan_guard() -> None:
+    router = proxy_server.app.router
+    if not getattr(router.lifespan_context, "__kubetee_gamma_credit_guard__", False):
+        router.lifespan_context = _guarded_lifespan(router.lifespan_context)
 
 
 def _status() -> dict[str, Any]:
-    return {"installed": True, "version": GUARD_VERSION, "team_configured": _configured_team() is not None}
+    installed = _installed() and (
+        _configured_team() is None or not _custom_auth_enabled()
+    )
+    return {"installed": installed, "version": GUARD_VERSION, "team_configured": _configured_team() is not None}
 
 
 def _install_status_route() -> None:
@@ -867,8 +901,13 @@ def install() -> None:
         checked_generate_helper = _checked_generate_key_helper
         _native._update_key_row = checked_row_update
         _native.generate_key_helper_fn = checked_generate_helper
-        # Looked up on the module at call time by the auth path.
-        _budget_reservation.reserve_budget_for_request = _gamma_scoped_reserve
+        # The public centralized gate is the real request path; its underscore
+        # alias remains a compatibility export and must fail closed as well.
+        _user_api_key_auth.run_centralized_common_checks = _checked_run_centralized_common_checks
+        _user_api_key_auth._run_centralized_common_checks = _checked_run_centralized_common_checks
+        # The auth-path wrapper validates Gamma and deliberately skips only
+        # its estimate-based reservation. LiteLLM's own budget and spend
+        # handling is left untouched.
         _user_api_key_auth._reserve_budget_after_common_checks = _checked_reserve_after_common_checks
         # Looked up on the module at call time by the bulk-update, regenerate,
         # delete and reset-spend routes.
@@ -879,3 +918,4 @@ def install() -> None:
     _install_status_route()
     for route in tuple(_native.router.routes) + tuple(proxy_server.app.routes):
         _patch_key_route(route)
+    _install_lifespan_guard()
