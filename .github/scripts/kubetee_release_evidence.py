@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timezone
-from typing import Any, Final
+from typing import Any, Final, cast
 
 SCHEMA_VERSION: Final = "kubetee-litellm-overlay-release-manifest/v1"
 DEFAULT_API_BASE: Final = "https://api.github.com"
@@ -252,6 +252,36 @@ def build_manifest(
     return manifest
 
 
+def _object(value: Any, name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ReleaseEvidenceError(f"{name} is not an object")
+    return cast(dict[str, Any], value)
+
+
+def staging_dispatch_payload(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Translate one completed, signed release record into a staging request."""
+    source = _object(manifest.get("source"), "release source")
+    image = _object(manifest.get("image"), "release image")
+    cosign = _object(manifest.get("cosign"), "cosign evidence")
+    run = _object(manifest.get("run"), "release run")
+    if manifest.get("schemaVersion") != SCHEMA_VERSION:
+        raise ReleaseEvidenceError("staging candidate has an unknown manifest schema")
+    if (
+        manifest.get("published") is not True
+        or manifest.get("complete") is not True
+        or manifest.get("missing")
+        or source.get("ref") != "refs/heads/kubetee-prod"
+        or source.get("eventName") != "push"
+    ):
+        raise ReleaseEvidenceError("only a complete signed release from kubetee-prod may enter staging")
+    if cosign.get("signedImage") != f"{image.get('reference')}@{image.get('digest')}":
+        raise ReleaseEvidenceError("signed release image does not match the candidate")
+    fields = {"image_tag": image.get("tag"), "image_digest": image.get("digest"), "source_run": run.get("url")}
+    if not all(isinstance(value, str) and value for value in fields.values()):
+        raise ReleaseEvidenceError("signed release record is missing candidate identity")
+    return {"event_type": "litellm-staging-candidate", "client_payload": fields}
+
+
 def _read_trivy_report(path: str | None) -> tuple[dict[str, Any] | None, list[str]]:
     """Return (summary, errors); a missing report is not itself an error here."""
     if not path:
@@ -290,6 +320,13 @@ def _manifest_parser() -> argparse.ArgumentParser:
     parser.add_argument("--certificate-identity")
     parser.add_argument("--certificate-oidc-issuer")
     parser.add_argument("--trivy-report")
+    return parser
+
+
+def _staging_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="kubetee_release_evidence.py staging-dispatch")
+    parser.add_argument("--manifest", required=True)
+    parser.add_argument("--output", required=True)
     return parser
 
 
@@ -340,6 +377,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_pages=options.max_pages,
             )
             print(tag)  # noqa: T201  # stdout line is the resolved tag for $GITHUB_ENV
+            return 0
+        if command == "staging-dispatch":
+            options = _staging_parser().parse_args(rest)
+            try:
+                with open(options.manifest, encoding="utf-8") as handle:
+                    manifest_value = json.load(handle)
+            except (OSError, ValueError) as error:
+                raise ReleaseEvidenceError(f"staging manifest unreadable: {error}") from error
+            manifest = _object(manifest_value, "staging manifest")
+            payload = staging_dispatch_payload(manifest)
+            with open(options.output, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+            print(f"staging candidate payload written to {options.output}")  # noqa: T201  # CI progress
             return 0
         if command == "manifest":
             options = _manifest_parser().parse_args(rest)
