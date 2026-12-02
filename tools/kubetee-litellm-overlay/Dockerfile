@@ -30,6 +30,18 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476a
     uv pip install --python /app/.venv/bin/python --no-deps --offline /tmp/semver-3.1.3-py3-none-any.whl \
     && rm -f /tmp/semver-3.1.3-py3-none-any.whl
 
+# The Gamma SDK target holds only closure packages absent from this exact base.
+# Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter
+# startup, preserving inherited versions. This adds imports, not middleware wiring.
+COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
+RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --target /opt/kubetee-gamma-sdk \
+      --python /app/.venv/bin/python \
+      --require-hashes --no-deps \
+      --requirement /tmp/gamma-hotkey-sdk-requirements.txt \
+    && rm -f /tmp/gamma-hotkey-sdk-requirements.txt
+COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
+
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
 # kubetee_binding.py: the kubetee.attestation.v1 report_data construction
@@ -67,7 +79,7 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476a
 # kubetee_bootstrap.py + kubetee-entrypoint.sh: run the east-west fetch
 #   before the base entrypoint — fail-closed. Client-facing TLS stays
 #   cert-manager (the ACME per-boot path was cut 2026-10-24).
-COPY kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_credit_guard.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
+COPY kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_credit_guard.py kubetee_gamma_hotkey_auth.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 

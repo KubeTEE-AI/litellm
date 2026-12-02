@@ -362,6 +362,91 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("--no-deps --offline", dockerfile)
         self.assertIn('version("semver") == "3.1.3"', self.workflow)
 
+    def test_hotkey_auth_module_is_in_every_measured_inventory(self) -> None:
+        module = "kubetee_gamma_hotkey_auth.py"
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertIn(module, manifest)
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn(f"'{module}'", built_image_check)
+
+    def test_hotkey_auth_gate_uses_pinned_sdk_and_runs_entire_file(self) -> None:
+        self.assertIn(
+            "cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> /tmp/litellm-test-requirements.txt",
+            self.workflow,
+        )
+        marker = "# Gamma hotkey authentication adapter."
+        self.assertIn(marker, self.workflow)
+        gate = self.workflow.split(marker, 1)[1].split("# Registry matcher", 1)[0]
+        self.assertIn('"/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_hotkey_auth.py"', gate)
+        self.assertNotIn('"-k"', gate)
+
+    def test_hotkey_sdk_layer_has_locked_missing_closure_and_appended_path(self) -> None:
+        sdk_directory = _REPO_ROOT / "tools/kubetee-litellm-overlay/gamma_hotkey_sdk"
+        requirements_path = sdk_directory / "requirements.txt"
+        self.assertTrue(requirements_path.is_file(), requirements_path)
+        requirements = requirements_path.read_text(encoding="utf-8")
+        requirement_names = {
+            line.split("==", 1)[0].strip()
+            for line in requirements.splitlines()
+            if "==" in line and not line.lstrip().startswith("#")
+        }
+        self.assertEqual(
+            requirement_names,
+            {
+                "bitarray",
+                "bittensor",
+                "bittensor-core",
+                "ckzg",
+                "cytoolz",
+                "eth-abi",
+                "eth-account",
+                "eth-hash",
+                "eth-keyfile",
+                "eth-keys",
+                "eth-rlp",
+                "eth-typing",
+                "eth-utils",
+                "hexbytes",
+                "parsimonious",
+                "pycryptodome",
+                "qrcode",
+                "rlp",
+                "shellingham",
+                "toolz",
+                "typer",
+            },
+        )
+        self.assertIn("bittensor==11.3.7", requirements)
+        self.assertGreaterEqual(requirements.count("--hash=sha256:"), len(requirement_names))
+        self.assertEqual((sdk_directory / "site-path.pth").read_text(encoding="utf-8"), "/opt/kubetee-gamma-sdk\n")
+
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt", dockerfile)
+        install = dockerfile.split("uv pip install --target /opt/kubetee-gamma-sdk", 1)[1].split(
+            "COPY gamma_hotkey_sdk/site-path.pth", 1
+        )[0]
+        self.assertIn("--require-hashes", install)
+        self.assertIn("--no-deps", install)
+        self.assertIn(
+            "COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth",
+            dockerfile,
+        )
+
+    def test_hotkey_auth_built_image_smoke_checks_sdk_identity_and_precedence(self) -> None:
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn("import bittensor", built_image_check)
+        self.assertIn("import kubetee_gamma_hotkey_auth", built_image_check)
+        self.assertIn("version('bittensor') == '11.3.7'", built_image_check)
+        self.assertIn("sys.path.index('/app/.venv/lib/python3.13/site-packages')", built_image_check)
+        self.assertIn("sys.path.index('/opt/kubetee-gamma-sdk')", built_image_check)
+
     def test_verified_publish_dispatches_its_manifest_to_staging(self) -> None:
         step_name = "- name: Stage the verified release candidate\n"
         self.assertIn(step_name, self.workflow)
