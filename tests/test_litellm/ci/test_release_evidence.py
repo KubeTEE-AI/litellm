@@ -25,6 +25,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 from unittest import mock
@@ -258,6 +259,62 @@ class ReleaseManifestTests(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+class StagingDispatchTests(unittest.TestCase):
+    def _dispatch(
+        self, *, published: bool, mutate: Callable[[dict[str, Any]], object] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        manifest_code, manifest = ReleaseManifestTests()._run(published=published)
+        self.assertEqual(manifest_code, 0)
+        if mutate is not None:
+            mutate(manifest)
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            source = tmp / "manifest.json"
+            destination = tmp / "dispatch.json"
+            source.write_text(json.dumps(manifest), encoding="utf-8")
+            code = release_evidence.main([
+                "staging-dispatch", "--manifest", str(source), "--output", str(destination)
+            ])
+            payload: dict[str, Any] = (
+                json.loads(destination.read_text(encoding="utf-8")) if destination.exists() else {}
+            )
+        return code, payload
+
+    def test_verified_release_is_sent_to_staging_with_exact_image_identity(self) -> None:
+        code, payload = self._dispatch(published=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload, {
+            "event_type": "litellm-staging-candidate",
+            "client_payload": {
+                "image_tag": "1.110.2-kubetee.2",
+                "image_digest": "sha256:deadbeef",
+                "source_run": "https://github.com/KubeTEE-AI/litellm/actions/runs/42",
+            },
+        })
+
+    def test_unpublished_and_incomplete_builds_cannot_enter_staging(self) -> None:
+        mutations: tuple[tuple[bool, Callable[[dict[str, Any]], object] | None], ...] = (
+            (False, None),
+            (True, lambda manifest: manifest.update(complete=False)),
+            (True, lambda manifest: manifest["source"].update(ref="refs/heads/unreviewed")),
+        )
+        for published, mutate in mutations:
+            with self.subTest(published=published, mutate=mutate):
+                code, payload = self._dispatch(published=published, mutate=mutate)
+                self.assertEqual(code, 1)
+                self.assertEqual(payload, {})
+
+    def test_dispatch_cannot_claim_a_different_signed_image(self) -> None:
+        code, payload = self._dispatch(
+            published=True,
+            mutate=lambda manifest: manifest["cosign"].update(
+                signedImage="ghcr.io/kubetee-ai/litellm-database@sha256:different"
+            ),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(payload, {})
+
+
 class WorkflowInvariantTests(unittest.TestCase):
     """Publish-safety properties of build-litellm-overlay.yaml, pinned."""
 
@@ -296,6 +353,20 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("trivy image", self.workflow)
         self.assertIn("--exit-code 1", self.workflow)
         self.assertIn("cosign verify", self.workflow)
+
+    def test_verified_publish_dispatches_its_manifest_to_staging(self) -> None:
+        step_name = "- name: Stage the verified release candidate\n"
+        self.assertIn(step_name, self.workflow)
+        dispatch = self.workflow[self.workflow.index(step_name):]
+        self.assertIn("if: ${{ env.PUBLISH == 'true' }}", dispatch)
+        self.assertIn("secrets.WEBSITE_REPO_TOKEN", dispatch)
+        payload_generation = "kubetee_release_evidence.py staging-dispatch"
+        api_call = "gh api repos/pamanseau/fleet-kubetee/dispatches --input"
+        self.assertLess(dispatch.index(payload_generation), dispatch.index(api_call))
+        self.assertGreater(
+            self.workflow.index(step_name),
+            self.workflow.index("- name: Verify built image and published registry reference\n"),
+        )
 
     def test_bundle_interfaces_are_checked_before_build(self) -> None:
         checker = "- name: Check the pinned signer interface before building\n"

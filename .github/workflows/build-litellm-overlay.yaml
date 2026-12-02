@@ -853,3 +853,14 @@ jobs:
               print(m, f.stat().st_size, 'bytes')
           "
           echo "image ${REGISTRY}/${IMAGE_NAME}:${TAG} verified"
+
+      - name: Stage the verified release candidate
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/kubetee_release_evidence.py staging-dispatch \
+            --manifest /tmp/kubetee-release-manifest.json \
+            --output /tmp/kubetee-staging-dispatch.json
+          gh api repos/pamanseau/fleet-kubetee/dispatches --input /tmp/kubetee-staging-dispatch.json
