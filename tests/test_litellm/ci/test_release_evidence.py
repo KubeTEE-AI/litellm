@@ -367,7 +367,7 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn(step_name, self.workflow)
         dispatch = self.workflow[self.workflow.index(step_name):]
         self.assertIn("if: ${{ env.PUBLISH == 'true' }}", dispatch)
-        self.assertIn("secrets.WEBSITE_REPO_TOKEN", dispatch)
+        self.assertIn("secrets.FLEET_DISPATCH_TOKEN", dispatch)
         payload_generation = "kubetee_release_evidence.py staging-dispatch"
         api_call = "gh api repos/pamanseau/fleet-kubetee/dispatches --input"
         self.assertLess(dispatch.index(payload_generation), dispatch.index(api_call))
