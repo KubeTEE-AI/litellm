@@ -354,6 +354,14 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("--exit-code 1", self.workflow)
         self.assertIn("cosign verify", self.workflow)
 
+    def test_semver_security_fix_is_verified_in_the_built_image(self) -> None:
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        artifact = "semver-3.1.3-py3-none-any.whl"
+        self.assertIn("ADD --checksum=sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835", dockerfile)
+        self.assertIn(artifact, dockerfile)
+        self.assertIn("--no-deps --offline", dockerfile)
+        self.assertIn('version("semver") == "3.1.3"', self.workflow)
+
     def test_verified_publish_dispatches_its_manifest_to_staging(self) -> None:
         step_name = "- name: Stage the verified release candidate\n"
         self.assertIn(step_name, self.workflow)
