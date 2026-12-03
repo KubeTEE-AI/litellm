@@ -389,11 +389,42 @@ class WorkflowInvariantTests(unittest.TestCase):
             "cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> /tmp/litellm-test-requirements.txt",
             self.workflow,
         )
-        marker = "# Gamma hotkey authentication adapter."
+        marker = "# Gamma V1.3 btauth/1 middleware"
         self.assertIn(marker, self.workflow)
-        gate = self.workflow.split(marker, 1)[1].split("# Registry matcher", 1)[0]
+        gate = self.workflow.split(marker, 1)[1].split("# Gamma hotkey middleware attachment", 1)[0]
         self.assertIn('"/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_hotkey_auth.py"', gate)
         self.assertNotIn('"-k"', gate)
+
+    def test_hotkey_bindings_are_measured_and_fully_exercised(self) -> None:
+        module = "kubetee_gamma_hotkey_bindings.py"
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertIn(module, manifest)
+
+        marker = "# Gamma hotkey middleware attachment and startup safety."
+        gate = self.workflow.split(marker, 1)[1].split("# Firecrawl self-hosted", 1)[0]
+        self.assertIn('"/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_hotkey_bindings.py"', gate)
+        self.assertNotIn('"-k"', gate)
+        self.assertIn("--network none", gate)
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn(f"'{module}'", built_image_check)
+        self.assertIn("__import__('kubetee_gamma_hotkey_bindings')", built_image_check)
+        overlay = _REPO_ROOT / "tools/kubetee-litellm-overlay"
+        entrypoint = (overlay / "kubetee-entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn("assert_installed as assert_hotkey_auth", entrypoint)
+        sitecustomize = (overlay / "sitecustomize.py").read_text(encoding="utf-8")
+        self.assertIn("from kubetee_gamma_hotkey_bindings import install_on_import", sitecustomize)
+
+    def test_removed_gamma_credit_guard_cannot_return(self) -> None:
+        self.assertIn("test ! -e kubetee_gamma_credit_guard.py", self.workflow)
+        self.assertIn("assert importlib.util.find_spec('kubetee_gamma_credit_guard') is None", self.workflow)
+        self.assertFalse((_REPO_ROOT / "tools/kubetee-litellm-overlay/kubetee_gamma_credit_guard.py").exists())
 
     def test_hotkey_sdk_layer_has_locked_missing_closure_and_appended_path(self) -> None:
         sdk_directory = _REPO_ROOT / "tools/kubetee-litellm-overlay/gamma_hotkey_sdk"
