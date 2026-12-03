@@ -11,7 +11,7 @@
 # GET /v1/attestation?nonce=<64 hex> returns the v2 bundle:
 #
 #   {spec_version, tee_type, nonce, report_data_input, pod, quote, cc_eventlog,
-#    keyset, bindings, key_possession, quote=null, cc_eventlog=null,
+#    keyset, bindings, key_possession, tls_possession, quote=null, cc_eventlog=null,
 #    evidence: {snp: {schema, attestation_report, cert_chain}, quote_report_data,
 #               vm_config}, appraisal: {ear_token, ar4si}}
 #
@@ -37,7 +37,9 @@
 # holding the serving TLS key can forge evidence. Legacy v1 (SHA-256 JCS
 # statement over the KBS-released keyset) and the older SHA-512(nonce)
 # construction are HARD-RETIRED: this module always mints v2 and any
-# bindings.version != v2 fails closed.
+# bindings.version != v2 fails closed. Separately, tls_possession signs the
+# 64 ASCII nonce bytes with the serving TLS key using RS256 or P-256 ES256,
+# and commits the serving leaf's DER SHA-256.
 #
 # TDX REPORTDATA or SNP report_data. `report_data_input` names the
 # construction on every response. SNP places its native structured evidence
@@ -87,6 +89,7 @@ import kubetee_ea
 import kubetee_ear
 import kubetee_ephemeral
 import kubetee_proof
+from pydantic import TypeAdapter
 
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -145,6 +148,42 @@ def _load_serving_key():
             return serialization.load_pem_private_key(f.read(), password=None)
     except Exception:
         return None
+
+
+def _tls_possession_proof(nonce: str | None, cert_pem: bytes) -> dict[str, str]:
+    if not isinstance(nonce, str) or _validate_nonce(nonce) != nonce:
+        raise EvidenceError("TLS possession proof requires a normalized 64-hex nonce")
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
+
+    key = _load_serving_key()
+    if key is None:
+        raise EvidenceError("TLS possession proof requires the serving private key")
+    leaf = x509.load_pem_x509_certificate(cert_pem)
+    spki_format = serialization.PublicFormat.SubjectPublicKeyInfo
+    if key.public_key().public_bytes(serialization.Encoding.DER, spki_format) != leaf.public_key().public_bytes(
+        serialization.Encoding.DER, spki_format
+    ):
+        raise EvidenceError("TLS serving private key does not match the serving leaf certificate")
+    if isinstance(key, ec.EllipticCurvePrivateKey) and isinstance(key.curve, ec.SECP256R1):
+        der_signature = key.sign(nonce.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+        r, s = utils.decode_dss_signature(der_signature)
+        size = key.curve.key_size // 8
+        signature = r.to_bytes(size, "big") + s.to_bytes(size, "big")
+        alg = "ES256"
+    elif isinstance(key, rsa.RSAPrivateKey):
+        signature = key.sign(nonce.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+        alg = "RS256"
+    else:
+        raise EvidenceError("TLS possession proof requires an RSA or P-256 serving key")
+    leaf_der = leaf.public_bytes(serialization.Encoding.DER)
+    return {
+        "tls_signature": base64.b64encode(signature).decode("ascii"),
+        "tls_signature_alg": alg,
+        "tls_signature_input": "sha256(nonce)",
+        "tls_cert_sha256": hashlib.sha256(leaf_der).hexdigest(),
+    }
 
 
 def _read_tls_cert_pem() -> bytes:
@@ -1672,6 +1711,11 @@ def _attestation_headers(
     out["X-KubeTEE-Binding-Version"] = bindings["version"]
     out["X-KubeTEE-Binding-Statement"] = bindings["report_data_statement"]
     out["X-KubeTEE-Binding-Keyset-Digest"] = bindings["keyset_digest"]
+    tls_proof = TypeAdapter(dict[str, str]).validate_python(payload["tls_possession"])
+    out["X-KubeTEE-TLS-Signature"] = tls_proof["tls_signature"]
+    out["X-KubeTEE-TLS-Signature-Alg"] = tls_proof["tls_signature_alg"]
+    out["X-KubeTEE-TLS-Signature-Input"] = tls_proof["tls_signature_input"]
+    out["X-KubeTEE-TLS-Cert-SHA256"] = tls_proof["tls_cert_sha256"]
     kp = payload.get("key_possession")
     if kp:
         out["X-KubeTEE-Key-Possession-Input"] = kp["input"]
@@ -1793,8 +1837,9 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
     if raw_nonce is None:
         return None
     eph = kubetee_ephemeral.boot_key(_TLS_DOMAIN)
+    tls_cert_pem = _read_tls_cert_pem()
     keyset = kubetee_binding.keyset_with_pkix(
-        kubetee_binding.keyset_from_cert_pem(_read_tls_cert_pem(), _TLS_DOMAIN),
+        kubetee_binding.keyset_from_cert_pem(tls_cert_pem, _TLS_DOMAIN),
         _TLS_DOMAIN,
         eph.pkix_pubkey,
     )
@@ -1813,14 +1858,14 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
     }
     # v2 possession: sign the quote-bound 64-byte report_data under the
     # per-boot generated key — the signature verifies only under the SPKI
-    # the quote committed, closing the operator-custody gap. (The legacy
-    # sha256(nonce) serving-key proof is retired.)
+    # the quote committed, closing the operator-custody gap.
     sig, alg = kubetee_ephemeral.boot_key(_TLS_DOMAIN).possession_signature(report_data)
     payload["key_possession"] = {
         "input": "quote_report_data",
         "alg": alg,
         "signature_b64": base64.b64encode(sig).decode("ascii"),
     }
+    payload["tls_possession"] = _tls_possession_proof(raw_nonce, tls_cert_pem)
     if pod := _pod_name():
         payload["pod"] = pod
     payload.update({
