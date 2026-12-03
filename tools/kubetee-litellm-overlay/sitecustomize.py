@@ -31,9 +31,3 @@ def _create_default_context(*args, **kwargs):
 ssl.create_default_context = _create_default_context
 
 import kubetee_firecrawl_self_hosted  # noqa: E402,F401
-from kubetee_gamma_credit_guard import install as _install_gamma_credit_guard  # noqa: E402
-
-# Always-on in every proxy worker. The health callback still installs too, but
-# a config that drops that callback must not silently disable prepaid credit.
-_install_gamma_credit_guard()
-
