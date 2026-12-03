@@ -23,6 +23,10 @@ ARG BASE_TAG=1.110.2
 ARG BASE_DIGEST=sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
 FROM ghcr.io/berriai/litellm-database@${BASE_DIGEST}
 
+# CVE-2026-107494 / CVE-2026-124709: upgrade all inherited OpenSSL 4
+# packages together to the signed Wolfi build that fixes both findings.
+RUN apk add --no-cache openssl-4.0=4.0.4-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0
+
 # CVE-2026-140095: replace the inherited semver 3.1.0 with its fixed 3.1.3.
 # Verify the upstream PyPI wheel before installing it with no extra dependencies.
 ADD --checksum=sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835 https://files.pythonhosted.org/packages/6c/9b/62a54478970a9a56b08cef0fb95d8fd1ae22f4859565bcb3fea0395ed92d/semver-3.1.3-py3-none-any.whl /tmp/semver-3.1.3-py3-none-any.whl

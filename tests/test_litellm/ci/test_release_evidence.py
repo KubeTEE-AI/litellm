@@ -362,6 +362,19 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("--no-deps --offline", dockerfile)
         self.assertIn('version("semver") == "3.1.3"', self.workflow)
 
+    def test_openssl_security_fix_is_pinned_and_verified_in_the_final_image(self) -> None:
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        packages = ("openssl-4.0", "openssl-4.0-libcrypto", "openssl-4.0-libssl")
+        upgrade = "RUN apk add --no-cache " + " ".join(f"{package}=4.0.4-r0" for package in packages)
+        self.assertEqual(dockerfile.count(upgrade), 1)
+        self.assertLess(dockerfile.index(upgrade), dockerfile.index("COPY kubetee_route_guard.py"))
+
+        verify_step = self.workflow.split("- name: Verify built image and published registry reference\n", 1)[1]
+        self.assertIn("for package in openssl-4.0 openssl-4.0-libcrypto openssl-4.0-libssl; do", verify_step)
+        self.assertIn('actual="$(apk info -v --installed "$package")"', verify_step)
+        self.assertIn('expected="${package}-4.0.4-r0"', verify_step)
+        self.assertIn('test "$actual" = "$expected"', verify_step)
+
     def test_verified_publish_dispatches_its_manifest_to_staging(self) -> None:
         step_name = "- name: Stage the verified release candidate\n"
         self.assertIn(step_name, self.workflow)
