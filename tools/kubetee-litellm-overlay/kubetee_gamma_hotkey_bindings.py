@@ -1,9 +1,9 @@
 """Opt-in btauth/1 attachment for the KubeTEE gateway (Gamma V1.3).
 
-``KUBETEE_GAMMA_AUTH_FACTORY=<module>:<callable>`` names a private factory that
-takes no arguments and returns exactly the bindings in ``BINDINGS`` (a mapping,
-or an object with those attributes). Without the variable nothing is imported
-and the application is left untouched.
+``KUBETEE_GAMMA_AUTH_FACTORY=<module>:<callable>`` names a factory (this image ships
+``kubetee_gamma_gateway:build``) that takes no arguments and returns exactly the
+bindings in ``BINDINGS`` (a mapping, or an object with those attributes). Without
+the variable nothing is imported and the application is left untouched.
 
 ``install_on_import`` is what ``sitecustomize`` calls: it attaches the
 middleware as soon as ``litellm.proxy.proxy_server`` has been imported in this

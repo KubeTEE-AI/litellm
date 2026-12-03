@@ -473,6 +473,28 @@ jobs:
               "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_hotkey_bindings.py",
           ]))
           '
+          # Gamma V1.3 gateway factory (settings, btauth/1 verification, Redis and
+          # Sentinel nonce store, bridge-key vector, mTLS client). NO -k filter.
+          # Own process: binds loopback fake Redis and Sentinel servers.
+          docker run --rm \
+            --network none \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e LITELLM_MASTER_KEY=unit-test-key \
+            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
+            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
+            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
+            --entrypoint /app/.venv/bin/python \
+            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            -c '
+          import sys
+          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
+          import pytest
+          raise SystemExit(pytest.main([
+              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
+              "-o", "asyncio_mode=auto",
+              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_gateway.py",
+          ]))
+          '
           # Firecrawl self-hosted authentication and sitecustomize worker loader.
           # NO -k filter: the broad selection above deselects every test here.
           docker run --rm \
@@ -590,7 +612,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
+          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -606,6 +628,7 @@ jobs:
           kubetee_eastwest.py
           kubetee_ephemeral.py
           kubetee_firecrawl_self_hosted.py
+          kubetee_gamma_gateway.py
           kubetee_gamma_hotkey_auth.py
           kubetee_gamma_hotkey_bindings.py
           kubetee_glm_effort.py
@@ -627,6 +650,7 @@ jobs:
           grep -q 'get_complete_url' kubetee_firecrawl_self_hosted.py
           grep -q 'import kubetee_firecrawl_self_hosted' sitecustomize.py
           grep -q 'COPY.*kubetee_gamma_hotkey_bindings' Dockerfile
+          grep -q 'COPY.*kubetee_gamma_gateway' Dockerfile
           grep -q 'from kubetee_gamma_hotkey_bindings import install_on_import' sitecustomize.py
           grep -q 'assert_installed as assert_hotkey_auth' kubetee-entrypoint.sh
           test "$BASE_TAG" = "1.110.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
@@ -912,6 +936,8 @@ jobs:
           import pydantic
           from bittensor.http_auth import AuthError, Caller, InMemoryNonceStore
           import kubetee_gamma_hotkey_auth
+          import kubetee_gamma_gateway
+          assert callable(kubetee_gamma_gateway.build)
           assert __import__('kubetee_gamma_hotkey_bindings')
           from litellm.proxy import proxy_server
           assert __import__('kubetee_gamma_hotkey_bindings').install(proxy_server.app) is False
@@ -919,16 +945,17 @@ jobs:
           sdk = Path('/opt/kubetee-gamma-sdk')
           assert Path(bittensor.__file__).resolve().is_relative_to(sdk)
           assert Path(kubetee_gamma_hotkey_auth.__file__).resolve().is_relative_to(base)
+          assert Path(kubetee_gamma_gateway.__file__).resolve().is_relative_to(base)
           for module in (fastapi, httpx, pydantic):
               assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
-          print('Gamma SDK 11.3.7 and adapter import with base dependency precedence verified')
+          print('Gamma SDK 11.3.7, adapter and gateway factory import with base dependency precedence verified')
           "
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
+          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
