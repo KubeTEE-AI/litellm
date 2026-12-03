@@ -362,6 +362,14 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("--no-deps --offline", dockerfile)
         self.assertIn('version("semver") == "3.1.3"', self.workflow)
 
+    def test_openssl_security_fix_is_verified_in_the_built_image(self) -> None:
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        packages = ("openssl-4.0", "openssl-4.0-libcrypto", "openssl-4.0-libssl")
+        for package in packages:
+            self.assertIn(f"{package}=4.0.4-r0", dockerfile)
+        self.assertIn('apk info -e "$p=4.0.4-r0"', self.workflow)
+        self.assertIn(" ".join(packages), self.workflow)
+
     def test_verified_publish_dispatches_its_manifest_to_staging(self) -> None:
         step_name = "- name: Stage the verified release candidate\n"
         self.assertIn(step_name, self.workflow)
