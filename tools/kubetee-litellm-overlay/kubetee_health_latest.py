@@ -19,12 +19,8 @@
 
 from __future__ import annotations
 
-from kubetee_gamma_credit_guard import install as install_gamma_credit_guard
-
 import litellm.proxy.db.health_check_latest as _hcl
 from litellm.integrations.custom_logger import CustomLogger
-
-install_gamma_credit_guard()
 
 _NAME_FIRST_SQL = """
 SELECT DISTINCT ON ("model_name")
