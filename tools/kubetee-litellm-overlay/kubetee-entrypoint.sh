@@ -15,4 +15,11 @@ set -eu
 
 /app/.venv/bin/python -m kubetee_bootstrap
 
+# Python reports a sitecustomize import failure and continues. Do not let that
+# leave a gateway without its configured btauth/1 attachment (no-op when
+# KUBETEE_GAMMA_AUTH_FACTORY is unset).
+if [ -n "${KUBETEE_GAMMA_AUTH_FACTORY+set}" ]; then
+  /app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; assert_hotkey_auth(_app)'
+fi
+
 exec /app/docker/prod_entrypoint.sh "$@"
