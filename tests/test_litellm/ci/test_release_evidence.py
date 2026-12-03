@@ -421,6 +421,28 @@ class WorkflowInvariantTests(unittest.TestCase):
         sitecustomize = (overlay / "sitecustomize.py").read_text(encoding="utf-8")
         self.assertIn("from kubetee_gamma_hotkey_bindings import install_on_import", sitecustomize)
 
+    def test_gamma_gateway_factory_is_measured_and_fully_exercised(self) -> None:
+        module = "kubetee_gamma_gateway.py"
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertIn(module, manifest)
+
+        marker = "# Gamma V1.3 gateway factory"
+        gate = self.workflow.split(marker, 1)[1].split("# Firecrawl self-hosted", 1)[0]
+        self.assertIn('"/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_gateway.py"', gate)
+        self.assertNotIn('"-k"', gate)
+        self.assertIn("--network none", gate)
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn(f"'{module}'", built_image_check)
+        self.assertIn("import kubetee_gamma_gateway", built_image_check)
+        self.assertIn("Path(kubetee_gamma_gateway.__file__).resolve().is_relative_to(base)", built_image_check)
+
     def test_removed_gamma_credit_guard_cannot_return(self) -> None:
         self.assertIn("test ! -e kubetee_gamma_credit_guard.py", self.workflow)
         self.assertIn("assert importlib.util.find_spec('kubetee_gamma_credit_guard') is None", self.workflow)
