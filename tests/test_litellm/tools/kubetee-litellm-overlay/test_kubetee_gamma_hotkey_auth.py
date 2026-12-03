@@ -1197,6 +1197,24 @@ ANTHROPIC_UNKNOWN_KEY = {
     "error": {"type": "authentication_error", "message": "Invalid key", "litellm_error_type": "auth_error"},
 }
 MCP_UNKNOWN_KEY = {"detail": "Authentication Error, Invalid proxy server token passed."}
+# Exact bodies LiteLLM 1.110.2 returns for a derived key that does not exist (a never-funded hotkey),
+# captured on the local Gamma V1.3 e2e stack: the type is token_not_found_in_db, not auth_error.
+OPENAI_TOKEN_NOT_IN_DB = {
+    "error": {
+        "message": "Authentication Error, Invalid API key provided.",
+        "type": "token_not_found_in_db",
+        "param": "key",
+        "code": "401",
+    }
+}
+ANTHROPIC_TOKEN_NOT_IN_DB = {
+    "type": "error",
+    "error": {
+        "type": "authentication_error",
+        "message": "Authentication Error, Invalid API key provided.",
+        "litellm_error_type": "token_not_found_in_db",
+    },
+}
 
 
 def native_response_application(fixture, messages):
@@ -1221,6 +1239,8 @@ def native_response_application(fixture, messages):
         (401, OPENAI_BLOCKED),
         (401, ANTHROPIC_UNKNOWN_KEY),
         (401, MCP_UNKNOWN_KEY),
+        (401, OPENAI_TOKEN_NOT_IN_DB),
+        (401, ANTHROPIC_TOKEN_NOT_IN_DB),
     ],
 )
 async def test_signed_native_refusal_maps_to_insufficient_balance_without_internal_details(status, native):
@@ -1388,6 +1408,22 @@ async def test_never_funded_hotkey_gets_insufficient_balance_from_the_native_unk
 
     async def native_refuses_unknown_key(scope, receive, send):
         await JSONResponse(OPENAI_UNKNOWN_KEY, status_code=401)(scope, receive, send)
+
+    payload = b'{"model":"m","messages":[]}'
+    response = await signed_call(
+        fixture, middleware_around(fixture, native_refuses_unknown_key), "POST", "/v1/chat/completions", payload
+    )
+
+    assert response.status_code == 402
+    assert response.json() == {"error": "insufficient_balance"}
+
+
+@pytest.mark.asyncio
+async def test_never_funded_hotkey_gets_insufficient_balance_from_litellm_1_110_token_not_found_401():
+    fixture = SignedGatewayFixture()
+
+    async def native_refuses_unknown_key(scope, receive, send):
+        await JSONResponse(OPENAI_TOKEN_NOT_IN_DB, status_code=401)(scope, receive, send)
 
     payload = b'{"model":"m","messages":[]}'
     response = await signed_call(

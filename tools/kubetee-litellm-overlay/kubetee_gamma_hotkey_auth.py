@@ -96,6 +96,9 @@ _CORS_HEADERS = {"access-control-allow-origin": "*"}
 _MAPPED_STATUSES = frozenset({401, 402})
 _MAX_MAPPED_ERROR_BYTES = 64 * 1024
 _BUDGET_TEXT = re.compile(r"Budget has been exceeded!|^ExceededBudget:|exceeded budget for model=")
+# LiteLLM's own refusal of the injected key: auth_error (blocked team or key, generic) or, in 1.110.2,
+# token_not_found_in_db for a key that does not exist (a hotkey whose team was never funded).
+_NATIVE_KEY_REFUSAL_TYPES = frozenset({"auth_error", "token_not_found_in_db"})
 _CORRELATION_HEADERS = frozenset({b"x-litellm-call-id", b"x-request-id", b"traceparent", b"b3"})
 
 
@@ -207,7 +210,7 @@ def is_native_refusal(status: int, body: bytes) -> bool:
             return "budget_exceeded" in markers or (
                 payload.get("type") == "error" and error.get("type") == "billing_error"
             )
-        return status == 401 and "auth_error" in markers
+        return status == 401 and not markers.isdisjoint(_NATIVE_KEY_REFUSAL_TYPES)
     detail = payload.get("detail")
     if set(payload) != {"detail"} or not isinstance(detail, str):
         return False
