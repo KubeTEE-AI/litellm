@@ -1462,8 +1462,8 @@ async def test_signed_balance_reads_the_callers_own_team_with_exact_decimals():
     assert response.json() == {
         "hotkey": hotkey,
         "credited_usd": "1",
-        "used_usd": "0.30000000000000004",
-        "remaining_usd": "0.69999999999999996",
+        "used_usd": "0.3",
+        "remaining_usd": "0.7",
     }
     assert fixture.verifications == [("GET", target, b"")]
     [(headers, team_id)] = fixture.team_info_requests
@@ -1486,14 +1486,16 @@ async def test_signed_balance_reads_the_callers_own_team_with_exact_decimals():
             "0.12345678901234567",
             (
                 "123456789012345678901234567890",
-                "0.12345678901234567",
-                "123456789012345678901234567889.87654321098765433",
+                "0.123457",
+                "123456789012345678901234567889.876543",
             ),
         ),
-        ("1e-07", "0", ("0.0000001", "0", "0.0000001")),
+        ("1e-07", "0", ("0", "0", "0")),
+        ("2.0000015", "0.0000005", ("2.000002", "0", "2.000002")),
+        ("1", "0.3140000000000001", ("1", "0.314", "0.686")),
     ],
 )
-async def test_balance_amounts_are_exact_decimal_strings(max_budget, spend, expected):
+async def test_balance_amounts_are_micro_usd_decimal_strings(max_budget, spend, expected):
     fixture = SignedGatewayFixture()
     hotkey = fixture.caller.ss58_address
     fixture.teams[(f"Bearer {DERIVED_KEY}", hotkey)] = (200, team_info_body(hotkey, max_budget, spend))

@@ -26,7 +26,7 @@ import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from decimal import Context, Decimal, Inexact, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact, InvalidOperation
 from typing import Any, NamedTuple
 
 import bittensor as bt
@@ -109,6 +109,14 @@ def _decimal_string(value: Decimal) -> str:
     return formatted.rstrip("0").rstrip(".") if "." in formatted else formatted
 
 
+_MICRO_USD = Decimal("0.000001")
+
+
+def _micro_usd(value: Decimal) -> Decimal:
+    """Round to whole micro-USD: LiteLLM keeps spend as a float."""
+    return value.quantize(_MICRO_USD, rounding=ROUND_HALF_EVEN, context=Context(prec=4096))
+
+
 def _wire_decimal(value: Any, field: str) -> Decimal:
     if type(value) not in (int, Decimal):
         raise ValueError(f"native {field} must be a finite JSON number")
@@ -144,9 +152,9 @@ def balance_from_team_info(hotkey: str, payload: Any) -> dict[str, str]:
     team = payload.get("team_info")
     if not isinstance(team, dict) or team.get("team_id") != hotkey:
         raise ValueError("native team-info response has no team record")
-    credited = _wire_decimal(team.get("max_budget"), "max_budget")
-    used = _wire_decimal(team.get("spend", 0), "spend")
     try:
+        credited = _micro_usd(_wire_decimal(team.get("max_budget"), "max_budget"))
+        used = _micro_usd(_wire_decimal(team.get("spend", 0), "spend"))
         remaining = max(Decimal(0), _EXACT.subtract(credited, used))
     except (Inexact, InvalidOperation) as error:
         raise ValueError("native balance requires unsupported exact arithmetic precision") from error
@@ -670,9 +678,9 @@ _GAMMA_COMPONENTS: dict[str, Any] = {
         "required": ["hotkey", "credited_usd", "used_usd", "remaining_usd"],
         "properties": {
             "hotkey": {"type": "string"},
-            "credited_usd": {"type": "string", "description": "Lifetime gamma credited, in USD (decimal string)."},
-            "used_usd": {"type": "string", "description": "Spent so far, in USD (decimal string)."},
-            "remaining_usd": {"type": "string", "description": "What the hotkey can still spend, in USD."},
+            "credited_usd": {"type": "string", "description": "Lifetime gamma credited, in USD (decimal string, rounded to 6 places)."},
+            "used_usd": {"type": "string", "description": "Spent so far, in USD (decimal string, rounded to 6 places)."},
+            "remaining_usd": {"type": "string", "description": "What the hotkey can still spend, in USD (credited minus used, at least 0)."},
         },
     },
 }
