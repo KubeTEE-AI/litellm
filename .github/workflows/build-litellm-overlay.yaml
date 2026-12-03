@@ -882,6 +882,9 @@ jobs:
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'
+          docker run --rm --entrypoint sh \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'for p in openssl-4.0 openssl-4.0-libcrypto openssl-4.0-libssl; do apk info -e "$p=4.0.4-r0" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4-r0"'
           echo "image ${REGISTRY}/${IMAGE_NAME}:${TAG} verified"
 
       - name: Stage the verified release candidate
