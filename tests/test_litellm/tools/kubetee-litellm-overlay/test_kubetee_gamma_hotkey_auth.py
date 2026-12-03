@@ -1679,6 +1679,84 @@ def assert_customer_spec(spec, public_base_url):
     assert "requestBody" not in operations[("/key/list", "get")]
     assert "parameters" not in operations[("/key/list", "get")]
     assert [parameter["name"] for parameter in operations[("/gamma/balance", "get")]["parameters"]] == ["hotkey"]
+    refused = customer_refused_body_fields()
+    for (path, _method), operation in operations.items():
+        for media in operation.get("requestBody", {}).get("content", {}).values():
+            body = media.get("schema", {})
+            if "$ref" in body:
+                body = spec["components"]["schemas"][body["$ref"].rsplit("/", 1)[1]]
+            assert not refused & set(body.get("properties", {})), (path, sorted(refused & set(body["properties"])))
+            assert not refused & set(body.get("required", [])), path
+
+
+def customer_refused_body_fields():
+    """Body fields native LiteLLM refuses, ignores or overwrites for a customer, read from litellm itself."""
+    from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
+    from litellm.proxy.auth.auth_utils import _BANNED_REQUEST_BODY_PARAMS
+    from litellm.proxy.litellm_pre_call_utils import _UNTRUSTED_ROOT_CONTROL_FIELDS
+    from litellm.types.router import CredentialLiteLLMParams
+
+    return (
+        frozenset(_BANNED_REQUEST_BODY_PARAMS)
+        | frozenset(clientside_credential_keys)
+        | frozenset(CredentialLiteLLMParams.model_fields)
+        | frozenset(_UNTRUSTED_ROOT_CONTROL_FIELDS)
+        | {"custom_llm_provider", "api_type", "litellm_call_id", "litellm_logging_obj"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_openapi_drops_body_fields_native_litellm_refuses_for_customers():
+    fixture = SignedGatewayFixture()
+    refused_inline = [
+        "api_base",
+        "base_url",
+        "api_key",
+        "api_type",
+        "api_version",
+        "custom_llm_provider",
+        "litellm_call_id",
+        "litellm_logging_obj",
+        "logger_fn",
+        "user_config",
+        "vertex_project",
+        "aws_region_name",
+    ]
+    embeddings = fixture.native_spec["paths"]["/v1/embeddings"]["post"]["requestBody"]["content"]["application/json"]
+    embeddings["schema"]["properties"].update({name: {"type": "string"} for name in refused_inline})
+    embeddings["schema"]["properties"]["timeout"] = {"type": "number"}
+    embeddings["schema"]["required"] = ["model", "api_base", "custom_llm_provider"]
+    responses = fixture.native_spec["paths"]["/v1/responses"]["post"]["requestBody"]["content"]["application/json"]
+    fixture.native_spec["components"]["schemas"]["ResponsesBody"] = {
+        "type": "object",
+        "required": ["model", "input", "api_key"],
+        "properties": {
+            "model": {"type": "string"},
+            "input": {"type": "string"},
+            "api_key": {"type": "string"},
+            "base_url": {"type": "string"},
+            "aws_web_identity_token": {"type": "string"},
+            "store": {"type": "boolean"},
+        },
+    }
+    responses["schema"] = {"$ref": "#/components/schemas/ResponsesBody"}
+    fixture.native_spec["components"]["schemas"]["ModelCard"]["properties"]["api_base"] = {"type": "string"}
+    native_before = json.dumps(fixture.native_spec, sort_keys=True)
+
+    response = await call(native_application(fixture), "GET", "/gamma/openapi.json")
+
+    assert response.status_code == 200, response.text
+    spec = response.json()
+    assert_customer_spec(spec, PUBLIC_BASE_URL)
+    operations = operations_of(spec)
+    embedding_body = operations[("/v1/embeddings", "post")]["requestBody"]["content"]["application/json"]["schema"]
+    assert sorted(embedding_body["properties"]) == ["model", "timeout"]
+    assert embedding_body["required"] == ["model"]
+    responses_body = spec["components"]["schemas"]["ResponsesBody"]
+    assert sorted(responses_body["properties"]) == ["input", "model", "store"]
+    assert responses_body["required"] == ["model", "input"]
+    assert "api_base" in spec["components"]["schemas"]["ModelCard"]["properties"], "response schemas stay native"
+    assert json.dumps(fixture.native_spec, sort_keys=True) == native_before, "the native spec must not be mutated"
 
 
 @pytest.mark.asyncio

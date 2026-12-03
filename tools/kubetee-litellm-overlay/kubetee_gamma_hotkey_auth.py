@@ -854,6 +854,76 @@ def _referenced_components(roots: Any, components: Mapping[str, Any]) -> dict[st
     return selected
 
 
+def customer_refused_body_fields() -> frozenset[str]:
+    """Top-level request-body fields a customer cannot use, read from native LiteLLM (imported, never copied).
+
+    - ``_BANNED_REQUEST_BODY_PARAMS``: ``is_request_body_safe`` -> ``_check_banned_params`` refuses each with 400
+      unless an admin opts in (``allow_client_side_credentials`` / ``configurable_clientside_auth_params``).
+    - ``clientside_credential_keys`` (``api_key``) and ``CredentialLiteLLMParams`` fields (``api_version``,
+      regions, Vertex/AWS/Azure credentials): ``router_attempt.attempt_kwargs`` merges the request over the
+      deployment (``{**params, **call}``), so a body value replaces the operator's upstream credential or
+      endpoint setting; a customer holds no credential for KubeTEE backends.
+    - ``custom_llm_provider`` and ``api_type``: provider routing, overridden by the same merge (``api_type`` is
+      in ``clientside_credential_handler``'s admin-config list).
+    - ``_UNTRUSTED_ROOT_CONTROL_FIELDS`` (``logger_fn``, ``callbacks``, ...): ``add_litellm_data_to_request``
+      pops them from every request body.
+    - ``litellm_call_id`` and ``litellm_logging_obj``: the proxy overwrites both on every request
+      (``common_request_processing``); the logging object is not JSON at all.
+    """
+    from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
+    from litellm.proxy.auth.auth_utils import _BANNED_REQUEST_BODY_PARAMS
+    from litellm.proxy.litellm_pre_call_utils import _UNTRUSTED_ROOT_CONTROL_FIELDS
+    from litellm.types.router import CredentialLiteLLMParams
+
+    return (
+        frozenset(_BANNED_REQUEST_BODY_PARAMS)
+        | frozenset(clientside_credential_keys)
+        | frozenset(CredentialLiteLLMParams.model_fields)
+        | frozenset(_UNTRUSTED_ROOT_CONTROL_FIELDS)
+        | {"custom_llm_provider", "api_type", "litellm_call_id", "litellm_logging_obj"}
+    )
+
+
+def _drop_refused_body_fields(
+    paths: Mapping[str, Mapping[str, Any]], schemas: dict[str, Any], refused: frozenset[str]
+) -> None:
+    """Remove refused fields from each operation's top-level request-body schema and its ``required`` list.
+
+    Native refuses them at the body's top level, so nested schemas (messages, tools) and response schemas are
+    left as LiteLLM wrote them. A body given as a ``$ref`` (or ``allOf`` of refs) is edited in this spec's own
+    copy of the component.
+    """
+
+    def strip(schema: Any, seen: set[str]) -> None:
+        if not isinstance(schema, dict):
+            return
+        reference = schema.get("$ref")
+        if isinstance(reference, str):
+            name = reference.rsplit("/", 1)[1]
+            if name not in seen:
+                seen.add(name)
+                strip(schemas.get(name), seen)
+            return
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            for field in refused & properties.keys():
+                del properties[field]
+        required = schema.get("required")
+        if isinstance(required, list):
+            kept = [field for field in required if field not in refused]
+            if kept:
+                schema["required"] = kept
+            else:
+                del schema["required"]
+        for part in schema.get("allOf", []):
+            strip(part, seen)
+
+    for item in paths.values():
+        for operation in item.values():
+            for media in operation.get("requestBody", {}).get("content", {}).values():
+                strip(media.get("schema"), set())
+
+
 def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> dict[str, Any]:
     """Filter LiteLLM's own OpenAPI spec to the customer operations, signed with btauth/1."""
     native_paths = native.get("paths")
@@ -914,6 +984,7 @@ def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> d
     if set(schemas) & set(_GAMMA_COMPONENTS):
         raise ValueError("native OpenAPI schema names clash with KubeTEE Gamma schemas")
     schemas.update(copy.deepcopy(_GAMMA_COMPONENTS))
+    _drop_refused_body_fields(paths, schemas, customer_refused_body_fields())
     components["securitySchemes"] = {"btauth": dict(BTAUTH_SCHEME)}
     info = native.get("info", {})
     return {
