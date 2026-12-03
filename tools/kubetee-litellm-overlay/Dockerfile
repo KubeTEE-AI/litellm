@@ -30,6 +30,10 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476a
     uv pip install --python /app/.venv/bin/python --no-deps --offline /tmp/semver-3.1.3-py3-none-any.whl \
     && rm -f /tmp/semver-3.1.3-py3-none-any.whl
 
+# CVE-2026-107494 and CVE-2026-124709: upgrade the inherited OpenSSL 4.0.3-r8 to
+# the fixed 4.0.4-r0. apk verifies the packages with the image's signing keys.
+RUN apk add --no-cache openssl-4.0=4.0.4-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0
+
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
 # kubetee_binding.py: the kubetee.attestation.v1 report_data construction
