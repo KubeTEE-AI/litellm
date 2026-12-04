@@ -124,9 +124,12 @@ def validate_redpill_deployment(params: Mapping | Any, model_info: Mapping | Any
             raise ValueError(f"{ERROR}; no automatic non-TEE fallback")
 
 
-def validate_redpill_config(config: Mapping) -> None:
+def validate_redpill_config(config: Mapping, *, resolved: bool = False) -> None:
     for deployment in config.get("model_list") or []:
-        validate_redpill_deployment(deployment.get("litellm_params") or {}, deployment.get("model_info"))
+        params = effective_params(deployment.get("litellm_params") or {})
+        if resolved:
+            params["_redpill_credential_source"] = "runtime"
+        validate_redpill_deployment(params, deployment.get("model_info"))
 
 
 def apply_redpill_tee_trust() -> bool:
@@ -173,7 +176,7 @@ def apply_redpill_tee_trust() -> bool:
     if not getattr(original_get_config, "_redpill_guard", False):
         async def guarded_config(self: Any, *args: Any, **kwargs: Any) -> Any:
             config = await original_get_config(self, *args, **kwargs)
-            validate_redpill_config(config)
+            validate_redpill_config(config, resolved=True)
             return config
         guarded_config._redpill_guard = True
         proxy.ProxyConfig.get_config = guarded_config

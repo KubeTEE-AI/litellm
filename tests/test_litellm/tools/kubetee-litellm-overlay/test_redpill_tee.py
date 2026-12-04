@@ -214,6 +214,45 @@ def test_proxy_config_guard_applies_to_future_tee_models():
         }]})
 
 
+def write_config(tmp_path: Path, **overrides: object) -> str:
+    import yaml
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"model_list": [{
+        "model_name": "qwen/qwen3.8-27b",
+        "litellm_params": redpill_deployment_values(**overrides),
+    }]}))
+    return str(path)
+
+
+@pytest.mark.asyncio
+async def test_config_reload_after_startup_accepts_the_resolved_environment_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+    monkeypatch.setenv("REDPILL_API_KEY", "resolved-secret")
+    redpill_tee.apply_redpill_tee_trust()
+    config = await ProxyConfig().get_config(config_file_path=write_config(tmp_path))
+    assert config["model_list"][0]["litellm_params"]["api_key"] == "resolved-secret"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key, environment_key", [
+    ("leaked-literal", "resolved-secret"),
+    ("os.environ/REDPILL_API_KEY", None),
+])
+async def test_config_reload_rejects_a_key_not_from_the_pod_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_key: str, environment_key: str | None,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+    if environment_key is None:
+        monkeypatch.delenv("REDPILL_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("REDPILL_API_KEY", environment_key)
+    redpill_tee.apply_redpill_tee_trust()
+    with pytest.raises(ValueError, match="TEE-only"):
+        await ProxyConfig().get_config(config_file_path=write_config(tmp_path, api_key=api_key))
+
+
 @pytest.mark.asyncio
 async def test_admin_api_create_rejects_resolved_secret_before_persistence():
     from litellm.proxy.management_endpoints.model_management_endpoints import add_model_to_db
