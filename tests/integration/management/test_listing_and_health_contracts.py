@@ -58,8 +58,8 @@ def test_budget_duration_schedules_reset_at_the_next_standardized_boundary(gatew
         assert abs((_utc(rows[0]["reset_at"]) - expected).total_seconds()) <= 3, (rows, expected)
 
 
-@pytest.mark.parametrize("budget_duration", ["1mo", "1month", "1months"])
-def test_one_month_budget_resets_on_the_first_of_next_month_however_the_unit_is_spelled(
+@pytest.mark.parametrize("budget_duration", ["12mo", "12months", "12mos"])
+def test_twelve_month_budget_resets_on_january_first_however_the_unit_is_spelled(
     gateway: Gateway, budget_duration: str
 ) -> None:
     with gateway.scenario() as scenario:
@@ -71,12 +71,7 @@ def test_one_month_budget_resets_on_the_first_of_next_month_however_the_unit_is_
         )
         assert len(rows) == 1, rows
         created_at: Final = _utc(rows[0]["created_at"])
-        next_month: Final = (
-            datetime(created_at.year + 1, 1, 1, tzinfo=timezone.utc)
-            if created_at.month == 12
-            else datetime(created_at.year, created_at.month + 1, 1, tzinfo=timezone.utc)
-        )
-        assert _utc(rows[0]["reset_at"]) == next_month, rows
+        assert _utc(rows[0]["reset_at"]) == datetime(created_at.year + 1, 1, 1, tzinfo=timezone.utc), rows
 
 
 def test_admin_health_counts_every_deployment_and_reports_a_live_one_healthy(gateway: Gateway) -> None:

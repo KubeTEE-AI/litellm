@@ -8,7 +8,7 @@ on:
         required: false
         type: string
       base_tag:
-        description: "Upstream litellm-database tag override (optional; default = env.DEFAULT_BASE_TAG)"
+        description: "Upstream litellm tag override (optional; default = env.DEFAULT_BASE_TAG)"
         required: false
         type: string
   push:
@@ -18,7 +18,7 @@ on:
       - "tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/ci/**"
-      - "scripts/type_check_gate.py"
+      - "litellm/scripts/type_check_gate.py"
       - ".github/scripts/kubetee_release_evidence.py"
       - ".github/workflows/build-litellm-overlay.yaml"
 
@@ -99,11 +99,16 @@ env:
   # (block GET /v1/videos list — global store, no per-key scoping),
   # kubetee_attestation.py (client-facing TDX attestation), sitecustomize.py
   # (east-west client cert loading).
-  # Base source: upstream tag v1.110.2, commit c3cafa378264.
+  # Base source: upstream tag v1.112.2. From 1.112 upstream publishes only
+  # ghcr.io/berriai/litellm (litellm-database stopped after 1.110.4).
   # The image below is the published multi-architecture index, not an amd64 child.
-  DEFAULT_BASE_TAG: 1.110.2
-  # v1.110.2 multi-architecture index verified with BerriAI's cosign key.
-  DEFAULT_BASE_DIGEST: sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
+  UPSTREAM_COMMIT: 9188ff7f8306f9be0ccf5f70fd6481d4c80c19ac
+  BASE_REPOSITORY: ghcr.io/berriai/litellm
+  DEFAULT_BASE_TAG: 1.112.2
+  # v1.112.2 multi-architecture index verified with BerriAI's cosign key.
+  DEFAULT_BASE_DIGEST: sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f
+  # BerriAI/project-releaser run that signed that index.
+  UPSTREAM_RELEASER_SHA: e5ede2b97304504240114894ec21f0a09490fe65
 
 jobs:
   build-and-push:
@@ -223,49 +228,47 @@ jobs:
           echo "evidence_name=litellm-${TAG}-release-evidence" >> "$GITHUB_OUTPUT"
           echo "Resolved TAG=${TAG} BASE_TAG=${BASE_TAG}"
 
-      - name: Verify stable v1.110.2 core matches the packaged release
+      - name: Verify the stable upstream core matches the packaged release
         run: |
           git fetch --no-tags --depth=1 https://github.com/BerriAI/litellm.git \
-            c3cafa3782642685ef10777e4c5931400c0a7176
+            "$UPSTREAM_COMMIT"
           # The upstream package stays verbatim. KubeTEE additions are
           # separately measured modules copied from tools by the stage below;
           # these must not be hidden in the actual upstream import tree.
-          unexpected="$(git diff --name-only c3cafa3782642685ef10777e4c5931400c0a7176 HEAD -- \
-              litellm litellm-proxy-extras enterprise docker ui litellm-rust \
-              schema.prisma Dockerfile pyproject.toml Cargo.toml tests/unit \
-              tests/integration tests/e2e)"
+          unexpected="$(git diff --name-only "$UPSTREAM_COMMIT" HEAD -- \
+              litellm pyproject.toml uv.lock tests/unit tests/integration tests/e2e \
+              ':(exclude)litellm/scripts/type_check_gate.py')"
           if [ -n "$unexpected" ]; then
             printf 'Unexpected upstream source differences:\n%s\n' "$unexpected" >&2
             exit 1
           fi
           unstaged="$(git diff --name-only HEAD -- \
-              litellm litellm-proxy-extras enterprise docker ui litellm-rust \
-              schema.prisma Dockerfile pyproject.toml Cargo.toml tests/unit \
-              tests/integration tests/e2e)"
+              litellm pyproject.toml uv.lock tests/unit tests/integration tests/e2e \
+              ':(exclude)litellm/scripts/type_check_gate.py')"
           if [ -n "$unstaged" ]; then
             printf 'Unstaged release changes:\n%s\n' "$unstaged" >&2
             exit 1
           fi
           untracked="$(git ls-files --others --exclude-standard -- \
-              litellm litellm-proxy-extras enterprise docker ui litellm-rust \
-              schema.prisma Dockerfile pyproject.toml Cargo.toml tests/unit \
-              tests/integration tests/e2e)"
+              litellm pyproject.toml uv.lock tests/unit tests/integration tests/e2e \
+              ':(exclude)litellm/scripts/type_check_gate.py')"
           if [ -n "$untracked" ]; then
             printf 'Untracked release sources:\n%s\n' "$untracked" >&2
             exit 1
           fi
-          cmp schema.prisma litellm/proxy/schema.prisma
-          cmp schema.prisma litellm-proxy-extras/litellm_proxy_extras/schema.prisma
-          test -z "$(git diff --name-only c3cafa3782642685ef10777e4c5931400c0a7176 HEAD -- \
-            schema.prisma litellm/proxy/schema.prisma \
-            litellm-proxy-extras/litellm_proxy_extras/schema.prisma)"
-          printf 'Runtime core, package inputs and Prisma schemas match upstream v1.110.2.\n'
+          cmp litellm/schema.prisma litellm/proxy/schema.prisma
+          cmp litellm/schema.prisma litellm/proxy-extras/litellm_proxy_extras/schema.prisma
+          test -z "$(git diff --name-only "$UPSTREAM_COMMIT" HEAD -- \
+            litellm/schema.prisma litellm/proxy/schema.prisma \
+            litellm/proxy-extras/litellm_proxy_extras/schema.prisma)"
+          printf 'Runtime core, package inputs and Prisma schemas match upstream v%s.\n' "$DEFAULT_BASE_TAG"
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/source:ro" \
             -w /app \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} -c "
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} -c "
           from pathlib import Path
           import litellm
           import litellm_enterprise
@@ -282,7 +285,7 @@ jobs:
               if relative not in excluded
               and (source / relative).read_bytes() != (base / relative).read_bytes())
           if changed or removed:
-              raise SystemExit(f'Core differs from packaged v1.110.2: {changed}, missing checkout paths: {sorted(removed)}')
+              raise SystemExit(f'Core differs from the packaged release: {changed}, missing checkout paths: {sorted(removed)}')
           print('Upstream source and every packaged Python module match the stable release')
           "
 
@@ -301,11 +304,12 @@ jobs:
           # never as a native application import or core dependency.
           cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> /tmp/litellm-test-requirements.txt
           docker run --rm \
+            --user 0:0 \
             -v /tmp/kubetee-test-uv:/usr/local/bin/uv:ro \
             -v /tmp/litellm-test-requirements.txt:/tmp/requirements.txt:ro \
             -v /tmp/litellm-overlay-test-deps:/workspace \
             --entrypoint /usr/local/bin/uv \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             pip install --quiet --target /workspace/test-deps \
               --python /app/.venv/bin/python \
               --requirement /tmp/requirements.txt
@@ -316,11 +320,13 @@ jobs:
           test ! -d /tmp/litellm-overlay-test-deps/test-deps/litellm_enterprise
           # Assert the packaged public and enterprise APIs are one coherent base.
           docker run --rm -v "$PWD/tests:/tests:ro" \
+            --user 0:0 \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} -c \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} -c \
             'from pathlib import Path; import litellm._internal_context as context; assert Path(context.__file__).resolve().is_relative_to(Path("/app/.venv")), context.__file__; from litellm._internal_context import internal_sub_call; from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles; print(Path(context.__file__).resolve())'
           # Public checkout and exact packaged enterprise share one import source.
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LITELLM_LOCAL_MODEL_COST_MAP=True \
             -e LITELLM_MASTER_KEY=unit-test-key \
@@ -330,7 +336,7 @@ jobs:
             -v "$PWD/tests:/tests:ro" \
             -w /tests/unit \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           import pytest
@@ -348,12 +354,13 @@ jobs:
           '
           # Protocol fixture replaces module objects: own isolated process.
           docker run --rm \
+            --user 0:0 \
             -e LITELLM_MASTER_KEY=unit-test-key \
             -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -369,12 +376,13 @@ jobs:
           # the exact base image, including valid/invalid cost fields and the
           # hidden_params cost ledger. Own isolated process: mocks the callbacks.
           docker run --rm \
+            --user 0:0 \
             -e LITELLM_MASTER_KEY=unit-test-key \
             -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -392,12 +400,13 @@ jobs:
           # gate, /v1 evidence-path fix). Own isolated process: mutates module
           # globals (registry loader, breakers, pinned key).
           docker run --rm \
+            --user 0:0 \
             -e LITELLM_MASTER_KEY=unit-test-key \
             -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -414,12 +423,13 @@ jobs:
           # (the U+2014 em-dash fallback-header bug). Own isolated process:
           # monkeypatches _backend_evidence / breaker_guard on the module.
           docker run --rm \
+            --user 0:0 \
             -e LITELLM_MASTER_KEY=unit-test-key \
             -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -434,13 +444,14 @@ jobs:
           # forwarding, management denial, insufficient_balance mapping,
           # /gamma/balance and discovery). NO -k filter.
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LITELLM_MASTER_KEY=unit-test-key \
             -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -454,6 +465,7 @@ jobs:
           # Gamma hotkey middleware attachment and startup safety. NO -k filter.
           # Own process: imports the real proxy with the sitecustomize hook.
           docker run --rm \
+            --user 0:0 \
             --network none \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LITELLM_LOCAL_MODEL_COST_MAP=True \
@@ -462,7 +474,7 @@ jobs:
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -477,6 +489,7 @@ jobs:
           # Sentinel nonce store, bridge-key vector, mTLS client). NO -k filter.
           # Own process: binds loopback fake Redis and Sentinel servers.
           docker run --rm \
+            --user 0:0 \
             --network none \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LITELLM_MASTER_KEY=unit-test-key \
@@ -484,7 +497,7 @@ jobs:
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -498,13 +511,14 @@ jobs:
           # Firecrawl self-hosted authentication and sitecustomize worker loader.
           # NO -k filter: the broad selection above deselects every test here.
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LITELLM_MASTER_KEY=unit-test-key \
             -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -518,6 +532,7 @@ jobs:
           # RedPill TEE-only transport and config guards. NO -k filter: the broad
           # selection above keeps only the streaming test of this file.
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LITELLM_LOCAL_MODEL_COST_MAP=True \
             -e LITELLM_MASTER_KEY=unit-test-key \
@@ -525,7 +540,7 @@ jobs:
             -v /tmp/litellm-overlay-test-deps:/workspace:ro \
             -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -538,6 +553,7 @@ jobs:
           '
           # Public checkout and exact packaged enterprise share one import source.
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LITELLM_LOCAL_MODEL_COST_MAP=True \
             -e LITELLM_MASTER_KEY=unit-test-key \
@@ -547,7 +563,7 @@ jobs:
             -v "$PWD/tests:/tests:ro" \
             -w /tests/unit \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c '
           import sys
           sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
@@ -565,20 +581,20 @@ jobs:
 
       - name: Verify upstream base with BerriAI's signed release identity
         env:
-              UPSTREAM_IMAGE: ghcr.io/berriai/litellm-database@${{ env.DEFAULT_BASE_DIGEST }}
+              UPSTREAM_IMAGE: ${{ env.BASE_REPOSITORY }}@${{ env.DEFAULT_BASE_DIGEST }}
         run: |
           # BerriAI switched to Sigstore keyless signing on 2026-11-15:
           # https://github.com/BerriAI/litellm/discussions/48242
           # The central project-releaser workflow dispatches the scoped LiteLLM
           # release app. Verify that exact certificate and Rekor bundle against
-          # the immutable v1.110.2 image index, not a platform-only copy.
+          # the immutable upstream image index, not a platform-only copy.
           cosign verify \
             --certificate-identity 'https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main' \
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
             "${UPSTREAM_IMAGE}"
           python3 - "${DEFAULT_BASE_TAG}" "${DEFAULT_BASE_DIGEST}" <<'PY'
           import json, sys, urllib.request
-          repository = 'berriai/litellm-database'
+          repository = 'berriai/litellm'
           with urllib.request.urlopen(f'https://ghcr.io/token?service=ghcr.io&scope=repository:{repository}:pull') as response:
               token = json.load(response)['token']
           request = urllib.request.Request(
@@ -596,25 +612,25 @@ jobs:
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
             "${UPSTREAM_IMAGE}" \
             | tee /tmp/kubetee-upstream-release-verification.json
-          python3 - <<'PY'
-          import json
+          python3 - "${DEFAULT_BASE_DIGEST}" "${BASE_REPOSITORY}" "${UPSTREAM_RELEASER_SHA}" <<'PY'
+          import json, sys
           with open('/tmp/kubetee-upstream-release-verification.json') as f:
               proof = json.load(f)
-              expected_digest = 'sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff'
-              expected_repository = 'ghcr.io/berriai/litellm-database'
+              expected_digest, expected_repository, expected_releaser = sys.argv[1:4]
               for signature in proof:
                   image = signature['critical']['image']
                   assert image['docker-manifest-digest'] == expected_digest, image
                   assert signature['critical']['identity']['docker-reference'] == expected_repository
-                  assert signature['optional']['githubWorkflowSha'] == 'ff7354704d3ae5a319e8ca48f0ab17037b042e84'
+                  assert signature['optional']['githubWorkflowSha'] == expected_releaser
                   assert signature['optional']['githubWorkflowRepository'] == 'BerriAI/project-releaser'
-          print('Verified exact v1.110.2 index and upstream release workflow identity.')
+          print(f'Verified exact {expected_repository} index and upstream release workflow identity.')
           PY
 
       - name: Verify native aiohttp transport compatibility
         run: |
           docker run --rm --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} -c "
+            --user 0:0 \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} -c "
           from litellm.llms.custom_httpx import http_handler
           from unittest.mock import patch
           with (patch.object(http_handler, 'AIOHTTP_SO_KEEPALIVE', True),
@@ -674,8 +690,11 @@ jobs:
           grep -q 'COPY.*kubetee_gamma_gateway' Dockerfile
           grep -q 'from kubetee_gamma_hotkey_bindings import install_on_import' sitecustomize.py
           grep -q 'assert_installed as assert_hotkey_auth' kubetee-entrypoint.sh
-          test "$BASE_TAG" = "1.110.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
-          test "$DEFAULT_BASE_DIGEST" = "sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff"
+          test "$BASE_TAG" = "1.112.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
+          test "$DEFAULT_BASE_DIGEST" = "sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f"
+          grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
+          grep -qxF "FROM ${BASE_REPOSITORY}@\${BASE_DIGEST}" Dockerfile
+          grep -qxF 'exec /app/docker-entrypoint.sh "$@"' kubetee-entrypoint.sh
           # Route guard must block the video list call type.
           grep -q 'avideo_list' kubetee_route_guard.py
           grep -q 'KubeTEERouteGuard' kubetee_route_guard.py
@@ -701,10 +720,11 @@ jobs:
           # a SYNC def returns None and every request 500s (kubetee.1 incident
           # 2026-10-05). Both hooks MUST be coroutine functions.
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/overlay" \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c "
           import sys, inspect
           sys.path.insert(0, '/overlay')
@@ -753,12 +773,13 @@ jobs:
       - name: Smoke test modules against the base image
         run: |
           cd tools/kubetee-litellm-overlay
-          docker pull ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST}
+          docker pull ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST}
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/overlay" \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c "
           import sys
           sys.path.insert(0, '/overlay')

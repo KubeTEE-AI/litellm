@@ -1,6 +1,6 @@
 # KubeTEE LiteLLM gateway overlay image.
 #
-# One layer of measured KubeTEE code on top of the upstream litellm-database
+# One layer of measured KubeTEE code on top of the upstream litellm
 # runtime (wolfi + python3.13 venv at /app/.venv + prisma + pgbouncer).
 # Everything the gateway runs that is NOT upstream litellm ships here, so
 # the TDX measurement chain covers it:
@@ -19,19 +19,18 @@
 # Tags: <upstream>-kubetee.N (e.g. 1.108.9-kubetee.1). Never reuse a tag.
 # BASE_DIGEST is the cosign-verified upstream multi-architecture index.
 # The AMD64 build resolves and records the matching child image digest.
-ARG BASE_TAG=1.110.2
-ARG BASE_DIGEST=sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
-FROM ghcr.io/berriai/litellm-database@${BASE_DIGEST}
+# From 1.112 upstream publishes only ghcr.io/berriai/litellm (litellm-database
+# stopped after 1.110.4); it carries prisma and pgbouncer and runs as 65532.
+ARG BASE_TAG=1.112.2
+ARG BASE_DIGEST=sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f
+FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 
-# CVE-2026-140095: replace the inherited semver 3.1.0 with its fixed 3.1.3.
-# Verify the upstream PyPI wheel before installing it with no extra dependencies.
-ADD --checksum=sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835 https://files.pythonhosted.org/packages/6c/9b/62a54478970a9a56b08cef0fb95d8fd1ae22f4859565bcb3fea0395ed92d/semver-3.1.3-py3-none-any.whl /tmp/semver-3.1.3-py3-none-any.whl
-RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
-    uv pip install --python /app/.venv/bin/python --no-deps --offline /tmp/semver-3.1.3-py3-none-any.whl \
-    && rm -f /tmp/semver-3.1.3-py3-none-any.whl
+# The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
+# writes under root-owned /run, so the image stays root instead of 65532.
+USER root
 
-# CVE-2026-107494 and CVE-2026-124709: upgrade the inherited OpenSSL 4.0.3-r8 to
-# the fixed 4.0.4-r0. apk verifies the packages with the image's signing keys.
+# CVE-2026-107494 and CVE-2026-124709: the base ships openssl-4.0 4.0.4-r0 but
+# still the 4.0.3-r8 libcrypto/libssl. apk verifies with the image's signing keys.
 RUN apk add --no-cache openssl-4.0=4.0.4-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0
 
 # The Gamma SDK target holds only closure packages absent from this exact base.
@@ -89,6 +88,6 @@ COPY kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ea
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 
-# Wrap the base ENTRYPOINT (docker/prod_entrypoint.sh): strict key custody
+# Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.
 ENTRYPOINT ["/app/docker/kubetee-entrypoint.sh"]
