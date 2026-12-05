@@ -5,8 +5,9 @@ OpenAI Token Counter implementation using the Responses API /input_tokens endpoi
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Final
 
+import httpx
 import openai
 from pydantic import JsonValue
 from typing_extensions import assert_never
@@ -18,13 +19,13 @@ from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.anthropic.messages.context_management import AnthropicContextManagementError
 from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_params, unconvertible_blocks_error
 from litellm.llms.anthropic.messages.responses_adapters.handler import (
-    count_view_messages,
-    preserve_system_instructions,
+    count_messages_as_sent,
+    preserves_system_instructions,
 )
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
     LiteLLMAnthropicToResponsesAPIAdapter,
 )
-from litellm.llms.base_llm.base_utils import BaseTokenCounter
+from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_timeout
 from litellm.llms.openai.common_utils import OpenAIError, decoded_json_object, get_openai_credentials
 from litellm.llms.openai.responses.count_tokens.handler import (
     OpenAICountTokensHandler,
@@ -64,6 +65,7 @@ def _workload_identity_config(
 class _CountCredential:
     api_base: str | None
     credential: str | OpenAIWorkloadIdentityConfig
+    timeout: float | httpx.Timeout | None
 
 
 def _count_credential(deployment: Mapping[str, object] | None, model_label: str) -> _CountCredential | OpenAIError:
@@ -85,7 +87,9 @@ def _count_credential(deployment: Mapping[str, object] | None, model_label: str)
                 "workload identity on the deployment, or OPENAI_API_KEY in the proxy environment."
             ),
         )
-    return _CountCredential(api_base=credentials.api_base, credential=credential)
+    return _CountCredential(
+        api_base=credentials.api_base, credential=credential, timeout=deployment_timeout(litellm_params)
+    )
 
 
 def _count_error(model_to_use: str, request_model: str, message: str, status_code: int) -> TokenCountResponse:
@@ -100,32 +104,6 @@ def _count_error(model_to_use: str, request_model: str, message: str, status_cod
     )
 
 
-async def _sent_messages(
-    model: str,
-    messages: Sequence[Mapping[str, object]],
-    tools: Sequence[Mapping[str, object]] | None,
-    system: object,
-    messages_format: TokenCountMessagesFormat,
-    context_management: CountContextManagement | None,
-) -> Sequence[Mapping[str, object]] | AnthropicContextManagementError:
-    match messages_format:
-        case "openai":
-            return messages
-        case "anthropic":
-            try:
-                return await count_view_messages(
-                    model=model,
-                    messages=messages,
-                    tools=tools,
-                    system=system,
-                    context_management=context_management,
-                )
-            except AnthropicContextManagementError as error:
-                return error
-        case _:
-            assert_never(messages_format)
-
-
 class OpenAITokenCounter(BaseTokenCounter):
     """Token counter implementation for OpenAI provider using the Responses API."""
 
@@ -136,12 +114,6 @@ class OpenAITokenCounter(BaseTokenCounter):
         return custom_llm_provider == LlmProviders.OPENAI.value
 
     @staticmethod
-    def _system_instructions(system: object) -> str | None:
-        if system is None or isinstance(system, str):
-            return system
-        return LiteLLMAnthropicToResponsesAPIAdapter.system_blocks_to_instructions(system) or None
-
-    @staticmethod
     def _responses_request_parts(
         model_to_use: str,
         messages: Sequence[Mapping[str, object]],
@@ -149,7 +121,7 @@ class OpenAITokenCounter(BaseTokenCounter):
         system: object,
         messages_format: TokenCountMessagesFormat,
         output_format: JsonValue,
-        preserve_instructions: bool = False,
+        request_params: Mapping[str, object] = MappingProxyType({}),
     ) -> ResponsesCountRequestParts:
         match messages_format:
             case "anthropic":
@@ -159,13 +131,13 @@ class OpenAITokenCounter(BaseTokenCounter):
                     system=system,
                     tools=tools,
                     output_format=output_format,
-                    preserve_system_instructions=preserve_instructions,
+                    preserve_system_instructions=preserves_system_instructions(request_params),
                 )
             case "openai":
                 input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
                     [dict(message) for message in messages]
                 )
-                fallback_instructions: Final = OpenAITokenCounter._system_instructions(system)
+                fallback_instructions: Final = LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system)
                 return OpenAICountTokensConfig.count_request_parts(
                     input_items, instructions if instructions is not None else fallback_instructions, tools
                 )
@@ -177,7 +149,7 @@ class OpenAITokenCounter(BaseTokenCounter):
         model_to_use: str,
         messages: list[dict[str, object]] | None,
         contents: list[dict[str, object]] | None,
-        deployment: dict[str, Any] | None = None,
+        deployment: Mapping[str, object] | None = None,
         request_model: str = "",
         tools: list[dict[str, object]] | None = None,
         system: object = None,
@@ -185,6 +157,7 @@ class OpenAITokenCounter(BaseTokenCounter):
         output_format: JsonValue = None,
         context_management: CountContextManagement | None = None,
         chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
+        count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> TokenCountResponse | None:
         """
         Count tokens using OpenAI's Responses API /input_tokens endpoint.
@@ -212,8 +185,13 @@ class OpenAITokenCounter(BaseTokenCounter):
                 rejected_before_provider_call=True,
             )
 
-        sent_messages: Final = await _sent_messages(
-            model_to_use, messages, tools, system, messages_format, context_management
+        sent_messages: Final = await count_messages_as_sent(
+            model=model_to_use,
+            messages=messages,
+            tools=tools,
+            system=system,
+            messages_format=messages_format,
+            context_management=context_management,
         )
         if isinstance(sent_messages, AnthropicContextManagementError):
             return TokenCountResponse(
@@ -238,9 +216,7 @@ class OpenAITokenCounter(BaseTokenCounter):
             system=system,
             messages_format=messages_format,
             output_format=output_format,
-            preserve_instructions=preserve_system_instructions(
-                {**(as_str_mapping((deployment or {}).get("litellm_params")) or {}), **chat_params}
-            ),
+            request_params=as_str_mapping(None if deployment is None else deployment.get("litellm_params")) or {},
         )
 
         # If no input items were produced (e.g., system-only messages), fall back to local counting
@@ -257,6 +233,7 @@ class OpenAITokenCounter(BaseTokenCounter):
                 tools=counted_tools,
                 instructions=instructions,
                 text=text,
+                timeout=resolved.timeout,
             ),
             model_to_use,
             request_model,
@@ -276,7 +253,9 @@ class OpenAITokenCounter(BaseTokenCounter):
         body: Final = native_count_request(request, model_to_use, policy)
         return await self._counted(
             resolved,
-            lambda api_key, api_base: openai_count_tokens_handler.post_count_request(body, api_key, api_base),
+            lambda api_key, api_base: openai_count_tokens_handler.post_count_request(
+                body, api_key, api_base, resolved.timeout
+            ),
             model_to_use,
             request_model,
         )

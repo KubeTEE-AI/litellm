@@ -129,6 +129,65 @@ def test_get_optional_params_with_allowed_openai_params():
     assert optional_params["reasoning_effort"] == reasoning_effort
 
 
+@pytest.mark.parametrize(
+    "allowlist",
+    ["user", "seed, user", "seed user", '["user"]', {"user": True}],
+    ids=["bare-string", "comma-separated", "space-separated", "json-list-string", "dict"],
+)
+def test_get_optional_params_reads_param_names_from_a_string_or_dict_allowlist(
+    monkeypatch: pytest.MonkeyPatch, allowlist: str | dict[str, bool]
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    optional_params: Final = get_optional_params(
+        model="cf/llama-3.1-70b-instruct",
+        custom_llm_provider="cloudflare",
+        allowed_openai_params=allowlist,
+        user="end-user-1",
+    )
+
+    assert optional_params["user"] == "end-user-1"
+
+
+def test_get_optional_params_an_allowlist_that_is_no_string_mapping_or_sequence_allowlists_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    optional_params: Final = get_optional_params(
+        model="cf/llama-3.1-70b-instruct",
+        custom_llm_provider="cloudflare",
+        allowed_openai_params=5,
+        user="end-user-1",
+    )
+
+    assert "user" not in optional_params
+
+
+@pytest.mark.parametrize(
+    "allowlist",
+    [
+        ["dimensions"],
+        "dimensions",
+        "dimensions,user",
+        "dimensions encoding_format",
+        '["dimensions"]',
+        {"dimensions": True},
+    ],
+    ids=["list", "bare-string", "comma-separated", "space-separated", "json-list-string", "dict"],
+)
+def test_get_optional_params_embeddings_keeps_dimensions_the_allowlist_names(
+    allowlist: list[str] | str | dict[str, bool],
+):
+    optional_params: Final = get_optional_params_embeddings(
+        model="text-embedding-ada-002",
+        custom_llm_provider="openai",
+        dimensions=256,
+        allowed_openai_params=allowlist,
+        drop_params=False,
+    )
+
+    assert optional_params["dimensions"] == 256
+
+
 def test_allowed_openai_params_does_not_forward_unset_params():
     """
     Regression test for https://github.com/BerriAI/litellm/issues/25697
@@ -487,30 +546,20 @@ def test_azure_tool_choice(api_version):
         )
 
 
-@pytest.mark.parametrize(
-    "model, provider, should_drop",
-    [("command-r", "cohere", True), ("gpt-3.5-turbo", "openai", False)],
-)
-def test_drop_params_parallel_tool_calls(model, provider, should_drop):
+def test_drop_params_keeps_parallel_tool_calls_the_provider_supports():
     """
     https://github.com/BerriAI/litellm/issues/4584
     """
     response = litellm.utils.get_optional_params(
-        model=model,
-        custom_llm_provider=provider,
+        model="gpt-3.5-turbo",
+        custom_llm_provider="openai",
         response_format={"type": "json"},
         parallel_tool_calls=True,
         drop_params=True,
     )
 
-    print(response)
-
-    if should_drop:
-        assert "response_format" not in response
-        assert "parallel_tool_calls" not in response
-    else:
-        assert "response_format" in response
-        assert "parallel_tool_calls" in response
+    assert "response_format" in response
+    assert "parallel_tool_calls" in response
 
 
 def test_dynamic_drop_additional_params_stream_options():
@@ -1674,6 +1723,45 @@ def test_optional_params_with_additional_drop_params():
     assert "red" not in optional_params["extra_body"]
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "model"),
+    [
+        ("openai", "text-embedding-3-small"),
+        ("azure_ai", "embed-v-4-0"),
+        ("nvidia_nim", "nvidia/nv-embed-v1"),
+        ("cohere", "embed-v4.0"),
+        ("mistral", "mistral-embed"),
+        ("jina_ai", "jina-embeddings-v3"),
+        ("vertex_ai", "text-embedding-005"),
+        ("gemini", "gemini-embedding-001"),
+        ("bedrock", "cohere.embed-english-v3"),
+        ("bedrock", "unmapped-embedding-model"),
+        ("voyage", "voyage-3"),
+        ("infinity", "BAAI/bge-small-en-v1.5"),
+        ("ollama", "nomic-embed-text"),
+    ],
+)
+def test_embedding_additional_drop_params_removes_provider_specific_params(custom_llm_provider: str, model: str):
+    without_extras: Final = get_optional_params_embeddings(model=model, custom_llm_provider=custom_llm_provider)
+    forwarded: Final = get_optional_params_embeddings(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        input_type="search_query",
+        truncate="END",
+    )
+    assert forwarded != without_extras, f"{custom_llm_provider} never forwards the extras, so the case proves nothing"
+
+    dropped: Final = get_optional_params_embeddings(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        input_type="search_query",
+        truncate="END",
+        additional_drop_params=["input_type", "truncate"],
+    )
+
+    assert dropped == without_extras
+
+
 def test_azure_ai_cohere_embed_input_type_param():
     optional_params = get_optional_params_embeddings(
         model="embed-v-4-0",
@@ -1880,19 +1968,19 @@ def test_store_param_passed_through_openai_azure():
     assert optional_params_false["store"] is False
 
 
-def test_cohere_drop_params_removes_unsupported_response_format(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cohere_drop_params_removes_unsupported_param(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
     params: Final = get_optional_params(
         model="command-r-plus-08-2024",
         custom_llm_provider="cohere",
-        response_format={"type": "json_object"},
+        parallel_tool_calls=True,
         drop_params=True,
     )
-    assert "response_format" not in params
+    assert "parallel_tool_calls" not in params
 
 
 @pytest.mark.parametrize("drop_params", [False, None])
-def test_cohere_drop_params_rejects_unsupported_response_format(
+def test_cohere_drop_params_rejects_unsupported_param(
     drop_params: bool | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
@@ -1900,13 +1988,13 @@ def test_cohere_drop_params_rejects_unsupported_response_format(
         get_optional_params(
             model="command-r-plus-08-2024",
             custom_llm_provider="cohere",
-            response_format={"type": "json_object"},
+            parallel_tool_calls=True,
             drop_params=drop_params,
         )
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_cohere_completion_drops_response_format_from_request(
+def test_cohere_completion_sends_json_object_response_format(
     respx_mock: respx.MockRouter,
 ) -> None:
     route: Final = respx_mock.post("https://api.cohere.com/v2/chat")
@@ -1916,13 +2004,16 @@ def test_cohere_completion_drops_response_format_from_request(
         model="cohere/command-r-plus-08-2024",
         messages=[{"role": "user", "content": "hello"}],
         response_format={"type": "json_object"},
-        drop_params=True,
         api_key="test-api-key",
         client=HTTPHandler(),
     )
 
     request_body: Final = json.loads(route.calls[0].request.content)
-    assert request_body == {"model": "command-r-plus-08-2024", "messages": [{"role": "user", "content": "hello"}]}
+    assert request_body == {
+        "model": "command-r-plus-08-2024",
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {"type": "json_object"},
+    }
 
 
 @pytest.mark.respx(assert_all_called=True)

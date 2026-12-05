@@ -3,7 +3,7 @@
 #
 #   1. east-west mTLS material  -> /run/kubetee-eastwest (CDH/Trustee, fail-closed)
 #
-# then exec the base litellm-database entrypoint (docker/prod_entrypoint.sh)
+# then exec the base litellm entrypoint (/app/docker-entrypoint.sh)
 # with the original CMD args. Public TLS stays cert-manager litellm-tls
 # (/etc/tls) per the 2026-10-24 re-scope — the ACME per-boot path is cut.
 # Strict per-boot in-TEE custody lands on the EAST-WEST identity with the
@@ -22,4 +22,4 @@ if [ -n "${KUBETEE_GAMMA_AUTH_FACTORY+set}" ]; then
   /app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; assert_hotkey_auth(_app)'
 fi
 
-exec /app/docker/prod_entrypoint.sh "$@"
+exec /app/docker-entrypoint.sh "$@"

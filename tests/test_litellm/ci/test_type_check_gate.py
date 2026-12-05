@@ -21,7 +21,7 @@ from typing import Final, Protocol, cast
 from unittest import mock
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[3]
-_SCRIPTS: Final = _REPO_ROOT / "scripts"
+_SCRIPTS: Final = _REPO_ROOT / "litellm" / "scripts"
 
 
 def _load_checkout_script(name: str, alias: str) -> ModuleType:
