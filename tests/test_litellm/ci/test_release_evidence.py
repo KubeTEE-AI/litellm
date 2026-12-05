@@ -355,11 +355,10 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("cosign verify", self.workflow)
 
     def test_semver_security_fix_is_verified_in_the_built_image(self) -> None:
+        # From 1.112.2 the upstream base already ships the fixed semver 3.1.3, so the
+        # wheel backport is gone; the built-image check keeps CVE-2026-140095 closed.
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
-        artifact = "semver-3.1.3-py3-none-any.whl"
-        self.assertIn("ADD --checksum=sha256:3d0612c1d1e7fd52371329f466b0de4a84ffb57fc082b546b9d90657ce77b835", dockerfile)
-        self.assertIn(artifact, dockerfile)
-        self.assertIn("--no-deps --offline", dockerfile)
+        self.assertNotIn("semver-3.1.0", dockerfile)
         self.assertIn('version("semver") == "3.1.3"', self.workflow)
 
     def test_openssl_security_fix_is_verified_in_the_built_image(self) -> None:
