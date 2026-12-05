@@ -354,6 +354,16 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("--exit-code 1", self.workflow)
         self.assertIn("cosign verify", self.workflow)
 
+    def test_response_priced_mcp_admission_is_an_unfiltered_release_gate(self) -> None:
+        # LiteLLM 1.112 skips the budget check for MCP calls it classifies as free; the overlay keeps
+        # provider-invoiced servers (response_cost_field) charging. The gate must run, not be -k deselected.
+        gate = "/tests/test_litellm/tools/kubetee-litellm-overlay/test_mcp_charging_admission.py"
+        self.assertIn(gate, self.workflow)
+        tail = self.workflow.split(gate, 1)[0].rsplit("pytest.main([", 1)[1]
+        self.assertNotIn('"-k"', tail)
+        module = (_REPO_ROOT / "tools/kubetee-litellm-overlay/kubetee_mcp_provider_costs.py").read_text(encoding="utf-8")
+        self.assertIn("_install_response_priced_admission()\n", module)
+
     def test_semver_security_fix_is_verified_in_the_built_image(self) -> None:
         # From 1.112.2 the upstream base already ships the fixed semver 3.1.3, so the
         # wheel backport is gone; the built-image check keeps CVE-2026-140095 closed.

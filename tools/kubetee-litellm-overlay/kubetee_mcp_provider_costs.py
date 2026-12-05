@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -7,14 +8,17 @@ import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from mcp.types import CallToolResult, TextContent
 from pydantic import JsonValue, TypeAdapter
 
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.types.mcp import MCPPostCallResponseObject
+from litellm.types.mcp import MCPPostCallResponseObject, MCPServerCostInfo
+
+if TYPE_CHECKING:
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _FLOAT: Final = TypeAdapter(float)
 _JSON: Final = TypeAdapter(JsonValue)
@@ -356,5 +360,52 @@ def _install_metadata_bridge() -> None:
     Logging.async_post_mcp_tool_call_hook = hook_with_provider_metadata
 
 
+def _response_priced(cost_info: object) -> bool:
+    """A server whose price comes from the provider's invoice charges for every tool call.
+
+    Any ``response_cost_field`` value counts, even a malformed one: billing then fails
+    visibly in the post-call hook, and admission must not have waved the call through.
+    """
+    info: Final = _mapping(cost_info)
+    return info is not None and info.get("response_cost_field") is not None
+
+
+def _install_response_priced_admission() -> None:
+    """Keep provider-invoiced MCP servers under the budget check.
+
+    LiteLLM 1.112 skips the budget check for an MCP tool call it classifies as free
+    (``auth_checks.is_zero_cost_mcp_tool_call``) and only knows static prices. Without
+    this, an exhausted key or team could keep calling Firecrawl and Desearch, whose
+    cost arrives in the response. Both patched names are resolved at call time:
+    ``mcp_server_charges_for_tool_calls`` through a function-local import and
+    ``_server_free_price_for`` as a module global of ``auth_checks``.
+    """
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.mcp_server import cost_calculator
+
+    original_charges: Final = cost_calculator.mcp_server_charges_for_tool_calls
+    if not getattr(original_charges, "_kubetee_response_priced", False):
+
+        @functools.wraps(original_charges)
+        def charges_for_tool_calls(cost_info: MCPServerCostInfo | None) -> bool:
+            return _response_priced(cost_info) or original_charges(cost_info)
+
+        setattr(charges_for_tool_calls, "_kubetee_response_priced", True)
+        cost_calculator.mcp_server_charges_for_tool_calls = charges_for_tool_calls
+
+    original_free: Final = auth_checks._server_free_price_for  # pyright: ignore[reportPrivateUsage]  # the upstream decision point being wrapped
+    if not getattr(original_free, "_kubetee_response_priced", False):
+
+        @functools.wraps(original_free)
+        def server_free_price_for(tool_name: str, server: MCPServer) -> bool:
+            if _response_priced((server.mcp_info or {}).get("mcp_server_cost_info")):
+                return False
+            return original_free(tool_name, server)
+
+        setattr(server_free_price_for, "_kubetee_response_priced", True)
+        setattr(auth_checks, "_server_free_price_for", server_free_price_for)
+
+
 _install_metadata_bridge()
+_install_response_priced_admission()
 proxy_handler_instance: Final = MCPResponseCostLogger()

@@ -393,6 +393,27 @@ jobs:
               "/tests/test_litellm/tools/kubetee-litellm-overlay/test_mcp_provider_costs.py",
           ]))
           '
+          # Response-priced MCP admission gate (LiteLLM 1.112 skips the budget check for
+          # tool calls it thinks are free; Firecrawl/Desearch bill from the response).
+          # NO -k filter. Own process: replaces the global MCP server manager.
+          docker run --rm \
+            --user 0:0 \
+            -e LITELLM_MASTER_KEY=unit-test-key \
+            -e LITELLM_LOCAL_MODEL_COST_MAP=True \
+            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
+            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
+            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
+            --entrypoint /app/.venv/bin/python \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
+            -c '
+          import sys
+          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
+          import pytest
+          raise SystemExit(pytest.main([
+              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
+              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_mcp_charging_admission.py",
+          ]))
+          '
           # Registry matcher / evidence-path security gates. NO -k filter on
           # purpose: the broad regression selection above would deselect these,
           # and they are release gates (any-active-record matching, 90-day
