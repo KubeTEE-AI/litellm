@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
@@ -31,6 +32,26 @@ METADATA: Final = {
     }
 }
 EXPECTED_ERROR: Final = {"error": {"code": "invalid_provider_cost", "message": module._ERROR["error"]["message"]}}
+
+
+class FakeJobStore:
+    def __init__(self) -> None:
+        self.writes: list[tuple[str, object]] = []
+        self.stored: dict[str, object] = {}
+
+    async def claim(self, key: str, cost: float) -> bool:
+        if key in self.stored:
+            if self.stored[key] != cost:
+                raise ValueError("conflicting prior invoice")
+            return False
+        self.writes.append((key, cost))
+        self.stored[key] = cost
+        return True
+
+
+class UnavailableJobStore:
+    async def claim(self, _key: str, _cost: float) -> bool:
+        raise RuntimeError("Redis unavailable")
 
 
 def _kwargs() -> dict[str, object]:
@@ -246,3 +267,141 @@ async def test_invalid_meta_cost_is_rejected_as_an_mcp_error(cost: object) -> No
     assert json.loads(forwarded.content[0].text) == EXPECTED_ERROR
     assert forwarded.is_error is True
     assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == 0.0
+
+
+def _credits_kwargs(*, idempotent: bool = False, tool_name: str = "firecrawl_search") -> dict[str, object]:
+    return {
+        "user_api_key_hash": "synthetic-key-hash",
+        "mcp_tool_call_metadata": {
+            "name": "firecrawl_check_crawl_status" if idempotent else tool_name,
+            "server_name": "firecrawl",
+            "arguments": {"id": "00000000-0000-4000-8000-000000000001"},
+            "mcp_server_cost_info": {
+                "response_cost_field": "creditsUsed",
+                "credit_rate_usd": 0.0003,
+                **({"idempotent_per_job": True} if idempotent else {}),
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_cost"),
+    [
+        ({"creditsUsed": 2, "data": []}, 0.0006),
+        ({"markdown": "ok", "metadata": {"creditsUsed": 1}}, 0.0003),
+    ],
+)
+@pytest.mark.asyncio
+async def test_real_credits_convert_to_usd(payload: dict[str, object], expected_cost: float) -> None:
+    response = _response([payload])
+    returned = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == pytest.approx(expected_cost)
+    assert returned.mcp_tool_call_response == response.mcp_tool_call_response
+
+
+@pytest.mark.asyncio
+async def test_crawl_creation_without_usage_has_no_statement_cost() -> None:
+    returned = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(tool_name="firecrawl_crawl"), response_obj=_response([{"id": "job-1", "url": "/v2/crawl/job-1"}]), start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == 0.0
+
+
+@pytest.mark.asyncio
+async def test_map_without_upstream_credits_charges_its_configured_call_unit() -> None:
+    kwargs: Final = {**_credits_kwargs(tool_name="firecrawl_map")}
+    metadata: Final[Mapping[str, object]] = module._mapping(kwargs.get("mcp_tool_call_metadata")) or {}
+    cost_info: Final[dict[str, object]] = dict(module._mapping(metadata.get("mcp_server_cost_info")) or {})
+    cost_info["fallback_credits_by_tool"] = {"firecrawl_map": 1}
+    kwargs["mcp_tool_call_metadata"] = {**metadata, "mcp_server_cost_info": cost_info}
+    returned = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs=kwargs, response_obj=_response([{"links": ["https://kubetee.ai"], "id": "fixture-id"}]), start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == pytest.approx(0.0003)
+
+
+@pytest.mark.asyncio
+async def test_search_missing_usage_fails_instead_of_becoming_free() -> None:
+    response = _response([{"success": True, "data": {"web": []}}])
+    returned = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == 0.0
+    assert isinstance(returned.mcp_tool_call_response[0], TextContent)
+    assert json.loads(returned.mcp_tool_call_response[0].text) == EXPECTED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_job_selector_does_not_reject_normal_search_billing() -> None:
+    kwargs = _credits_kwargs()
+    metadata: Final[Mapping[str, object]] = module._mapping(kwargs.get("mcp_tool_call_metadata")) or {}
+    cost_info: Final[dict[str, object]] = dict(module._mapping(metadata.get("mcp_server_cost_info")) or {})
+    cost_info["idempotent_per_job"] = "firecrawl_check_crawl_status"
+    kwargs["mcp_tool_call_metadata"] = {**metadata, "mcp_server_cost_info": cost_info}
+    returned = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs=kwargs, response_obj=_response([{"creditsUsed": 2}]), start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == pytest.approx(0.0006)
+
+
+@pytest.mark.asyncio
+async def test_terminal_crawl_is_charged_once_per_caller_and_job() -> None:
+    store = FakeJobStore()
+    logger = module.MCPResponseCostLogger(job_store=store)
+    response = _response([{"status": "completed", "total": 2, "creditsUsed": 2, "data": []}])
+    first = await logger.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(idempotent=True), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    repeated = await logger.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(idempotent=True), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    assert first.hidden_params.response_cost == pytest.approx(0.0006)
+    assert repeated.hidden_params.response_cost == 0.0
+    assert repeated.mcp_tool_call_response == response.mcp_tool_call_response
+    assert len(store.writes) == 1
+
+
+@pytest.mark.asyncio
+async def test_job_claim_is_scoped_to_the_real_server_name() -> None:
+    store = FakeJobStore()
+    logger = module.MCPResponseCostLogger(job_store=store)
+    response = _response([{"status": "completed", "creditsUsed": 2}])
+    for server_name in ("firecrawl-staging", "firecrawl-production"):
+        kwargs = _credits_kwargs(idempotent=True)
+        metadata = module._mapping(kwargs.get("mcp_tool_call_metadata")) or {}
+        kwargs["mcp_tool_call_metadata"] = {**metadata, "server_name": server_name}
+        result = await logger.async_post_mcp_tool_call_hook(kwargs=kwargs, response_obj=response, start_time=NOW, end_time=NOW)
+        assert result.hidden_params.response_cost == pytest.approx(0.0006)
+    assert len(store.writes) == 2
+
+
+@pytest.mark.parametrize("payload", [
+    {"status": "scraping", "total": 2, "creditsUsed": 2},
+    {"status": "completed", "total": 2, "creditsUsed": 2, "next": "/v2/crawl/job?skip=1"},
+])
+@pytest.mark.asyncio
+async def test_incomplete_crawl_retries_are_not_to_be_charged_yet(payload: dict[str, object]) -> None:
+    store = FakeJobStore()
+    logger = module.MCPResponseCostLogger(job_store=store)
+    returned = await logger.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(idempotent=True), response_obj=_response([payload]), start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == 0.0
+    assert store.writes == []
+
+
+@pytest.mark.parametrize("store", [None, UnavailableJobStore()])
+@pytest.mark.asyncio
+async def test_terminal_invoice_requires_the_caller_and_durable_claim(store: FakeJobStore | UnavailableJobStore | None) -> None:
+    logger = module.MCPResponseCostLogger(job_store=store)
+    kwargs = _credits_kwargs(idempotent=True)
+    if store is None:
+        kwargs["user_api_key_hash"] = None
+    response = _response([{"status": "completed", "total": 2, "creditsUsed": 2}])
+    returned = await logger.async_post_mcp_tool_call_hook(kwargs=kwargs, response_obj=response, start_time=NOW, end_time=NOW)
+    assert returned.hidden_params.response_cost == 0.0
+    assert isinstance(returned.mcp_tool_call_response[0], TextContent)
+    assert json.loads(returned.mcp_tool_call_response[0].text) == EXPECTED_ERROR
