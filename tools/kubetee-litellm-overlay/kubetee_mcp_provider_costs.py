@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
-from typing import Final
+from decimal import Decimal, InvalidOperation
+from typing import Final, Protocol, cast
 
 from mcp.types import CallToolResult, TextContent
 from pydantic import JsonValue, TypeAdapter
@@ -65,9 +67,47 @@ def _text_costs(content: TextContent, field: str) -> tuple[float, ...] | None:
         payload: Final = _JSON.validate_json(content.text)
     except ValueError:
         return None
-    if not isinstance(payload, dict) or field not in payload:
+    if not isinstance(payload, dict):
         return None
-    return (_numeric_cost(payload[field], field),)
+    if field in payload:
+        return (_numeric_cost(payload[field], field),)
+    metadata: Final = _mapping(payload.get("metadata"))
+    if metadata is not None and field in metadata:
+        return (_numeric_cost(metadata[field], field),)
+    return None
+
+
+def _credit_rate_usd(kwargs: dict[str, object]) -> float | None:
+    metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata"))
+    cost_info: Final = _mapping((metadata or {}).get("mcp_server_cost_info"))
+    configured: Final = (cost_info or {}).get("credit_rate_usd")
+    if configured is None:
+        return None
+    rate: Final = _numeric_cost(configured, "credit_rate_usd")
+    if rate == 0:
+        raise ValueError("credit_rate_usd must be positive")
+    return rate
+
+
+def _idempotent_per_job(kwargs: dict[str, object]) -> bool:
+    metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata"))
+    cost_info: Final = _mapping((metadata or {}).get("mcp_server_cost_info"))
+    enabled: Final = (cost_info or {}).get("idempotent_per_job", False)
+    if isinstance(enabled, str):
+        return enabled == (metadata or {}).get("name")
+    if not isinstance(enabled, bool):
+        raise TypeError("idempotent_per_job must be a boolean or a tool name")
+    return enabled
+
+
+def _usd(quantity: float, rate: float | None) -> float:
+    try:
+        cost = float(Decimal(str(quantity)) * (Decimal(str(rate)) if rate is not None else Decimal(1)))
+    except (InvalidOperation, OverflowError) as error:
+        raise ValueError("invalid credit conversion") from error
+    if not math.isfinite(cost) or cost < 0:
+        raise ValueError("credit conversion must produce finite, non-negative USD")
+    return cost
 
 
 _RAW_RESULT_META: Final = "_kubetee_mcp_raw_result_meta"
@@ -75,33 +115,112 @@ _NO_META: Final = object()
 _ERROR_TEXT: Final = json.dumps(_ERROR, sort_keys=True)
 
 
-def _response_cost(response: MCPPostCallResponseObject, field: str, result_meta: object = _NO_META) -> float | None:
+def _response_cost(
+    response: MCPPostCallResponseObject,
+    field: str,
+    result_meta: object = _NO_META,
+    credit_rate_usd: float | None = None,
+) -> float | None:
     unique_costs: set[float] = set()
     if result_meta is not _NO_META:
         meta: Final = _mapping(result_meta)
-        if meta is None or field not in meta:
-            return None
-        try:
+        if meta is None:
+            raise ValueError("raw result metadata must be a mapping")
+        if field in meta:
             unique_costs.add(_numeric_cost(meta[field], field))
-        except ValueError:
-            return None
     for content in response.mcp_tool_call_response:
         if not isinstance(content, TextContent):
             continue
-        try:
-            costs = _text_costs(content, field)
-        except ValueError:
-            return None
+        costs = _text_costs(content, field)
         if costs is None:
-            if result_meta is _NO_META:
-                return None
             # Desearch exposes non-JSON text, list, and object results with the
             # authoritative cost in CallToolResult.meta (serialized as _meta).
             continue
         unique_costs.update(costs)
-    if len(unique_costs) != 1:
+    if not unique_costs:
         return None
-    return next(iter(unique_costs))
+    if len(unique_costs) != 1:
+        raise ValueError("conflicting provider cost totals")
+    return _usd(next(iter(unique_costs)), credit_rate_usd)
+
+
+class InvoiceJobStore(Protocol):
+    async def claim(self, key: str, cost: float) -> bool: ...
+
+
+class _RedisCacheCommands(Protocol):
+    async def async_set_cache(self, key: str, value: object, *, nx: bool, ttl: int) -> object | None: ...
+
+    async def async_get_cache(self, key: str, *, raise_on_error: bool) -> object: ...
+
+
+class RedisInvoiceJobStore:
+    def __init__(self) -> None:
+        from litellm.caching.redis_cache import RedisCache
+
+        self.cache = cast(  # cast-ok: RedisCache exposes these methods through its optional-kwargs aliases
+            _RedisCacheCommands,
+            RedisCache(namespace="kubetee-mcp-invoices"),
+        )
+
+    async def claim(self, key: str, cost: float) -> bool:
+        claimed: Final = await self.cache.async_set_cache(key, {"cost_usd": cost}, nx=True, ttl=31_536_000)
+        if claimed is True:
+            return True
+        existing: Final = await self.cache.async_get_cache(key, raise_on_error=True)
+        record: Final = _mapping(existing)
+        if record is not None and record.get("cost_usd") == cost:
+            return False
+        raise ValueError("invoice claim did not persist or conflicts with an existing claim")
+
+
+def _json_payload(content: TextContent) -> Mapping[str, object] | None:
+    try:
+        return _mapping(_JSON.validate_json(content.text))
+    except ValueError:
+        return None
+
+
+def _json_payloads(response: MCPPostCallResponseObject) -> tuple[Mapping[str, object], ...] | None:
+    payloads: Final = tuple(
+        _json_payload(content) if isinstance(content, TextContent) else None
+        for content in response.mcp_tool_call_response
+    )
+    if any(payload is None for payload in payloads):
+        return None
+    return cast(tuple[Mapping[str, object], ...], payloads)  # cast-ok: preceding None guard narrows every payload
+
+
+def _job_key(kwargs: dict[str, object]) -> str:
+    metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata")) or {}
+    arguments: Final = _mapping(metadata.get("arguments")) or {}
+    job_id: Final = arguments.get("id")
+    litellm_params: Final = _mapping(kwargs.get("litellm_params")) or {}
+    request_metadata: Final = _mapping(litellm_params.get("metadata")) or {}
+    caller: Final = request_metadata.get("user_api_key_hash")
+    tool: Final = metadata.get("name")
+    server: Final = metadata.get("mcp_server_name")
+    if not all(isinstance(value, str) and value for value in (job_id, caller, tool, server)):
+        raise ValueError("a server, caller, tool, and job id are required for one-shot billing")
+    identity: Final = [server, caller, tool, job_id]
+    digest: Final = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    return f"one-job:{digest}"
+
+
+def _terminal_job(payloads: Sequence[Mapping[str, object]]) -> bool | None:
+    if not payloads:
+        return None
+    checks: Final = {_job_terminal(payload) for payload in payloads}
+    return checks.pop() if len(checks) == 1 else None
+
+
+def _job_terminal(payload: Mapping[str, object]) -> bool | None:
+    status: Final = payload.get("status")
+    if payload.get("next") is not None or status == "scraping":
+        return False
+    if isinstance(status, str) and status in {"completed", "failed", "cancelled"}:
+        return True
+    return None
 
 
 def _invoice_error(response_obj: MCPPostCallResponseObject) -> MCPPostCallResponseObject:
@@ -116,6 +235,48 @@ def _invoice_error(response_obj: MCPPostCallResponseObject) -> MCPPostCallRespon
 
 
 class MCPResponseCostLogger(CustomLogger):
+    def __init__(self, job_store: InvoiceJobStore | None = None) -> None:
+        self.job_store: Final = job_store
+
+    async def _invoice_cost(self, kwargs: dict[str, object], response_obj: MCPPostCallResponseObject, field: str) -> float | None:
+        rate: Final = _credit_rate_usd(kwargs)
+        cost = _response_cost(
+            response_obj,
+            field,
+            kwargs.get(_RAW_RESULT_META, _NO_META),
+            credit_rate_usd=rate,
+        )
+        one_shot: Final = _idempotent_per_job(kwargs)
+        if one_shot:
+            tool_call_metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata"))
+            if tool_call_metadata is None or tool_call_metadata.get("name") != "firecrawl_check_crawl_status":
+                raise ValueError("idempotent_per_job is only valid for firecrawl_check_crawl_status")
+            payloads: Final = _json_payloads(response_obj)
+            terminal: Final = _terminal_job(payloads) if payloads is not None else None
+            if terminal is None:
+                return None
+            if terminal is False:
+                return 0.0
+        if cost is None:
+            if one_shot:
+                return None
+            metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata"))
+            cost_info: Final = _mapping((metadata or {}).get("mcp_server_cost_info"))
+            fallback_by_tool: Final = _mapping((cost_info or {}).get("fallback_credits_by_tool"))
+            tool_name: Final = (metadata or {}).get("name")
+            if fallback_by_tool is None or not isinstance(tool_name, str) or tool_name not in fallback_by_tool:
+                return None
+            cost = _usd(_numeric_cost(fallback_by_tool[tool_name], "fallback_credits_by_tool"), rate)
+        if not one_shot:
+            return cost
+        try:
+            store: Final = self.job_store or RedisInvoiceJobStore()
+            fresh: Final = await store.claim(_job_key(kwargs), cost)
+        except Exception as exc:  # noqa: BLE001  # no Redis exception may fabricate a customer charge
+            _LOGGER.error("MCP invoice claim failed: %s", type(exc).__name__)
+            return None
+        return cost if fresh else 0.0
+
     async def async_post_mcp_tool_call_hook(
         self,
         kwargs: dict[str, object],
@@ -129,9 +290,17 @@ class MCPResponseCostLogger(CustomLogger):
             return _invoice_error(response_obj)
         if field is None:
             return response_obj
-        cost: Final = _response_cost(response_obj, field, kwargs.get(_RAW_RESULT_META, _NO_META))
-        if cost is None:
+        try:
+            one_shot: Final = _idempotent_per_job(kwargs)
+            cost = await self._invoice_cost(kwargs, response_obj, field)
+        except (TypeError, ValueError):
             return _invoice_error(response_obj)
+        if cost is None:
+            metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata"))
+            if field == "creditsUsed" and not one_shot and (metadata or {}).get("name") == "firecrawl_crawl":
+                cost = 0.0
+            else:
+                return _invoice_error(response_obj)
         return response_obj.model_copy(
             update={"hidden_params": response_obj.hidden_params.model_copy(update={"response_cost": cost})}
         )
