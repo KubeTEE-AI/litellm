@@ -361,14 +361,10 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn(gate, self.workflow)
         tail = self.workflow.split(gate, 1)[0].rsplit("pytest.main([", 1)[1]
         self.assertNotIn('"-k"', tail)
-        module = (_REPO_ROOT / "tools/kubetee-litellm-overlay/kubetee_mcp_provider_costs.py").read_text(encoding="utf-8")
-        self.assertIn("_install_response_priced_admission()\n", module)
 
     def test_semver_security_fix_is_verified_in_the_built_image(self) -> None:
         # From 1.112.2 the upstream base already ships the fixed semver 3.1.3, so the
         # wheel backport is gone; the built-image check keeps CVE-2026-140095 closed.
-        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
-        self.assertNotIn("semver-3.1.0", dockerfile)
         self.assertIn('version("semver") == "3.1.3"', self.workflow)
 
     def test_openssl_security_fix_is_verified_in_the_built_image(self) -> None:

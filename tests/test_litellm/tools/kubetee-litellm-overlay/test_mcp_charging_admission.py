@@ -58,21 +58,17 @@ TAOSTATS: Final = {
 FREE: Final = {"url": "https://free.example.com/mcp", "transport": "http"}
 
 
-# The config loader leaves a background task that does not end on cancellation, so a per-test loop
-# (pytest-asyncio) never finishes its teardown. One private loop, never closed, keeps the tests synchronous.
-_LOOP: Final = asyncio.new_event_loop()
-
-
 def _install(monkeypatch: pytest.MonkeyPatch, servers: Mapping[str, Mapping[str, object]]) -> None:
-    # OAuth metadata discovery and DCR hydration only do network/DB I/O for auth; they do not touch pricing.
+    # The loader's three network paths (OAuth discovery, DCR hydration, tool listing) do not touch pricing.
     monkeypatch.setattr(MCPServerManager, "prime_oauth_metadata_discovery_for_servers", lambda self, servers: None)
+    monkeypatch.setattr(MCPServerManager, "initialize_tool_name_to_mcp_server_name_mapping", lambda self: None)
 
     async def _no_dcr(self: MCPServerManager, servers: object = None) -> None:
         return None
 
     monkeypatch.setattr(MCPServerManager, "hydrate_config_servers_dcr_clients", _no_dcr)
     manager: Final = MCPServerManager()
-    _LOOP.run_until_complete(
+    asyncio.run(
         manager.load_servers_from_config(
             {name: cast(MCPServerConfig, dict(config)) for name, config in servers.items()}  # cast-ok: Fleet YAML
         )
@@ -150,11 +146,32 @@ def test_malformed_response_cost_field_is_charging(monkeypatch: pytest.MonkeyPat
     assert auth_checks.is_zero_cost_mcp_tool_call(route=route, request_body=body) is False
 
 
-def test_classification_patch_is_installed_once() -> None:
+def test_installing_twice_keeps_charging_and_free_decisions(monkeypatch: pytest.MonkeyPatch) -> None:
+    module._install_response_priced_admission()
+    _install(monkeypatch, {"desearch": DESEARCH, "free": FREE})
+    charged_route, charged_body = _rest("desearch-web_search")
+    free_route, free_body = _rest("free-lookup")
+    assert auth_checks.is_zero_cost_mcp_tool_call(route=charged_route, request_body=charged_body) is False
+    assert auth_checks.is_zero_cost_mcp_tool_call(route=free_route, request_body=free_body) is True
+
+
+def test_startup_fails_when_admission_stops_consulting_the_wrapped_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    def always_free(route: str, request_body: Mapping[str, object]) -> bool:
+        return True
+
+    monkeypatch.setattr(auth_checks, "is_zero_cost_mcp_tool_call", always_free)
+    with pytest.raises(RuntimeError, match="no longer consults"):
+        module._install_response_priced_admission()
+
+
+def test_startup_fails_when_admission_binds_the_charge_helper_at_import_time(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.mcp_server import cost_calculator
 
-    assert getattr(cost_calculator.mcp_server_charges_for_tool_calls, "_kubetee_response_priced", False)
-    assert getattr(auth_checks._server_free_price_for, "_kubetee_response_priced", False)
-    module._install_response_priced_admission()
-    assert not getattr(cost_calculator.mcp_server_charges_for_tool_calls.__wrapped__, "_kubetee_response_priced", False)
-    assert not getattr(auth_checks._server_free_price_for.__wrapped__, "_kubetee_response_priced", False)
+    monkeypatch.setattr(
+        auth_checks,
+        "mcp_server_charges_for_tool_calls",
+        cost_calculator.mcp_server_charges_for_tool_calls.__wrapped__,
+        raising=False,
+    )
+    with pytest.raises(RuntimeError, match="bypassed"):
+        module._install_response_priced_admission()

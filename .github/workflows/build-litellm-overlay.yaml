@@ -345,6 +345,7 @@ jobs:
               "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
               "-o", "asyncio_mode=auto",
               "--ignore=/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_snp_evidence.py",
+              "--ignore=/tests/test_litellm/tools/kubetee-litellm-overlay/test_mcp_charging_admission.py",
               "/tests/test_litellm/tools/kubetee-litellm-overlay",
               "/tests/unit/proxy/auth/test_auth_utils.py",
               "/tests/unit/proxy/db/test_routing_prisma_wrapper.py",
@@ -398,6 +399,7 @@ jobs:
           # NO -k filter. Own process: replaces the global MCP server manager.
           docker run --rm \
             --user 0:0 \
+            --network none \
             -e LITELLM_MASTER_KEY=unit-test-key \
             -e LITELLM_LOCAL_MODEL_COST_MAP=True \
             -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
@@ -613,9 +615,9 @@ jobs:
             --certificate-identity 'https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main' \
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
             "${UPSTREAM_IMAGE}"
-          python3 - "${DEFAULT_BASE_TAG}" "${DEFAULT_BASE_DIGEST}" <<'PY'
+          python3 - "${DEFAULT_BASE_TAG}" "${DEFAULT_BASE_DIGEST}" "${BASE_REPOSITORY#ghcr.io/}" <<'PY'
           import json, sys, urllib.request
-          repository = 'berriai/litellm'
+          repository = sys.argv[3]
           with urllib.request.urlopen(f'https://ghcr.io/token?service=ghcr.io&scope=repository:{repository}:pull') as response:
               token = json.load(response)['token']
           request = urllib.request.Request(
@@ -716,6 +718,8 @@ jobs:
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
           grep -qxF "FROM ${BASE_REPOSITORY}@\${BASE_DIGEST}" Dockerfile
           grep -qxF 'exec /app/docker-entrypoint.sh "$@"' kubetee-entrypoint.sh
+          # The measured CRI policy pins UID/GID 0; the 1.112 base defaults to 65532.
+          grep -qxF 'USER root' Dockerfile
           # Route guard must block the video list call type.
           grep -q 'avideo_list' kubetee_route_guard.py
           grep -q 'KubeTEERouteGuard' kubetee_route_guard.py
@@ -1029,6 +1033,8 @@ jobs:
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'for p in openssl-4.0 openssl-4.0-libcrypto openssl-4.0-libssl; do apk info -e "$p=4.0.4-r0" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4-r0"'
+          test "$(docker image inspect -f '{{.Config.User}}' ${REGISTRY}/${IMAGE_NAME}:${TAG})" = root
+          test "$(docker run --rm --entrypoint id ${REGISTRY}/${IMAGE_NAME}:${TAG} -u)" = 0
           echo "image ${REGISTRY}/${IMAGE_NAME}:${TAG} verified"
 
       - name: Stage the verified release candidate

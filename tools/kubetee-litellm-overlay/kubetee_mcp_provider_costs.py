@@ -8,6 +8,7 @@ import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from types import CodeType, FunctionType, ModuleType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from mcp.types import CallToolResult, TextContent
@@ -403,7 +404,26 @@ def _install_response_priced_admission() -> None:
             return original_free(tool_name, server)
 
         setattr(server_free_price_for, "_kubetee_response_priced", True)
-        setattr(auth_checks, "_server_free_price_for", server_free_price_for)
+        auth_checks._server_free_price_for = server_free_price_for  # pyright: ignore[reportPrivateUsage]  # wraps the upstream free-price decision
+
+    _assert_admission_consults_patches(auth_checks, cost_calculator)
+
+
+def _code_names(code: CodeType) -> frozenset[str]:
+    nested: Final = (const for const in code.co_consts if isinstance(const, CodeType))
+    return frozenset(code.co_names).union(*(_code_names(inner) for inner in nested))
+
+
+def _assert_admission_consults_patches(auth_checks: ModuleType, cost_calculator: ModuleType) -> None:
+    """Fail gateway startup if a LiteLLM change routes MCP admission around the wrapped helpers."""
+    decision: Final = getattr(auth_checks, "is_zero_cost_mcp_tool_call", None)
+    names: Final = _code_names(decision.__code__) if isinstance(decision, FunctionType) else frozenset[str]()
+    missing: Final = {"mcp_server_charges_for_tool_calls", "_server_free_price_for"} - names
+    if missing:
+        raise RuntimeError(f"MCP admission no longer consults {sorted(missing)}: response-priced servers would be free")
+    shadow: Final = vars(auth_checks).get("mcp_server_charges_for_tool_calls")
+    if shadow is not None and shadow is not cost_calculator.mcp_server_charges_for_tool_calls:
+        raise RuntimeError("auth_checks binds mcp_server_charges_for_tool_calls at import time: the wrapper is bypassed")
 
 
 _install_metadata_bridge()
