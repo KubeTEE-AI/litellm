@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import urllib.error
 from pathlib import Path
 
 import jwt
@@ -314,6 +315,33 @@ def test_signing_keys_come_from_the_api_server_over_pinned_tls13(tmp_path, monke
     assert seen["context"].minimum_version == ssl.TLSVersion.TLSv1_3
     assert seen["context"].verify_mode == ssl.CERT_REQUIRED
     assert seen["context"].check_hostname is True
+
+
+def _api_server_serves(accept):
+    """kube-apiserver's /openid/v1/jwks produces only application/jwk-set+json.
+    Measured on the kubetee cluster (2026-12-06): Accept application/json gets
+    406 Not Acceptable; application/jwk-set+json, */* or no Accept gets 200."""
+    if accept is None:
+        return True
+    kinds = {part.split(";", 1)[0].strip() for part in accept.split(",")}
+    return bool(kinds & {"application/jwk-set+json", "application/*", "*/*"})
+
+
+def test_the_key_request_accepts_what_the_api_server_serves(tmp_path, monkeypatch):
+    (tmp_path / "token").write_text("gateway-identity\n")
+    (tmp_path / "ca.crt").write_bytes(_self_signed_ca())
+
+    class ApiServer:
+        def open(self, request, timeout):
+            if not _api_server_serves(request.get_header("Accept")):
+                raise urllib.error.HTTPError(request.full_url, 406, "Not Acceptable", {}, io.BytesIO(b""))
+            return io.BytesIO(json.dumps(_jwks((KID, SIGNING_KEY))).encode())
+
+    monkeypatch.setattr(metrics_auth, "_opener", lambda context: ApiServer())
+    document = metrics_auth.kubernetes_jwks(
+        str(tmp_path), {"KUBERNETES_SERVICE_HOST": "10.43.0.1", "KUBERNETES_SERVICE_PORT": "443"}
+    )
+    assert document["keys"][0]["kid"] == KID
 
 
 def test_the_guard_attaches_when_the_middleware_module_is_imported_later():
