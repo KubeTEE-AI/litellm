@@ -81,9 +81,11 @@ def kubernetes_jwks(account_dir: str = ACCOUNT_DIR, environ: Mapping[str, str] =
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     with open(os.path.join(account_dir, "token")) as handle:
         identity = handle.read().strip()
+    # The API server serves this route only as application/jwk-set+json and
+    # answers 406 Not Acceptable to Accept: application/json alone.
     request = urllib.request.Request(
         f"https://{host}:{port}/openid/v1/jwks",
-        headers={"Authorization": "Bearer " + identity, "Accept": "application/json"},
+        headers={"Authorization": "Bearer " + identity, "Accept": "application/jwk-set+json, application/json"},
     )
     with _opener(context).open(request, timeout=10) as response:
         return json.load(response)
