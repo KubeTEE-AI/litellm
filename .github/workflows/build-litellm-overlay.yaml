@@ -692,7 +692,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
+          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -703,6 +703,7 @@ jobs:
           expected='kubetee_attestation.py
           kubetee_binding.py
           kubetee_bootstrap.py
+          kubetee_code_guard.py
           kubetee_ea.py
           kubetee_ear.py
           kubetee_eastwest.py
@@ -713,8 +714,10 @@ jobs:
           kubetee_gamma_hotkey_bindings.py
           kubetee_glm_effort.py
           kubetee_health_latest.py
+          kubetee_import_hooks.py
           kubetee_mcp_provider_costs.py
           kubetee_mcp_trust.py
+          kubetee_metrics_auth.py
           kubetee_proof.py
           kubetee_route_guard.py
           redpill_tee.py
@@ -733,6 +736,17 @@ jobs:
           grep -q 'COPY.*kubetee_gamma_gateway' Dockerfile
           grep -q 'from kubetee_gamma_hotkey_bindings import install_on_import' sitecustomize.py
           grep -q 'assert_installed as assert_hotkey_auth' kubetee-entrypoint.sh
+          # Custom-code guardrails stay refused on every compile path and the
+          # opt-in metrics identity decides /metrics; sitecustomize installs
+          # both and the entrypoint asserts both before LiteLLM starts.
+          grep -q 'COPY.*kubetee_code_guard' Dockerfile
+          grep -q 'COPY.*kubetee_metrics_auth' Dockerfile
+          grep -q 'COPY.*kubetee_import_hooks' Dockerfile
+          grep -q '^kubetee_code_guard.install_on_import()$' sitecustomize.py
+          grep -q '^kubetee_metrics_auth.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()' kubetee-entrypoint.sh
+          grep -q 'compile_sandboxed' kubetee_code_guard.py
+          grep -q 'openid/v1/jwks' kubetee_metrics_auth.py
           test "$BASE_TAG" = "1.112.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
           test "$DEFAULT_BASE_DIGEST" = "sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
@@ -850,6 +864,10 @@ jobs:
           assert hasattr(kubetee_route_guard, 'kubetee_route_guard_logger')
           assert hasattr(kubetee_attestation, 'kubetee_attestation_logger')
           assert hasattr(kubetee_glm_effort, 'kubetee_glm_effort_logger')
+          # sitecustomize (imported above) refuses operator custom code.
+          import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
+          kubetee_code_guard.assert_installed()
+          kubetee_metrics_auth.assert_installed()
           # Both tee-pubkey arms must work — RSA is the live east-west key.
           from cryptography.hazmat.primitives.asymmetric import ec, rsa
           assert kubetee_ear.tee_pubkey_of(ec.generate_private_key(ec.SECP256R1()))['kty'] == 'EC'

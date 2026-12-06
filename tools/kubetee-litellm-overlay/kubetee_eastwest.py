@@ -21,17 +21,28 @@ Retry semantics match the retired fetch-certs init container: 180 attempts at
 2 s (~6 min) for the AA/KBS flow to come up, then fail-closed — the container
 exits non-zero and kubelet retries the pod (nothing serves without its mTLS
 material).
+
+``KUBETEE_EASTWEST_SOURCE`` chooses where the material comes from:
+
+    cdh    (default) fetch the three resources above through the CDH REST API.
+    files  the measured startup has already written ``ca.pem``, ``tls.crt``
+           and ``tls.key`` into ``KUBETEE_EASTWEST_DIR`` from the gateway's
+           sealed bundle. Nothing is fetched, so the CDH REST API can be
+           limited to ``attestation``; a missing, empty or symlinked file
+           fails closed at once.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import stat
 from typing import Final
 
 CDH_BASE: Final = os.environ.get("KUBETEE_CDH_BASE", "http://127.0.0.1:8006")
 EASTWEST_DIR: Final = os.environ.get("KUBETEE_EASTWEST_DIR", "/run/kubetee-eastwest")
 ROLE: Final = os.environ.get("EASTWEST_ROLE", "litellm")
+SOURCE_ENV: Final = "KUBETEE_EASTWEST_SOURCE"
 
 _RESOURCES: Final[dict[str, tuple[tuple[str, str], ...]]] = {
     "litellm": (
@@ -68,18 +79,44 @@ async def _fetch(http: object, path: str) -> bytes:
     raise EastWestError(f"failed to fetch {path} after {_FETCH_ATTEMPTS} attempts: {last}")
 
 
+def _placed(resources: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    """The material the measured startup wrote; refuse anything missing, empty or redirected."""
+    paths: dict[str, str] = {}
+    for _resource, name in resources:
+        path = os.path.join(EASTWEST_DIR, name)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            raise EastWestError(f"{name} was not placed in {EASTWEST_DIR}") from None
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise EastWestError(f"{name} in {EASTWEST_DIR} is not a non-empty regular file")
+        paths[name] = path
+    return paths
+
+
 async def fetch_eastwest() -> dict[str, str]:
-    """Fetch the east-west material for $EASTWEST_ROLE into the scratch dir.
+    """Establish the east-west material for $EASTWEST_ROLE in the scratch dir.
 
     Also writes the concatenated ``client.pem``/``server.pem`` pair the
     LiteLLM sync HTTPHandler path wants (``ssl_certificate``) — same bytes
     the retired fetch-certs.sh produced.
     """
-    import httpx
-
     resources = _RESOURCES.get(ROLE)
     if resources is None:
         raise EastWestError(f"unknown EASTWEST_ROLE={ROLE}")
+    source = os.environ.get(SOURCE_ENV, "cdh")
+    if source == "files":
+        paths = _placed(resources)
+    elif source == "cdh":
+        paths = await _fetch_all(resources)
+    else:
+        raise EastWestError(f"unknown {SOURCE_ENV}={source}")
+    return await _finish(paths)
+
+
+async def _fetch_all(resources: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    import httpx
+
     os.makedirs(EASTWEST_DIR, mode=0o700, exist_ok=True)
 
     paths: dict[str, str] = {}
@@ -92,7 +129,10 @@ async def fetch_eastwest() -> dict[str, str]:
                 f.write(data)
             os.chmod(dest, mode)
             paths[name] = dest
+    return paths
 
+
+async def _finish(paths: dict[str, str]) -> dict[str, str]:
     pair_name = "client.pem" if ROLE == "litellm" else "server.pem"
     pair_path = os.path.join(EASTWEST_DIR, pair_name)
     with open(paths["tls.crt"], "rb") as crt, open(paths["tls.key"], "rb") as key, open(
