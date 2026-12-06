@@ -31,6 +31,12 @@ the MCP lane must not widen it):
   (east-west-anchored) and public MCP upstreams from one lane. Not the default
   — it makes the MCP lane trust the east-west anchor, blurring the boundary.
 
+``KUBETEE_MCP_EASTWEST_HOSTS`` (comma-separated exact hostnames) names MCP
+upstreams that are KubeTEE backends. Those, and only those, get a third lane:
+mutual TLS 1.3 that trusts the east-west CA alone and presents the east-west
+client identity. Plain HTTP to such a host, or missing east-west material, is
+refused. Every other MCP upstream keeps the lane chosen above.
+
 The east-west client certificate (``sitecustomize.py``) is still installed for
 the serving lane only. Do NOT let it ride on public MCP calls: that hands the
 east-west identity to any arbitrary upstream, so the hook keys the attach
@@ -48,6 +54,7 @@ from __future__ import annotations
 import os
 import ssl
 from typing import Final
+from urllib.parse import urlsplit
 
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -59,9 +66,8 @@ MODE_CERTIFI: Final = "certifi"
 MODE_SYSTEM: Final = "system"
 MODE_EASTWEST: Final = "eastwest"
 
-_EASTWEST_CA: Final = os.path.join(
-    os.environ.get("KUBETEE_EASTWEST_DIR", "/run/kubetee-eastwest"), "ca.pem"
-)
+_EASTWEST_DIR = os.environ.get("KUBETEE_EASTWEST_DIR", "/run/kubetee-eastwest")
+_EASTWEST_CA = os.path.join(_EASTWEST_DIR, "ca.pem")
 
 _PATCH_MARK: Final = "__kubetee_mcp_trust__"
 
@@ -126,6 +132,37 @@ def build_mcp_trust_context(source: str | None = None) -> ssl.SSLContext:
     return ctx
 
 
+def _eastwest_hosts() -> frozenset[str]:
+    raw: Final = os.environ.get("KUBETEE_MCP_EASTWEST_HOSTS", "")
+    return frozenset(host.strip().lower() for host in raw.split(",") if host.strip())
+
+
+def build_eastwest_mcp_context() -> ssl.SSLContext:
+    """Mutual TLS 1.3 to a KubeTEE backend: east-west CA only, east-west client identity."""
+    crt: Final = os.path.join(_EASTWEST_DIR, "tls.crt")
+    key: Final = os.path.join(_EASTWEST_DIR, "tls.key")
+    for path in (_EASTWEST_CA, crt, key):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"east-west material missing for a private MCP upstream: {path}")
+    ctx: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(cafile=_EASTWEST_CA)
+    ctx.load_cert_chain(crt, key)
+    TRUST_CONTEXT_DESCR.clear()
+    TRUST_CONTEXT_DESCR.update({"mode": "eastwest-mtls", "cafile": _EASTWEST_CA, "client": crt})
+    return ctx
+
+
+def mcp_ssl_verify_for(server_url: str) -> ssl.SSLContext:
+    """The trust context for one MCP upstream URL."""
+    url: Final = urlsplit(server_url)
+    if (url.hostname or "").lower() not in _eastwest_hosts():
+        return build_mcp_trust_context()
+    if url.scheme != "https":
+        raise ValueError(f"private MCP upstream {url.hostname} must use https, not {url.scheme or 'no scheme'}")
+    return build_eastwest_mcp_context()
+
+
 def apply_mcp_trust() -> bool:
     """Default the outbound MCP client's ``ssl_verify`` to its own trust context.
 
@@ -151,7 +188,7 @@ def apply_mcp_trust() -> bool:
 
     def patched_init(self: object, *args: object, **kwargs: object) -> None:
         if kwargs.get("ssl_verify") is None:
-            kwargs["ssl_verify"] = build_mcp_trust_context()
+            kwargs["ssl_verify"] = mcp_ssl_verify_for(str(kwargs.get("server_url") or ""))
         original(self, *args, **kwargs)
 
     setattr(patched_init, _PATCH_MARK, True)

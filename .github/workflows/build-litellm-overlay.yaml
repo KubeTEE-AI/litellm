@@ -416,6 +416,26 @@ jobs:
               "/tests/test_litellm/tools/kubetee-litellm-overlay/test_mcp_charging_admission.py",
           ]))
           '
+          # MCP trust lanes, including mutual TLS 1.3 to private (east-west)
+          # MCP upstreams. NO -k filter: the broad selection deselects it.
+          docker run --rm \
+            --user 0:0 \
+            --network none \
+            -e LITELLM_MASTER_KEY=unit-test-key \
+            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
+            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
+            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
+            --entrypoint /app/.venv/bin/python \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
+            -c '
+          import sys
+          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
+          import pytest
+          raise SystemExit(pytest.main([
+              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
+              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_mcp_trust.py",
+          ]))
+          '
           # Registry matcher / evidence-path security gates. NO -k filter on
           # purpose: the broad regression selection above would deselect these,
           # and they are release gates (any-active-record matching, 90-day
