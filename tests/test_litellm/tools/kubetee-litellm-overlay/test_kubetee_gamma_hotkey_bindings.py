@@ -472,11 +472,20 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
 def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
+    # The custom-code refusal and the metrics identity install themselves on
+    # every start; record that sitecustomize asks, without hooking this
+    # process (their own tests cover what they install).
+    installs = []
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth"):
+        stub = ModuleType(name)
+        stub.install_on_import = lambda name=name: installs.append(name)
+        monkeypatch.setitem(sys.modules, name, stub)
     before = list(sys.meta_path)
 
     runpy.run_path(str(OVERLAY / "sitecustomize.py"))
 
     assert sys.meta_path == before
+    assert installs == ["kubetee_code_guard", "kubetee_metrics_auth"]
 
 
 _REAL_PROXY_PROBE = textwrap.dedent("""
