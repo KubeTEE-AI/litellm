@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import importlib.util
 import ssl
+import sys
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import Mock, patch
+
+import pytest
 
 
 
 module_path = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay/sitecustomize.py"
+
+
+@pytest.fixture(autouse=True)
+def _no_import_hooks(monkeypatch):
+    """Loading sitecustomize must not hook or patch modules in the test process."""
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth"):
+        stub = ModuleType(name)
+        stub.install_on_import = lambda: None
+        monkeypatch.setitem(sys.modules, name, stub)
 
 
 def load_module(name: str):
