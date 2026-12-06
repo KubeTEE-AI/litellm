@@ -19,6 +19,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -315,14 +316,57 @@ class StagingDispatchTests(unittest.TestCase):
         self.assertEqual(payload, {})
 
 
+_TEST_RUNNER: Final = _REPO_ROOT / ".github" / "scripts" / "kubetee-overlay-tests.sh"
+_OVERLAY_TESTS: Final = _REPO_ROOT / "tests" / "test_litellm" / "tools" / "kubetee-litellm-overlay"
+
+
+def _runner_plan() -> dict[str, dict[str, str]]:
+    """The regression groups the CI runner script will run, by group name."""
+    listed = subprocess.run(
+        ["bash", str(_TEST_RUNNER), "--list"], capture_output=True, text=True, check=True, timeout=60
+    ).stdout
+    plan: dict[str, dict[str, str]] = {}
+    for line in listed.splitlines():
+        group, network, workdir, env, command = line.split("\t")
+        plan[group] = {"network": network, "workdir": workdir, "env": env, "pytest": command}
+    return plan
+
+
 class WorkflowInvariantTests(unittest.TestCase):
     """Publish-safety properties of build-litellm-overlay.yaml, pinned."""
 
     workflow: str
+    runner: str
+    plan: dict[str, dict[str, str]]
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.workflow = _WORKFLOW_PATH.read_text(encoding="utf-8")
+        cls.runner = _TEST_RUNNER.read_text(encoding="utf-8")
+        cls.plan = _runner_plan()
+
+    def overlay_gate(self, test_file: str) -> dict[str, str]:
+        """The group that runs one overlay test file: whole, never -k deselected."""
+        group = self.plan[f"overlay:{test_file}"]
+        self.assertIn(f"/tests/test_litellm/tools/kubetee-litellm-overlay/{test_file}", group["pytest"])
+        self.assertNotIn(" -k ", group["pytest"])
+        return group
+
+    def test_regression_tests_run_through_the_shared_runner(self) -> None:
+        self.assertIn("run: .github/scripts/kubetee-overlay-tests.sh", self.workflow)
+        self.assertIn('- ".github/scripts/kubetee-overlay-tests.sh"', self.workflow)
+        self.assertTrue(os.access(_TEST_RUNNER, os.X_OK), "the runner must be executable")
+
+    def test_every_overlay_test_file_runs_whole_in_its_own_container(self) -> None:
+        files = sorted(path.name for path in _OVERLAY_TESTS.glob("test_*.py"))
+        groups = sorted(name.split(":", 1)[1] for name in self.plan if name.startswith("overlay:"))
+        self.assertEqual(groups, files)
+        for name in files:
+            self.overlay_gate(name)
+        for name, group in self.plan.items():
+            if " -k " in group["pytest"]:
+                self.assertTrue(name.startswith("upstream-unit-"), name)
+                self.assertNotIn("kubetee-litellm-overlay", group["pytest"], name)
 
     def test_production_publish_requires_a_push_event(self) -> None:
         publish_line = next(
@@ -357,10 +401,7 @@ class WorkflowInvariantTests(unittest.TestCase):
     def test_response_priced_mcp_admission_is_an_unfiltered_release_gate(self) -> None:
         # LiteLLM 1.112 skips the budget check for MCP calls it classifies as free; the overlay keeps
         # provider-invoiced servers (response_cost_field) charging. The gate must run, not be -k deselected.
-        gate = "/tests/test_litellm/tools/kubetee-litellm-overlay/test_mcp_charging_admission.py"
-        self.assertIn(gate, self.workflow)
-        tail = self.workflow.split(gate, 1)[0].rsplit("pytest.main([", 1)[1]
-        self.assertNotIn('"-k"', tail)
+        self.assertEqual(self.overlay_gate("test_mcp_charging_admission.py")["network"], "network=off")
 
     def test_semver_security_fix_is_verified_in_the_built_image(self) -> None:
         # From 1.112.2 the upstream base already ships the fixed semver 3.1.3, so the
@@ -391,14 +432,10 @@ class WorkflowInvariantTests(unittest.TestCase):
 
     def test_hotkey_auth_gate_uses_pinned_sdk_and_runs_entire_file(self) -> None:
         self.assertIn(
-            "cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> /tmp/litellm-test-requirements.txt",
-            self.workflow,
+            'cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"',
+            self.runner,
         )
-        marker = "# Gamma V1.3 btauth/1 middleware"
-        self.assertIn(marker, self.workflow)
-        gate = self.workflow.split(marker, 1)[1].split("# Gamma hotkey middleware attachment", 1)[0]
-        self.assertIn('"/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_hotkey_auth.py"', gate)
-        self.assertNotIn('"-k"', gate)
+        self.overlay_gate("test_kubetee_gamma_hotkey_auth.py")
 
     def test_hotkey_bindings_are_measured_and_fully_exercised(self) -> None:
         module = "kubetee_gamma_hotkey_bindings.py"
@@ -412,11 +449,7 @@ class WorkflowInvariantTests(unittest.TestCase):
         manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
         self.assertIn(module, manifest)
 
-        marker = "# Gamma hotkey middleware attachment and startup safety."
-        gate = self.workflow.split(marker, 1)[1].split("# Firecrawl self-hosted", 1)[0]
-        self.assertIn('"/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_hotkey_bindings.py"', gate)
-        self.assertNotIn('"-k"', gate)
-        self.assertIn("--network none", gate)
+        self.assertEqual(self.overlay_gate("test_kubetee_gamma_hotkey_bindings.py")["network"], "network=off")
         built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
         self.assertIn(f"'{module}'", built_image_check)
         self.assertIn("__import__('kubetee_gamma_hotkey_bindings')", built_image_check)
@@ -438,11 +471,7 @@ class WorkflowInvariantTests(unittest.TestCase):
         manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
         self.assertIn(module, manifest)
 
-        marker = "# Gamma V1.3 gateway factory"
-        gate = self.workflow.split(marker, 1)[1].split("# Firecrawl self-hosted", 1)[0]
-        self.assertIn('"/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_gamma_gateway.py"', gate)
-        self.assertNotIn('"-k"', gate)
-        self.assertIn("--network none", gate)
+        self.assertEqual(self.overlay_gate("test_kubetee_gamma_gateway.py")["network"], "network=off")
         built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
         self.assertIn(f"'{module}'", built_image_check)
         self.assertIn("import kubetee_gamma_gateway", built_image_check)
