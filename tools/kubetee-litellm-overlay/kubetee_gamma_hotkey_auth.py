@@ -949,6 +949,38 @@ def customer_refused_body_fields() -> frozenset[str]:
     )
 
 
+def customer_chat_parameters() -> frozenset[str]:
+    """The OpenAI chat parameters native LiteLLM accepts on ``/v1/chat/completions``, read from litellm.
+
+    The native spec documents the body from ``ProxyChatCompletionRequest``, which leaves out several of them
+    (``reasoning_effort``, ``max_completion_tokens``, ...). Clients that build requests only from the spec,
+    such as ``btcli service call``, refuse an input the spec does not list.
+    """
+    from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS, OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS
+
+    return frozenset(OPENAI_CHAT_COMPLETION_PARAMS) - OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS
+
+
+_CHAT_PARAMETER_SCHEMA = {
+    "description": "OpenAI Chat Completions parameter, passed to the model."
+    " See https://platform.openai.com/docs/api-reference/chat/create."
+}
+
+
+def _add_chat_parameters(operation: Mapping[str, Any], schemas: dict[str, Any], names: frozenset[str]) -> None:
+    """Add the accepted chat parameters the body schema does not list; the ones it lists keep their schema."""
+    for media in operation.get("requestBody", {}).get("content", {}).values():
+        schema = media.get("schema")
+        reference = schema.get("$ref") if isinstance(schema, dict) else None
+        if isinstance(reference, str):
+            schema = schemas.get(reference.rsplit("/", 1)[1])
+        if not isinstance(schema, dict):
+            continue
+        properties = schema.setdefault("properties", {})
+        for name in sorted(names - properties.keys()):
+            properties[name] = copy.deepcopy(_CHAT_PARAMETER_SCHEMA)
+
+
 def _drop_refused_body_fields(
     paths: Mapping[str, Mapping[str, Any]], schemas: dict[str, Any], refused: frozenset[str]
 ) -> None:
@@ -1049,6 +1081,7 @@ def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> d
     if set(schemas) & set(_GAMMA_COMPONENTS):
         raise ValueError("native OpenAPI schema names clash with KubeTEE Gamma schemas")
     schemas.update(copy.deepcopy(_GAMMA_COMPONENTS))
+    _add_chat_parameters(paths["/v1/chat/completions"]["post"], schemas, customer_chat_parameters())
     _drop_refused_body_fields(paths, schemas, customer_refused_body_fields())
     components["securitySchemes"] = {"btauth": dict(BTAUTH_SCHEME)}
     info = native.get("info", {})
