@@ -510,6 +510,9 @@ _REAL_PROXY_PROBE = textwrap.dedent("""
 
     paths = {getattr(route, "path", None) for route in proxy_server.app.routes}
     assert {"/v1/attestation", "/kubetee/tls-renewal"} <= paths, sorted(p for p in paths if p and "kubetee" in p)
+    from kubetee_gamma_hotkey_auth import PUBLIC_HUBS
+    hub_routes = {route.path for route in proxy_server.app.routes if "GET" in (getattr(route, "methods", None) or ())}
+    assert set(PUBLIC_HUBS.values()) <= hub_routes, sorted(p for p in hub_routes if p.startswith("/public"))
     services, spec, native, unsigned_balance = asyncio.run(fetch())
     assert services.status_code == 200 and spec.status_code == 200, (services.text, spec.text[:300])
     assert native.status_code == 200, native.text[:300]
