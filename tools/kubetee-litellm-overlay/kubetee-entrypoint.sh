@@ -6,8 +6,11 @@
 #      (KUBETEE_EASTWEST_SOURCE=files), or fetched through the CDH (cdh)
 #
 # then exec the base litellm entrypoint (/app/docker-entrypoint.sh)
-# with the original CMD args. Public TLS stays cert-manager litellm-tls
-# (/etc/tls) per the 2026-10-24 re-scope — the ACME per-boot path is cut.
+# with the original CMD args. Public TLS: with KUBETEE_ACME_DIRECTORY set
+# (measured), kubetee_acme generates the serving key here in guest memory and
+# has it certified (GTS, dns-persist-01) before LiteLLM starts, so the TLS key
+# is the quote-bound key (Phase 6 tls_possession); without it, the pair the
+# measured startup wrote to /etc/tls (the 2026-10-24 re-scope).
 # Strict per-boot in-TEE custody lands on the EAST-WEST identity with the
 # attestation-gated signer follow-up (per-boot key + EAR-bound cert here).
 # This replaces the retired fetch-certs init container: the fetch lives in
@@ -24,6 +27,12 @@ set -eu
 /app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
 if [ -n "${KUBETEE_GAMMA_AUTH_FACTORY+set}" ]; then
   /app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; assert_hotkey_auth(_app)'
+fi
+
+# A refusal (no dns-persist-01, wrong certificate, CA unreachable) stops the
+# start: the gateway never serves a key other than the one generated here.
+if [ -n "${KUBETEE_ACME_DIRECTORY:-}" ]; then
+  /app/.venv/bin/python -m kubetee_acme
 fi
 
 exec /app/docker-entrypoint.sh "$@"

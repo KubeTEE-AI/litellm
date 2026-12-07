@@ -17,6 +17,16 @@ Custody properties (the Phase 3 custody document describes this end state):
   certificate, which exists only so the key CAN back a TLS leaf at the
   gateway flip (release .10); it chains to no CA and must be trusted via the
   quote binding, not via PKI.
+
+ACME mode (KUBETEE_ACME_DIRECTORY set, a measured value): kubetee_acme
+generated the serving key in guest memory at this container start and had
+it certified before LiteLLM started, so the boot key IS the TLS key every
+Granian worker serves, and the verifier's tls-key-custody check can pass.
+The key then lives in the guest-memory TLS directory Granian reads. A pair
+that is missing, does not match, or is not valid now raises instead of
+falling back to a generated key; outside ACME mode the TLS key is never
+adopted, so a KBS-released serving key can never be reported as the
+quote-bound key.
 """
 
 from __future__ import annotations
@@ -98,11 +108,37 @@ def _generate(domain: str) -> EphemeralKey:
 _boot_key: EphemeralKey | None = None
 
 
+def _from_serving_key(domain: str) -> EphemeralKey:
+    """The key kubetee_acme certified at this start, checked again here."""
+    import kubetee_acme
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    environ: Final = {**os.environ, "KUBETEE_TLS_DOMAIN": domain}
+    try:
+        key, chain_pem = kubetee_acme.load_serving_material(environ)
+    except (kubetee_acme.AcmeError, OSError, ValueError) as exc:
+        raise RuntimeError(f"ACME mode: the serving key is not usable: {exc}") from exc
+
+    def _sign(data: bytes, algorithm: object) -> bytes:
+        return key.sign(data, ec.ECDSA(algorithm))  # type: ignore[arg-type]
+
+    return EphemeralKey(
+        key_type="tls-ephemeral",
+        pkix_pubkey=kubetee_binding.pkix_from_public_key(key.public_key()),
+        cert_pem=chain_pem,
+        _sign=_sign,
+    )
+
+
 def boot_key(domain: str) -> EphemeralKey:
-    """The boot's key, generated once at first use (per-boot custody)."""
+    """The boot's key, generated once at first use (per-boot custody).
+
+    In ACME mode it is the certified serving key instead (module docstring).
+    """
     global _boot_key
     if _boot_key is None:
-        _boot_key = _generate(domain)
+        acme_mode: Final = bool(os.environ.get("KUBETEE_ACME_DIRECTORY"))
+        _boot_key = _from_serving_key(domain) if acme_mode else _generate(domain)
     return _boot_key
 
 
