@@ -1091,7 +1091,11 @@ async def test_bad_signature_on_key_management_never_reaches_the_reconciler():
         ("GET", "/team/info?team_id=5Other"),
         ("POST", "/user/new"),
         ("POST", "/model/new"),
-        ("GET", "/v1/model/info"),
+        ("POST", "/model/info"),
+        ("POST", "/v1/model/info"),
+        ("GET", "/model/info/extra"),
+        ("POST", "/model/delete"),
+        ("POST", "/model/update"),
         ("POST", "/global/spend/reset"),
         ("POST", "/config/update"),
         ("POST", "/organization/new"),
@@ -1149,6 +1153,9 @@ def test_signed_management_websocket_is_closed():
         ("POST", "/mcp/"),
         ("GET", "/mcp-rest/tools/list"),
         ("GET", "/model_group/info"),
+        ("GET", "/model/info"),
+        ("GET", "/v1/model/info"),
+        ("GET", "/model/info?litellm_model_id=abc"),
     ],
 )
 async def test_signed_inference_routes_reach_native_litellm_with_the_derived_key(method, target):
@@ -1158,7 +1165,7 @@ async def test_signed_inference_routes_reach_native_litellm_with_the_derived_key
     )
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"native_path": target, "authorization": f"Bearer {DERIVED_KEY}"}
+    assert response.json() == {"native_path": target.split("?")[0], "authorization": f"Bearer {DERIVED_KEY}"}
     assert response.headers["x-native-response"] == "preserved"
 
 
