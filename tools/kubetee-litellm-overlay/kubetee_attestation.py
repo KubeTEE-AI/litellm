@@ -2078,28 +2078,44 @@ def _mount_attestation_route():
     )
 
 
+def _mount_tls_renewal_route():
+    """Add GET /kubetee/tls-renewal, which the ACME-mode liveness probe asks.
+
+    Imported here, not at module level: a missing renewal helper must not
+    stop this callback, which serves the evidence, from loading.
+    """
+    import kubetee_acme
+
+    from litellm.proxy.proxy_server import app
+
+    kubetee_acme.mount_renewal_route(app)
+
+
 def _mount_once():
     """Import-time route mount with defensive fallback.
 
     Litellm imports callbacks at proxy startup; the FastAPI `app` object
     exists by then (same pattern as PrometheusLogger._mount_metrics_endpoint
-    — called from initialize_callbacks_on_proxy after app creation).
+    — called from initialize_callbacks_on_proxy after app creation). Each
+    route mounts on its own, so one failure cannot hide the other.
     """
-    try:
-        _mount_attestation_route()
-    except Exception:
-        # Never break the proxy because attestation route mounting failed.
-        import traceback
-
+    for mount in (_mount_attestation_route, _mount_tls_renewal_route):
         try:
-            from litellm._logging import verbose_proxy_logger
-
-            verbose_proxy_logger.error(
-                "kubetee_attestation: route mount failed:\n%s",
-                traceback.format_exc(),
-            )
+            mount()
         except Exception:
-            pass
+            # Never break the proxy because a route mount failed.
+            import traceback
+
+            try:
+                from litellm._logging import verbose_proxy_logger
+
+                verbose_proxy_logger.error(
+                    "kubetee_attestation: route mount failed (%s):\n%s",
+                    mount.__name__,
+                    traceback.format_exc(),
+                )
+            except Exception:
+                pass
 
 
 class KubeTEEAttestationLogger(CustomLogger):

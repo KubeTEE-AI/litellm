@@ -10,6 +10,12 @@ account key the sealed bundle delivered. The pair goes to KUBETEE_TLS_DIR
 generate is never served or attested. The account key file is deleted once
 used, so LiteLLM never has it; a restart unseals it again. kubetee_ephemeral
 binds the same key into every quote. Any refusal stops the start.
+
+Renewal is a container restart. kubetee_attestation mounts GET
+/kubetee/tls-renewal (mount_renewal_route), which answers 503 once the
+serving certificate is due (renewal_due_at) or cannot be read; the ACME-mode
+liveness probe points at it, so kubelet restarts the container and the next
+start certifies a new key.
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import ssl
@@ -26,7 +33,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Any, Final, cast
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -36,6 +43,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 DIRECTORY_ENV: Final = "KUBETEE_ACME_DIRECTORY"
 CHALLENGE_TYPE: Final = "dns-persist-01"
 DEADLINE_S: Final = 180.0
+RENEWAL_PATH: Final = "/kubetee/tls-renewal"
 _FAILED: Final = frozenset({"invalid", "deactivated", "expired", "revoked"})
 
 Document = dict[str, object]
@@ -384,6 +392,69 @@ def load_serving_material(environ: Mapping[str, str]) -> tuple[ec.EllipticCurveP
         chain_pem: Final = handle.read()
     check_chain(chain_pem, key, domain, datetime.datetime.now(datetime.UTC))
     return key, chain_pem
+
+
+def renewal_due_at(certificate: x509.Certificate) -> datetime.datetime:
+    """When the serving certificate falls due for renewal.
+
+    Between two thirds and seven ninths of its lifetime (day 60 to 70 of a
+    90-day certificate), at a point set by the SHA-256 of the certified key:
+    the same in every worker of one boot, and different in each pod, so the
+    replicas do not restart together.
+    """
+    not_before: Final = certificate.not_valid_before_utc
+    lifetime: Final = certificate.not_valid_after_utc - not_before
+    if lifetime <= datetime.timedelta(0):
+        raise ValueError("the certificate has no validity period")
+    spki: Final = certificate.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    spread: Final = int.from_bytes(hashlib.sha256(spki).digest()[:8], "big") / 2**64
+    return not_before + lifetime * (2 / 3 + spread / 9)
+
+
+def _serving_leaf(cert_path: str) -> x509.Certificate:
+    with open(cert_path, "rb") as handle:
+        certificates: Final = x509.load_pem_x509_certificates(handle.read())
+    if not certificates:
+        raise ValueError("no certificate in the file")
+    return certificates[0]
+
+
+def renewal_status(environ: Mapping[str, str], now: datetime.datetime) -> tuple[int, dict[str, str]]:
+    """The answer of GET /kubetee/tls-renewal; 503 asks kubelet for a restart.
+
+    Static mode (no KUBETEE_ACME_DIRECTORY) always answers 200: a restart
+    cannot renew a pair the KBS delivers. ACME mode answers 503 once the
+    serving certificate is due, or when it cannot be read.
+    """
+    if not environ.get(DIRECTORY_ENV):
+        return 200, {"status": "ok", "mode": "static"}
+    try:
+        leaf: Final = _serving_leaf(_tls_paths(environ)[2])
+        due: Final = renewal_due_at(leaf)
+    except (OSError, ValueError) as exc:
+        return 503, {"status": "error", "mode": "acme", "detail": f"the serving certificate cannot be read: {exc}"}
+    times: Final = {"not_after": leaf.not_valid_after_utc.isoformat(), "renew_at": due.isoformat()}
+    if now >= due:
+        return 503, {"status": "renew", "mode": "acme", **times}
+    return 200, {"status": "ok", "mode": "acme", **times}
+
+
+def mount_renewal_route(app: Any, environ: Mapping[str, str] = os.environ) -> None:
+    """Add GET RENEWAL_PATH to the proxy app, once; the liveness probe asks it."""
+    from fastapi.responses import JSONResponse
+
+    if any(getattr(route, "path", None) == RENEWAL_PATH for route in getattr(app, "routes", [])):
+        return
+
+    async def tls_renewal() -> JSONResponse:
+        status, body = renewal_status(environ, datetime.datetime.now(datetime.UTC))
+        return JSONResponse(status_code=status, content=body)
+
+    app.add_api_route(
+        path=RENEWAL_PATH, endpoint=tls_renewal, methods=["GET"], name="kubetee_tls_renewal", tags=["kubetee"]
+    )
 
 
 if __name__ == "__main__":
