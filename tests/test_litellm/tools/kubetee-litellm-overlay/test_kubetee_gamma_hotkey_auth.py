@@ -185,7 +185,6 @@ def public_hubs():
                     "server_name": "credits",
                     "transport": "http",
                     "mcp_info": {
-                        "pricing_url": "https://provider.test/billing",
                         "mcp_server_cost_info": {
                             "credit_rate_usd": 0.0003,
                             "response_cost_field": "creditsUsed",
@@ -1787,7 +1786,6 @@ async def test_pricing_document_prices_every_paid_surface_from_the_public_hubs()
                         "usd_per_unit": 0.0003,
                         "units_when_not_reported": {"map": 1},
                     },
-                    "unit_prices": "https://provider.test/billing",
                 },
             },
             {

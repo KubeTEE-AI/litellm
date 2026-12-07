@@ -1122,8 +1122,6 @@ def _mcp_pricing(mcp_info: Mapping[str, Any]) -> dict[str, Any]:
         pricing["metered"] = metered
     if not pricing:
         pricing["free"] = True
-    if mcp_info.get("pricing_url"):
-        pricing["unit_prices"] = mcp_info["pricing_url"]
     return pricing
 
 
