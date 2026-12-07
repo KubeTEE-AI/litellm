@@ -124,6 +124,89 @@ def native_openapi():
     }
 
 
+def public_hubs():
+    """LiteLLM's public hub bodies, shaped as /public/model_hub, mcp_hub, skill_hub and agent_hub answer them."""
+    return {
+        "model_hub": (
+            200,
+            [
+                {
+                    "model_group": "synthetic/chat-model",
+                    "mode": None,
+                    "max_input_tokens": 1000,
+                    "max_output_tokens": 100,
+                    "input_cost_per_token": 2e-06,
+                    "output_cost_per_token": 8e-06,
+                    "deployment_pricing": [
+                        {
+                            "provider": "openai",
+                            "costs": {
+                                "input_cost_per_token": 2e-06,
+                                "cache_read_input_token_cost": 2e-07,
+                                "output_cost_per_token": 8e-06,
+                            },
+                            "tiered_pricing": [],
+                        },
+                        {
+                            "provider": "openai",
+                            "costs": {
+                                "input_cost_per_token": 2e-06,
+                                "cache_read_input_token_cost": 2e-07,
+                                "output_cost_per_token": 8e-06,
+                            },
+                            "tiered_pricing": [],
+                        },
+                    ],
+                },
+                {
+                    "model_group": "synthetic/embedding-model",
+                    "mode": "embedding",
+                    "max_input_tokens": 512,
+                    "max_output_tokens": None,
+                    "input_cost_per_token": 5e-09,
+                    "output_cost_per_token": 0.0,
+                    "deployment_pricing": [],
+                },
+            ],
+        ),
+        "mcp_hub": (
+            200,
+            [
+                {
+                    "server_id": "1",
+                    "name": "per-call",
+                    "alias": "per_call",
+                    "transport": "http",
+                    "mcp_info": {"description": "Fixed price", "mcp_server_cost_info": {"default_cost_per_query": 0.01}},
+                },
+                {
+                    "server_id": "2",
+                    "name": "credits",
+                    "server_name": "credits",
+                    "transport": "http",
+                    "mcp_info": {
+                        "mcp_server_cost_info": {
+                            "credit_rate_usd": 0.0003,
+                            "response_cost_field": "creditsUsed",
+                            "fallback_credits_by_tool": {"map": 1},
+                            "tool_name_to_cost_per_query": {"status": 0.0},
+                        },
+                    },
+                },
+                {
+                    "server_id": "3",
+                    "name": "reported",
+                    "transport": "http",
+                    "mcp_info": {"mcp_server_cost_info": {"response_cost_field": "cost_usd"}},
+                },
+                {"server_id": "4", "name": "free-server", "transport": "http", "mcp_info": {"is_public": True}},
+            ],
+        ),
+        "skill_hub": (200, {"plugins": [{"id": "p", "name": "synthetic-skill", "version": "1.0.0"}], "count": 1}),
+        "agent_hub": (200, [{"name": "synthetic-agent", "url": "https://llm.gateway.test/a2a/agent-1"}]),
+    }
+
+
 class SignedGatewayFixture:
     receiver = bt.sp_core.Keypair.create_from_uri("//Gamma-only-test-receiver").ss58_address
     caller = bt.sp_core.Keypair.create_from_uri("//Gamma-only-test-sender")
@@ -140,6 +223,9 @@ class SignedGatewayFixture:
         self.native_spec = native_openapi()
         self.teams = {}
         self.team_info_requests = []
+        self.hubs = public_hubs()
+        self.hub_requests = []
+        self.hub_needs_lifespan_state = False
 
     def headers(self, method: str, path: str, body: bytes, keypair=None):
         return bt.http_auth.sign(
@@ -259,6 +345,14 @@ def native_application(fixture: SignedGatewayFixture, **overrides):
         )
         if isinstance(payload, bytes):
             return Response(content=payload, status_code=status, media_type="application/json")
+        return JSONResponse(payload, status_code=status)
+
+    @app.get("/public/{hub}")
+    async def public_hub(hub: str, request: Request):
+        fixture.hub_requests.append(hub)
+        if fixture.hub_needs_lifespan_state and request.scope.get("state", {}).get("database") is None:
+            return JSONResponse({"detail": "The proxy lifespan did not publish a Database"}, status_code=500)
+        status, payload = fixture.hubs.get(hub, (404, {"detail": "Not Found"}))
         return JSONResponse(payload, status_code=status)
 
     @app.websocket("/ws")
@@ -1638,17 +1732,149 @@ async def test_services_document_is_public_with_cors():
             {"type": "mcp", "endpoint": f"{PUBLIC_BASE_URL}/mcp/"},
         ],
         "payments": [{"type": "gamma", "signature": "btauth/1", "balance": f"{PUBLIC_BASE_URL}/gamma/balance"}],
+        "pricing": f"{PUBLIC_BASE_URL}/gamma/pricing.json",
         "docs": "https://kubetee.ai",
     }
     assert fixture.verifications == []
 
 
 @pytest.mark.asyncio
-async def test_discovery_answers_cors_preflight_and_refuses_writes():
+async def test_pricing_document_prices_every_paid_surface_from_the_public_hubs():
+    fixture = SignedGatewayFixture()
+    response = await call(native_application(fixture), "GET", "/gamma/pricing.json")
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "*"
+    assert response.headers["content-type"] == "application/json"
+    document = response.json()
+    assert document["description"]
+    assert document == {
+        "version": 1,
+        "currency": "USD",
+        "description": document["description"],
+        "models": [
+            {
+                "model": "synthetic/chat-model",
+                "mode": "chat",
+                "max_input_tokens": 1000,
+                "max_output_tokens": 100,
+                "usd_per_token": [
+                    {
+                        "input_cost_per_token": 2e-06,
+                        "cache_read_input_token_cost": 2e-07,
+                        "output_cost_per_token": 8e-06,
+                    }
+                ],
+            },
+            {
+                "model": "synthetic/embedding-model",
+                "mode": "embedding",
+                "max_input_tokens": 512,
+                "max_output_tokens": None,
+                "usd_per_token": [{"input_cost_per_token": 5e-09, "output_cost_per_token": 0.0}],
+            },
+        ],
+        "mcp_servers": [
+            {"server": "per_call", "description": "Fixed price", "pricing": {"usd_per_call": 0.01}},
+            {
+                "server": "credits",
+                "description": None,
+                "pricing": {
+                    "usd_per_call_by_tool": {"status": 0.0},
+                    "metered": {
+                        "tool_result_field": "creditsUsed",
+                        "usd_per_unit": 0.0003,
+                        "units_when_not_reported": {"map": 1},
+                    },
+                },
+            },
+            {
+                "server": "reported",
+                "description": None,
+                "pricing": {"metered": {"tool_result_field": "cost_usd", "usd_per_unit": 1}},
+            },
+            {"server": "free-server", "description": None, "pricing": {"free": True}},
+        ],
+        "skills": [{"name": "synthetic-skill", "version": "1.0.0", "pricing": {"free": True}}],
+        "agents": [{"name": "synthetic-agent", "url": "https://llm.gateway.test/a2a/agent-1"}],
+        "sources": {
+            "models": f"{PUBLIC_BASE_URL}/public/model_hub",
+            "mcp_servers": f"{PUBLIC_BASE_URL}/public/mcp_hub",
+            "skills": f"{PUBLIC_BASE_URL}/public/skill_hub",
+            "agents": f"{PUBLIC_BASE_URL}/public/agent_hub",
+        },
+    }
+    assert sorted(fixture.hub_requests) == ["agent_hub", "mcp_hub", "model_hub", "skill_hub"]
+    assert fixture.verifications == []
+
+
+@pytest.mark.asyncio
+async def test_pricing_hub_calls_carry_the_servers_lifespan_state():
+    fixture = SignedGatewayFixture()
+    fixture.hub_needs_lifespan_state = True
+    app = native_application(fixture)
+
+    async def server(scope, receive, send):
+        await app({**scope, "state": {"database": "lifespan-database"}}, receive, send)
+
+    response = await call(server, "GET", "/gamma/pricing.json")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["skills"] == [{"name": "synthetic-skill", "version": "1.0.0", "pricing": {"free": True}}]
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.mark.asyncio
+async def test_pricing_document_follows_hub_changes_within_a_minute():
+    fixture = SignedGatewayFixture()
+    clock = Clock()
+    app = native_application(fixture, clock=clock)
+    first = await call(app, "GET", "/gamma/pricing.json")
+    fixture.hubs["model_hub"][1][0]["input_cost_per_token"] = 3e-06
+    fixture.hubs["model_hub"][1][0]["deployment_pricing"] = []
+    clock.now += 59
+    cached = await call(app, "GET", "/gamma/pricing.json")
+    clock.now += 2
+    refreshed = await call(app, "GET", "/gamma/pricing.json")
+
+    assert cached.json() == first.json()
+    assert first.json()["models"][0]["usd_per_token"][0]["input_cost_per_token"] == 2e-06
+    assert refreshed.json()["models"][0]["usd_per_token"] == [
+        {"input_cost_per_token": 3e-06, "output_cost_per_token": 8e-06}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pricing_hub_failure_is_a_503_and_is_retried(caplog):
+    fixture = SignedGatewayFixture()
+    fixture.hubs["skill_hub"] = (500, {"detail": "Failed to list skills"})
+    app = native_application(fixture)
+    with caplog.at_level(logging.WARNING, logger="kubetee.gamma"):
+        failed = await call(app, "GET", "/gamma/pricing.json")
+    fixture.hubs = public_hubs()
+    recovered = await call(app, "GET", "/gamma/pricing.json")
+
+    assert failed.status_code == 503
+    assert failed.json() == {"error": "unavailable"}
+    assert failed.headers["access-control-allow-origin"] == "*"
+    assert recovered.status_code == 200
+    assert "public hubs answered {'skills': 500}" in caplog.records[0].getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/gamma/services.json", "/gamma/openapi.json", "/gamma/pricing.json"])
+async def test_discovery_answers_cors_preflight_and_refuses_writes(path):
     fixture = SignedGatewayFixture()
     app = native_application(fixture)
-    preflight = await call(app, "OPTIONS", "/gamma/openapi.json")
-    write = await call(app, "POST", "/gamma/services.json", content=b"{}")
+    preflight = await call(app, "OPTIONS", path)
+    write = await call(app, "POST", path, content=b"{}")
 
     assert preflight.status_code == 204
     assert preflight.headers["access-control-allow-origin"] == "*"

@@ -14,8 +14,8 @@ caller credential header is removed, and then
   (401) are rewritten to ``{"error": "insufficient_balance"}``.
 
 The gateway also serves ``GET /gamma/balance`` (read from the caller's own
-native ``/team/info``), ``GET /gamma/services.json`` and ``GET
-/gamma/openapi.json``. There is no account lookup, balance pre-check or body cap
+native ``/team/info``), ``GET /gamma/services.json``, ``GET
+/gamma/openapi.json`` and ``GET /gamma/pricing.json``. There is no account lookup, balance pre-check or body cap
 here: LiteLLM's own limits apply.
 """
 
@@ -25,6 +25,7 @@ import inspect
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact, InvalidOperation
@@ -92,7 +93,15 @@ _MANAGEMENT_SEGMENTS = frozenset(
 _BALANCE_PATH = "/gamma/balance"
 _SERVICES_PATH = "/gamma/services.json"
 _OPENAPI_PATH = "/gamma/openapi.json"
-_DISCOVERY_PATHS = frozenset({_SERVICES_PATH, _OPENAPI_PATH})
+_PRICING_PATH = "/gamma/pricing.json"
+_DISCOVERY_PATHS = frozenset({_SERVICES_PATH, _OPENAPI_PATH, _PRICING_PATH})
+PUBLIC_HUBS: Mapping[str, str] = {
+    "models": "/public/model_hub",
+    "mcp_servers": "/public/mcp_hub",
+    "skills": "/public/skill_hub",
+    "agents": "/public/agent_hub",
+}
+_PRICING_TTL_SECONDS = 60.0
 _CORS_HEADERS = {"access-control-allow-origin": "*"}
 _MAPPED_STATUSES = frozenset({401, 402})
 _MAX_MAPPED_ERROR_BYTES = 64 * 1024
@@ -339,10 +348,18 @@ class GammaHotkeyMiddleware:
         public_base_url: str,
         native_credential_headers: NativeCredentialHeaders,
         openapi_source: OpenAPISource,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not all(
             callable(value)
-            for value in (verify_identity, key_for_hotkey, reconciler_client, native_credential_headers, openapi_source)
+            for value in (
+                verify_identity,
+                key_for_hotkey,
+                reconciler_client,
+                native_credential_headers,
+                openapi_source,
+                clock,
+            )
         ):
             raise TypeError("Gamma callbacks must be callable")
         if not isinstance(receiver_hotkey, str) or not receiver_hotkey:
@@ -366,6 +383,8 @@ class GammaHotkeyMiddleware:
         ).encode()
         self._openapi: bytes | None = None
         self._openapi_lock = asyncio.Lock()
+        self.clock = clock
+        self._pricing: tuple[float, bytes] | None = None
 
     @staticmethod
     def _valid_bt_header_shape(headers: list[tuple[bytes, bytes]]) -> bool:
@@ -546,7 +565,12 @@ class GammaHotkeyMiddleware:
                 await _failure(405, "method_not_allowed", scope, send, {**_CORS_HEADERS, "allow": "GET, OPTIONS"})
                 return
             try:
-                document = self._services if path == _SERVICES_PATH else await self._openapi_document()
+                if path == _SERVICES_PATH:
+                    document = self._services
+                elif path == _PRICING_PATH:
+                    document = await self._pricing_document(scope.get("state"))
+                else:
+                    document = await self._openapi_document()
             except Exception as error:
                 # The body stays generic, so the log carries the cause.
                 _LOG.warning("%s unavailable: %s: %s", path, type(error).__name__, error)
@@ -618,6 +642,32 @@ class GammaHotkeyMiddleware:
                 spec = build_customer_openapi(native, self.public_base_url)
                 self._openapi = json.dumps(spec, separators=(",", ":")).encode()
         return self._openapi
+
+    async def _pricing_document(self, lifespan_state: Mapping[str, Any] | None) -> bytes:
+        """Build the price list from LiteLLM's own public hubs, the data the charges come from.
+
+        The hubs are called in process, so each call carries the server's lifespan state, from which LiteLLM
+        reads its database (``/public/skill_hub``).
+        """
+        now = self.clock()
+        if self._pricing is not None and now - self._pricing[0] < _PRICING_TTL_SECONDS:
+            return self._pricing[1]
+
+        async def app_with_lifespan_state(scope: Scope, receive: Receive, send: Send) -> None:
+            if lifespan_state is not None:
+                scope = {**scope, "state": dict(lifespan_state)}
+            await self.app(scope, receive, send)
+
+        transport = httpx.ASGITransport(app=app_with_lifespan_state)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gamma-pricing.internal") as client:
+            responses = {name: await client.get(path) for name, path in PUBLIC_HUBS.items()}
+        failed = {name: response.status_code for name, response in responses.items() if response.status_code != 200}
+        if failed:
+            raise RuntimeError(f"public hubs answered {failed}")
+        hubs = {name: response.json() for name, response in responses.items()}
+        document = json.dumps(build_pricing_document(self.public_base_url, hubs), separators=(",", ":")).encode()
+        self._pricing = (now, document)
+        return document
 
 
 # Discovery documents --------------------------------------------------------------------------
@@ -1030,5 +1080,85 @@ def build_services_document(public_base_url: str, netuid: int, receiver_hotkey: 
             {"type": "mcp", "endpoint": f"{public_base_url}/mcp/"},
         ],
         "payments": [{"type": "gamma", "signature": "btauth/1", "balance": f"{public_base_url}{_BALANCE_PATH}"}],
+        "pricing": f"{public_base_url}{_PRICING_PATH}",
         "docs": "https://kubetee.ai",
+    }
+
+
+def _model_prices(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every distinct per-deployment price of a model group; the router bills the deployment that served."""
+    prices: list[dict[str, Any]] = []
+    for deployment in row.get("deployment_pricing") or ():
+        price = dict(deployment.get("costs") or {})
+        if deployment.get("tiered_pricing"):
+            price["tiered_pricing"] = deployment["tiered_pricing"]
+        if price and price not in prices:
+            prices.append(price)
+    if prices:
+        return prices
+    flat = {
+        name: row[name]
+        for name in ("input_cost_per_token", "output_cost_per_token", "input_cost_per_pixel")
+        if row.get(name) is not None
+    }
+    return [flat] if flat else []
+
+
+def _mcp_pricing(mcp_info: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate ``mcp_server_cost_info`` into the charge a tool call gets, free when nothing is configured."""
+    cost: Mapping[str, Any] = mcp_info.get("mcp_server_cost_info") or {}
+    pricing: dict[str, Any] = {}
+    if cost.get("default_cost_per_query") is not None:
+        pricing["usd_per_call"] = cost["default_cost_per_query"]
+    if cost.get("tool_name_to_cost_per_query"):
+        pricing["usd_per_call_by_tool"] = cost["tool_name_to_cost_per_query"]
+    if cost.get("response_cost_field"):
+        metered: dict[str, Any] = {
+            "tool_result_field": cost["response_cost_field"],
+            "usd_per_unit": cost.get("credit_rate_usd", 1),
+        }
+        if cost.get("fallback_credits_by_tool"):
+            metered["units_when_not_reported"] = cost["fallback_credits_by_tool"]
+        pricing["metered"] = metered
+    if not pricing:
+        pricing["free"] = True
+    return pricing
+
+
+def build_pricing_document(public_base_url: str, hubs: Mapping[str, Any]) -> dict[str, Any]:
+    """The price list of every paid surface, from LiteLLM's public model, MCP, skill and agent hubs."""
+    models = [
+        {
+            "model": row["model_group"],
+            "mode": row.get("mode") or "chat",
+            "max_input_tokens": row.get("max_input_tokens"),
+            "max_output_tokens": row.get("max_output_tokens"),
+            "usd_per_token": _model_prices(row),
+        }
+        for row in hubs["models"]
+    ]
+    mcp_servers = [
+        {
+            "server": server.get("alias") or server.get("server_name") or server["name"],
+            "description": (server.get("mcp_info") or {}).get("description"),
+            "pricing": _mcp_pricing(server.get("mcp_info") or {}),
+        }
+        for server in hubs["mcp_servers"]
+    ]
+    skills = [
+        {"name": plugin["name"], "version": plugin.get("version"), "pricing": {"free": True}}
+        for plugin in hubs["skills"].get("plugins", ())
+    ]
+    agents = [{"name": card.get("name"), "url": card.get("url")} for card in hubs["agents"]]
+    return {
+        "version": 1,
+        "currency": "USD",
+        "description": "Charged to the prepaid gamma credit of the hotkey that signs the request. Models are"
+        " priced per token of the deployment that served the request (cache_read_input_token_cost applies to"
+        " cached prompt tokens). MCP tools are priced per call or metered from the tool result.",
+        "models": models,
+        "mcp_servers": mcp_servers,
+        "skills": skills,
+        "agents": agents,
+        "sources": {name: f"{public_base_url}{path}" for name, path in PUBLIC_HUBS.items()},
     }
