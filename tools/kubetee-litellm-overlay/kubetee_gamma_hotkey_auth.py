@@ -7,7 +7,8 @@ caller credential header is removed, and then
 - ``POST /key/generate|update|block|unblock|delete`` and ``GET /key/list`` are
   forwarded with the verified hotkey to the reconciler, which holds the only
   management key;
-- other management routes are refused with 403;
+- ``GET /model/info`` and ``GET /v1/model/info`` go to native LiteLLM, which
+  lists only the caller's models; other management routes are refused with 403;
 - everything else goes to native LiteLLM with the hotkey's derived btauth key
   injected as ``Authorization``. Native LiteLLM enforces routes, models and the
   team budget; only its budget refusal (402) and its refusal of the injected key
@@ -90,6 +91,8 @@ _MANAGEMENT_SEGMENTS = frozenset(
         "cache",
     }
 )
+# Read-only management routes native LiteLLM already scopes to the caller's own models, as it does for sk- keys.
+_NATIVE_READS = frozenset({("GET", "/model/info"), ("GET", "/v1/model/info")})
 _BALANCE_PATH = "/gamma/balance"
 _SERVICES_PATH = "/gamma/services.json"
 _OPENAPI_PATH = "/gamma/openapi.json"
@@ -495,7 +498,8 @@ class GammaHotkeyMiddleware:
             if action is not None:
                 await self._forward_key_admin(action, hotkey, authenticated.body, scope, send)
                 return
-        if _is_management_route(path):
+        native_read = scope["type"] == "http" and (scope["method"], path) in _NATIVE_READS
+        if _is_management_route(path) and not native_read:
             await _failure(403, "forbidden", scope, send)
             return
         try:
