@@ -17,6 +17,7 @@ import httpx
 import openai
 
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
 TEE_API_BASE: Final = "https://tee.redpill.ai/v1"
@@ -236,12 +237,31 @@ def apply_redpill_tee_trust() -> bool:
     return True
 
 
+def stamp_charged_usage_cost(response: object) -> None:
+    """Replace an upstream's own ``usage.cost`` with what the gateway charged for the response.
+
+    RedPill answers with its price to KubeTEE in ``usage.cost`` and LiteLLM's non-streaming path returns it
+    unchanged, while the client was charged the gateway's price (``response_cost``). Streams already carry
+    the charge. The upstream figure stays in the hidden params for LiteLLM's own pricing passes.
+    """
+    usage: Final = getattr(response, "usage", None)
+    hidden: Final = getattr(response, "_hidden_params", None)
+    charge: Final = hidden.get("response_cost") if isinstance(hidden, dict) else None
+    if getattr(usage, "cost", None) is None or isinstance(charge, bool) or not isinstance(charge, (int, float)):
+        return
+    stamp_litellm_bill_on_usage(response, usage, float(charge))
+
+
 class RedPillTee(CustomLogger):
-    """Applying the public-PKI transport at callback load is the feature."""
+    """Applying the public-PKI transport at callback load, and returning the charge as ``usage.cost``."""
 
     def __init__(self) -> None:
         super().__init__()
         apply_redpill_tee_trust()
+
+    async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
+        stamp_charged_usage_cost(response)
+        return response
 
 
 redpill_tee_logger = RedPillTee()
