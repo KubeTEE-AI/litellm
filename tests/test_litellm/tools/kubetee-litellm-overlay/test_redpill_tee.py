@@ -410,3 +410,65 @@ def test_non_redpill_client_is_not_replaced(monkeypatch):
 def test_dotted_callback_loader_instantiates_redpill_policy():
     from litellm.proxy.types_utils.utils import get_instance_fn
     assert get_instance_fn("redpill_tee.redpill_tee_logger") is redpill_tee.redpill_tee_logger
+
+
+def _priced_chat_response(upstream_cost, charge):
+    from litellm.types.utils import ModelResponse, Usage
+
+    response = ModelResponse(model="qwen/qwen3.8-27b", choices=[{"message": {"role": "assistant", "content": "OK"}}])
+    usage = Usage(prompt_tokens=54, completion_tokens=22, total_tokens=76)
+    if upstream_cost is not None:
+        usage.cost = upstream_cost
+    response.usage = usage
+    response._hidden_params["response_cost"] = charge
+    return response
+
+
+def _priced_responses_response(upstream_cost, charge):
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    response = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_1",
+            "created_at": 1,
+            "model": "qwen/qwen3.8-27b",
+            "object": "response",
+            "output": [],
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {"input_tokens": 54, "output_tokens": 22, "total_tokens": 76, "cost": upstream_cost},
+        }
+    )
+    response._hidden_params["response_cost"] = charge
+    return response
+
+
+@pytest.mark.parametrize("build", [_priced_chat_response, _priced_responses_response])
+def test_response_usage_cost_is_the_charge_not_the_upstream_price(build):
+    response = build(6.58e-05, 2.9606e-05)
+
+    returned = asyncio.run(redpill_tee.redpill_tee_logger.async_post_call_success_hook({}, None, response))
+
+    assert returned is response
+    assert response.usage.cost == 2.9606e-05
+    assert response._hidden_params["response_cost"] == 2.9606e-05
+    assert response._hidden_params["upstream_usage_cost"] == 6.58e-05
+
+
+@pytest.mark.parametrize("charge", [None, "2e-05", True])
+def test_response_without_a_numeric_charge_keeps_its_usage(charge):
+    response = _priced_chat_response(6.58e-05, charge)
+
+    asyncio.run(redpill_tee.redpill_tee_logger.async_post_call_success_hook({}, None, response))
+
+    assert response.usage.cost == 6.58e-05
+    assert "upstream_usage_cost" not in response._hidden_params
+
+
+def test_response_without_an_upstream_cost_gets_none_added():
+    response = _priced_chat_response(None, 2.9606e-05)
+
+    asyncio.run(redpill_tee.redpill_tee_logger.async_post_call_success_hook({}, None, response))
+
+    assert getattr(response.usage, "cost", None) is None
