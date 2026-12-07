@@ -29,3 +29,27 @@ def _create_default_context(*args, **kwargs):
 
 
 ssl.create_default_context = _create_default_context
+
+import kubetee_firecrawl_self_hosted  # noqa: E402,F401
+
+# Measured refusal of LiteLLM custom-code guardrails (operator-supplied Python
+# in the gateway process), in every process; and, when the gateway opts in
+# with KUBETEE_METRICS_SUBJECT, /metrics decided by the guest-minted
+# Kubernetes metrics identity instead of LiteLLM keys. Both patch their
+# module right after it executes; kubetee-entrypoint.sh asserts both.
+import kubetee_code_guard  # noqa: E402
+import kubetee_metrics_auth  # noqa: E402
+
+kubetee_code_guard.install_on_import()
+kubetee_metrics_auth.install_on_import()
+
+# Opt-in btauth/1 (Gamma V1.3). Only a gateway with KUBETEE_GAMMA_AUTH_FACTORY
+# set loads it, and only once litellm.proxy.proxy_server is imported in this
+# process: the middleware then verifies btauth/1 and injects the hotkey's
+# derived key before native authentication. Budgets, routes and spend stay
+# native. A broken factory makes the proxy import fail instead of serving
+# without btauth/1; kubetee-entrypoint.sh asserts the attachment too.
+if os.environ.get("KUBETEE_GAMMA_AUTH_FACTORY") is not None:
+    from kubetee_gamma_hotkey_bindings import install_on_import as _install_gamma_hotkey_auth  # noqa: E402
+
+    _install_gamma_hotkey_auth()

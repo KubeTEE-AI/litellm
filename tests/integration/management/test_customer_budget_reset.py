@@ -27,7 +27,7 @@ def _customer_reset_at(scenario: Scenario, budget_duration: str) -> datetime:
     return datetime.fromisoformat(str(object_value(created["litellm_budget_table"])["budget_reset_at"]))
 
 
-@pytest.mark.parametrize("budget_duration", ["1mo", "30d", "7d", "1d"])
+@pytest.mark.parametrize("budget_duration", ["12mo", "1mo", "30d", "7d", "1d"])
 def test_customer_new_budget_resets_on_the_same_schedule_as_budget_new(gateway: Gateway, budget_duration: str) -> None:
     with gateway.scenario() as scenario:
         earliest: Final = _budget_reset_at(scenario, budget_duration)

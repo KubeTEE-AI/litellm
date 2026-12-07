@@ -8,7 +8,7 @@ on:
         required: false
         type: string
       base_tag:
-        description: "Upstream litellm-database tag override (optional; default = env.DEFAULT_BASE_TAG)"
+        description: "Upstream litellm tag override (optional; default = env.DEFAULT_BASE_TAG)"
         required: false
         type: string
   push:
@@ -18,7 +18,9 @@ on:
       - "tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/tools/kubetee-litellm-overlay/**"
       - "tests/test_litellm/ci/**"
+      - "litellm/scripts/type_check_gate.py"
       - ".github/scripts/kubetee_release_evidence.py"
+      - ".github/scripts/kubetee-overlay-tests.sh"
       - ".github/workflows/build-litellm-overlay.yaml"
 
   pull_request:
@@ -98,11 +100,16 @@ env:
   # (block GET /v1/videos list — global store, no per-key scoping),
   # kubetee_attestation.py (client-facing TDX attestation), sitecustomize.py
   # (east-west client cert loading).
-  # Base source: upstream tag v1.110.2, commit c3cafa378264.
+  # Base source: upstream tag v1.112.2. From 1.112 upstream publishes only
+  # ghcr.io/berriai/litellm (litellm-database stopped after 1.110.4).
   # The image below is the published multi-architecture index, not an amd64 child.
-  DEFAULT_BASE_TAG: 1.110.2
-  # v1.110.2 multi-architecture index verified with BerriAI's cosign key.
-  DEFAULT_BASE_DIGEST: sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
+  UPSTREAM_COMMIT: 9188ff7f8306f9be0ccf5f70fd6481d4c80c19ac
+  BASE_REPOSITORY: ghcr.io/berriai/litellm
+  DEFAULT_BASE_TAG: 1.112.2
+  # v1.112.2 multi-architecture index verified with BerriAI's cosign key.
+  DEFAULT_BASE_DIGEST: sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f
+  # BerriAI/project-releaser run that signed that index.
+  UPSTREAM_RELEASER_SHA: e5ede2b97304504240114894ec21f0a09490fe65
 
 jobs:
   build-and-push:
@@ -132,11 +139,40 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test release-evidence helper (tag pagination + release manifest)
-        run: python3 tests/test_litellm/ci/test_release_evidence.py
+      - name: Test release helpers, including type-gate environment isolation
+        run: |
+          python3 tests/test_litellm/ci/test_release_evidence.py
+          python3 tests/test_litellm/ci/test_type_check_gate.py
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          # Installer default v3.0.2 rejects sign --bundle. v3.1.6 restores it.
+          cosign-release: v3.1.6
+
+      - name: Check the pinned signer interface before building
+        run: |
+          python3 - <<'PY'
+          import subprocess
+
+          # Cosign 3.1.6 writes --bundle='' for the empty default, so strip
+          # help's default-value suffix. Online verify commands do not consume --bundle.
+          for subcommand in ("sign", "attest", "verify", "verify-attestation"):
+              help_text = subprocess.check_output(
+                  ["cosign", subcommand, "--help"],
+                  text=True,
+              )
+              flags = {
+                  line.strip().split(maxsplit=1)[0].split("=", 1)[0]
+                  for line in help_text.splitlines()
+                  if line.strip()
+              }
+              if subcommand in {"sign", "attest"}:
+                  assert "--bundle" in flags, f"cosign {subcommand} does not support --bundle"
+                  print(f"Cosign {subcommand} --bundle interface verified")
+              else:
+                  print(f"Cosign {subcommand} CLI available")
+          PY
 
       - name: Require production source branch for publishing
         run: |
@@ -193,49 +229,47 @@ jobs:
           echo "evidence_name=litellm-${TAG}-release-evidence" >> "$GITHUB_OUTPUT"
           echo "Resolved TAG=${TAG} BASE_TAG=${BASE_TAG}"
 
-      - name: Verify stable v1.110.2 core matches the packaged release
+      - name: Verify the stable upstream core matches the packaged release
         run: |
           git fetch --no-tags --depth=1 https://github.com/BerriAI/litellm.git \
-            c3cafa3782642685ef10777e4c5931400c0a7176
+            "$UPSTREAM_COMMIT"
           # The upstream package stays verbatim. KubeTEE additions are
           # separately measured modules copied from tools by the stage below;
           # these must not be hidden in the actual upstream import tree.
-          unexpected="$(git diff --name-only c3cafa3782642685ef10777e4c5931400c0a7176 HEAD -- \
-              litellm litellm-proxy-extras enterprise docker ui litellm-rust \
-              schema.prisma Dockerfile pyproject.toml Cargo.toml tests/unit \
-              tests/integration tests/e2e)"
+          unexpected="$(git diff --name-only "$UPSTREAM_COMMIT" HEAD -- \
+              litellm pyproject.toml uv.lock tests/unit tests/integration tests/e2e \
+              ':(exclude)litellm/scripts/type_check_gate.py')"
           if [ -n "$unexpected" ]; then
             printf 'Unexpected upstream source differences:\n%s\n' "$unexpected" >&2
             exit 1
           fi
           unstaged="$(git diff --name-only HEAD -- \
-              litellm litellm-proxy-extras enterprise docker ui litellm-rust \
-              schema.prisma Dockerfile pyproject.toml Cargo.toml tests/unit \
-              tests/integration tests/e2e)"
+              litellm pyproject.toml uv.lock tests/unit tests/integration tests/e2e \
+              ':(exclude)litellm/scripts/type_check_gate.py')"
           if [ -n "$unstaged" ]; then
             printf 'Unstaged release changes:\n%s\n' "$unstaged" >&2
             exit 1
           fi
           untracked="$(git ls-files --others --exclude-standard -- \
-              litellm litellm-proxy-extras enterprise docker ui litellm-rust \
-              schema.prisma Dockerfile pyproject.toml Cargo.toml tests/unit \
-              tests/integration tests/e2e)"
+              litellm pyproject.toml uv.lock tests/unit tests/integration tests/e2e \
+              ':(exclude)litellm/scripts/type_check_gate.py')"
           if [ -n "$untracked" ]; then
             printf 'Untracked release sources:\n%s\n' "$untracked" >&2
             exit 1
           fi
-          cmp schema.prisma litellm/proxy/schema.prisma
-          cmp schema.prisma litellm-proxy-extras/litellm_proxy_extras/schema.prisma
-          test -z "$(git diff --name-only c3cafa3782642685ef10777e4c5931400c0a7176 HEAD -- \
-            schema.prisma litellm/proxy/schema.prisma \
-            litellm-proxy-extras/litellm_proxy_extras/schema.prisma)"
-          printf 'Runtime core, package inputs and Prisma schemas match upstream v1.110.2.\n'
+          cmp litellm/schema.prisma litellm/proxy/schema.prisma
+          cmp litellm/schema.prisma litellm/proxy-extras/litellm_proxy_extras/schema.prisma
+          test -z "$(git diff --name-only "$UPSTREAM_COMMIT" HEAD -- \
+            litellm/schema.prisma litellm/proxy/schema.prisma \
+            litellm/proxy-extras/litellm_proxy_extras/schema.prisma)"
+          printf 'Runtime core, package inputs and Prisma schemas match upstream v%s.\n' "$DEFAULT_BASE_TAG"
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/source:ro" \
             -w /app \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} -c "
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} -c "
           from pathlib import Path
           import litellm
           import litellm_enterprise
@@ -252,173 +286,33 @@ jobs:
               if relative not in excluded
               and (source / relative).read_bytes() != (base / relative).read_bytes())
           if changed or removed:
-              raise SystemExit(f'Core differs from packaged v1.110.2: {changed}, missing checkout paths: {sorted(removed)}')
+              raise SystemExit(f'Core differs from the packaged release: {changed}, missing checkout paths: {sorted(removed)}')
           print('Upstream source and every packaged Python module match the stable release')
           "
 
       - name: Run upstream and overlay regression tests
         timeout-minutes: 15
-        run: |
-          docker create --name kubetee-test-uv \
-            --entrypoint /uv \
-            ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
-          docker cp kubetee-test-uv:/uv /tmp/kubetee-test-uv
-          docker rm kubetee-test-uv
-          /tmp/kubetee-test-uv export --format requirements.txt \
-            --no-emit-project --frozen --group dev --group e2e-dev \
-            --no-hashes | grep -v -E '^litellm(-enterprise|-proxy-extras)([ =@]|$)' > /tmp/litellm-test-requirements.txt
-          docker run --rm \
-            -v /tmp/kubetee-test-uv:/usr/local/bin/uv:ro \
-            -v /tmp/litellm-test-requirements.txt:/tmp/requirements.txt:ro \
-            -v /tmp/litellm-overlay-test-deps:/workspace \
-            --entrypoint /usr/local/bin/uv \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
-            pip install --quiet --target /workspace/test-deps \
-              --python /app/.venv/bin/python \
-              --requirement /tmp/requirements.txt
-          # Do not shadow the base's litellm or enterprise runtime with the
-          # test-deps directory; only its tools and test helpers are added.
-          ! grep -q '^litellm-enterprise' /tmp/litellm-test-requirements.txt
-          test ! -d /tmp/litellm-overlay-test-deps/test-deps/litellm
-          test ! -d /tmp/litellm-overlay-test-deps/test-deps/litellm_enterprise
-          # Assert the packaged public and enterprise APIs are one coherent base.
-          docker run --rm -v "$PWD/tests:/tests:ro" \
-            --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} -c \
-            'from pathlib import Path; import litellm._internal_context as context; assert Path(context.__file__).resolve().is_relative_to(Path("/app/.venv")), context.__file__; from litellm._internal_context import internal_sub_call; from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles; print(Path(context.__file__).resolve())'
-          # Public checkout and exact packaged enterprise share one import source.
-          docker run --rm \
-            -e PYTHONDONTWRITEBYTECODE=1 \
-            -e LITELLM_LOCAL_MODEL_COST_MAP=True \
-            -e LITELLM_MASTER_KEY=unit-test-key \
-            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
-            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
-            -v "$PWD/tools:/tools:ro" \
-            -v "$PWD/tests:/tests:ro" \
-            -w /tests/unit \
-            --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
-            -c '
-          import sys
-          import pytest
-          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
-          raise SystemExit(pytest.main([
-              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
-              "-o", "asyncio_mode=auto",
-              "--ignore=/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_snp_evidence.py",
-              "/tests/test_litellm/tools/kubetee-litellm-overlay",
-              "/tests/unit/proxy/auth/test_auth_utils.py",
-              "/tests/unit/proxy/db/test_routing_prisma_wrapper.py",
-              "/tests/unit/proxy/guardrails/guardrail_hooks/test_tool_permission.py",
-              "-k", "azure_entra_credential or secret_reference_in_a_credential or resolved_client_auth_reference_still or routes_to_reader or routes_to_writer or passphrase_returns_none or streaming",
-          ]))
-          '
-          # Protocol fixture replaces module objects: own isolated process.
-          docker run --rm \
-            -e LITELLM_MASTER_KEY=unit-test-key \
-            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
-            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
-            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
-            --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
-            -c '
-          import sys
-          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
-          import pytest
-          raise SystemExit(pytest.main([
-              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
-              "-o", "asyncio_mode=auto",
-              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_snp_evidence.py",
-          ]))
-          '
-          # Registry matcher / evidence-path security gates. NO -k filter on
-          # purpose: the broad regression selection above would deselect these,
-          # and they are release gates (any-active-record matching, 90-day
-          # expiry/deprecation rejection, Ed25519 registry signature, role
-          # gate, /v1 evidence-path fix). Own isolated process: mutates module
-          # globals (registry loader, breakers, pinned key).
-          docker run --rm \
-            -e LITELLM_MASTER_KEY=unit-test-key \
-            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
-            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
-            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
-            --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
-            -c '
-          import sys
-          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
-          import pytest
-          raise SystemExit(pytest.main([
-              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
-              "-o", "asyncio_mode=auto",
-              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_attestation_registry.py",
-          ]))
-          '
-          # Response-header latin-1 safety gate. NO -k filter (the broad
-          # selection above would deselect it): every X-KubeTEE-* header value
-          # must be latin-1-encodable or the response 500s while headers freeze
-          # (the U+2014 em-dash fallback-header bug). Own isolated process:
-          # monkeypatches _backend_evidence / breaker_guard on the module.
-          docker run --rm \
-            -e LITELLM_MASTER_KEY=unit-test-key \
-            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
-            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
-            -v "$PWD/tools:/tools:ro" -v "$PWD/tests:/tests:ro" -w /tests \
-            --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
-            -c '
-          import sys
-          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
-          import pytest
-          raise SystemExit(pytest.main([
-              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
-              "-o", "asyncio_mode=auto",
-              "/tests/test_litellm/tools/kubetee-litellm-overlay/test_kubetee_header_latin1.py",
-          ]))
-          '
-          # Public checkout and exact packaged enterprise share one import source.
-          docker run --rm \
-            -e PYTHONDONTWRITEBYTECODE=1 \
-            -e LITELLM_LOCAL_MODEL_COST_MAP=True \
-            -e LITELLM_MASTER_KEY=unit-test-key \
-            -e PYTHONPATH=/app/.venv/lib/python3.13/site-packages:/workspace/test-deps \
-            -v /tmp/litellm-overlay-test-deps:/workspace:ro \
-            -v "$PWD/tools:/tools:ro" \
-            -v "$PWD/tests:/tests:ro" \
-            -w /tests/unit \
-            --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
-            -c '
-          import sys
-          sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
-          import pytest
-          raise SystemExit(pytest.main([
-              "-q", "-p", "no:cacheprovider", "--import-mode=importlib",
-              "-o", "asyncio_mode=auto",
-              "/tests/unit/llms/bedrock/passthrough/test_bedrock_passthrough_transformation.py",
-              "/tests/unit/proxy/openai_files_endpoint/test_files_common_utils.py",
-              "/tests/unit/test_router/test_router.py::test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_name",
-              "/tests/unit/proxy/common_utils/test_reset_budget_job.py",
-              "/tests/unit/repositories/test_unit_of_work.py",
-          ]))
-          '
+        # One container per overlay test file (whole file, no -k), the
+        # upstream unit selections in their own containers, four at a time.
+        # The same script runs locally: .github/scripts/kubetee-overlay-tests.sh
+        run: .github/scripts/kubetee-overlay-tests.sh
 
       - name: Verify upstream base with BerriAI's signed release identity
         env:
-              UPSTREAM_IMAGE: ghcr.io/berriai/litellm-database@${{ env.DEFAULT_BASE_DIGEST }}
+              UPSTREAM_IMAGE: ${{ env.BASE_REPOSITORY }}@${{ env.DEFAULT_BASE_DIGEST }}
         run: |
           # BerriAI switched to Sigstore keyless signing on 2026-11-15:
           # https://github.com/BerriAI/litellm/discussions/48242
           # The central project-releaser workflow dispatches the scoped LiteLLM
           # release app. Verify that exact certificate and Rekor bundle against
-          # the immutable v1.110.2 image index, not a platform-only copy.
+          # the immutable upstream image index, not a platform-only copy.
           cosign verify \
             --certificate-identity 'https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main' \
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
             "${UPSTREAM_IMAGE}"
-          python3 - "${DEFAULT_BASE_TAG}" "${DEFAULT_BASE_DIGEST}" <<'PY'
+          python3 - "${DEFAULT_BASE_TAG}" "${DEFAULT_BASE_DIGEST}" "${BASE_REPOSITORY#ghcr.io/}" <<'PY'
           import json, sys, urllib.request
-          repository = 'berriai/litellm-database'
+          repository = sys.argv[3]
           with urllib.request.urlopen(f'https://ghcr.io/token?service=ghcr.io&scope=repository:{repository}:pull') as response:
               token = json.load(response)['token']
           request = urllib.request.Request(
@@ -436,25 +330,25 @@ jobs:
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
             "${UPSTREAM_IMAGE}" \
             | tee /tmp/kubetee-upstream-release-verification.json
-          python3 - <<'PY'
-          import json
+          python3 - "${DEFAULT_BASE_DIGEST}" "${BASE_REPOSITORY}" "${UPSTREAM_RELEASER_SHA}" <<'PY'
+          import json, sys
           with open('/tmp/kubetee-upstream-release-verification.json') as f:
               proof = json.load(f)
-              expected_digest = 'sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff'
-              expected_repository = 'ghcr.io/berriai/litellm-database'
+              expected_digest, expected_repository, expected_releaser = sys.argv[1:4]
               for signature in proof:
                   image = signature['critical']['image']
                   assert image['docker-manifest-digest'] == expected_digest, image
                   assert signature['critical']['identity']['docker-reference'] == expected_repository
-                  assert signature['optional']['githubWorkflowSha'] == 'ff7354704d3ae5a319e8ca48f0ab17037b042e84'
+                  assert signature['optional']['githubWorkflowSha'] == expected_releaser
                   assert signature['optional']['githubWorkflowRepository'] == 'BerriAI/project-releaser'
-          print('Verified exact v1.110.2 index and upstream release workflow identity.')
+          print(f'Verified exact {expected_repository} index and upstream release workflow identity.')
           PY
 
       - name: Verify native aiohttp transport compatibility
         run: |
           docker run --rm --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} -c "
+            --user 0:0 \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} -c "
           from litellm.llms.custom_httpx import http_handler
           from unittest.mock import patch
           with (patch.object(http_handler, 'AIOHTTP_SO_KEEPALIVE', True),
@@ -473,23 +367,33 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_ea.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py Dockerfile; do
+          for f in kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
+          test ! -e kubetee_gamma_credit_guard.py
           # Exhaustive non-empty inventory of the committed measured modules.
           # This is a shell manifest, not part of the base-image Python -c;
           # the following step imports each named module from this directory.
-          expected='kubetee_attestation.py
+          expected='kubetee_acme.py
+          kubetee_attestation.py
           kubetee_binding.py
           kubetee_bootstrap.py
+          kubetee_code_guard.py
           kubetee_ea.py
           kubetee_ear.py
           kubetee_eastwest.py
           kubetee_ephemeral.py
+          kubetee_firecrawl_self_hosted.py
+          kubetee_gamma_gateway.py
+          kubetee_gamma_hotkey_auth.py
+          kubetee_gamma_hotkey_bindings.py
           kubetee_glm_effort.py
           kubetee_health_latest.py
+          kubetee_import_hooks.py
+          kubetee_mcp_provider_costs.py
           kubetee_mcp_trust.py
+          kubetee_metrics_auth.py
           kubetee_proof.py
           kubetee_route_guard.py
           redpill_tee.py
@@ -500,8 +404,32 @@ jobs:
             exit 1
           fi
           grep -q 'COPY.*kubetee_health_latest' Dockerfile
-          test "$BASE_TAG" = "1.110.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
-          test "$DEFAULT_BASE_DIGEST" = "sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff"
+          grep -q 'COPY.*kubetee_firecrawl_self_hosted' Dockerfile
+          grep -q 'resolve_server_api_key' kubetee_firecrawl_self_hosted.py
+          grep -q 'get_complete_url' kubetee_firecrawl_self_hosted.py
+          grep -q 'import kubetee_firecrawl_self_hosted' sitecustomize.py
+          grep -q 'COPY.*kubetee_gamma_hotkey_bindings' Dockerfile
+          grep -q 'COPY.*kubetee_gamma_gateway' Dockerfile
+          grep -q 'from kubetee_gamma_hotkey_bindings import install_on_import' sitecustomize.py
+          grep -q 'assert_installed as assert_hotkey_auth' kubetee-entrypoint.sh
+          # Custom-code guardrails stay refused on every compile path and the
+          # opt-in metrics identity decides /metrics; sitecustomize installs
+          # both and the entrypoint asserts both before LiteLLM starts.
+          grep -q 'COPY.*kubetee_code_guard' Dockerfile
+          grep -q 'COPY.*kubetee_metrics_auth' Dockerfile
+          grep -q 'COPY.*kubetee_import_hooks' Dockerfile
+          grep -q '^kubetee_code_guard.install_on_import()$' sitecustomize.py
+          grep -q '^kubetee_metrics_auth.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()' kubetee-entrypoint.sh
+          grep -q 'compile_sandboxed' kubetee_code_guard.py
+          grep -q 'openid/v1/jwks' kubetee_metrics_auth.py
+          test "$BASE_TAG" = "1.112.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
+          test "$DEFAULT_BASE_DIGEST" = "sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f"
+          grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
+          grep -qxF "FROM ${BASE_REPOSITORY}@\${BASE_DIGEST}" Dockerfile
+          grep -qxF 'exec /app/docker-entrypoint.sh "$@"' kubetee-entrypoint.sh
+          # The measured CRI policy pins UID/GID 0; the 1.112 base defaults to 65532.
+          grep -qxF 'USER root' Dockerfile
           # Route guard must block the video list call type.
           grep -q 'avideo_list' kubetee_route_guard.py
           grep -q 'KubeTEERouteGuard' kubetee_route_guard.py
@@ -527,16 +455,20 @@ jobs:
           # a SYNC def returns None and every request 500s (kubetee.1 incident
           # 2026-10-05). Both hooks MUST be coroutine functions.
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/overlay" \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c "
           import sys, inspect
           sys.path.insert(0, '/overlay')
           from kubetee_route_guard import KubeTEERouteGuard
           from kubetee_attestation import KubeTEEAttestationLogger
           from kubetee_glm_effort import KubeTEEGlmEffort
+          from kubetee_mcp_provider_costs import MCPResponseCostLogger
+          assert inspect.iscoroutinefunction(MCPResponseCostLogger.async_post_mcp_tool_call_hook), \
+              'provider-cost hook must be async def'
           assert inspect.iscoroutinefunction(KubeTEERouteGuard.async_pre_call_hook), \
               'async_pre_call_hook must be async def (awaited by proxy dispatch)'
           assert inspect.iscoroutinefunction(KubeTEEGlmEffort.async_pre_call_hook), \
@@ -576,12 +508,13 @@ jobs:
       - name: Smoke test modules against the base image
         run: |
           cd tools/kubetee-litellm-overlay
-          docker pull ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST}
+          docker pull ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST}
           docker run --rm \
+            --user 0:0 \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/overlay" \
             --entrypoint /app/.venv/bin/python \
-            ghcr.io/berriai/litellm-database@${DEFAULT_BASE_DIGEST} \
+            ${BASE_REPOSITORY}@${DEFAULT_BASE_DIGEST} \
             -c "
           import sys
           sys.path.insert(0, '/overlay')
@@ -591,11 +524,16 @@ jobs:
           import kubetee_ear
           import kubetee_eastwest
           import kubetee_bootstrap
+          import kubetee_acme
           import sitecustomize  # noqa - runs import-time ssl patch
           import importlib.util
           import kubetee_glm_effort  # noqa - request-path validation
           import kubetee_health_latest
+          import kubetee_mcp_provider_costs
+          import kubetee_firecrawl_self_hosted
+          import kubetee_gamma_hotkey_bindings  # noqa - light loader; the middleware needs the Gamma SDK
           assert importlib.util.find_spec('kubetee_pricing') is None
+          assert importlib.util.find_spec('kubetee_gamma_credit_guard') is None
           from litellm.integrations.custom_logger import CustomLogger as _CL
           import kubetee_health_latest  # noqa - patches health_check_latest SQL at import
           assert issubclass(kubetee_health_latest.KubeTEEHealthLatest, _CL)
@@ -603,6 +541,10 @@ jobs:
           assert hasattr(kubetee_route_guard, 'kubetee_route_guard_logger')
           assert hasattr(kubetee_attestation, 'kubetee_attestation_logger')
           assert hasattr(kubetee_glm_effort, 'kubetee_glm_effort_logger')
+          # sitecustomize (imported above) refuses operator custom code.
+          import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
+          kubetee_code_guard.assert_installed()
+          kubetee_metrics_auth.assert_installed()
           # Both tee-pubkey arms must work — RSA is the live east-west key.
           from cryptography.hazmat.primitives.asymmetric import ec, rsa
           assert kubetee_ear.tee_pubkey_of(ec.generate_private_key(ec.SECP256R1()))['kty'] == 'EC'
@@ -652,7 +594,10 @@ jobs:
           }))
           PY
           cosign attest --yes --type slsaprovenance --predicate /tmp/kubetee-overlay-provenance.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
-          cosign verify --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*' \
+          cosign verify --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod' \
+            --certificate-github-workflow-ref "${GITHUB_REF}" \
+            --certificate-github-workflow-sha "${GITHUB_SHA}" \
+            --certificate-github-workflow-trigger "${GITHUB_EVENT_NAME}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" \
             | tee /tmp/kubetee-cosign-verification.json
@@ -660,7 +605,10 @@ jobs:
           # verified envelope is the provenance reference the release manifest
           # records.
           cosign verify-attestation --type slsaprovenance \
-            --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml.*' \
+            --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod' \
+            --certificate-github-workflow-ref "${GITHUB_REF}" \
+            --certificate-github-workflow-sha "${GITHUB_SHA}" \
+            --certificate-github-workflow-trigger "${GITHUB_EVENT_NAME}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" \
             | tee /tmp/kubetee-overlay-provenance-verification.json
@@ -753,15 +701,64 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
+            -c "import kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
+          # The SDK .pth is global at interpreter startup and must follow base
+          # site-packages. Adapter import remains packaging proof, not factory wiring.
+          docker run --rm --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+          assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-gamma-sdk')
+          assert version('bittensor') == '11.3.7'
+          import bittensor
+          import fastapi
+          import httpx
+          import pydantic
+          from bittensor.http_auth import AuthError, Caller, InMemoryNonceStore
+          import kubetee_gamma_hotkey_auth
+          import kubetee_gamma_gateway
+          assert callable(kubetee_gamma_gateway.build)
+          assert __import__('kubetee_gamma_hotkey_bindings')
+          from litellm.proxy import proxy_server
+          assert __import__('kubetee_gamma_hotkey_bindings').install(proxy_server.app) is False
+          base = Path('/app/.venv/lib/python3.13/site-packages')
+          sdk = Path('/opt/kubetee-gamma-sdk')
+          assert Path(bittensor.__file__).resolve().is_relative_to(sdk)
+          assert Path(kubetee_gamma_hotkey_auth.__file__).resolve().is_relative_to(base)
+          assert Path(kubetee_gamma_gateway.__file__).resolve().is_relative_to(base)
+          for module in (fastapi, httpx, pydantic):
+              assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
+          print('Gamma SDK 11.3.7, adapter and gateway factory import with base dependency precedence verified')
+          "
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_proof.py'):
+          for m in ('kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
           "
+          docker run --rm --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'
+          docker run --rm --entrypoint sh \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'for p in openssl-4.0 openssl-4.0-libcrypto openssl-4.0-libssl; do apk info -e "$p=4.0.4-r0" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4-r0"'
+          test "$(docker image inspect -f '{{.Config.User}}' ${REGISTRY}/${IMAGE_NAME}:${TAG})" = root
+          test "$(docker run --rm --entrypoint id ${REGISTRY}/${IMAGE_NAME}:${TAG} -u)" = 0
           echo "image ${REGISTRY}/${IMAGE_NAME}:${TAG} verified"
+
+      - name: Stage the verified release candidate
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.FLEET_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/kubetee_release_evidence.py staging-dispatch \
+            --manifest /tmp/kubetee-release-manifest.json \
+            --output /tmp/kubetee-staging-dispatch.json
+          gh api repos/pamanseau/fleet-kubetee/dispatches --input /tmp/kubetee-staging-dispatch.json

@@ -4,12 +4,30 @@ from __future__ import annotations
 
 import importlib.util
 import ssl
+import sys
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import Mock, patch
+
+import pytest
 
 
 
 module_path = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay/sitecustomize.py"
+
+
+@pytest.fixture(autouse=True)
+def _no_import_hooks(monkeypatch):
+    """Loading sitecustomize must not hook or patch modules in the test process.
+
+    It also imports the Firecrawl patch, which is not on this process's path
+    when the file runs alone (its own container in CI); a stub stands in.
+    """
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth"):
+        stub = ModuleType(name)
+        stub.install_on_import = lambda: None
+        monkeypatch.setitem(sys.modules, name, stub)
+    monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
 
 
 def load_module(name: str):

@@ -239,7 +239,9 @@ def test_fal_flux_dev_generation_targets_dev_endpoint_and_charges_per_image(gate
         "fal-ai/flux-pro/v1.1",
     ],
 )
-def test_fal_versioned_image_model_posts_to_its_own_endpoint(gateway: Gateway, fal_model: str) -> None:
+def test_fal_versioned_image_model_posts_to_its_own_endpoint_and_charges_its_own_row(
+    gateway: Gateway, fal_model: str
+) -> None:
     prompt: Final = f"{_PROMPT} {fal_model}"
 
     def respond(request: Request) -> Reply:
@@ -252,6 +254,7 @@ def test_fal_versioned_image_model_posts_to_its_own_endpoint(gateway: Gateway, f
         response: Final = gateway.request("POST", "/v1/images/generations", {"model": model, "prompt": prompt})
         assert response.status_code == 200, response.text
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", f"/{fal_model}")]
+        assert _response_cost(response) == _approx(_catalog_cost(f"fal_ai/{fal_model}"))
 
 
 @pytest.mark.covers("other.provider_wire.fal_ai.image_edit_json_data_urls_and_keyed_pricing")

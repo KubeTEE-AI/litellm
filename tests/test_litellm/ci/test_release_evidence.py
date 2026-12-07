@@ -14,12 +14,19 @@ Runnable standalone (stdlib only, no pytest needed on the runner):
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import importlib.util
+import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 from unittest import mock
@@ -253,14 +260,113 @@ class ReleaseManifestTests(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+class StagingDispatchTests(unittest.TestCase):
+    def _dispatch(
+        self, *, published: bool, mutate: Callable[[dict[str, Any]], object] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        manifest_code, manifest = ReleaseManifestTests()._run(published=published)
+        self.assertEqual(manifest_code, 0)
+        if mutate is not None:
+            mutate(manifest)
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            source = tmp / "manifest.json"
+            destination = tmp / "dispatch.json"
+            source.write_text(json.dumps(manifest), encoding="utf-8")
+            code = release_evidence.main([
+                "staging-dispatch", "--manifest", str(source), "--output", str(destination)
+            ])
+            payload: dict[str, Any] = (
+                json.loads(destination.read_text(encoding="utf-8")) if destination.exists() else {}
+            )
+        return code, payload
+
+    def test_verified_release_is_sent_to_staging_with_exact_image_identity(self) -> None:
+        code, payload = self._dispatch(published=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload, {
+            "event_type": "litellm-staging-candidate",
+            "client_payload": {
+                "image_tag": "1.110.2-kubetee.2",
+                "image_digest": "sha256:deadbeef",
+                "source_run": "https://github.com/KubeTEE-AI/litellm/actions/runs/42",
+            },
+        })
+
+    def test_unpublished_and_incomplete_builds_cannot_enter_staging(self) -> None:
+        mutations: tuple[tuple[bool, Callable[[dict[str, Any]], object] | None], ...] = (
+            (False, None),
+            (True, lambda manifest: manifest.update(complete=False)),
+            (True, lambda manifest: manifest["source"].update(ref="refs/heads/unreviewed")),
+        )
+        for published, mutate in mutations:
+            with self.subTest(published=published, mutate=mutate):
+                code, payload = self._dispatch(published=published, mutate=mutate)
+                self.assertEqual(code, 1)
+                self.assertEqual(payload, {})
+
+    def test_dispatch_cannot_claim_a_different_signed_image(self) -> None:
+        code, payload = self._dispatch(
+            published=True,
+            mutate=lambda manifest: manifest["cosign"].update(
+                signedImage="ghcr.io/kubetee-ai/litellm-database@sha256:different"
+            ),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(payload, {})
+
+
+_TEST_RUNNER: Final = _REPO_ROOT / ".github" / "scripts" / "kubetee-overlay-tests.sh"
+_OVERLAY_TESTS: Final = _REPO_ROOT / "tests" / "test_litellm" / "tools" / "kubetee-litellm-overlay"
+
+
+def _runner_plan() -> dict[str, dict[str, str]]:
+    """The regression groups the CI runner script will run, by group name."""
+    listed = subprocess.run(
+        ["bash", str(_TEST_RUNNER), "--list"], capture_output=True, text=True, check=True, timeout=60
+    ).stdout
+    plan: dict[str, dict[str, str]] = {}
+    for line in listed.splitlines():
+        group, network, workdir, env, command = line.split("\t")
+        plan[group] = {"network": network, "workdir": workdir, "env": env, "pytest": command}
+    return plan
+
+
 class WorkflowInvariantTests(unittest.TestCase):
     """Publish-safety properties of build-litellm-overlay.yaml, pinned."""
 
     workflow: str
+    runner: str
+    plan: dict[str, dict[str, str]]
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.workflow = _WORKFLOW_PATH.read_text(encoding="utf-8")
+        cls.runner = _TEST_RUNNER.read_text(encoding="utf-8")
+        cls.plan = _runner_plan()
+
+    def overlay_gate(self, test_file: str) -> dict[str, str]:
+        """The group that runs one overlay test file: whole, never -k deselected."""
+        group = self.plan[f"overlay:{test_file}"]
+        self.assertIn(f"/tests/test_litellm/tools/kubetee-litellm-overlay/{test_file}", group["pytest"])
+        self.assertNotIn(" -k ", group["pytest"])
+        return group
+
+    def test_regression_tests_run_through_the_shared_runner(self) -> None:
+        self.assertIn("run: .github/scripts/kubetee-overlay-tests.sh", self.workflow)
+        self.assertIn('- ".github/scripts/kubetee-overlay-tests.sh"', self.workflow)
+        self.assertTrue(os.access(_TEST_RUNNER, os.X_OK), "the runner must be executable")
+
+    def test_every_overlay_test_file_runs_whole_in_its_own_container(self) -> None:
+        files = sorted(path.name for path in _OVERLAY_TESTS.glob("test_*.py"))
+        groups = sorted(name.split(":", 1)[1] for name in self.plan if name.startswith("overlay:"))
+        self.assertEqual(groups, files)
+        for name in files:
+            self.overlay_gate(name)
+        for name, group in self.plan.items():
+            if " -k " in group["pytest"]:
+                self.assertTrue(name.startswith("upstream-unit-"), name)
+                self.assertNotIn("kubetee-litellm-overlay", group["pytest"], name)
 
     def test_production_publish_requires_a_push_event(self) -> None:
         publish_line = next(
@@ -291,6 +397,212 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn("trivy image", self.workflow)
         self.assertIn("--exit-code 1", self.workflow)
         self.assertIn("cosign verify", self.workflow)
+
+    def test_response_priced_mcp_admission_is_an_unfiltered_release_gate(self) -> None:
+        # LiteLLM 1.112 skips the budget check for MCP calls it classifies as free; the overlay keeps
+        # provider-invoiced servers (response_cost_field) charging. The gate must run, not be -k deselected.
+        self.assertEqual(self.overlay_gate("test_mcp_charging_admission.py")["network"], "network=off")
+
+    def test_semver_security_fix_is_verified_in_the_built_image(self) -> None:
+        # From 1.112.2 the upstream base already ships the fixed semver 3.1.3, so the
+        # wheel backport is gone; the built-image check keeps CVE-2026-140095 closed.
+        self.assertIn('version("semver") == "3.1.3"', self.workflow)
+
+    def test_openssl_security_fix_is_verified_in_the_built_image(self) -> None:
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        packages = ("openssl-4.0", "openssl-4.0-libcrypto", "openssl-4.0-libssl")
+        for package in packages:
+            self.assertIn(f"{package}=4.0.4-r0", dockerfile)
+        self.assertIn('apk info -e "$p=4.0.4-r0"', self.workflow)
+        self.assertIn(" ".join(packages), self.workflow)
+
+    def test_hotkey_auth_module_is_in_every_measured_inventory(self) -> None:
+        module = "kubetee_gamma_hotkey_auth.py"
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertIn(module, manifest)
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn(f"'{module}'", built_image_check)
+
+    def test_hotkey_auth_gate_uses_pinned_sdk_and_runs_entire_file(self) -> None:
+        self.assertIn(
+            'cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"',
+            self.runner,
+        )
+        self.overlay_gate("test_kubetee_gamma_hotkey_auth.py")
+
+    def test_hotkey_bindings_are_measured_and_fully_exercised(self) -> None:
+        module = "kubetee_gamma_hotkey_bindings.py"
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertIn(module, manifest)
+
+        self.assertEqual(self.overlay_gate("test_kubetee_gamma_hotkey_bindings.py")["network"], "network=off")
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn(f"'{module}'", built_image_check)
+        self.assertIn("__import__('kubetee_gamma_hotkey_bindings')", built_image_check)
+        overlay = _REPO_ROOT / "tools/kubetee-litellm-overlay"
+        entrypoint = (overlay / "kubetee-entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn("assert_installed as assert_hotkey_auth", entrypoint)
+        sitecustomize = (overlay / "sitecustomize.py").read_text(encoding="utf-8")
+        self.assertIn("from kubetee_gamma_hotkey_bindings import install_on_import", sitecustomize)
+
+    def test_gamma_gateway_factory_is_measured_and_fully_exercised(self) -> None:
+        module = "kubetee_gamma_gateway.py"
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertIn(module, manifest)
+
+        self.assertEqual(self.overlay_gate("test_kubetee_gamma_gateway.py")["network"], "network=off")
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn(f"'{module}'", built_image_check)
+        self.assertIn("import kubetee_gamma_gateway", built_image_check)
+        self.assertIn("Path(kubetee_gamma_gateway.__file__).resolve().is_relative_to(base)", built_image_check)
+
+    def test_removed_gamma_credit_guard_cannot_return(self) -> None:
+        self.assertIn("test ! -e kubetee_gamma_credit_guard.py", self.workflow)
+        self.assertIn("assert importlib.util.find_spec('kubetee_gamma_credit_guard') is None", self.workflow)
+        self.assertFalse((_REPO_ROOT / "tools/kubetee-litellm-overlay/kubetee_gamma_credit_guard.py").exists())
+
+    def test_hotkey_sdk_layer_has_locked_missing_closure_and_appended_path(self) -> None:
+        sdk_directory = _REPO_ROOT / "tools/kubetee-litellm-overlay/gamma_hotkey_sdk"
+        requirements_path = sdk_directory / "requirements.txt"
+        self.assertTrue(requirements_path.is_file(), requirements_path)
+        requirements = requirements_path.read_text(encoding="utf-8")
+        requirement_names = {
+            line.split("==", 1)[0].strip()
+            for line in requirements.splitlines()
+            if "==" in line and not line.lstrip().startswith("#")
+        }
+        self.assertEqual(
+            requirement_names,
+            {
+                "bitarray",
+                "bittensor",
+                "bittensor-core",
+                "ckzg",
+                "cytoolz",
+                "eth-abi",
+                "eth-account",
+                "eth-hash",
+                "eth-keyfile",
+                "eth-keys",
+                "eth-rlp",
+                "eth-typing",
+                "eth-utils",
+                "hexbytes",
+                "parsimonious",
+                "pycryptodome",
+                "qrcode",
+                "rlp",
+                "shellingham",
+                "toolz",
+                "typer",
+            },
+        )
+        self.assertIn("bittensor==11.3.7", requirements)
+        self.assertGreaterEqual(requirements.count("--hash=sha256:"), len(requirement_names))
+        self.assertEqual((sdk_directory / "site-path.pth").read_text(encoding="utf-8"), "/opt/kubetee-gamma-sdk\n")
+
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt", dockerfile)
+        install = dockerfile.split("uv pip install --target /opt/kubetee-gamma-sdk", 1)[1].split(
+            "COPY gamma_hotkey_sdk/site-path.pth", 1
+        )[0]
+        self.assertIn("--require-hashes", install)
+        self.assertIn("--no-deps", install)
+        self.assertIn(
+            "COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth",
+            dockerfile,
+        )
+
+    def test_hotkey_auth_built_image_smoke_checks_sdk_identity_and_precedence(self) -> None:
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn("import bittensor", built_image_check)
+        self.assertIn("import kubetee_gamma_hotkey_auth", built_image_check)
+        self.assertIn("version('bittensor') == '11.3.7'", built_image_check)
+        self.assertIn("sys.path.index('/app/.venv/lib/python3.13/site-packages')", built_image_check)
+        self.assertIn("sys.path.index('/opt/kubetee-gamma-sdk')", built_image_check)
+
+    def test_verified_publish_dispatches_its_manifest_to_staging(self) -> None:
+        step_name = "- name: Stage the verified release candidate\n"
+        self.assertIn(step_name, self.workflow)
+        dispatch = self.workflow[self.workflow.index(step_name):]
+        self.assertIn("if: ${{ env.PUBLISH == 'true' }}", dispatch)
+        self.assertIn("secrets.FLEET_DISPATCH_TOKEN", dispatch)
+        payload_generation = "kubetee_release_evidence.py staging-dispatch"
+        api_call = "gh api repos/pamanseau/fleet-kubetee/dispatches --input"
+        self.assertLess(dispatch.index(payload_generation), dispatch.index(api_call))
+        self.assertGreater(
+            self.workflow.index(step_name),
+            self.workflow.index("- name: Verify built image and published registry reference\n"),
+        )
+
+    def test_bundle_interfaces_are_checked_before_build(self) -> None:
+        checker = "- name: Check the pinned signer interface before building\n"
+        builder = "- name: Build and push overlay image (publish only from kubetee-prod)\n"
+        self.assertEqual(self.workflow.count(checker), 1)
+        check_start = self.workflow.index(checker)
+        build_start = self.workflow.index(builder)
+        self.assertLess(check_start, build_start)
+        step = self.workflow[check_start:build_start]
+        prefix = "python3 - <<'PY'\n"
+        code_start = step.index(prefix) + len(prefix)
+        code_end = step.index("\n          PY", code_start)
+        script = textwrap.dedent(step[code_start:code_end])
+        ast.parse(script, filename="cosign preflight")
+        commands = ("sign", "attest", "verify", "verify-attestation")
+
+        def run_preflight(bad_command: str | None = None, missing_bundle: str | None = None) -> list[list[str]]:
+            def fake_help(arguments: list[str], *, text: bool) -> str:
+                self.assertEqual(arguments[0], "cosign")
+                self.assertEqual(len(arguments), 3)
+                self.assertEqual(arguments[2], "--help")
+                self.assertTrue(text)
+                command = arguments[1]
+                if command == bad_command:
+                    raise subprocess.CalledProcessError(2, arguments)
+                if command == missing_bundle:
+                    return "--output FILE\n"
+                # Cosign 3.1.6 renders its empty default as --bundle=''.
+                if command in {"sign", "attest"}:
+                    return "--bundle=''\n"
+                # These verification commands use online bundle discovery here.
+                return "--output FILE\n"
+
+            with mock.patch("subprocess.check_output", side_effect=fake_help) as help_calls:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    exec(compile(script, "cosign-preflight.py", "exec"), {})
+            return [call.args[0] for call in help_calls.call_args_list]
+
+        expected = [["cosign", command, "--help"] for command in commands]
+        self.assertEqual(run_preflight(), expected)
+        for command in ("sign", "attest"):
+            with self.subTest(missing_bundle=command):
+                with self.assertRaisesRegex(AssertionError, command):
+                    run_preflight(missing_bundle=command)
+        for command in commands:
+            with self.subTest(bad_command=command):
+                with self.assertRaisesRegex(subprocess.CalledProcessError, command):
+                    run_preflight(bad_command=command)
 
 
 if __name__ == "__main__":

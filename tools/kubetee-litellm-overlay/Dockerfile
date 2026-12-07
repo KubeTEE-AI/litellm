@@ -1,6 +1,6 @@
 # KubeTEE LiteLLM gateway overlay image.
 #
-# One layer of measured KubeTEE code on top of the upstream litellm-database
+# One layer of measured KubeTEE code on top of the upstream litellm
 # runtime (wolfi + python3.13 venv at /app/.venv + prisma + pgbouncer).
 # Everything the gateway runs that is NOT upstream litellm ships here, so
 # the TDX measurement chain covers it:
@@ -19,9 +19,31 @@
 # Tags: <upstream>-kubetee.N (e.g. 1.108.9-kubetee.1). Never reuse a tag.
 # BASE_DIGEST is the cosign-verified upstream multi-architecture index.
 # The AMD64 build resolves and records the matching child image digest.
-ARG BASE_TAG=1.110.2
-ARG BASE_DIGEST=sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
-FROM ghcr.io/berriai/litellm-database@${BASE_DIGEST}
+# From 1.112 upstream publishes only ghcr.io/berriai/litellm (litellm-database
+# stopped after 1.110.4); it carries prisma and pgbouncer and runs as 65532.
+ARG BASE_TAG=1.112.2
+ARG BASE_DIGEST=sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f
+FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
+
+# The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
+# writes under root-owned /run, so the image stays root instead of 65532.
+USER root
+
+# CVE-2026-107494 and CVE-2026-124709: the base ships openssl-4.0 4.0.4-r0 but
+# still the 4.0.3-r8 libcrypto/libssl. apk verifies with the image's signing keys.
+RUN apk add --no-cache openssl-4.0=4.0.4-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0
+
+# The Gamma SDK target holds only closure packages absent from this exact base.
+# Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter
+# startup, preserving inherited versions. This adds imports, not middleware wiring.
+COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
+RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --target /opt/kubetee-gamma-sdk \
+      --python /app/.venv/bin/python \
+      --require-hashes --no-deps \
+      --requirement /tmp/gamma-hotkey-sdk-requirements.txt \
+    && rm -f /tmp/gamma-hotkey-sdk-requirements.txt
+COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
 
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
@@ -57,13 +79,26 @@ FROM ghcr.io/berriai/litellm-database@${BASE_DIGEST}
 #   container + the host-shared /certs emptyDir (eastwest-keys-strict).
 #   Strict per-boot in-TEE custody lands here under the attestation-gated
 #   signer follow-up (per-boot key + EAR-bound short-lived cert).
+# kubetee_gamma_gateway.py: the KUBETEE_GAMMA_AUTH_FACTORY target for btauth/1
+#   (kubetee_gamma_gateway:build). Bridge secret only, never the management key.
 # kubetee_bootstrap.py + kubetee-entrypoint.sh: run the east-west fetch
-#   before the base entrypoint — fail-closed. Client-facing TLS stays
-#   cert-manager (the ACME per-boot path was cut 2026-10-24).
-COPY kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_ea.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py /app/.venv/lib/python3.13/site-packages/
+#   before the base entrypoint — fail-closed.
+# kubetee_acme.py: with KUBETEE_ACME_DIRECTORY set (measured), the entrypoint
+#   generates the serving key in guest memory and has it certified
+#   (dns-persist-01, so no DNS credential in the guest) before LiteLLM
+#   starts; kubetee_ephemeral then binds that key into every quote (Phase 6
+#   tls_possession). Unset: the TLS pair the measured startup wrote.
+# kubetee_code_guard.py: refuses LiteLLM custom-code guardrails (operator
+#   Python compiled and run in the gateway process) on every compile path;
+#   upstream's built-in response-rejection constant still compiles.
+# kubetee_metrics_auth.py: opt-in (KUBETEE_METRICS_SUBJECT); /metrics opens
+#   only for the guest-minted Kubernetes metrics identity, verified against
+#   the cluster's service-account signing keys. No LiteLLM key in a Secret.
+# kubetee_import_hooks.py: the after-import finder both of them use.
+COPY kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 
-# Wrap the base ENTRYPOINT (docker/prod_entrypoint.sh): strict key custody
+# Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.
 ENTRYPOINT ["/app/docker/kubetee-entrypoint.sh"]
