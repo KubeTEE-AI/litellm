@@ -82,8 +82,12 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 # kubetee_gamma_gateway.py: the KUBETEE_GAMMA_AUTH_FACTORY target for btauth/1
 #   (kubetee_gamma_gateway:build). Bridge secret only, never the management key.
 # kubetee_bootstrap.py + kubetee-entrypoint.sh: run the east-west fetch
-#   before the base entrypoint — fail-closed. Client-facing TLS stays
-#   cert-manager (the ACME per-boot path was cut 2026-10-24).
+#   before the base entrypoint — fail-closed.
+# kubetee_acme.py: with KUBETEE_ACME_DIRECTORY set (measured), the entrypoint
+#   generates the serving key in guest memory and has it certified
+#   (dns-persist-01, so no DNS credential in the guest) before LiteLLM
+#   starts; kubetee_ephemeral then binds that key into every quote (Phase 6
+#   tls_possession). Unset: the TLS pair the measured startup wrote.
 # kubetee_code_guard.py: refuses LiteLLM custom-code guardrails (operator
 #   Python compiled and run in the gateway process) on every compile path;
 #   upstream's built-in response-rejection constant still compiles.
@@ -91,7 +95,7 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 #   only for the guest-minted Kubernetes metrics identity, verified against
 #   the cluster's service-account signing keys. No LiteLLM key in a Secret.
 # kubetee_import_hooks.py: the after-import finder both of them use.
-COPY kubetee_route_guard.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
+COPY kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 
