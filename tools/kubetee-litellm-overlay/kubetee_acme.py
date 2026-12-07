@@ -442,7 +442,15 @@ def renewal_status(environ: Mapping[str, str], now: datetime.datetime) -> tuple[
 
 
 def mount_renewal_route(app: Any, environ: Mapping[str, str] = os.environ) -> None:
-    """Add GET RENEWAL_PATH to the proxy app, once; the liveness probe asks it."""
+    """Add GET RENEWAL_PATH to the proxy app, once; the liveness probe asks it.
+
+    The route stays out of the OpenAPI spec and declares no response model.
+    Kubelet is its only client, and LiteLLM's /openapi.json and the Gamma
+    customer spec are built from the app's spec. With a response model
+    inferred from the ``JSONResponse`` annotation (a string under
+    ``from __future__ import annotations``, imported only in this function),
+    building that spec failed for the whole app in 1.112.2-kubetee.7.
+    """
     from fastapi.responses import JSONResponse
 
     if any(getattr(route, "path", None) == RENEWAL_PATH for route in getattr(app, "routes", [])):
@@ -453,7 +461,13 @@ def mount_renewal_route(app: Any, environ: Mapping[str, str] = os.environ) -> No
         return JSONResponse(status_code=status, content=body)
 
     app.add_api_route(
-        path=RENEWAL_PATH, endpoint=tls_renewal, methods=["GET"], name="kubetee_tls_renewal", tags=["kubetee"]
+        path=RENEWAL_PATH,
+        endpoint=tls_renewal,
+        methods=["GET"],
+        name="kubetee_tls_renewal",
+        tags=["kubetee"],
+        response_model=None,
+        include_in_schema=False,
     )
 
 

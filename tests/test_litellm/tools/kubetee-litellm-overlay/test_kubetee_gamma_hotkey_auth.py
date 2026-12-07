@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -1828,19 +1829,25 @@ async def test_openapi_document_is_the_filtered_native_spec_signed_with_btauth()
 
 
 @pytest.mark.asyncio
-async def test_openapi_build_failure_is_a_503_and_is_retried():
+async def test_openapi_build_failure_is_a_503_and_is_retried(caplog):
     fixture = SignedGatewayFixture()
     del fixture.native_spec["paths"]["/v1/embeddings"]
     app = native_application(fixture)
-    failed = await call(app, "GET", "/gamma/openapi.json")
-    fixture.native_spec = native_openapi()
-    recovered = await call(app, "GET", "/gamma/openapi.json")
+    with caplog.at_level(logging.WARNING, logger="kubetee.gamma"):
+        failed = await call(app, "GET", "/gamma/openapi.json")
+        fixture.native_spec = native_openapi()
+        recovered = await call(app, "GET", "/gamma/openapi.json")
 
     assert failed.status_code == 503
     assert failed.json() == {"error": "unavailable"}
     assert failed.headers["access-control-allow-origin"] == "*"
     assert recovered.status_code == 200
     assert fixture.openapi_calls == 2
+    # The 503 body stays generic, but the gateway log names the cause once per failed build.
+    records = [record for record in caplog.records if record.name == "kubetee.gamma"]
+    assert [record.levelno for record in records] == [logging.WARNING]
+    assert "/gamma/openapi.json" in records[0].getMessage()
+    assert "ValueError: native OpenAPI spec has no POST /v1/embeddings" in records[0].getMessage()
 
 
 def test_spec_builder_refuses_external_or_unresolved_references():

@@ -23,6 +23,7 @@ import asyncio
 import copy
 import inspect
 import json
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -100,6 +101,7 @@ _BUDGET_TEXT = re.compile(r"Budget has been exceeded!|^ExceededBudget:|exceeded 
 # token_not_found_in_db for a key that does not exist (a hotkey whose team was never funded).
 _NATIVE_KEY_REFUSAL_TYPES = frozenset({"auth_error", "token_not_found_in_db"})
 _CORRELATION_HEADERS = frozenset({b"x-litellm-call-id", b"x-request-id", b"traceparent", b"b3"})
+_LOG = logging.getLogger("kubetee.gamma")
 
 
 def _decimal_string(value: Decimal) -> str:
@@ -545,7 +547,9 @@ class GammaHotkeyMiddleware:
                 return
             try:
                 document = self._services if path == _SERVICES_PATH else await self._openapi_document()
-            except Exception:
+            except Exception as error:
+                # The body stays generic, so the log carries the cause.
+                _LOG.warning("%s unavailable: %s: %s", path, type(error).__name__, error)
                 await _failure(503, "unavailable", scope, send, _CORS_HEADERS)
                 return
             await send(

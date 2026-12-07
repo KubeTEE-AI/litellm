@@ -163,6 +163,17 @@ def test_the_route_answers_ok_in_static_mode_and_mounts_once(tmp_path: Path) -> 
     assert (response.status_code, response.json()) == (200, {"status": "ok", "mode": "static"})
 
 
+def test_the_route_stays_out_of_the_openapi_spec(tmp_path: Path) -> None:
+    """LiteLLM's /openapi.json and the Gamma customer spec are both built from app.openapi()."""
+    app: Final = FastAPI()
+    acme.mount_renewal_route(app, {"KUBETEE_TLS_CERT": str(tmp_path / "absent.crt")})
+    spec: Final = app.openapi()
+    assert acme.RENEWAL_PATH not in spec.get("paths", {})
+    route: Final = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == acme.RENEWAL_PATH)
+    assert (route.include_in_schema, route.response_model) == (False, None)
+    assert TestClient(app).get(acme.RENEWAL_PATH).status_code == 200
+
+
 @pytest.fixture
 def proxy_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     """The app the attestation callback mounts its routes on."""
