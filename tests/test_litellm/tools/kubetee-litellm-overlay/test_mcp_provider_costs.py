@@ -751,6 +751,56 @@ async def test_actual_logging_rejects_missing_or_non_string_nested_caller(caller
     assert store.writes == []
 
 
+class FakeCoordinationRedis:
+    def __init__(self) -> None:
+        self.values: dict[str, object] = {}
+
+    async def async_set_cache(self, key: str, value: object, *, nx: bool, ttl: int) -> object | None:
+        if nx and key in self.values:
+            return None
+        self.values[key] = value
+        return True
+
+    async def async_get_cache(self, key: str, *, raise_on_error: bool) -> object:
+        return self.values.get(key)
+
+
+@pytest.mark.asyncio
+async def test_default_store_claims_terminal_crawl_once_on_the_proxy_coordination_redis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    redis = FakeCoordinationRedis()
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    logger = module.MCPResponseCostLogger()
+    response = _response([{"status": "completed", "total": 1, "creditsUsed": 1, "data": []}])
+    first = await logger.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(idempotent=True), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    repeated = await logger.async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(idempotent=True), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    assert first.hidden_params.response_cost == pytest.approx(0.0003)
+    assert first.mcp_tool_call_response == response.mcp_tool_call_response
+    assert repeated.hidden_params.response_cost == 0.0
+    assert len(redis.values) == 1
+
+
+@pytest.mark.asyncio
+async def test_terminal_crawl_without_coordination_redis_is_a_visible_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    returned = await module.MCPResponseCostLogger().async_post_mcp_tool_call_hook(
+        kwargs=_credits_kwargs(idempotent=True),
+        response_obj=_response([{"status": "completed", "creditsUsed": 1}]),
+        start_time=NOW,
+        end_time=NOW,
+    )
+    _assert_invoice_error(returned)
+
+
 @pytest.mark.asyncio
 async def test_redis_constructor_failure_returns_visible_error_through_actual_logging(
     monkeypatch: pytest.MonkeyPatch,

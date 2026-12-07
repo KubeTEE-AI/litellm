@@ -160,19 +160,24 @@ class _RedisCacheCommands(Protocol):
 
 
 class RedisInvoiceJobStore:
-    def __init__(self) -> None:
-        from litellm.caching.redis_cache import RedisCache
+    """Uses the proxy's coordination Redis: a bare RedisCache() ignores Sentinel and never persists a claim."""
 
+    def __init__(self) -> None:
+        from litellm.proxy.proxy_server import redis_usage_cache
+
+        if redis_usage_cache is None:
+            raise RuntimeError("no coordination Redis is configured for MCP invoice claims")
         self.cache = cast(  # cast-ok: RedisCache exposes these methods through its optional-kwargs aliases
             _RedisCacheCommands,
-            RedisCache(namespace="kubetee-mcp-invoices"),
+            redis_usage_cache,
         )
 
     async def claim(self, key: str, cost: float) -> bool:
-        claimed: Final = await self.cache.async_set_cache(key, {"cost_usd": cost}, nx=True, ttl=31_536_000)
+        namespaced: Final = f"kubetee-mcp-invoices:{key}"
+        claimed: Final = await self.cache.async_set_cache(namespaced, {"cost_usd": cost}, nx=True, ttl=31_536_000)
         if claimed is True:
             return True
-        existing: Final = await self.cache.async_get_cache(key, raise_on_error=True)
+        existing: Final = await self.cache.async_get_cache(namespaced, raise_on_error=True)
         record: Final = _mapping(existing)
         if record is not None and record.get("cost_usd") == cost:
             return False
