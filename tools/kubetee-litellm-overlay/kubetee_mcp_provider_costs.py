@@ -105,6 +105,16 @@ def _idempotent_per_job(kwargs: dict[str, object]) -> bool:
     return enabled
 
 
+def _poller_of_created_job(kwargs: dict[str, object]) -> str | None:
+    """A crawl can return its finished job: it then takes the status tool's claim, so the job is charged once."""
+    metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata")) or {}
+    cost_info: Final = _mapping(metadata.get("mcp_server_cost_info")) or {}
+    poller: Final = cost_info.get("idempotent_per_job")
+    if metadata.get("name") == "firecrawl_crawl" and isinstance(poller, str) and poller:
+        return poller
+    return None
+
+
 def _usd(quantity: float, rate: float | None) -> float:
     try:
         cost = float(Decimal(str(quantity)) * (Decimal(str(rate)) if rate is not None else Decimal(1)))
@@ -201,14 +211,19 @@ def _json_payloads(response: MCPPostCallResponseObject) -> tuple[Mapping[str, ob
     return cast(tuple[Mapping[str, object], ...], payloads)  # cast-ok: preceding None guard narrows every payload
 
 
-def _job_key(kwargs: dict[str, object]) -> str:
+def _reported_job_id(payloads: Sequence[Mapping[str, object]]) -> object:
+    ids: Final = [payload.get("id") for payload in payloads]
+    return ids[0] if ids and all(job_id == ids[0] for job_id in ids) else None
+
+
+def _job_key(kwargs: dict[str, object], created: tuple[str, object] | None = None) -> str:
     metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata")) or {}
     arguments: Final = _mapping(metadata.get("arguments")) or {}
-    job_id: Final = arguments.get("id")
+    job_id: Final = created[1] if created is not None else arguments.get("id")
     litellm_params: Final = _mapping(kwargs.get("litellm_params")) or {}
     request_metadata: Final = _mapping(litellm_params.get("metadata")) or {}
     caller: Final = request_metadata.get("user_api_key_hash")
-    tool: Final = metadata.get("name")
+    tool: Final = created[0] if created is not None else metadata.get("name")
     server: Final = metadata.get("mcp_server_name")
     if not all(isinstance(value, str) and value for value in (job_id, caller, tool, server)):
         raise ValueError("a server, caller, tool, and job id are required for one-shot billing")
@@ -261,10 +276,13 @@ class MCPResponseCostLogger(CustomLogger):
             tool_call_metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata"))
             if tool_call_metadata is None or tool_call_metadata.get("name") != "firecrawl_check_crawl_status":
                 raise ValueError("idempotent_per_job is only valid for firecrawl_check_crawl_status")
-            payloads: Final = _json_payloads(response_obj)
+        poller: Final = None if one_shot or cost is None else _poller_of_created_job(kwargs)
+        claims: Final = one_shot or poller is not None
+        payloads: Final = _json_payloads(response_obj) if claims else None
+        if claims:
             terminal: Final = _terminal_job(payloads) if payloads is not None else None
             if terminal is None:
-                return None
+                raise ValueError("a job charged once needs one job status")
             if terminal is False:
                 return 0.0
         if cost is None:
@@ -277,14 +295,15 @@ class MCPResponseCostLogger(CustomLogger):
             if fallback_by_tool is None or not isinstance(tool_name, str) or tool_name not in fallback_by_tool:
                 return None
             cost = _usd(_numeric_cost(fallback_by_tool[tool_name], "fallback_credits_by_tool"), rate)
-        if not one_shot:
+        if not claims:
             return cost
+        created: Final = (poller, _reported_job_id(payloads or ())) if poller is not None else None
         try:
             store: Final = self.job_store or RedisInvoiceJobStore()
-            fresh: Final = await store.claim(_job_key(kwargs), cost)
+            fresh: Final = await store.claim(_job_key(kwargs, created), cost)
         except Exception as exc:  # noqa: BLE001  # no Redis exception may fabricate a customer charge
             _LOGGER.error("MCP invoice claim failed: %s", type(exc).__name__)
-            return None
+            raise ValueError("MCP invoice claim failed") from exc
         return cost if fresh else 0.0
 
     async def async_post_mcp_tool_call_hook(

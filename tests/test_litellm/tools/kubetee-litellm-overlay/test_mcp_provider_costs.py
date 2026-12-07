@@ -801,6 +801,122 @@ async def test_terminal_crawl_without_coordination_redis_is_a_visible_error(monk
     _assert_invoice_error(returned)
 
 
+CRAWL_JOB_ID: Final = "00000000-0000-4000-8000-000000000001"
+FINISHED_CRAWL: Final[dict[str, object]] = {
+    "id": CRAWL_JOB_ID,
+    "status": "completed",
+    "total": 2,
+    "completed": 2,
+    "creditsUsed": 2,
+    "next": None,
+    "data": [],
+}
+
+
+def _job_server_kwargs(tool_name: str, *, claims_jobs: bool = True) -> dict[str, object]:
+    polls: Final = tool_name == "firecrawl_check_crawl_status"
+    return {
+        "litellm_params": {"metadata": {"user_api_key_hash": "synthetic-key-hash"}},
+        "mcp_tool_call_metadata": {
+            "name": tool_name,
+            "mcp_server_name": "firecrawl",
+            "arguments": {"id": CRAWL_JOB_ID} if polls else {"url": "https://example.com", "limit": 2},
+            "mcp_server_cost_info": {
+                "response_cost_field": "creditsUsed",
+                "credit_rate_usd": 0.0003,
+                **({"idempotent_per_job": "firecrawl_check_crawl_status"} if claims_jobs else {}),
+            },
+        },
+    }
+
+
+async def _logged_cost(store: FakeJobStore, tool_name: str, payload: dict[str, object]) -> float:
+    logging: Final = _logging_with_store(store)
+    result: Final = CallToolResult(content=_response([payload]).mcp_tool_call_response)
+    forwarded: Final = await logging.async_post_mcp_tool_call_hook(
+        kwargs=_job_server_kwargs(tool_name), response_obj=result, start_time=NOW, end_time=NOW
+    )
+    assert forwarded.content == result.content
+    return MCPCostCalculator.calculate_mcp_tool_call_cost(logging)
+
+
+@pytest.mark.asyncio
+async def test_crawl_that_returns_its_finished_job_and_later_polls_charge_the_job_once() -> None:
+    store: Final = FakeJobStore()
+    costs: Final = [
+        await _logged_cost(store, "firecrawl_crawl", FINISHED_CRAWL),
+        await _logged_cost(store, "firecrawl_check_crawl_status", FINISHED_CRAWL),
+        await _logged_cost(store, "firecrawl_check_crawl_status", FINISHED_CRAWL),
+    ]
+    assert costs == [pytest.approx(0.0006), 0.0, 0.0]
+    assert len(store.writes) == 1
+
+
+@pytest.mark.asyncio
+async def test_crawl_still_running_with_partial_usage_is_charged_at_the_terminal_poll_only() -> None:
+    store: Final = FakeJobStore()
+    running: Final = {**FINISHED_CRAWL, "status": "scraping", "completed": 1, "creditsUsed": 1}
+    created: Final = await _logged_cost(store, "firecrawl_crawl", running)
+    assert created == 0.0
+    assert store.writes == []
+    polled: Final = await _logged_cost(store, "firecrawl_check_crawl_status", FINISHED_CRAWL)
+    assert polled == pytest.approx(0.0006)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {key: value for key, value in FINISHED_CRAWL.items() if key != "id"},
+        {key: value for key, value in FINISHED_CRAWL.items() if key != "status"},
+        {**FINISHED_CRAWL, "id": 17},
+    ],
+)
+@pytest.mark.asyncio
+async def test_crawl_usage_that_cannot_be_tied_to_a_job_is_an_invoice_error(payload: dict[str, object]) -> None:
+    store: Final = FakeJobStore()
+    returned: Final = await module.MCPResponseCostLogger(job_store=store).async_post_mcp_tool_call_hook(
+        kwargs=_job_server_kwargs("firecrawl_crawl"), response_obj=_response([payload]), start_time=NOW, end_time=NOW
+    )
+    _assert_invoice_error(returned)
+    assert store.writes == []
+
+
+@pytest.mark.asyncio
+async def test_finished_crawl_is_an_invoice_error_when_the_claim_store_is_unavailable() -> None:
+    returned: Final = await module.MCPResponseCostLogger(job_store=UnavailableJobStore()).async_post_mcp_tool_call_hook(
+        kwargs=_job_server_kwargs("firecrawl_crawl"),
+        response_obj=_response([FINISHED_CRAWL]),
+        start_time=NOW,
+        end_time=NOW,
+    )
+    _assert_invoice_error(returned)
+
+
+@pytest.mark.asyncio
+async def test_crawl_creation_without_usage_on_a_job_server_costs_zero_and_claims_nothing() -> None:
+    store: Final = FakeJobStore()
+    response: Final = _response([{"success": True, "id": CRAWL_JOB_ID, "url": "/v2/crawl/job"}])
+    returned: Final = await module.MCPResponseCostLogger(job_store=store).async_post_mcp_tool_call_hook(
+        kwargs=_job_server_kwargs("firecrawl_crawl"), response_obj=response, start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == 0.0
+    assert returned.mcp_tool_call_response == response.mcp_tool_call_response
+    assert store.writes == []
+
+
+@pytest.mark.asyncio
+async def test_crawl_usage_is_charged_as_reported_on_a_server_that_claims_no_jobs() -> None:
+    store: Final = FakeJobStore()
+    returned: Final = await module.MCPResponseCostLogger(job_store=store).async_post_mcp_tool_call_hook(
+        kwargs=_job_server_kwargs("firecrawl_crawl", claims_jobs=False),
+        response_obj=_response([FINISHED_CRAWL]),
+        start_time=NOW,
+        end_time=NOW,
+    )
+    assert returned.hidden_params.response_cost == pytest.approx(0.0006)
+    assert store.writes == []
+
+
 @pytest.mark.asyncio
 async def test_redis_constructor_failure_returns_visible_error_through_actual_logging(
     monkeypatch: pytest.MonkeyPatch,
