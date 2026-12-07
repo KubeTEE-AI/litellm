@@ -564,6 +564,8 @@ def test_real_litellm_proxy_import_attaches_btauth_and_serves_the_customer_spec(
     helpers = importlib.util.module_from_spec(spec_helpers)
     spec_helpers.loader.exec_module(helpers)
     helpers.assert_customer_spec(documents["openapi"], "https://llm.kubetee.ai")
+    chat = documents["openapi"]["paths"]["/v1/chat/completions"]["post"]["requestBody"]["content"]["application/json"]
+    assert {"reasoning_effort", "max_completion_tokens", "model", "messages"} <= set(chat["schema"]["properties"])
     assert documents["services"]["services"][0] == {
         "type": "openapi",
         "endpoint": "https://llm.kubetee.ai/gamma/openapi.json",

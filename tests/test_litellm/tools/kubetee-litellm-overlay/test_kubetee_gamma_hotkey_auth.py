@@ -1799,6 +1799,30 @@ async def test_openapi_drops_body_fields_native_litellm_refuses_for_customers():
 
 
 @pytest.mark.asyncio
+async def test_openapi_chat_body_lists_every_chat_parameter_native_litellm_accepts():
+    from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS, OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS
+
+    fixture = SignedGatewayFixture()
+    chat = fixture.native_spec["paths"]["/v1/chat/completions"]["post"]["requestBody"]["content"]["application/json"]
+    chat["schema"]["properties"]["temperature"] = {"type": "number", "description": "native"}
+
+    response = await call(native_application(fixture), "GET", "/gamma/openapi.json")
+
+    assert response.status_code == 200, response.text
+    spec = response.json()
+    assert_customer_spec(spec, PUBLIC_BASE_URL)
+    body = operations_of(spec)[("/v1/chat/completions", "post")]["requestBody"]["content"]["application/json"]["schema"]
+    accepted = set(OPENAI_CHAT_COMPLETION_PARAMS) - OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS - customer_refused_body_fields()
+    assert {"reasoning_effort", "max_completion_tokens"} <= accepted
+    assert accepted <= set(body["properties"])
+    assert not set(body["properties"]) & customer_refused_body_fields()
+    assert body["properties"]["temperature"] == {"type": "number", "description": "native"}
+    assert body["required"] == ["model", "messages"]
+    embeddings = operations_of(spec)[("/v1/embeddings", "post")]["requestBody"]["content"]["application/json"]
+    assert "reasoning_effort" not in embeddings["schema"]["properties"]
+
+
+@pytest.mark.asyncio
 async def test_openapi_document_is_the_filtered_native_spec_signed_with_btauth():
     fixture = SignedGatewayFixture()
     app = native_application(fixture)
@@ -1816,7 +1840,12 @@ async def test_openapi_document_is_the_filtered_native_spec_signed_with_btauth()
     assert set(spec["components"]["schemas"]) == {"ModelList", "ModelCard", *hotkey_auth._GAMMA_COMPONENTS}
     operations = operations_of(spec)
     chat = operations[("/v1/chat/completions", "post")]
-    assert chat["requestBody"] == fixture.native_spec["paths"]["/v1/chat/completions"]["post"]["requestBody"]
+    native_chat = fixture.native_spec["paths"]["/v1/chat/completions"]["post"]["requestBody"]
+    native_schema = native_chat["content"]["application/json"]["schema"]
+    chat_schema = chat["requestBody"]["content"]["application/json"]["schema"]
+    assert chat["requestBody"]["required"] == native_chat["required"]
+    assert chat_schema["required"] == native_schema["required"]
+    assert {name: chat_schema["properties"][name] for name in native_schema["properties"]} == native_schema["properties"]
     assert chat["description"] == "Native description."
     assert [parameter["name"] for parameter in operations[("/v1/models", "get")]["parameters"]] == ["team_id"]
     assert operations[("/v1/messages", "post")]["requestBody"]["content"]["application/json"]["schema"]["required"] == [
