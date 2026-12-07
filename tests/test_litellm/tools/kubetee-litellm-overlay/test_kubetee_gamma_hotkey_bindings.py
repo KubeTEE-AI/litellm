@@ -495,17 +495,25 @@ _REAL_PROXY_PROBE = textwrap.dedent("""
     from kubetee_gamma_hotkey_bindings import assert_installed
 
     assert_installed(proxy_server.app)
+    # LiteLLM loads this callback at startup, which mounts /v1/attestation and
+    # /kubetee/tls-renewal on the app; the specs must still build afterwards.
+    import kubetee_attestation
 
     async def fetch():
         transport = httpx.ASGITransport(app=proxy_server.app)
         async with httpx.AsyncClient(transport=transport, base_url="https://llm.kubetee.ai") as client:
             services = await client.get("/gamma/services.json")
             spec = await client.get("/gamma/openapi.json")
+            native = await client.get("/openapi.json")
             unsigned_balance = await client.get("/gamma/balance?hotkey=x")
-        return services, spec, unsigned_balance
+        return services, spec, native, unsigned_balance
 
-    services, spec, unsigned_balance = asyncio.run(fetch())
+    paths = {getattr(route, "path", None) for route in proxy_server.app.routes}
+    assert {"/v1/attestation", "/kubetee/tls-renewal"} <= paths, sorted(p for p in paths if p and "kubetee" in p)
+    services, spec, native, unsigned_balance = asyncio.run(fetch())
     assert services.status_code == 200 and spec.status_code == 200, (services.text, spec.text[:300])
+    assert native.status_code == 200, native.text[:300]
+    assert "/kubetee/tls-renewal" not in native.json()["paths"]
     assert unsigned_balance.status_code == 401
     print("GAMMA-DOCS " + json.dumps({"services": services.json(), "openapi": spec.json()}))
     """)
