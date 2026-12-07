@@ -568,7 +568,7 @@ class GammaHotkeyMiddleware:
                 if path == _SERVICES_PATH:
                     document = self._services
                 elif path == _PRICING_PATH:
-                    document = await self._pricing_document()
+                    document = await self._pricing_document(scope.get("state"))
                 else:
                     document = await self._openapi_document()
             except Exception as error:
@@ -643,12 +643,22 @@ class GammaHotkeyMiddleware:
                 self._openapi = json.dumps(spec, separators=(",", ":")).encode()
         return self._openapi
 
-    async def _pricing_document(self) -> bytes:
-        """Build the price list from LiteLLM's own public hubs, the data the charges come from."""
+    async def _pricing_document(self, lifespan_state: Mapping[str, Any] | None) -> bytes:
+        """Build the price list from LiteLLM's own public hubs, the data the charges come from.
+
+        The hubs are called in process, so each call carries the server's lifespan state, from which LiteLLM
+        reads its database (``/public/skill_hub``).
+        """
         now = self.clock()
         if self._pricing is not None and now - self._pricing[0] < _PRICING_TTL_SECONDS:
             return self._pricing[1]
-        transport = httpx.ASGITransport(app=self.app)
+
+        async def app_with_lifespan_state(scope: Scope, receive: Receive, send: Send) -> None:
+            if lifespan_state is not None:
+                scope = {**scope, "state": dict(lifespan_state)}
+            await self.app(scope, receive, send)
+
+        transport = httpx.ASGITransport(app=app_with_lifespan_state)
         async with httpx.AsyncClient(transport=transport, base_url="http://gamma-pricing.internal") as client:
             responses = {name: await client.get(path) for name, path in PUBLIC_HUBS.items()}
         failed = {name: response.status_code for name, response in responses.items() if response.status_code != 200}

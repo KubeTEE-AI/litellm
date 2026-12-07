@@ -226,6 +226,7 @@ class SignedGatewayFixture:
         self.team_info_requests = []
         self.hubs = public_hubs()
         self.hub_requests = []
+        self.hub_needs_lifespan_state = False
 
     def headers(self, method: str, path: str, body: bytes, keypair=None):
         return bt.http_auth.sign(
@@ -348,8 +349,10 @@ def native_application(fixture: SignedGatewayFixture, **overrides):
         return JSONResponse(payload, status_code=status)
 
     @app.get("/public/{hub}")
-    async def public_hub(hub: str):
+    async def public_hub(hub: str, request: Request):
         fixture.hub_requests.append(hub)
+        if fixture.hub_needs_lifespan_state and request.scope.get("state", {}).get("database") is None:
+            return JSONResponse({"detail": "The proxy lifespan did not publish a Database"}, status_code=500)
         status, payload = fixture.hubs.get(hub, (404, {"detail": "Not Found"}))
         return JSONResponse(payload, status_code=status)
 
@@ -1805,6 +1808,21 @@ async def test_pricing_document_prices_every_paid_surface_from_the_public_hubs()
     }
     assert sorted(fixture.hub_requests) == ["agent_hub", "mcp_hub", "model_hub", "skill_hub"]
     assert fixture.verifications == []
+
+
+@pytest.mark.asyncio
+async def test_pricing_hub_calls_carry_the_servers_lifespan_state():
+    fixture = SignedGatewayFixture()
+    fixture.hub_needs_lifespan_state = True
+    app = native_application(fixture)
+
+    async def server(scope, receive, send):
+        await app({**scope, "state": {"database": "lifespan-database"}}, receive, send)
+
+    response = await call(server, "GET", "/gamma/pricing.json")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["skills"] == [{"name": "synthetic-skill", "version": "1.0.0", "pricing": {"free": True}}]
 
 
 class Clock:
