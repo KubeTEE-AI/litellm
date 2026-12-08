@@ -53,3 +53,12 @@ if os.environ.get("KUBETEE_GAMMA_AUTH_FACTORY") is not None:
     from kubetee_gamma_hotkey_bindings import install_on_import as _install_gamma_hotkey_auth  # noqa: E402
 
     _install_gamma_hotkey_auth()
+
+# Opt-in east-west mutual TLS 1.3 for the Skills Hub scanner. Only a gateway
+# with KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS set loads it; the scan client then
+# reaches the named hosts with the east-west CA and client identity and every
+# other endpoint as upstream does. kubetee-entrypoint.sh asserts it too.
+if os.environ.get("KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS") is not None:
+    from kubetee_skill_scanner_trust import install_on_import as _install_skill_scanner_trust  # noqa: E402
+
+    _install_skill_scanner_trust()
