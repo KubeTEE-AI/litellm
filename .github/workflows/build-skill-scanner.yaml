@@ -1,0 +1,266 @@
+name: Build Skill Scanner
+
+on:
+  pull_request:
+    branches:
+      - kubetee-prod
+    paths:
+      - "litellm/proxy/discovery_endpoints/skill_scanner_adapter/**"
+      - "litellm/types/proxy/skill_scanning.py"
+      - "tools/kubetee-skill-scanner/**"
+      - "tests/test_litellm/tools/kubetee-skill-scanner/**"
+      - ".github/workflows/build-skill-scanner.yaml"
+  push:
+    branches:
+      - kubetee-prod
+    paths:
+      - "litellm/proxy/discovery_endpoints/skill_scanner_adapter/**"
+      - "litellm/types/proxy/skill_scanning.py"
+      - "tools/kubetee-skill-scanner/**"
+      - "tests/test_litellm/tools/kubetee-skill-scanner/**"
+      - ".github/workflows/build-skill-scanner.yaml"
+  schedule:
+    - cron: "17 5 * * 0"
+
+concurrency:
+  group: build-skill-scanner-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: kubetee-ai/skill-scanner
+  PYTHON_IMAGE: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+  UV_IMAGE: ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+  PUBLISH: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/kubetee-prod') || github.event_name == 'schedule' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Resolve image coordinates
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          osv_date="$(date -u +%F)"
+          short_sha="${GITHUB_SHA:0:7}"
+          if [ "$PUBLISH" = "true" ]; then
+            case "${GITHUB_EVENT_NAME}:${GITHUB_REF_NAME}" in
+              push:kubetee-prod|schedule:kubetee-prod) ;;
+              *) echo "Unexpected publishing event" >&2; exit 1 ;;
+            esac
+            tag="2.13.9-${osv_date}-${short_sha}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          else
+            test "$GITHUB_EVENT_NAME" = "pull_request"
+            tag="pr-${PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          fi
+          echo "OSV_DATE=${osv_date}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "Resolved image tag ${tag} with OSV snapshot date ${osv_date}"
+
+      - name: Test scanner entrypoint
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          uv_container="scanner-uv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker create --name "$uv_container" "$UV_IMAGE" > /dev/null
+          docker cp "${uv_container}:/uv" /tmp/scanner-uv
+          docker rm "$uv_container" > /dev/null
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$PWD:/src:ro" \
+            -v "/tmp/scanner-uv:/usr/local/bin/uv:ro" \
+            -w /src \
+            "$PYTHON_IMAGE" /bin/sh -c '
+              set -eu
+              apt-get update
+              apt-get install -y --no-install-recommends git
+              python -m venv /tmp/scanner-venv
+              env -u PYTHONPATH -u PYTHONHOME VIRTUAL_ENV=/tmp/scanner-venv UV_NO_CACHE=1 \
+                uv sync --no-config --script litellm/proxy/discovery_endpoints/skill_scanner_adapter/server.py \
+                --locked --preview-features build-dependency-hashes --active --python /tmp/scanner-venv/bin/python
+              uv pip install --python /tmp/scanner-venv/bin/python pytest==9.0.2 pytest-asyncio==1.3.0
+              env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV /tmp/scanner-venv/bin/python \
+                -m pytest -q -p no:cacheprovider --import-mode=importlib \
+                tests/test_litellm/tools/kubetee-skill-scanner/test_entrypoint.py
+            '
+
+      - name: Build image without publishing
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --load \
+            --build-arg "OSV_DATE=${OSV_DATE}" \
+            --build-arg "PYTHON_IMAGE=${PYTHON_IMAGE}" \
+            --build-arg "UV_IMAGE=${UV_IMAGE}" \
+            --metadata-file /tmp/skill-scanner-image-metadata.json \
+            -f tools/kubetee-skill-scanner/Dockerfile \
+            -t "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" \
+            .
+
+      - name: Verify image contents
+        run: |
+          set -euo pipefail
+          image="${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          test "$(docker image inspect -f '{{.Config.User}}' "$image")" = "10001:10001"
+          test -z "$(docker run --rm --entrypoint /bin/sh "$image" -c 'command -v git || true')"
+          docker run --rm --entrypoint /opt/venv/bin/python "$image" -c '
+          import json
+          from importlib.metadata import version
+          from pathlib import Path
+          import server
+          assert version("skillspector") == "2.13.9"
+          direct_url = json.loads(next(Path("/opt/venv/lib/python3.12/site-packages").glob("skillspector-*.dist-info/direct_url.json")).read_text())
+          assert direct_url["vcs_info"]["commit_id"] == "9af01233e8f77a83c230829787e243e56d5c24e7"
+          assert (Path("/opt/osv/PyPI/all.zip").stat().st_size > 0)
+          assert (Path("/opt/osv/npm/all.zip").stat().st_size > 0)
+          print("SkillSpector 2.13.9 at 9af01233e8f77a83c230829787e243e56d5c24e7 and both offline OSV snapshots verified")
+          '
+
+      - name: Collect immutable build evidence
+        run: |
+          set -euo pipefail
+          image="${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          evidence_container="skill-scanner-evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p /tmp/skill-scanner-evidence
+          docker create --name "$evidence_container" "$image" > /dev/null
+          docker cp "${evidence_container}:/opt/evidence/." /tmp/skill-scanner-evidence
+          docker cp "${evidence_container}:/opt/osv/SHA256SUMS" /tmp/skill-scanner-evidence/OSV-SHA256SUMS
+          docker rm "$evidence_container" > /dev/null
+          sha256sum /tmp/skill-scanner-evidence/*
+
+      - name: Smoke test offline scanner
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          container_name="skill-scanner-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs "$container_name" || true
+            fi
+            docker rm -f "$container_name" > /dev/null 2>&1 || true
+            rm -rf "$smoke_dir"
+            trap - EXIT
+            exit "$status"
+          }
+          trap cleanup EXIT
+          mkdir -p "$smoke_dir/tls" "$smoke_dir/secrets"
+          SMOKE_DIR="$smoke_dir" python3 -c 'import os, secrets; from pathlib import Path; Path(os.environ["SMOKE_DIR"], "secrets", "api-key").write_text(secrets.token_urlsafe(48) + "\n")'
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
+            -addext subjectAltName=IP:127.0.0.1 \
+            -keyout "$smoke_dir/tls/tls.key" -out "$smoke_dir/tls/tls.crt" > /dev/null 2>&1
+          chmod 0444 "$smoke_dir/secrets/api-key" "$smoke_dir/tls/tls.key" "$smoke_dir/tls/tls.crt"
+          docker run -d --name "$container_name" \
+            --network none --read-only --tmpfs /tmp --user 10001:10001 --cap-drop ALL \
+            --mount "type=bind,src=$smoke_dir/secrets,dst=/run/secrets/skill-scanner,readonly" \
+            --mount "type=bind,src=$smoke_dir/tls,dst=/run/tls,readonly" \
+            --mount "type=bind,src=$PWD/tools/kubetee-skill-scanner/smoke.py,dst=/smoke.py,readonly" \
+            --mount "type=bind,src=$PWD/litellm/types/proxy/skill_scanning.py,dst=/contract/skill_scanning.py,readonly" \
+            "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          docker exec "$container_name" /opt/venv/bin/python /smoke.py
+
+      - name: Install Cosign
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          cosign-release: v3.1.6
+
+      - name: Install checksummed Trivy
+        run: |
+          set -euo pipefail
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          base_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          curl --fail --location --proto '=https' --tlsv1.3 --retry 3 \
+            --output "/tmp/${archive}" "${base_url}/${archive}"
+          curl --fail --location --proto '=https' --tlsv1.3 --retry 3 \
+            --output /tmp/trivy-checksums.txt "${base_url}/trivy_${TRIVY_VERSION}_checksums.txt"
+          expected="$(awk -v file="$archive" '$2 == file {print $1}' /tmp/trivy-checksums.txt)"
+          test -n "$expected"
+          actual="$(sha256sum "/tmp/${archive}" | awk '{print $1}')"
+          test "$actual" = "$expected"
+          test "$actual" = "$TRIVY_SHA256"
+          mkdir -p /tmp/trivy-package
+          tar -xzf "/tmp/${archive}" -C /tmp/trivy-package trivy
+          install -m 0755 /tmp/trivy-package/trivy /tmp/trivy
+          /tmp/trivy --version
+
+      - name: Scan image for HIGH and CRITICAL vulnerabilities
+        run: |
+          set -euo pipefail
+          /tmp/trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL \
+            --format json --output /tmp/skill-scanner-trivy-report.json \
+            "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          /tmp/trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL \
+            --ignore-unfixed --format json --output /tmp/skill-scanner-trivy-gate-report.json --exit-code 1 \
+            "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+
+      - name: Push and sign immutable image digest
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u KubeTEE-AI --password-stdin
+          docker push "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" 2>&1 | tee /tmp/skill-scanner-push.log
+          pushed_digest="$(awk '/digest: sha256:/ {for (i=1; i<=NF; i++) if ($i == "digest:") print $(i+1)}' /tmp/skill-scanner-push.log)"
+          case "$pushed_digest" in
+            sha256:*) ;;
+            *) echo "Could not determine digest from docker push" >&2; exit 1 ;;
+          esac
+          registry_digest="$(docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" | awk '$1 == "Digest:" {print $2}')"
+          test "$registry_digest" = "$pushed_digest"
+          image_ref="${REGISTRY}/${IMAGE_NAME}@${pushed_digest}"
+          echo "IMAGE_DIGEST=${pushed_digest}" >> "$GITHUB_ENV"
+          echo "IMAGE_REF=${image_ref}" >> "$GITHUB_ENV"
+          cosign sign --yes --bundle /tmp/skill-scanner-cosign-bundle.json "$image_ref"
+          cosign verify \
+            --certificate-identity "https://github.com/KubeTEE-AI/litellm/.github/workflows/build-skill-scanner.yaml@refs/heads/kubetee-prod" \
+            --certificate-github-workflow-ref "$GITHUB_REF" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --certificate-github-workflow-trigger "$GITHUB_EVENT_NAME" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$image_ref" | tee /tmp/skill-scanner-cosign-verification.json
+
+      - name: Save publish evidence
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v6.0.0
+        with:
+          name: skill-scanner-${{ env.IMAGE_TAG }}
+          path: |
+            /tmp/skill-scanner-image-metadata.json
+            /tmp/skill-scanner-evidence
+            /tmp/skill-scanner-trivy-report.json
+            /tmp/skill-scanner-trivy-gate-report.json
+            /tmp/skill-scanner-cosign-bundle.json
+            /tmp/skill-scanner-cosign-verification.json
+            /tmp/skill-scanner-push.log
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Record published digest
+        if: ${{ env.PUBLISH == 'true' }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Skill scanner image"
+            echo
+            echo "Tag: ${IMAGE_TAG}"
+            echo "Digest: ${IMAGE_DIGEST}"
+            echo "Reference: ${IMAGE_REF}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Published ${IMAGE_REF}"
