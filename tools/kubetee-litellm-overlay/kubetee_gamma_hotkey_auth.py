@@ -12,7 +12,13 @@ caller credential header is removed, and then
 - everything else goes to native LiteLLM with the hotkey's derived btauth key
   injected as ``Authorization``. Native LiteLLM enforces routes, models and the
   team budget; only its budget refusal (402) and its refusal of the injected key
-  (401) are rewritten to ``{"error": "insufficient_balance"}``.
+  (401) are rewritten to ``{"error": "insufficient_balance"}``. On the MCP routes
+  that refusal is either LiteLLM's key text (``{"detail": "Authentication Error,
+  …"}``) or, where the gateway offers its own MCP sign-in, its RFC 9728 challenge
+  for a bearer that failed admission (``{"detail": {"error":
+  "authentication_required", …}}`` with ``WWW-Authenticate: Bearer
+  error="invalid_token"``); the 402 drops the challenge. Any other 401, such as an
+  MCP server's own OAuth challenge, is passed through.
 
 The gateway also serves ``GET /gamma/balance`` (read from the caller's own
 native ``/team/info``), ``GET /gamma/services.json``, ``GET
@@ -28,7 +34,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact, InvalidOperation
 from typing import Any, NamedTuple
 
@@ -112,6 +118,25 @@ _BUDGET_TEXT = re.compile(r"Budget has been exceeded!|^ExceededBudget:|exceeded 
 # LiteLLM's own refusal of the injected key: auth_error (blocked team or key, generic) or, in 1.110.2,
 # token_not_found_in_db for a key that does not exist (a hotkey whose team was never funded).
 _NATIVE_KEY_REFUSAL_TYPES = frozenset({"auth_error", "token_not_found_in_db"})
+# The same refusal on an MCP route without gateway sign-in, rendered by FastAPI as {"detail": "<message>"}:
+# "Authentication Error, Invalid API key provided." (missing key), "…, Key is blocked. …", "…, Team=… is
+# blocked. …". Other {"detail": "<string>"} 401s on MCP routes are an MCP server's own OAuth challenge
+# ("Unauthorized", the token-exchange subject error) or an expired key (expired_key), which the API path
+# does not map either.
+_NATIVE_KEY_REFUSAL_PREFIX = "Authentication Error, "
+# LiteLLM's MCP sign-in challenge (user_api_key_auth_mcp._gateway_dcr_challenge), exactly as rendered. On
+# /mcp, /mcp/, an x-mcp-servers scope and servers that advertise gateway sign-in, LiteLLM answers a bearer
+# that fails admission (the injected key of a hotkey that never paid) with it instead of the key text.
+_MCP_SIGN_IN_CHALLENGE = {
+    "detail": {
+        "error": "authentication_required",
+        "message": "Authenticate with the gateway to use the MCP endpoint.",
+    }
+}
+_HTTP_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_BEARER_SCHEME = re.compile(r"Bearer +", re.IGNORECASE)
+_AUTH_PARAM = re.compile(rf'[ \t]*({_HTTP_TOKEN})[ \t]*=[ \t]*({_HTTP_TOKEN}|"(?:[^"\\]|\\.)*")[ \t]*')
+_QUOTED_PAIR = re.compile(r"\\(.)")
 _CORRELATION_HEADERS = frozenset({b"x-litellm-call-id", b"x-request-id", b"traceparent", b"b3"})
 _LOG = logging.getLogger("kubetee.gamma")
 
@@ -217,8 +242,50 @@ async def _empty_receive() -> Message:
     return {"type": "http.disconnect"}
 
 
-def is_native_refusal(status: int, body: bytes) -> bool:
-    """True for LiteLLM's own budget refusal (402) or refusal of the injected key (401)."""
+def _bearer_challenge_params(value: bytes) -> dict[str, str] | None:
+    """The auth-params of one ``Bearer`` challenge (RFC 9110 section 11.6.1), or None if it is not one.
+
+    Strict: every element must be a ``name=value`` pair, separated by single commas, with no empty
+    or trailing element. LiteLLM never emits one, and anything this parser refuses stays a 401."""
+    try:
+        text = value.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    scheme = _BEARER_SCHEME.match(text)
+    if scheme is None:
+        return None
+    params: dict[str, str] = {}
+    position = scheme.end()
+    while True:
+        match = _AUTH_PARAM.match(text, position)
+        if match is None:
+            return None
+        name, raw = match.group(1).lower(), match.group(2)
+        if name in params:
+            return None
+        params[name] = _QUOTED_PAIR.sub(r"\1", raw[1:-1]) if raw.startswith('"') else raw
+        position = match.end()
+        if position == len(text):
+            return params
+        if text[position] != ",":
+            return None
+        position += 1
+
+
+def _is_invalid_token_challenge(headers: Iterable[tuple[bytes, bytes]]) -> bool:
+    """One ``WWW-Authenticate`` header: LiteLLM's Bearer challenge refusing the bearer that was presented."""
+    challenges = [value for name, value in headers if name.lower() == b"www-authenticate"]
+    if len(challenges) != 1:
+        return False
+    params = _bearer_challenge_params(challenges[0])
+    return params is not None and params.get("error") == "invalid_token" and "resource_metadata" in params
+
+
+def is_native_refusal(status: int, body: bytes, headers: Iterable[tuple[bytes, bytes]] = ()) -> bool:
+    """True for LiteLLM's own budget refusal (402) or refusal of the injected key (401).
+
+    ``headers`` are the response's raw headers: the MCP sign-in challenge counts only with its
+    ``WWW-Authenticate: Bearer error="invalid_token"``, which says the injected key was refused."""
     try:
         payload = _strict_json(body)
     except (UnicodeDecodeError, ValueError):
@@ -234,11 +301,22 @@ def is_native_refusal(status: int, body: bytes) -> bool:
             )
         return status == 401 and not markers.isdisjoint(_NATIVE_KEY_REFUSAL_TYPES)
     detail = payload.get("detail")
+    if status == 401 and isinstance(detail, dict):
+        return payload == _MCP_SIGN_IN_CHALLENGE and _is_invalid_token_challenge(headers)
     if set(payload) != {"detail"} or not isinstance(detail, str):
         return False
     if status == 402:
         return _BUDGET_TEXT.search(detail) is not None
-    return status == 401
+    return status == 401 and detail.startswith(_NATIVE_KEY_REFUSAL_PREFIX)
+
+
+def _is_native_refusal_or_unsure(status: int, body: bytes, headers: Iterable[tuple[bytes, bytes]]) -> bool:
+    """``is_native_refusal``, failing open: a body it cannot judge goes to the caller as LiteLLM sent it."""
+    try:
+        return is_native_refusal(status, body, headers)
+    except Exception as exc:  # noqa: BLE001  # e.g. an unhashable error type or a deeply nested body
+        _LOG.warning("gamma: native %s response not judged (%s); sent unchanged", status, type(exc).__name__)
+        return False
 
 
 async def _insufficient_balance(start: Message, send: Send) -> None:
@@ -295,7 +373,7 @@ def _native_response_send(send: Send) -> Send:
         if message.get("more_body", False):
             return
         body = b"".join(item.get("body", b"") for item in buffered)
-        if is_native_refusal(start["status"], body):
+        if _is_native_refusal_or_unsure(start["status"], body, start.get("headers", ())):
             mapped = True
             await _insufficient_balance(start, send)
             return
