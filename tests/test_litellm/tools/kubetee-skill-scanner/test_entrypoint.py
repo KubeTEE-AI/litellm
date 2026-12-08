@@ -682,6 +682,9 @@ def test_only_the_pinned_gateway_certificate_reaches_the_bearer_check(tmp_path: 
         ("/O=eastwest-litellm/CN=other", ""),
         ("/CN=other", "email:eastwest-litellm"),
         ("/CN=other", "URI:eastwest-litellm"),
+        # No common name and no alternative name at all: nothing to match, so nothing is served.
+        ("/O=nameless", ""),
+        ("/O=nameless", "IP:127.0.0.1"),
     ),
 )
 def test_a_near_miss_identity_from_the_same_ca_is_refused(tmp_path: Path, subject: str, alt_names: str) -> None:
