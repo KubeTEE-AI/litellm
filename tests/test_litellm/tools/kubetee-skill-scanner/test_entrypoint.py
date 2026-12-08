@@ -66,6 +66,7 @@ def _tls_material(directory: Path) -> tuple[Path, Path]:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    (directory / "ca.pem").write_bytes(cert.read_bytes())
     return cert, key
 
 
@@ -111,6 +112,8 @@ def _environment(root: Path, key_file: Path, cert: Path, tls_key: Path, port: in
         "SKILL_SCANNER_API_KEY_FILE": str(key_file),
         "SKILL_SCANNER_TLS_CERT": str(cert),
         "SKILL_SCANNER_TLS_KEY": str(tls_key),
+        # The self-signed test certificate doubles as the client CA and the client certificate.
+        "SKILL_SCANNER_TLS_CLIENT_CA": str(cert.with_name("ca.pem")),
         "SCANNER_TEST_CHILD_REPORT": str(root / "child.json"),
         "PORT": str(port),
     }
@@ -163,6 +166,7 @@ def _post(
         )
     )
     context: Final = ssl.create_default_context(cafile=str(cert))
+    context.load_cert_chain(cert, cert.with_name("tls.key"))
     connection: Final = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=10)
     try:
         connection.request(
@@ -218,6 +222,7 @@ def _running_scanner(root: Path, start: str = START) -> Iterator[Scanner]:
 
 def _tls_12_handshake(port: int, cert: Path) -> None:
     context: Final = ssl.create_default_context(cafile=str(cert))
+    context.load_cert_chain(cert, cert.with_name("tls.key"))
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.maximum_version = ssl.TLSVersion.TLSv1_2
     with (
@@ -251,6 +256,7 @@ def test_tls_13_scan_requires_the_file_key_and_children_do_not_inherit_it(tmp_pa
 
 def _tls_connection(port: int, cert: Path) -> ssl.SSLSocket:
     context: Final = ssl.create_default_context(cafile=str(cert))
+    context.load_cert_chain(cert, cert.with_name("tls.key"))
     raw: Final = socket.create_connection(("127.0.0.1", port), timeout=10)
     return context.wrap_socket(raw, server_hostname="127.0.0.1")
 
@@ -411,6 +417,8 @@ def test_a_second_connection_is_served_while_another_connection_is_open(tmp_path
         "invalid-cert",
         "missing-tls-key",
         "mismatched-tls-key",
+        "missing-client-ca",
+        "invalid-client-ca",
     ),
 )
 def test_invalid_key_or_tls_configuration_refuses_to_start(tmp_path: Path, failure: str) -> None:
@@ -434,6 +442,10 @@ def test_invalid_key_or_tls_configuration_refuses_to_start(tmp_path: Path, failu
         cert.write_bytes(b"not a certificate")
     if failure == "missing-tls-key":
         tls_key.unlink()
+    if failure == "missing-client-ca":
+        cert.with_name("ca.pem").unlink()
+    if failure == "invalid-client-ca":
+        cert.with_name("ca.pem").write_bytes(b"not a certificate")
     if failure == "mismatched-tls-key":
         _, other_key = _tls_material(tmp_path / "other")
         tls_key.write_bytes(other_key.read_bytes())
@@ -467,6 +479,36 @@ def test_certificate_content_change_exits_nonzero_for_kubelet_restart(tmp_path: 
         assert scanner.process.returncode != 0
         assert "TLS certificate or key changed" in stderr
         assert scanner.api_key not in stdout + stderr
+
+
+def _handshake_and_request(port: int, context: ssl.SSLContext) -> int:
+    connection: Final = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=10)
+    try:
+        connection.request("POST", "/scan", body=b"")
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
+def test_a_client_without_a_certificate_from_the_client_ca_is_refused(tmp_path: Path) -> None:
+    with _running_scanner(tmp_path) as scanner:
+        trusted: Final = ssl.create_default_context(cafile=str(scanner.cert))
+        trusted.load_cert_chain(scanner.cert, scanner.cert.with_name("tls.key"))
+        # With the right client certificate the handshake completes and the bearer check answers.
+        assert _handshake_and_request(scanner.port, trusted) == 401
+
+        anonymous: Final = ssl.create_default_context(cafile=str(scanner.cert))
+        with pytest.raises((ssl.SSLError, ConnectionError, http.client.HTTPException)):
+            _handshake_and_request(scanner.port, anonymous)
+
+        other_cert, other_key = _tls_material(tmp_path / "other-ca")
+        stranger: Final = ssl.create_default_context(cafile=str(scanner.cert))
+        stranger.load_cert_chain(other_cert, other_key)
+        with pytest.raises((ssl.SSLError, ConnectionError, http.client.HTTPException)):
+            _handshake_and_request(scanner.port, stranger)
+
+        # The scanner survives refused handshakes.
+        assert _handshake_and_request(scanner.port, trusted) == 401
 
 
 def _without_script_header(path: Path) -> str:

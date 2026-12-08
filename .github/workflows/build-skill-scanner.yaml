@@ -164,7 +164,8 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
             -addext subjectAltName=IP:127.0.0.1 \
             -keyout "$smoke_dir/tls/tls.key" -out "$smoke_dir/tls/tls.crt" > /dev/null 2>&1
-          chmod 0444 "$smoke_dir/secrets/api-key" "$smoke_dir/tls/tls.key" "$smoke_dir/tls/tls.crt"
+          cp "$smoke_dir/tls/tls.crt" "$smoke_dir/tls/ca.pem"
+          chmod 0444 "$smoke_dir/secrets/api-key" "$smoke_dir/tls/tls.key" "$smoke_dir/tls/tls.crt" "$smoke_dir/tls/ca.pem"
           docker run -d --name "$container_name" \
             --network none --read-only --tmpfs /tmp --user 10001:10001 --cap-drop ALL \
             --mount "type=bind,src=$smoke_dir/secrets,dst=/run/secrets/skill-scanner,readonly" \
