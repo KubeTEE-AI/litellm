@@ -1298,7 +1298,24 @@ ANTHROPIC_UNKNOWN_KEY = {
     "type": "error",
     "error": {"type": "authentication_error", "message": "Invalid key", "litellm_error_type": "auth_error"},
 }
+# A per-server MCP route whose server does not advertise gateway sign-in renders LiteLLM's own refusal of
+# the injected key as {"detail": "<ProxyException message>"} (server._proxy_exception_to_http_exception).
 MCP_UNKNOWN_KEY = {"detail": "Authentication Error, Invalid proxy server token passed."}
+# The aggregate MCP endpoint (/mcp, /mcp/, an x-mcp-servers scope) and per-server routes of servers that
+# advertise gateway sign-in answer a presented bearer that fails admission (an injected key that does not
+# exist: a hotkey that never paid) with LiteLLM's RFC 9728 sign-in challenge instead
+# (user_api_key_auth_mcp._gateway_dcr_challenge, invalid_token=True), rendered by FastAPI as {"detail": {...}}.
+MCP_SIGN_IN_CHALLENGE = {
+    "detail": {
+        "error": "authentication_required",
+        "message": "Authenticate with the gateway to use the MCP endpoint.",
+    }
+}
+MCP_INVALID_TOKEN_CHALLENGE = (
+    b'Bearer error="invalid_token", '
+    b'resource_metadata="https://llm.gateway.test/.well-known/oauth-protected-resource/mcp"'
+)
+MCP_BARE_CHALLENGE = b'Bearer resource_metadata="https://llm.gateway.test/.well-known/oauth-protected-resource/mcp"'
 # Exact bodies LiteLLM 1.110.2 returns for a derived key that does not exist (a never-funded hotkey),
 # captured on the local Gamma V1.3 e2e stack: the type is token_not_found_in_db, not auth_error.
 OPENAI_TOKEN_NOT_IN_DB = {
@@ -1414,6 +1431,435 @@ async def test_other_native_errors_keep_their_original_asgi_events(status, body)
     )
 
     assert sent == messages
+
+
+# MCP: a signed hotkey that never paid gets the API's 402, not LiteLLM's sign-in challenge ---------------
+
+MCP_PATHS = ("/mcp", "/mcp/", "/mcp/firecrawl", "/firecrawl/mcp", "/toolset/research/mcp", "/mcp/proxy")
+MCP_REQUESTS = (
+    ("POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+    ("POST", {"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ("POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ("POST", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search", "arguments": {}}}),
+    ("POST", {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "kubetee://r"}}),
+    ("POST", {"jsonrpc": "2.0", "id": 5, "method": "prompts/get", "params": {"name": "p"}}),
+    ("GET", None),
+    ("DELETE", None),
+)
+
+
+def mcp_refusal_messages(body: bytes, *www_authenticate: bytes, status: int = 401):
+    """The ASGI events LiteLLM sends for an MCP admission refusal, body split across chunks."""
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode()),
+        *((b"www-authenticate", value) for value in www_authenticate),
+        (b"x-litellm-call-id", b"trace-mcp"),
+    ]
+    return [
+        {"type": "http.response.start", "status": status, "headers": headers},
+        {"type": "http.response.body", "body": body[:11], "more_body": True},
+        {"type": "http.response.body", "body": body[11:40], "more_body": True},
+        {"type": "http.response.body", "body": body[40:]},
+    ]
+
+
+async def signed_asgi(fixture, app, method, path, rpc=None, keypair=None):
+    payload = b"" if rpc is None else json.dumps(rpc, separators=(",", ":")).encode()
+    headers = [
+        (name.lower().encode(), value.encode())
+        for name, value in fixture.headers(method, path, payload, keypair).items()
+    ]
+    headers += [(b"accept", b"application/json, text/event-stream"), (b"content-type", b"application/json")]
+    sent, _ = await asgi_http_request(app, method=method, path=path, headers=headers, chunks=(payload,))
+    return sent
+
+
+def assert_insufficient_balance(sent):
+    assert sent[0]["status"] == 402, sent
+    assert len(sent) == 2, sent
+    assert body_of(sent) == b'{"error":"insufficient_balance"}'
+    names = [name for name, _ in sent[0]["headers"]]
+    assert b"www-authenticate" not in names
+    assert sent[0]["headers"].count((b"x-litellm-call-id", b"trace-mcp")) == 1
+    assert (b"content-type", b"application/json") in sent[0]["headers"]
+    assert b"Authenticate" not in body_of(sent) and b"resource_metadata" not in b"".join(
+        value for _, value in sent[0]["headers"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", MCP_PATHS)
+@pytest.mark.parametrize(("method", "rpc"), MCP_REQUESTS)
+async def test_signed_mcp_sign_in_challenge_maps_to_insufficient_balance(path, method, rpc):
+    fixture = SignedGatewayFixture()
+    body = json.dumps(MCP_SIGN_IN_CHALLENGE, separators=(",", ":")).encode()
+    app = native_response_application(fixture, mcp_refusal_messages(body, MCP_INVALID_TOKEN_CHALLENGE))
+
+    sent = await signed_asgi(fixture, app, method, path, rpc)
+
+    assert_insufficient_balance(sent)
+    assert fixture.derivations == [fixture.caller.ss58_address]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "challenge",
+    [
+        MCP_INVALID_TOKEN_CHALLENGE + b', scope="mcp:firecrawl"',
+        b'bearer resource_metadata="https://llm.gateway.test/.well-known/oauth-protected-resource/mcp",'
+        b" error=invalid_token",
+    ],
+)
+async def test_signed_mcp_sign_in_challenge_variants_that_upstream_emits_still_map(challenge):
+    fixture = SignedGatewayFixture()
+    body = json.dumps(MCP_SIGN_IN_CHALLENGE).encode()  # FastAPI's default separators
+    app = native_response_application(fixture, mcp_refusal_messages(body, challenge))
+
+    assert_insufficient_balance(await signed_asgi(fixture, app, "POST", "/mcp/", MCP_REQUESTS[0][1]))
+
+
+CHALLENGE_MESSAGE = MCP_SIGN_IN_CHALLENGE["detail"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "www_authenticate"),
+    [
+        # Header near misses, real body.
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), ()),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (MCP_BARE_CHALLENGE,)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (MCP_INVALID_TOKEN_CHALLENGE, MCP_INVALID_TOKEN_CHALLENGE)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Basic error="invalid_token", resource_metadata="x"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_request", resource_metadata="x"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token"',)),
+        (
+            json.dumps(MCP_SIGN_IN_CHALLENGE).encode(),
+            (b'Bearer error="invalid_token", error="invalid_token", resource_metadata="x"',),
+        ),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token" resource_metadata="x"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token", resource_metadata="x',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearererror="invalid_token", resource_metadata="x"',)),
+        # Body near misses, real header.
+        (json.dumps({**MCP_SIGN_IN_CHALLENGE, "extra": 1}).encode(), (MCP_INVALID_TOKEN_CHALLENGE,)),
+        (
+            json.dumps({"detail": {**MCP_SIGN_IN_CHALLENGE["detail"], "hint": "x"}}).encode(),
+            (MCP_INVALID_TOKEN_CHALLENGE,),
+        ),
+        (
+            json.dumps({"detail": {"error": "authorization_required", "message": CHALLENGE_MESSAGE}}).encode(),
+            (MCP_INVALID_TOKEN_CHALLENGE,),
+        ),
+        (
+            json.dumps({"detail": {"error": "authentication_required", "message": "Sign in elsewhere."}}).encode(),
+            (MCP_INVALID_TOKEN_CHALLENGE,),
+        ),
+        (json.dumps({"detail": {"error": "authentication_required"}}).encode(), (MCP_INVALID_TOKEN_CHALLENGE,)),
+        (
+            json.dumps({"detail": {"error": "authentication_required", "message": None}}).encode(),
+            (MCP_INVALID_TOKEN_CHALLENGE,),
+        ),
+        (json.dumps({"detail": [MCP_SIGN_IN_CHALLENGE["detail"]]}).encode(), (MCP_INVALID_TOKEN_CHALLENGE,)),
+        (json.dumps({"detail": "authentication_required"}).encode(), (MCP_INVALID_TOKEN_CHALLENGE,)),
+        (
+            b'{"detail":{"error":"authentication_required","error":"authentication_required","message":"'
+            + CHALLENGE_MESSAGE.encode()
+            + b'"}}',
+            (MCP_INVALID_TOKEN_CHALLENGE,),
+        ),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode() + b" trailing", (MCP_INVALID_TOKEN_CHALLENGE,)),
+        (b"not json", (MCP_INVALID_TOKEN_CHALLENGE,)),
+    ],
+)
+async def test_mcp_challenge_near_misses_keep_their_original_asgi_events(body, www_authenticate):
+    fixture = SignedGatewayFixture()
+    messages = mcp_refusal_messages(body, *www_authenticate)
+
+    sent = await signed_asgi(
+        fixture, native_response_application(fixture, messages), "POST", "/mcp/", MCP_REQUESTS[0][1]
+    )
+
+    assert sent == messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 403, 500])
+async def test_mcp_challenge_with_another_status_is_unchanged(status):
+    fixture = SignedGatewayFixture()
+    messages = mcp_refusal_messages(
+        json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), MCP_INVALID_TOKEN_CHALLENGE, status=status
+    )
+
+    sent = await signed_asgi(
+        fixture, native_response_application(fixture, messages), "POST", "/mcp/", MCP_REQUESTS[0][1]
+    )
+
+    assert sent == messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("www_authenticate", [MCP_BARE_CHALLENGE, MCP_INVALID_TOKEN_CHALLENGE])
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/mcp/firecrawl"])
+async def test_unsigned_mcp_challenge_passes_through_byte_for_byte(path, www_authenticate):
+    fixture = SignedGatewayFixture()
+    messages = mcp_refusal_messages(json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), www_authenticate)
+    payload = json.dumps(MCP_REQUESTS[0][1]).encode()
+
+    sent, _ = await asgi_http_request(
+        native_response_application(fixture, messages),
+        method="POST",
+        path=path,
+        headers=[(b"content-type", b"application/json"), (b"authorization", b"Bearer sk-not-a-gamma-key")],
+        chunks=(payload,),
+    )
+
+    assert sent == messages
+    assert fixture.verifications == [] and fixture.derivations == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attack", ["signature", "receiver", "replay"])
+async def test_bad_signed_mcp_requests_stay_gamma_auth_failed_never_402(attack):
+    fixture = SignedGatewayFixture()
+    app = native_response_application(
+        fixture, mcp_refusal_messages(json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), MCP_INVALID_TOKEN_CHALLENGE)
+    )
+    payload = json.dumps(MCP_REQUESTS[0][1]).encode()
+    headers = fixture.headers("POST", "/mcp/", payload)
+    if attack == "signature":
+        headers["X-Bittensor-Signature"] = "00"
+    elif attack == "receiver":
+        other_receiver = bt.sp_core.Keypair.create_from_uri("//Gamma-only-wrong-receiver").ss58_address
+        headers = bt.http_auth.sign(
+            fixture.caller,
+            method="POST",
+            path="/mcp/",
+            body=payload,
+            receiver_ss58=other_receiver,
+            nonce_ns=fixture.now_ns,
+        )
+    else:
+        first = await call(app, "POST", "/mcp/", content=payload, headers=headers)
+        assert first.status_code == 402, first.text
+
+    response = await call(app, "POST", "/mcp/", content=payload, headers=headers)
+
+    assert response.status_code == 401, response.text
+    assert response.json() == {"error": "gamma_auth_failed"}
+    assert "www-authenticate" not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_funded_hotkey_mcp_success_is_untouched():
+    fixture = SignedGatewayFixture()
+    body = b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}'
+    messages = [
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"application/json"), (b"mcp-session-id", b"session-1")],
+        },
+        {"type": "http.response.body", "body": body},
+    ]
+
+    sent = await signed_asgi(
+        fixture, native_response_application(fixture, messages), "POST", "/mcp/", MCP_REQUESTS[0][1]
+    )
+
+    assert sent == messages
+
+
+@pytest.mark.asyncio
+async def test_signed_mcp_event_stream_is_forwarded_chunk_by_chunk_not_buffered():
+    """A 200 text/event-stream MCP response reaches the client event by event while the server is still
+    producing it: the next event is only produced after the previous one was delivered."""
+    fixture = SignedGatewayFixture()
+    delivered = []
+    events = [b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'] * 3
+    events.append(b'event: message\ndata: {"jsonrpc":"2.0","id":3,"result":{"content":[]}}\n\n')
+    seen = asyncio.Event()
+
+    async def mcp_stream(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream"), (b"mcp-session-id", b"session-1")],
+            }
+        )
+        for index, event in enumerate(events):
+            seen.clear()
+            await send({"type": "http.response.body", "body": event, "more_body": index < len(events) - 1})
+            if index < len(events) - 1:
+                await asyncio.wait_for(seen.wait(), timeout=2)
+                assert delivered[-1]["body"] == event
+
+    async def client_send(message):
+        delivered.append(message)
+        seen.set()
+
+    app = middleware_around(fixture, mcp_stream)
+    payload = json.dumps(MCP_REQUESTS[3][1]).encode()
+    headers = [
+        (name.lower().encode(), value.encode()) for name, value in fixture.headers("POST", "/mcp/", payload).items()
+    ]
+    request_messages = iter([{"type": "http.request", "body": payload, "more_body": False}])
+
+    async def receive():
+        return next(request_messages, {"type": "http.disconnect"})
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/mcp/",
+        "raw_path": b"/mcp/",
+        "query_string": b"",
+        "headers": headers,
+        "server": ("gateway.test", 443),
+        "client": ("client.test", 1234),
+        "root_path": "",
+    }
+    await app(scope, receive, client_send)
+
+    assert delivered[0]["status"] == 200
+    assert [message["body"] for message in delivered[1:]] == events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native",
+    [
+        {"detail": "Authentication Error, Invalid API key provided."},
+        {"detail": "Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin."},
+        {"detail": "Authentication Error, Team=5Hk is blocked. Update via `/team/unblock` if you're an admin."},
+    ],
+)
+async def test_per_server_mcp_key_refusal_texts_still_map_to_insufficient_balance(native):
+    fixture = SignedGatewayFixture()
+    app = native_response_application(fixture, mcp_refusal_messages(json.dumps(native).encode()))
+
+    assert_insufficient_balance(await signed_asgi(fixture, app, "POST", "/mcp/firecrawl", MCP_REQUESTS[3][1]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("native", "www_authenticate"),
+    [
+        # Gateway-managed OAuth server with no stored token for the (funded) caller: server.py:2000-2040.
+        (
+            {"detail": "Unauthorized"},
+            b'Bearer authorization_uri="https://llm.gateway.test/.well-known/oauth-authorization-server/oauth-srv"',
+        ),
+        (
+            {"detail": "Unauthorized"},
+            b'Bearer resource_metadata="https://llm.gateway.test/.well-known/oauth-protected-resource/oauth-srv/mcp"',
+        ),
+        # An upstream that delegates OAuth answered 401 (MCPUpstreamAuthError.to_http_exception).
+        (
+            {"detail": "Unauthorized"},
+            b'Bearer error="invalid_token", resource_metadata="https://upstream.test/.well-known/oauth-protected-resource"',
+        ),
+        # Token exchange without a subject token (exceptions.TOKEN_EXCHANGE_SUBJECT_ERROR).
+        (
+            {
+                "detail": "Missing or invalid subject token. Authenticate with your identity provider and send its "
+                "token in the Authorization Bearer header. LiteLLM API keys and Admin UI sessions cannot be "
+                "used for token exchange."
+            },
+            b'Bearer resource_metadata="https://llm.gateway.test/.well-known/oauth-protected-resource/obo/mcp"',
+        ),
+        # An expired key is expired_key, not a refusal the API maps (user_api_key_auth.py).
+        (
+            {"detail": "Authentication Error - Expired Key. Key Expiry time 2026-01-01 and current time 2026-12-08"},
+            None,
+        ),
+        ({"detail": "Authentication Error"}, None),
+    ],
+)
+async def test_mcp_server_oauth_401s_for_a_signed_hotkey_stay_401(native, www_authenticate):
+    """Open question 3: the {"detail": "<string>"} rule used to turn these into 402 although the hotkey may be
+    funded; they are the MCP server's own sign-in challenge, which a btauth/1 client cannot satisfy anyway."""
+    fixture = SignedGatewayFixture()
+    challenge = () if www_authenticate is None else (www_authenticate,)
+    messages = mcp_refusal_messages(json.dumps(native).encode(), *challenge)
+
+    sent = await signed_asgi(
+        fixture, native_response_application(fixture, messages), "POST", "/mcp/oauth-srv", MCP_REQUESTS[2][1]
+    )
+
+    assert sent == messages
+
+
+async def upstream_sign_in_challenge_events(path):
+    """The installed LiteLLM's own refusal of a missing key on an MCP path, as the proxy renders it."""
+    from fastapi.exception_handlers import http_exception_handler
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.requests import Request as StarletteRequest
+
+    from litellm.constants import INVALID_API_KEY_ERROR_MESSAGE
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException
+    from litellm.proxy.mcp_server.auth import user_api_key_auth_mcp
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"llm.gateway.test"), (b"authorization", b"Bearer sk-kubetee-gamma-v1-synthetic")],
+        "server": ("llm.gateway.test", 443),
+        "client": ("203.0.113.7", 1234),
+    }
+    request = StarletteRequest(scope)
+    refusal = ProxyException(
+        message=INVALID_API_KEY_ERROR_MESSAGE, type=ProxyErrorTypes.token_not_found_in_db, param="key", code=401
+    )
+    with pytest.raises(StarletteHTTPException) as raised:
+        user_api_key_auth_mcp._admission_failure_fallback(
+            request=request,
+            request_route=path,
+            mcp_servers=None,
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            exc=refusal,
+            bearer_presented=True,
+        )
+    response = await http_exception_handler(request, raised.value)
+    events = []
+
+    async def collect(message):
+        events.append(message)
+
+    await response(scope, _empty_asgi_receive, collect)
+    return events
+
+
+async def _empty_asgi_receive():
+    return {"type": "http.disconnect"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
+async def test_installed_litellm_mcp_challenge_for_a_missing_key_maps_to_insufficient_balance(path):
+    """Pins the upstream body and header: a LiteLLM upgrade that changes the challenge fails here."""
+    events = await upstream_sign_in_challenge_events(path)
+    assert events[0]["status"] == 401
+    assert json.loads(body_of(events)) == MCP_SIGN_IN_CHALLENGE
+    challenges = [value for name, value in events[0]["headers"] if name == b"www-authenticate"]
+    assert len(challenges) == 1 and challenges[0].startswith(b'Bearer error="invalid_token", resource_metadata="')
+
+    fixture = SignedGatewayFixture()
+    events[0]["headers"] = [*events[0]["headers"], (b"x-litellm-call-id", b"trace-mcp")]
+    sent = await signed_asgi(fixture, native_response_application(fixture, events), "POST", path, MCP_REQUESTS[0][1])
+
+    assert_insufficient_balance(sent)
 
 
 @pytest.mark.asyncio
