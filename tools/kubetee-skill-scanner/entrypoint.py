@@ -150,6 +150,12 @@ def main(*, check_interval: float = 30.0) -> None:
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.maximum_version = ssl.TLSVersion.TLSv1_3
         context.load_cert_chain(cert, tls_key)
+        # Mutual TLS: only a caller holding a certificate from this CA (the
+        # east-west CA, i.e. the gateway) completes a handshake. The bearer key
+        # is still required on top.
+        client_ca: Final = Path(os.environ.get("SKILL_SCANNER_TLS_CLIENT_CA", "/run/tls/ca.pem"))
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.load_verify_locations(cafile=client_ca)
         port: Final = int(os.environ.get("PORT", "8443"))
         if not 0 < port < 65536:
             raise ValueError
