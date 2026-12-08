@@ -1540,6 +1540,19 @@ CHALLENGE_MESSAGE = MCP_SIGN_IN_CHALLENGE["detail"]["message"]
         (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token" resource_metadata="x"',)),
         (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token", resource_metadata="x',)),
         (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearererror="invalid_token", resource_metadata="x"',)),
+        # Malformed or empty elements after valid ones: the whole challenge is refused, not cut short.
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token", resource_metadata="u",',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token", resource_metadata="u", ',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token",, resource_metadata="u"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (MCP_INVALID_TOKEN_CHALLENGE + b", junk",)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (MCP_INVALID_TOKEN_CHALLENGE + b', scope="a" "b"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer junk, error="invalid_token", resource_metadata="u"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b"Bearer ",)),
+        # error is compared for equality, not as a substring.
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="xinvalid_tokenx", resource_metadata="u"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="invalid_token2", resource_metadata="u"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error=not_invalid_token, resource_metadata="u"',)),
+        (json.dumps(MCP_SIGN_IN_CHALLENGE).encode(), (b'Bearer error="", resource_metadata="u"',)),
         # Body near misses, real header.
         (json.dumps({**MCP_SIGN_IN_CHALLENGE, "extra": 1}).encode(), (MCP_INVALID_TOKEN_CHALLENGE,)),
         (
@@ -1777,6 +1790,16 @@ async def test_per_server_mcp_key_refusal_texts_still_map_to_insufficient_balanc
             None,
         ),
         ({"detail": "Authentication Error"}, None),
+        # The key-text prefix must lead the string, not merely appear in it.
+        ({"detail": "Upstream said: Authentication Error, Invalid API key provided."}, None),
+        ({"detail": " Authentication Error, Invalid API key provided."}, None),
+        # A DCR-bridge server refusing a bearer that failed admission (a never-paid hotkey included):
+        # user_api_key_auth_mcp._dcr_bridge_invalid_token_challenge. No server in the Gamma group is a DCR
+        # bridge today, so this stays a 401 until there is evidence of its exact challenge.
+        (
+            {"detail": "Invalid or expired credential"},
+            b'Bearer error="invalid_token", resource_metadata="https://llm.gateway.test/.well-known/oauth-protected-resource/mcp/bridge"',
+        ),
     ],
 )
 async def test_mcp_server_oauth_401s_for_a_signed_hotkey_stay_401(native, www_authenticate):
@@ -1791,6 +1814,42 @@ async def test_mcp_server_oauth_401s_for_a_signed_hotkey_stay_401(native, www_au
     )
 
     assert sent == messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 402])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"error":{"type":[]}}',
+        b'{"error":{"type":"auth_error","litellm_error_type":{"nested":true}}}',
+        b"[" * 20_000 + b"]" * 20_000,
+        b'{"":' * 12_000 + b"1" + b"}" * 12_000,
+    ],
+    ids=["unhashable-type", "unhashable-litellm-type", "deep-list", "deep-object"],
+)
+async def test_a_body_the_mapping_cannot_judge_is_sent_unchanged(status, body, caplog):
+    """is_native_refusal raising (TypeError, RecursionError) must not break the response: the caller gets
+    LiteLLM's own events, as for any body that is not a refusal."""
+    assert len(body) <= hotkey_auth._MAX_MAPPED_ERROR_BYTES
+    fixture = SignedGatewayFixture()
+    messages = mcp_refusal_messages(body, MCP_INVALID_TOKEN_CHALLENGE, status=status)
+
+    with caplog.at_level(logging.WARNING, logger="kubetee.gamma"):
+        sent = await signed_asgi(
+            fixture, native_response_application(fixture, messages), "POST", "/mcp/", MCP_REQUESTS[0][1]
+        )
+
+    assert sent == messages
+    assert "not judged" in caplog.text
+    assert body[:40].decode() not in caplog.text
+
+
+@pytest.mark.parametrize("body", [b'{"error":{"type":[]}}', b"[" * 20_000 + b"]" * 20_000], ids=["unhashable", "deep"])
+def test_the_unguarded_predicate_really_raises_on_these_bodies(body):
+    """Keeps the fallback test honest: without the wrapper these bodies raise."""
+    with pytest.raises((TypeError, RecursionError)):
+        hotkey_auth.is_native_refusal(401, body, ())
 
 
 async def upstream_sign_in_challenge_events(path):

@@ -135,7 +135,7 @@ _MCP_SIGN_IN_CHALLENGE = {
 }
 _HTTP_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 _BEARER_SCHEME = re.compile(r"Bearer +", re.IGNORECASE)
-_AUTH_PARAM = re.compile(rf'[ \t]*({_HTTP_TOKEN})[ \t]*=[ \t]*({_HTTP_TOKEN}|"(?:[^"\\]|\\.)*")[ \t]*(?:,|$)')
+_AUTH_PARAM = re.compile(rf'[ \t]*({_HTTP_TOKEN})[ \t]*=[ \t]*({_HTTP_TOKEN}|"(?:[^"\\]|\\.)*")[ \t]*')
 _QUOTED_PAIR = re.compile(r"\\(.)")
 _CORRELATION_HEADERS = frozenset({b"x-litellm-call-id", b"x-request-id", b"traceparent", b"b3"})
 _LOG = logging.getLogger("kubetee.gamma")
@@ -243,7 +243,10 @@ async def _empty_receive() -> Message:
 
 
 def _bearer_challenge_params(value: bytes) -> dict[str, str] | None:
-    """The auth-params of one ``Bearer`` challenge (RFC 9110 section 11.6.1), or None if it is not one."""
+    """The auth-params of one ``Bearer`` challenge (RFC 9110 section 11.6.1), or None if it is not one.
+
+    Strict: every element must be a ``name=value`` pair, separated by single commas, with no empty
+    or trailing element. LiteLLM never emits one, and anything this parser refuses stays a 401."""
     try:
         text = value.decode("ascii")
     except UnicodeDecodeError:
@@ -253,7 +256,7 @@ def _bearer_challenge_params(value: bytes) -> dict[str, str] | None:
         return None
     params: dict[str, str] = {}
     position = scheme.end()
-    while position < len(text):
+    while True:
         match = _AUTH_PARAM.match(text, position)
         if match is None:
             return None
@@ -262,7 +265,11 @@ def _bearer_challenge_params(value: bytes) -> dict[str, str] | None:
             return None
         params[name] = _QUOTED_PAIR.sub(r"\1", raw[1:-1]) if raw.startswith('"') else raw
         position = match.end()
-    return params
+        if position == len(text):
+            return params
+        if text[position] != ",":
+            return None
+        position += 1
 
 
 def _is_invalid_token_challenge(headers: Iterable[tuple[bytes, bytes]]) -> bool:
@@ -301,6 +308,15 @@ def is_native_refusal(status: int, body: bytes, headers: Iterable[tuple[bytes, b
     if status == 402:
         return _BUDGET_TEXT.search(detail) is not None
     return status == 401 and detail.startswith(_NATIVE_KEY_REFUSAL_PREFIX)
+
+
+def _is_native_refusal_or_unsure(status: int, body: bytes, headers: Iterable[tuple[bytes, bytes]]) -> bool:
+    """``is_native_refusal``, failing open: a body it cannot judge goes to the caller as LiteLLM sent it."""
+    try:
+        return is_native_refusal(status, body, headers)
+    except Exception as exc:  # noqa: BLE001  # e.g. an unhashable error type or a deeply nested body
+        _LOG.warning("gamma: native %s response not judged (%s); sent unchanged", status, type(exc).__name__)
+        return False
 
 
 async def _insufficient_balance(start: Message, send: Send) -> None:
@@ -357,7 +373,7 @@ def _native_response_send(send: Send) -> Send:
         if message.get("more_body", False):
             return
         body = b"".join(item.get("body", b"") for item in buffered)
-        if is_native_refusal(start["status"], body, start.get("headers", ())):
+        if _is_native_refusal_or_unsure(start["status"], body, start.get("headers", ())):
             mapped = True
             await _insufficient_balance(start, send)
             return
