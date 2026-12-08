@@ -25,6 +25,9 @@ set -eu
 # configured metrics identity is not checked, or one without its configured
 # btauth/1 attachment (no-op when KUBETEE_GAMMA_AUTH_FACTORY is unset).
 /app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
+if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
+  /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
+fi
 if [ -n "${KUBETEE_GAMMA_AUTH_FACTORY+set}" ]; then
   /app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; assert_hotkey_auth(_app)'
 fi
