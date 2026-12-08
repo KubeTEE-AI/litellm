@@ -107,7 +107,7 @@ def _environment(root: Path, key_file: Path, cert: Path, tls_key: Path, port: in
     }
     return {
         **clean,
-        "PYTHONPATH": os.pathsep.join((str(_fake_skillspector(root / "stub")), str(ADAPTER), str(TOOLS))),
+        "PYTHONPATH": os.pathsep.join((str(_fake_skillspector(root / "stub")), str(TOOLS))),
         "SKILL_SCANNER_API_KEY_FILE": str(key_file),
         "SKILL_SCANNER_TLS_CERT": str(cert),
         "SKILL_SCANNER_TLS_KEY": str(tls_key),
@@ -467,3 +467,18 @@ def test_certificate_content_change_exits_nonzero_for_kubelet_restart(tmp_path: 
         assert scanner.process.returncode != 0
         assert "TLS certificate or key changed" in stderr
         assert scanner.api_key not in stdout + stderr
+
+
+def _without_script_header(path: Path) -> str:
+    """The adapter source without its PEP 723 `# /// script` dependency block."""
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    start = lines.index("# /// script\n")
+    end = lines.index("# ///\n", start + 1)
+    return "".join(lines[:start] + lines[end + 1 :])
+
+
+def test_scanner_copy_differs_from_upstream_adapter_only_in_its_dependency_header() -> None:
+    # The upstream package stays verbatim (the overlay build checks it), so the
+    # pinned adapter lives in tools/. Any other upstream change must be ported here.
+    assert _without_script_header(TOOLS / "server.py") == _without_script_header(ADAPTER / "server.py")
+    assert (TOOLS / "server.py").read_bytes() != (ADAPTER / "server.py").read_bytes()

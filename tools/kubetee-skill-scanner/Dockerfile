@@ -11,8 +11,8 @@ RUN apt-get update \
     && python -m venv /opt/venv
 ENV VIRTUAL_ENV=/opt/venv UV_CACHE_DIR=/opt/uv-cache UV_COMPILE_BYTECODE=1
 WORKDIR /app
-COPY litellm/proxy/discovery_endpoints/skill_scanner_adapter/server.py /app/server.py
-COPY litellm/proxy/discovery_endpoints/skill_scanner_adapter/server.py.lock /app/server.py.lock
+COPY tools/kubetee-skill-scanner/server.py /app/server.py
+COPY tools/kubetee-skill-scanner/server.py.lock /app/server.py.lock
 RUN uv sync --no-config --preview-features build-dependency-hashes --script /app/server.py --locked --active --python /opt/venv/bin/python
 RUN python - <<'PY'
 import base64
@@ -75,7 +75,7 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/osv /opt/osv
 COPY --from=builder /opt/evidence /opt/evidence
 RUN dpkg-query -W -f='${Package}=${Version}\n' > /opt/evidence/debian-packages.txt
-COPY litellm/proxy/discovery_endpoints/skill_scanner_adapter/server.py /app/server.py
+COPY tools/kubetee-skill-scanner/server.py /app/server.py
 COPY tools/kubetee-skill-scanner/entrypoint.py /app/entrypoint.py
 USER 10001:10001
 EXPOSE 8443

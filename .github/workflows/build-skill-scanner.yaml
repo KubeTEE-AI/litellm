@@ -88,7 +88,7 @@ jobs:
               apt-get install -y --no-install-recommends git
               python -m venv /tmp/scanner-venv
               env -u PYTHONPATH -u PYTHONHOME VIRTUAL_ENV=/tmp/scanner-venv UV_NO_CACHE=1 \
-                uv sync --no-config --script litellm/proxy/discovery_endpoints/skill_scanner_adapter/server.py \
+                uv sync --no-config --script tools/kubetee-skill-scanner/server.py \
                 --locked --preview-features build-dependency-hashes --active --python /tmp/scanner-venv/bin/python
               uv pip install --python /tmp/scanner-venv/bin/python pytest==9.0.2 pytest-asyncio==1.3.0
               env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV /tmp/scanner-venv/bin/python \
