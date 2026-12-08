@@ -168,6 +168,7 @@ jobs:
           chmod 0444 "$smoke_dir/secrets/api-key" "$smoke_dir/tls/tls.key" "$smoke_dir/tls/tls.crt" "$smoke_dir/tls/ca.pem"
           docker run -d --name "$container_name" \
             --network none --read-only --tmpfs /tmp --user 10001:10001 --cap-drop ALL \
+            -e SKILL_SCANNER_CLIENT_IDENTITIES=127.0.0.1 \
             --mount "type=bind,src=$smoke_dir/secrets,dst=/run/secrets/skill-scanner,readonly" \
             --mount "type=bind,src=$smoke_dir/tls,dst=/run/tls,readonly" \
             --mount "type=bind,src=$PWD/tools/kubetee-skill-scanner/smoke.py,dst=/smoke.py,readonly" \
