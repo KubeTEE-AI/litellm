@@ -58,6 +58,7 @@ def _post(archive: Path, token: str | None) -> tuple[int, bytes]:
         )
     )
     context: Final = ssl.create_default_context(cafile="/run/tls/tls.crt")
+    context.load_cert_chain("/run/tls/tls.crt", "/run/tls/tls.key")
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.maximum_version = ssl.TLSVersion.TLSv1_3
     connection: Final = http.client.HTTPSConnection("127.0.0.1", 8443, context=context, timeout=600)
@@ -81,6 +82,7 @@ def _post(archive: Path, token: str | None) -> tuple[int, bytes]:
 
 def _unauthenticated_large_body_status() -> int:
     context: Final = ssl.create_default_context(cafile="/run/tls/tls.crt")
+    context.load_cert_chain("/run/tls/tls.crt", "/run/tls/tls.key")
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.maximum_version = ssl.TLSVersion.TLSv1_3
     connection: Final = http.client.HTTPSConnection("127.0.0.1", 8443, context=context, timeout=5)
