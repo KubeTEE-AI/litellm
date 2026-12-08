@@ -2056,6 +2056,37 @@ async def test_openapi_chat_body_lists_every_chat_parameter_native_litellm_accep
 
 
 @pytest.mark.asyncio
+async def test_openapi_messages_body_lists_every_messages_parameter_native_litellm_accepts():
+    from litellm.llms.anthropic.messages.native.utils import anthropic_messages_optional_param_keys
+
+    fixture = SignedGatewayFixture()
+
+    response = await call(native_application(fixture), "GET", "/gamma/openapi.json")
+
+    assert response.status_code == 200, response.text
+    spec = response.json()
+    assert_customer_spec(spec, PUBLIC_BASE_URL)
+    body = operations_of(spec)[("/v1/messages", "post")]["requestBody"]["content"]["application/json"]["schema"]
+    accepted = anthropic_messages_optional_param_keys() - customer_refused_body_fields()
+    assert {"tools", "tool_choice", "thinking", "stop_sequences", "top_p", "top_k"} <= accepted
+    assert accepted <= set(body["properties"])
+    assert not set(body["properties"]) & customer_refused_body_fields()
+    assert set(body["properties"]) == accepted | {"model", "messages"}
+    assert body["properties"]["max_tokens"] == {"type": "integer", "minimum": 1}
+    assert body["properties"]["temperature"] == {"type": "number"}
+    assert body["required"] == ["model", "messages", "max_tokens"]
+    assert body["additionalProperties"] is True
+    assert hotkey_auth._MESSAGES_BODY["content"]["application/json"]["schema"]["properties"].keys() == {
+        "model",
+        "messages",
+        "max_tokens",
+        "system",
+        "stream",
+        "temperature",
+    }, "the module-level body must not be mutated"
+
+
+@pytest.mark.asyncio
 async def test_openapi_document_is_the_filtered_native_spec_signed_with_btauth():
     fixture = SignedGatewayFixture()
     app = native_application(fixture)
