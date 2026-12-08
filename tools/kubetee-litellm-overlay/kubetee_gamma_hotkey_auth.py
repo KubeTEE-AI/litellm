@@ -965,14 +965,33 @@ def customer_chat_parameters() -> frozenset[str]:
     return frozenset(OPENAI_CHAT_COMPLETION_PARAMS) - OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS
 
 
+def customer_messages_parameters() -> frozenset[str]:
+    """The Anthropic Messages parameters native LiteLLM keeps on ``/v1/messages``, read from litellm.
+
+    The customer spec types only six fields of the Messages body, so a client that builds requests from the
+    spec, such as ``btcli service call``, refuses ``tools``, ``thinking`` and the rest. LiteLLM forwards
+    exactly these optional keys (``anthropic_messages_optional_param_keys``) besides ``model`` and
+    ``messages``.
+    """
+    from litellm.llms.anthropic.messages.native.utils import anthropic_messages_optional_param_keys
+
+    return anthropic_messages_optional_param_keys()
+
+
 _CHAT_PARAMETER_SCHEMA = {
     "description": "OpenAI Chat Completions parameter, passed to the model."
     " See https://platform.openai.com/docs/api-reference/chat/create."
 }
+_MESSAGES_PARAMETER_SCHEMA = {
+    "description": "Anthropic Messages parameter, passed to the model."
+    " See https://docs.anthropic.com/en/api/messages."
+}
 
 
-def _add_chat_parameters(operation: Mapping[str, Any], schemas: dict[str, Any], names: frozenset[str]) -> None:
-    """Add the accepted chat parameters the body schema does not list; the ones it lists keep their schema."""
+def _add_body_parameters(
+    operation: Mapping[str, Any], schemas: dict[str, Any], names: frozenset[str], parameter: Mapping[str, Any]
+) -> None:
+    """Add the accepted body parameters the body schema does not list; the ones it lists keep their schema."""
     for media in operation.get("requestBody", {}).get("content", {}).values():
         schema = media.get("schema")
         reference = schema.get("$ref") if isinstance(schema, dict) else None
@@ -982,7 +1001,7 @@ def _add_chat_parameters(operation: Mapping[str, Any], schemas: dict[str, Any], 
             continue
         properties = schema.setdefault("properties", {})
         for name in sorted(names - properties.keys()):
-            properties[name] = copy.deepcopy(_CHAT_PARAMETER_SCHEMA)
+            properties[name] = copy.deepcopy(dict(parameter))
 
 
 def _drop_refused_body_fields(
@@ -1085,7 +1104,12 @@ def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> d
     if set(schemas) & set(_GAMMA_COMPONENTS):
         raise ValueError("native OpenAPI schema names clash with KubeTEE Gamma schemas")
     schemas.update(copy.deepcopy(_GAMMA_COMPONENTS))
-    _add_chat_parameters(paths["/v1/chat/completions"]["post"], schemas, customer_chat_parameters())
+    _add_body_parameters(
+        paths["/v1/chat/completions"]["post"], schemas, customer_chat_parameters(), _CHAT_PARAMETER_SCHEMA
+    )
+    _add_body_parameters(
+        paths["/v1/messages"]["post"], schemas, customer_messages_parameters(), _MESSAGES_PARAMETER_SCHEMA
+    )
     _drop_refused_body_fields(paths, schemas, customer_refused_body_fields())
     components["securitySchemes"] = {"btauth": dict(BTAUTH_SCHEME)}
     info = native.get("info", {})
