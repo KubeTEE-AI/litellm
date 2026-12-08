@@ -26,6 +26,14 @@ START: Final = "import entrypoint; entrypoint.main(check_interval=0.05)"
 INVALID_CONFIGURATION: Final = "Skill scanner configuration is invalid\n"
 BODY_CAP: Final = 65 * 1024 * 1024
 REJECTED_SCAN: Final = {"detail": "ZIP upload with use_llm=false is required"}
+IDENTITY_REFUSED: Final = "Client certificate identity is not allowed; connection closed"
+GATEWAY_IDENTITY: Final = "eastwest-litellm"
+CLIENT_IDENTITY_FAILURES: Final = {
+    "empty-client-identities": "",
+    "blank-client-identities": "  ",
+    "empty-client-identity-entry": "eastwest-litellm,,127.0.0.1",
+    "wildcard-client-identity": "eastwest-*",
+}
 TRUE_VALUES: Final = ("1", "t", "T", "true", "TRUE", "y", "Y", "yes", "YES", "on", "ON")
 FALSE_VALUES: Final = ("0", "f", "F", "false", "FALSE", "n", "N", "no", "NO", "off", "OFF")
 
@@ -114,6 +122,7 @@ def _environment(root: Path, key_file: Path, cert: Path, tls_key: Path, port: in
         "SKILL_SCANNER_TLS_KEY": str(tls_key),
         # The self-signed test certificate doubles as the client CA and the client certificate.
         "SKILL_SCANNER_TLS_CLIENT_CA": str(cert.with_name("ca.pem")),
+        "SKILL_SCANNER_CLIENT_IDENTITIES": "127.0.0.1",
         "SCANNER_TEST_CHILD_REPORT": str(root / "child.json"),
         "PORT": str(port),
     }
@@ -419,6 +428,11 @@ def test_a_second_connection_is_served_while_another_connection_is_open(tmp_path
         "mismatched-tls-key",
         "missing-client-ca",
         "invalid-client-ca",
+        "unset-client-identities",
+        "empty-client-identities",
+        "blank-client-identities",
+        "empty-client-identity-entry",
+        "wildcard-client-identity",
     ),
 )
 def test_invalid_key_or_tls_configuration_refuses_to_start(tmp_path: Path, failure: str) -> None:
@@ -452,7 +466,14 @@ def test_invalid_key_or_tls_configuration_refuses_to_start(tmp_path: Path, failu
     environment: Final = {
         **_environment(tmp_path, key_file, cert, tls_key, port),
         **({"SKILL_SCANNER_API_KEY": api_key} if failure == "environment-key" else {}),
+        **(
+            {"SKILL_SCANNER_CLIENT_IDENTITIES": CLIENT_IDENTITY_FAILURES[failure]}
+            if failure in CLIENT_IDENTITY_FAILURES
+            else {}
+        ),
     }
+    if failure == "unset-client-identities":
+        del environment["SKILL_SCANNER_CLIENT_IDENTITIES"]
 
     result: Final = subprocess.run(
         (sys.executable, "-c", START),
@@ -509,6 +530,180 @@ def test_a_client_without_a_certificate_from_the_client_ca_is_refused(tmp_path: 
 
         # The scanner survives refused handshakes.
         assert _handshake_and_request(scanner.port, trusted) == 401
+
+
+def _openssl(*arguments: str) -> None:
+    subprocess.run(("openssl", *arguments), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@dataclass(frozen=True)
+class EastWestCa:
+    """A private CA like the east-west one: it signs the scanner's server leaf and every client leaf."""
+
+    directory: Path
+
+    @property
+    def cert(self) -> Path:
+        return self.directory / "ca.pem"
+
+    def leaf(self, name: str, subject: str, *, usage: str = "clientAuth", alt_names: str = "") -> tuple[Path, Path]:
+        key: Final = self.directory / f"{name}.key"
+        request: Final = self.directory / f"{name}.csr"
+        extensions: Final = self.directory / f"{name}.ext"
+        cert: Final = self.directory / f"{name}.crt"
+        _openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", subject, "-keyout", str(key), "-out", str(request))
+        extensions.write_text(
+            f"extendedKeyUsage={usage}\n" + (f"subjectAltName={alt_names}\n" if alt_names else ""),
+        )
+        _openssl(
+            "x509", "-req", "-in", str(request), "-CA", str(self.cert), "-CAkey", str(self.directory / "ca.key"),
+            "-CAcreateserial", "-days", "1", "-extfile", str(extensions), "-out", str(cert),
+        )  # fmt: skip
+        return cert, key
+
+
+def _east_west_ca(directory: Path) -> EastWestCa:
+    directory.mkdir()
+    _openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=test-eastwest-ca",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
+        "-keyout", str(directory / "ca.key"), "-out", str(directory / "ca.pem"),
+    )  # fmt: skip
+    return EastWestCa(directory)
+
+
+@contextmanager
+def _pinned_scanner(root: Path, identities: str = GATEWAY_IDENTITY) -> Iterator[tuple[Scanner, EastWestCa]]:
+    """A scanner whose server leaf and client CA come from one private CA, pinned to `identities`."""
+    key_file: Final = root / "api-key"
+    api_key: Final = secrets.token_urlsafe(24)
+    key_file.write_text(api_key + "\n")
+    authority: Final = _east_west_ca(root / "tls")
+    cert, tls_key = authority.leaf("tls", "/CN=skill-scanner", usage="serverAuth", alt_names="IP:127.0.0.1")
+    gateway: Final = authority.leaf("gateway", f"/CN={GATEWAY_IDENTITY}")
+    port: Final = _free_port()
+    process: Final = _launch(
+        {
+            **_environment(root, key_file, cert, tls_key, port),
+            "SKILL_SCANNER_CLIENT_IDENTITIES": identities,
+        }
+    )
+    scanner: Final = Scanner(process, port, api_key, authority.cert, root / "child.json")
+    try:
+        for _ in range(100):
+            if process.poll() is not None:
+                stdout, stderr = process.communicate()
+                pytest.fail(f"Scanner exited before serving: {stdout}{stderr}")
+            try:
+                # Ready once the gateway's certificate gets an HTTP answer.
+                _client_status(scanner, authority, gateway, token=None)
+            except OSError:
+                time.sleep(0.05)
+            else:
+                break
+        else:
+            pytest.fail("Scanner did not start within five seconds")
+        yield scanner, authority
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        stdout, stderr = process.communicate(timeout=10)
+        assert api_key not in stdout + stderr
+        (root / "stderr.txt").write_text(stderr)
+
+
+def _client_status(
+    scanner: Scanner,
+    authority: EastWestCa,
+    pair: tuple[Path, Path] | None,
+    *,
+    token: str | None,
+) -> int:
+    """POST /scan with this client certificate (or none) and return the HTTP status."""
+    context: Final = ssl.create_default_context(cafile=str(authority.cert))
+    if pair is not None:
+        context.load_cert_chain(*pair)
+    connection: Final = http.client.HTTPSConnection("127.0.0.1", scanner.port, context=context, timeout=10)
+    try:
+        connection.request(
+            "POST",
+            "/scan",
+            body=b"",
+            headers={"Authorization": f"Bearer {token}"} if token is not None else {},
+        )
+        response: Final = connection.getresponse()
+        response.read()
+        return response.status
+    finally:
+        connection.close()
+
+
+REFUSED: Final = (ssl.SSLError, ConnectionError, http.client.HTTPException)
+
+
+def test_only_the_pinned_gateway_certificate_reaches_the_bearer_check(tmp_path: Path) -> None:
+    with _pinned_scanner(tmp_path) as (scanner, authority):
+        gateway: Final = (authority.directory / "gateway.crt", authority.directory / "gateway.key")
+        # The gateway's certificate is served: without the key it gets the bearer
+        # check's 401, with the key the request passes it (400: the body is no upload).
+        assert _client_status(scanner, authority, gateway, token=None) == 401
+        assert _client_status(scanner, authority, gateway, token=scanner.api_key) == 400
+
+        # Another leaf from the same CA is closed before any HTTP answer, even
+        # with the right bearer key: it never reaches the bearer check.
+        model: Final = authority.leaf("model", "/CN=eastwest-nim-lu133-kimi-k3-1-pro")
+        with pytest.raises(REFUSED):
+            _client_status(scanner, authority, model, token=scanner.api_key)
+        with pytest.raises(REFUSED):
+            _client_status(scanner, authority, model, token=None)
+
+        # No client certificate at all fails the handshake.
+        with pytest.raises(REFUSED):
+            _client_status(scanner, authority, None, token=scanner.api_key)
+
+        # The scanner survives refusals and still serves the gateway.
+        assert _client_status(scanner, authority, gateway, token=scanner.api_key) == 400
+        assert not scanner.child_report.exists()
+    assert (tmp_path / "stderr.txt").read_text().count(IDENTITY_REFUSED) == 2
+
+
+@pytest.mark.parametrize(
+    ("subject", "alt_names"),
+    (
+        ("/CN=eastwest-litellm-staging", ""),
+        ("/CN=eastwest", ""),
+        ("/CN=xeastwest-litellm", ""),
+        ("/CN=EASTWEST-LITELLM", ""),
+        ("/CN=eastwest-litellm.attacker.example", ""),
+        ("/CN=*", ""),
+        ("/CN=other", "DNS:*.eastwest-litellm"),
+        ("/CN=other", "DNS:eastwest-litellm.svc"),
+        # The name appears, but not as a common name or a DNS alternative name.
+        ("/O=eastwest-litellm/CN=other", ""),
+        ("/CN=other", "email:eastwest-litellm"),
+        ("/CN=other", "URI:eastwest-litellm"),
+        # No common name and no alternative name at all: nothing to match, so nothing is served.
+        ("/O=nameless", ""),
+        ("/O=nameless", "IP:127.0.0.1"),
+    ),
+)
+def test_a_near_miss_identity_from_the_same_ca_is_refused(tmp_path: Path, subject: str, alt_names: str) -> None:
+    with _pinned_scanner(tmp_path) as (scanner, authority):
+        near_miss: Final = authority.leaf("near-miss", subject, alt_names=alt_names)
+        with pytest.raises(REFUSED):
+            _client_status(scanner, authority, near_miss, token=scanner.api_key)
+    assert IDENTITY_REFUSED in (tmp_path / "stderr.txt").read_text()
+
+
+def test_an_exact_dns_alternative_name_or_a_second_listed_identity_is_served(tmp_path: Path) -> None:
+    with _pinned_scanner(tmp_path, identities=f" {GATEWAY_IDENTITY} , staging-gateway.internal ") as (scanner, authority):
+        by_dns_name: Final = authority.leaf("dns", "/CN=other", alt_names="DNS:eastwest-litellm")
+        second: Final = authority.leaf("second", "/CN=staging-gateway.internal")
+        unlisted: Final = authority.leaf("unlisted", "/CN=other", alt_names="DNS:other.internal")
+        assert _client_status(scanner, authority, by_dns_name, token=None) == 401
+        assert _client_status(scanner, authority, second, token=None) == 401
+        with pytest.raises(REFUSED):
+            _client_status(scanner, authority, unlisted, token=None)
 
 
 def _without_script_header(path: Path) -> str:
