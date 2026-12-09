@@ -89,7 +89,11 @@ from litellm.integrations.custom_logger import CustomLogger
 
 # Match on the final path segment, case-insensitive, so both the public alias
 # ("z-ai/glm-5.3") and the routed deployment model ("openai/zai-org/GLM-5.3")
-# hit the rule.
+# hit the rule. One trailing "-tee" is dropped first: public names carry it
+# since the -tee rename ("z-ai/glm-5.3-tee", the prefix-free "glm-5.3-tee"),
+# while the old names stay as hidden model_group_alias entries, and this hook
+# runs on the name the client sent, before the alias resolves.
+_TEE_SUFFIX = "-tee"
 _GLM53_MODELS = frozenset({"glm-5.3", "glm-5.3-flash"})
 _GLM52_MODELS = frozenset({"glm-5.2"})
 _GLM53_EFFORTS = ("low", "high", "max")
@@ -102,7 +106,10 @@ _GLM52_PASS_EFFORTS = ("high", "max")
 def _model_segment(model: Any) -> str:
     if not isinstance(model, str):
         return ""
-    return model.rsplit("/", 1)[-1].strip().lower()
+    segment = model.rsplit("/", 1)[-1].strip().lower()
+    if segment.endswith(_TEE_SUFFIX) and len(segment) > len(_TEE_SUFFIX):
+        return segment.removesuffix(_TEE_SUFFIX)
+    return segment
 
 
 def _extract_effort(data: dict) -> Any:
