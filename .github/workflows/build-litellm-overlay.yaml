@@ -38,6 +38,10 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: kubetee-ai/litellm-database
+  # 2026-12-09: kubetee_glm_effort.py retired (added in 1.103.3-kubetee.5,
+  # revised in .6 and .7). It matched only the pre-`-tee` GLM names, so it
+  # never fired after the hard cut-over to `-tee` names; the inventory and
+  # import gates below now assert that it stays absent.
   # 1.103.9-kubetee.3 (2026-10-28): adds kubetee_mcp_trust.py — the
   # outbound MCP client gets its own measured trust context instead of
   # inheriting the process-global ssl_verify (the east-west CA only). Public
@@ -56,26 +60,6 @@ env:
   # litellm.avideo_status dials api.openai.com -> TLS verify fails (TDX pod
   # trusts only the east-west CA). 404 video_not_found avoids the outbound
   # call entirely; gateway-issued ids still poll normally.
-  # 1.103.3-kubetee.7 (2026-10-06): GLM-5.2 low/medium/minimal now MAP to
-  # high instead of 400 — a live client sent effort=low on z-ai/glm-5.2 and
-  # was rejected ("reasoning_effort='low' is not supported"). The 5.2
-  # template accepts high/max only and coerces everything else to max, so
-  # "high" is the only faithful downgrade path for clients asking for less
-  # thinking; "none" keeps the native enable_thinking=False toggle.
-  # 1.103.3-kubetee.6 (2026-10-06): kubetee_glm_effort posture revised
-  # after checking the zai-org model cards — the GLM-5.3 card documents
-  # any-other-value -> max ("defaults to max if not passed (or if set to
-  # any other value)"), so medium/minimal/unknown on the glm-5.3 family now
-  # MAP to max instead of 400 (SDKs defaulting to medium were being
-  # rejected within the hour of kubetee.5 shipping). "none" stays a hard
-  # 400 (the one value a client expects to suppress thinking). glm-5.2
-  # unchanged: high/max/none only, no invented mappings.
-  # 1.103.3-kubetee.5 (2026-10-06): adds kubetee_glm_effort.py —
-  # validates/maps reasoning_effort for GLM models (Belarel audit item 10):
-  # glm-5.3 family rejects none with 400 (always-on reasoners; the template
-  # coerces them to max, and v0.5.20 degenerate-loops on "none");
-  # glm-5.2 honors "none" via the native enable_thinking toggle;
-  # low/high/max pass through (verified live at temperature 0).
   # 1.103.3-kubetee.4 (2026-10-06): kubetee_pricing adds the MiniMax-H3
   # video entry (output_cost_per_video_per_second 0.08) — video spend was $0
   # on the litellm_params-only row shape (a1a6a889): get_litellm_params()
@@ -367,16 +351,18 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py Dockerfile; do
+          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
           test ! -e kubetee_gamma_credit_guard.py
+          test ! -e kubetee_glm_effort.py
           # Exhaustive non-empty inventory of the committed measured modules.
           # This is a shell manifest, not part of the base-image Python -c;
           # the following step imports each named module from this directory.
           expected='kubetee_acme.py
           kubetee_attestation.py
+          kubetee_backend_mrconfigid.py
           kubetee_binding.py
           kubetee_bootstrap.py
           kubetee_code_guard.py
@@ -388,7 +374,6 @@ jobs:
           kubetee_gamma_gateway.py
           kubetee_gamma_hotkey_auth.py
           kubetee_gamma_hotkey_bindings.py
-          kubetee_glm_effort.py
           kubetee_health_latest.py
           kubetee_import_hooks.py
           kubetee_mcp_provider_costs.py
@@ -396,6 +381,7 @@ jobs:
           kubetee_metrics_auth.py
           kubetee_proof.py
           kubetee_route_guard.py
+          kubetee_skill_download_gate.py
           kubetee_skill_scanner_trust.py
           redpill_tee.py
           sitecustomize.py'
@@ -424,11 +410,18 @@ jobs:
           grep -qF 'kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()' kubetee-entrypoint.sh
           grep -q 'compile_sandboxed' kubetee_code_guard.py
           # The opt-in east-west scanner lane is copied, installed and asserted.
+          # The Skills Hub download gate is always on: copied, installed, asserted.
+          grep -q 'COPY.*kubetee_skill_download_gate' Dockerfile
+          grep -q '^from kubetee_skill_download_gate import install_on_import' sitecustomize.py
+          grep -q '^/app/.venv/bin/python .*assert_installed as assert_download_gate' kubetee-entrypoint.sh
           grep -q 'COPY.*kubetee_skill_scanner_trust' Dockerfile
           grep -q 'from kubetee_skill_scanner_trust import install_on_import' sitecustomize.py
           grep -q 'assert_installed as assert_scanner_trust' kubetee-entrypoint.sh
           grep -q 'TLSVersion.TLSv1_3' kubetee_skill_scanner_trust.py
           grep -q 'openid/v1/jwks' kubetee_metrics_auth.py
+          # The per-backend MRCONFIGID map is copied and checked before LiteLLM starts.
+          grep -q 'COPY.*kubetee_backend_mrconfigid' Dockerfile
+          grep -qF 'kubetee_backend_mrconfigid.assert_from_env()' kubetee-entrypoint.sh
           test "$BASE_TAG" = "1.112.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
           test "$DEFAULT_BASE_DIGEST" = "sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
@@ -440,10 +433,6 @@ jobs:
           grep -q 'avideo_list' kubetee_route_guard.py
           grep -q 'KubeTEERouteGuard' kubetee_route_guard.py
           grep -q 'HTTP_404_NOT_FOUND' kubetee_route_guard.py
-          # GLM effort module must validate + map, and its hook must be async.
-          grep -q 'KubeTEEGlmEffort' kubetee_glm_effort.py
-          grep -q 'reasoning_effort_not_supported' kubetee_glm_effort.py
-          grep -q 'enable_thinking' kubetee_glm_effort.py
           # MCP trust module must carry the split-trust construction and the
           # single patch seam (MCPClient.__init__ — the factory reads its
           # ssl_verify). Anything less reproduces the public-MCP TLS failure
@@ -471,14 +460,11 @@ jobs:
           sys.path.insert(0, '/overlay')
           from kubetee_route_guard import KubeTEERouteGuard
           from kubetee_attestation import KubeTEEAttestationLogger
-          from kubetee_glm_effort import KubeTEEGlmEffort
           from kubetee_mcp_provider_costs import MCPResponseCostLogger
           assert inspect.iscoroutinefunction(MCPResponseCostLogger.async_post_mcp_tool_call_hook), \
               'provider-cost hook must be async def'
           assert inspect.iscoroutinefunction(KubeTEERouteGuard.async_pre_call_hook), \
               'async_pre_call_hook must be async def (awaited by proxy dispatch)'
-          assert inspect.iscoroutinefunction(KubeTEEGlmEffort.async_pre_call_hook), \
-              'glm effort async_pre_call_hook must be async def'
           assert inspect.iscoroutinefunction(KubeTEEAttestationLogger.async_pre_call_hook), \
               'attestation async_pre_call_hook (429 gate) must be async def'
           assert inspect.iscoroutinefunction(KubeTEEAttestationLogger.async_post_call_response_headers_hook), \
@@ -533,20 +519,19 @@ jobs:
           import kubetee_acme
           import sitecustomize  # noqa - runs import-time ssl patch
           import importlib.util
-          import kubetee_glm_effort  # noqa - request-path validation
           import kubetee_health_latest
           import kubetee_mcp_provider_costs
           import kubetee_firecrawl_self_hosted
           import kubetee_gamma_hotkey_bindings  # noqa - light loader; the middleware needs the Gamma SDK
           assert importlib.util.find_spec('kubetee_pricing') is None
           assert importlib.util.find_spec('kubetee_gamma_credit_guard') is None
+          assert importlib.util.find_spec('kubetee_glm_effort') is None
           from litellm.integrations.custom_logger import CustomLogger as _CL
           import kubetee_health_latest  # noqa - patches health_check_latest SQL at import
           assert issubclass(kubetee_health_latest.KubeTEEHealthLatest, _CL)
           assert 'DISTINCT ON (\"model_name\")' in __import__('litellm.proxy.db.health_check_latest', fromlist=['x']).LATEST_HEALTH_CHECKS_SQL
           assert hasattr(kubetee_route_guard, 'kubetee_route_guard_logger')
           assert hasattr(kubetee_attestation, 'kubetee_attestation_logger')
-          assert hasattr(kubetee_glm_effort, 'kubetee_glm_effort_logger')
           # sitecustomize (imported above) refuses operator custom code.
           import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
           kubetee_code_guard.assert_installed()
@@ -711,7 +696,7 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_glm_effort, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
+            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee; print('verify: import OK')"
           # The SDK .pth is global at interpreter startup and must follow base
           # site-packages. Adapter import remains packaging proof, not factory wiring.
           docker run --rm --entrypoint /app/.venv/bin/python \
@@ -733,6 +718,8 @@ jobs:
           assert __import__('kubetee_gamma_hotkey_bindings')
           from litellm.proxy import proxy_server
           assert __import__('kubetee_gamma_hotkey_bindings').install(proxy_server.app) is False
+          from kubetee_skill_download_gate import assert_installed as assert_download_gate
+          assert_download_gate(proxy_server.app)
           base = Path('/app/.venv/lib/python3.13/site-packages')
           sdk = Path('/opt/kubetee-gamma-sdk')
           assert Path(bittensor.__file__).resolve().is_relative_to(sdk)
@@ -747,7 +734,7 @@ jobs:
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_glm_effort.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
+          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
