@@ -6,6 +6,7 @@ CA and client certificate remain on all other OpenAI clients.
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import ssl
 from collections.abc import Mapping
@@ -133,6 +134,74 @@ def validate_redpill_config(config: Mapping, *, resolved: bool = False) -> None:
         validate_redpill_deployment(params, deployment.get("model_info"))
 
 
+# The tags of the deployment a health probe is running for, read by the ahealth_check wrapper.
+_PROBE_ROW_TAGS: Final[contextvars.ContextVar[tuple[str, ...] | None]] = contextvars.ContextVar(
+    "kubetee_redpill_probe_row_tags", default=None,
+)
+
+
+def is_redpill_row(params: Mapping, info: Mapping) -> bool:
+    """The rows ``validate_redpill_deployment`` governs: tagged origin=redpill, or aimed at tee.redpill.ai."""
+    api_base = params.get("api_base")
+    try:
+        host = urlsplit(api_base).hostname if isinstance(api_base, str) else None
+    except ValueError:
+        host = None
+    return "origin=redpill" in deployment_tags({**params, "model_info": info}) or host == "tee.redpill.ai"
+
+
+def apply_redpill_probe_tags() -> bool:
+    """Give health probes of RedPill rows the row's own tags, and refuse invalid rows before any request.
+
+    Upstream ``_run_model_health_check`` replaces a row's ``model_info`` with ``{"mode": ...}`` (or drops
+    it), so the transport guard saw no tags and every valid RedPill row was reported unhealthy. The
+    probe now carries the row's ``model_info.tags``, the same source a routed request uses, and the
+    guard in ``build_redpill_tee_client`` decides exactly as it does for that request. A RedPill row
+    that fails the registration policy is reported unhealthy with the guard's error and is not sent.
+    Rows that are not RedPill rows are probed unchanged.
+    """
+    import litellm
+    from litellm.proxy import health_check
+
+    original_run = health_check._run_model_health_check
+    if not getattr(original_run, "_kubetee_probe_tags", False):
+        async def guarded_run(model: Any, *args: Any, **kwargs: Any) -> Any:
+            raw_params = model.get("litellm_params") if isinstance(model, Mapping) else None
+            raw_info = model.get("model_info") if isinstance(model, Mapping) else None
+            params = dict(raw_params) if isinstance(raw_params, Mapping) else {}
+            info = dict(raw_info) if isinstance(raw_info, Mapping) else {}
+            if not is_redpill_row(params, info):
+                return await original_run(model, *args, **kwargs)
+            try:
+                validate_redpill_deployment({**params, "_redpill_credential_source": "runtime"}, info)
+            except ValueError as error:
+                refused = litellm.InternalServerError(
+                    message=str(error), model=str(params.get("model") or ""), llm_provider="openai",
+                )
+                return {"error": str(refused), "exception": refused}
+            row_tags = info.get("tags")
+            tags = tuple(tag for tag in row_tags if isinstance(tag, str)) if isinstance(row_tags, (list, tuple)) else ()
+            token = _PROBE_ROW_TAGS.set(tags)
+            try:
+                return await original_run(model, *args, **kwargs)
+            finally:
+                _PROBE_ROW_TAGS.reset(token)
+        guarded_run._kubetee_probe_tags = True
+        health_check._run_model_health_check = guarded_run
+
+    original_check = litellm.ahealth_check
+    if not getattr(original_check, "_kubetee_probe_tags", False):
+        async def guarded_check(model_params: dict, *args: Any, **kwargs: Any) -> Any:
+            tags = _PROBE_ROW_TAGS.get()
+            if tags is not None:
+                info = model_params.get("model_info")
+                model_params = {**model_params, "model_info": {**(info if isinstance(info, Mapping) else {}), "tags": list(tags)}}
+            return await original_check(model_params, *args, **kwargs)
+        guarded_check._kubetee_probe_tags = True
+        litellm.ahealth_check = guarded_check
+    return True
+
+
 def apply_redpill_tee_trust() -> bool:
     """Activate from the startup hook, before Router creation/import."""
     from litellm.litellm_core_utils import get_litellm_params
@@ -234,6 +303,7 @@ def apply_redpill_tee_trust() -> bool:
             return original_update(db_model, updated_patch, *args, **kwargs)
         checked_update._redpill_guard = True
         management.update_db_model = checked_update
+    apply_redpill_probe_tags()
     return True
 
 
