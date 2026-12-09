@@ -476,7 +476,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     # every start; record that sitecustomize asks, without hooking this
     # process (their own tests cover what they install).
     installs = []
-    for name in ("kubetee_code_guard", "kubetee_metrics_auth"):
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_skill_download_gate"):
         stub = ModuleType(name)
         stub.install_on_import = lambda name=name: installs.append(name)
         monkeypatch.setitem(sys.modules, name, stub)
@@ -485,7 +485,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     runpy.run_path(str(OVERLAY / "sitecustomize.py"))
 
     assert sys.meta_path == before
-    assert installs == ["kubetee_code_guard", "kubetee_metrics_auth"]
+    assert installs == ["kubetee_code_guard", "kubetee_metrics_auth", "kubetee_skill_download_gate"]
 
 
 _REAL_PROXY_PROBE = textwrap.dedent("""

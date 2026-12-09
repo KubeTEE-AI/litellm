@@ -23,14 +23,15 @@ set -eu
 # Python reports a sitecustomize import failure and continues. Do not let that
 # leave a gateway that runs operator-supplied guardrail code, one whose
 # configured metrics identity is not checked, or one without its configured
-# btauth/1 attachment (no-op when KUBETEE_GAMMA_AUTH_FACTORY is unset).
+# btauth/1 attachment, or one that serves Skills Hub downloads anonymously.
 /app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
 if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
   /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
 fi
-if [ -n "${KUBETEE_GAMMA_AUTH_FACTORY+set}" ]; then
-  /app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; assert_hotkey_auth(_app)'
-fi
+# The Skills Hub download gate is always on; btauth/1 is asserted only when
+# KUBETEE_GAMMA_AUTH_FACTORY is set (its assert_installed is a no-op otherwise).
+# One proxy import checks both, and that the gate sits inside btauth/1.
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app)'
 
 # A refusal (no dns-persist-01, wrong certificate, CA unreachable) stops the
 # start: the gateway never serves a key other than the one generated here.

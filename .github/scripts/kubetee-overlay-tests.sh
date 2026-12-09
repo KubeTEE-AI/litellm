@@ -96,6 +96,9 @@ spec() {
         # Binds loopback fake Redis and Sentinel servers.
         test_kubetee_gamma_gateway.py)
           ENVS="PYTHONDONTWRITEBYTECODE=1"; NET=off ;;
+        # Imports the real proxy with the sitecustomize hook, like the btauth/1 bindings.
+        test_kubetee_skill_download_gate.py)
+          NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py)
           NET=off ;;
       esac ;;
