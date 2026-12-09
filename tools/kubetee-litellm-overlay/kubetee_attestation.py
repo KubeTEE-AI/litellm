@@ -75,13 +75,15 @@ import binascii
 import datetime
 import hashlib
 import json
+import logging
 import os
 import re
 import socket
 import time
 from typing import Any, Final
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
+import kubetee_backend_mrconfigid
 import kubetee_binding
 import kubetee_ea
 import kubetee_ear
@@ -580,6 +582,69 @@ _EXPECTED_BACKEND: dict[str, Any] = {
     ).lower() or None,
 }
 
+# Per-backend accepted MRCONFIGIDs (KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS,
+# parsed by kubetee_backend_mrconfigid, which documents the format): the
+# api_base HOSTNAME of a model row -> the MRCONFIGIDs that backend may report.
+# A backend in the map is accepted only with one of its own values; a backend
+# not in the map keeps the single KUBETEE_BACKEND_EXPECTED_MRCONFIGID above, so
+# an unset variable changes nothing. A malformed map raises here at import (and
+# in the entrypoint's check, before LiteLLM starts).
+_ACCEPTED_MRCONFIGIDS: dict[str, tuple[str, ...]] = kubetee_backend_mrconfigid.from_env()
+
+
+def _backend_host(api_base: Any) -> str | None:
+    if not isinstance(api_base, str) or not api_base:
+        return None
+    try:
+        return urlsplit(api_base).hostname
+    except ValueError:
+        return None
+
+
+def _short(value: str) -> str:
+    return f"{value[:8]}...{value[-4:]}" if len(value) > 12 else value
+
+
+def _check_mrconfigid(
+    evidence: dict[str, Any], regs: dict[str, str | None]
+) -> tuple[str | None, dict[str, Any] | None]:
+    """(trip, accepted) for the backend's MRCONFIGID; exactly one of them is set
+    unless nothing is enforced (no per-backend set and no fallback value)."""
+    got = regs.get("mrconfigid")
+    host = _backend_host(evidence.get("api_base"))
+    accepted = _ACCEPTED_MRCONFIGIDS.get(host) if host else None
+    if accepted is not None:
+        if not got:
+            return (
+                f"mrconfigid-absent: backend {host} has an accepted set but its evidence "
+                "carries no readable MRCONFIGID",
+                None,
+            )
+        if got not in accepted:
+            return (
+                f"mrconfigid-drift: got {got[:24]} not among the {len(accepted)} accepted for {host}",
+                None,
+            )
+        return None, {
+            "source": "per-backend",
+            "host": host,
+            "value": got,
+            "index": accepted.index(got) + 1,
+            "of": len(accepted),
+        }
+    exp = _EXPECTED_BACKEND["mrconfigid"]
+    if exp and got and got != exp:
+        return f"mrconfigid-drift: got {got[:24]} expected {exp[:24]}", None
+    if exp and evidence.get("tee") == "tdx" and not got:
+        # TDX evidence that hides its registers is itself suspicious: a
+        # verifier cannot confirm composition, so treat absence as a trip
+        # rather than silently trusting an opaque guest.
+        return "mrconfigid-absent: TDX evidence carries no readable MRCONFIGID", None
+    if exp and got:
+        return None, {"source": "default", "host": host, "value": got, "index": 1, "of": 1}
+    return None, None
+
+
 _BREAKER_ENFORCE: bool = os.environ.get("KUBETEE_BREAKER_ENFORCE", "0").strip().lower() in {
     "1",
     "true",
@@ -605,7 +670,10 @@ _HEX_RE: Final = re.compile(r"[0-9a-f]{2,}")
 class _Breaker:
     """One-backend CLOSED/OPEN/HALF-OPEN state machine (in-memory)."""
 
-    __slots__ = ("state", "trips", "degradations", "opened_at", "last_reason", "last_degrade_reason")
+    __slots__ = (
+        "state", "trips", "degradations", "opened_at", "last_reason", "last_degrade_reason",
+        "mrconfigid_accepted",
+    )
 
     def __init__(self) -> None:
         self.state: int = BREAKER_CLOSED
@@ -614,6 +682,8 @@ class _Breaker:
         self.opened_at: float | None = None
         self.last_reason: str | None = None
         self.last_degrade_reason: str | None = None
+        # The MRCONFIGID the last trip-free evidence was accepted with (public).
+        self.mrconfigid_accepted: dict[str, Any] | None = None
 
     @property
     def open(self) -> bool:
@@ -987,18 +1057,16 @@ def _verify_backend_evidence(
     gaps: list[str] = []
 
     # (1) and (2) — the two hard composition gates, role + pinned InitData.
+    # The InitData gate is the backend's own accepted set when
+    # KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS names its api_base host, else the
+    # single KUBETEE_BACKEND_EXPECTED_MRCONFIGID (`_check_mrconfigid`).
     role = str(evidence.get("role") or "")
     if _EXPECTED_BACKEND["role"] and role != _EXPECTED_BACKEND["role"]:
         trips.append(f"role-mismatch: got {role!r} expected {_EXPECTED_BACKEND['role']!r}")
     regs = _extract_registers(evidence)
-    exp = _EXPECTED_BACKEND["mrconfigid"]
-    if exp and regs.get("mrconfigid") and regs["mrconfigid"] != exp:
-        trips.append(f"mrconfigid-drift: got {regs['mrconfigid'][:24]} expected {exp[:24]}")
-    elif exp and evidence.get("tee") == "tdx" and not regs.get("mrconfigid"):
-        # TDX evidence that hides its registers is itself suspicious: a
-        # verifier cannot confirm composition, so treat absence as a trip
-        # rather than silently trusting an opaque guest.
-        trips.append("mrconfigid-absent: TDX evidence carries no readable MRCONFIGID")
+    mrconfigid_trip, _ = _check_mrconfigid(evidence, regs)
+    if mrconfigid_trip:
+        trips.append(mrconfigid_trip)
 
     # (3..7) — the five TDX launch registers + OVMF. Primary gate is the SIGNED
     # reference REGISTRY (any-active-record match); the env `_EXPECTED_BACKEND`
@@ -1091,6 +1159,9 @@ async def _trip_breaker(endpoint: str, evidence: dict[str, Any], trips: list[str
     if key in _breaker_notified:
         return  # one notification per distinct trip; no alert storm
     _breaker_notified.add(key)
+    logging.getLogger("kubetee.attestation").warning(
+        "backend breaker OPEN: endpoint=%s reason=%s", endpoint, reason
+    )
     if _BREAKER_ENFORCE:
         await _post_block_and_alert(reason)
 
@@ -1114,6 +1185,21 @@ async def _observe_backend_evidence(endpoint: str, evidence: dict[str, Any] | No
         if trips:
             await _trip_breaker(endpoint, evidence, trips)
             return
+        _, accepted = _check_mrconfigid(evidence, _extract_registers(evidence))
+        previous = breaker.mrconfigid_accepted
+        breaker.mrconfigid_accepted = accepted
+        if accepted is not None and (previous or {}).get("value") != accepted["value"]:
+            # Once per backend and value per process: which accepted value matched.
+            # MRCONFIGIDs are public (they are in the quote every client reads).
+            logging.getLogger("kubetee.attestation").warning(
+                "backend MRCONFIGID accepted: endpoint=%s host=%s value=%s source=%s (%d of %d)",
+                endpoint,
+                accepted["host"],
+                accepted["value"],
+                accepted["source"],
+                accepted["index"],
+                accepted["of"],
+            )
         if gaps:
             breaker.degradations += 1
             breaker.last_degrade_reason = "; ".join(gaps)
@@ -1134,6 +1220,24 @@ def breaker_state(endpoint: str | None) -> dict[str, Any]:
         "last_degrade_reason": breaker.last_degrade_reason,
         "enforce": _BREAKER_ENFORCE,
         "expected": {k: (v[:16] + "…" if isinstance(v, str) and len(v) > 16 else v) for k, v in _EXPECTED_BACKEND.items()},
+        "accepted_mrconfigids": {
+            host: [_short(value) for value in values] for host, values in _ACCEPTED_MRCONFIGIDS.items()
+        },
+        "mrconfigid_accepted": dict(breaker.mrconfigid_accepted) if breaker.mrconfigid_accepted else None,
+    }
+
+
+def mrconfigid_headers(endpoint: str) -> dict[str, str]:
+    """Which accepted MRCONFIGID the backend's current evidence matched (public, ASCII)."""
+    breaker = _breakers.get(endpoint)
+    accepted = breaker.mrconfigid_accepted if breaker is not None and not breaker.open else None
+    if not accepted:
+        return {}
+    return {
+        "X-KubeTEE-Backend-Mrconfigid": str(accepted["value"]),
+        "X-KubeTEE-Backend-Mrconfigid-Accepted": (
+            f"{accepted['source']}; {accepted['index']} of {accepted['of']}"
+        ),
     }
 
 
@@ -1938,6 +2042,7 @@ async def _backend_identity_headers(
         headers["X-KubeTEE-Backend-Evidence-Runtime-Class"] = str(evidence["runtime_class"])
     headers["X-KubeTEE-Backend-Evidence-Digest"] = evidence["quote_sha256"]
     headers["X-KubeTEE-Backend-Evidence-Source"] = str(evidence.get("_source", "cache"))
+    headers.update(mrconfigid_headers(_backend_attest_url(str(api_base))))
     if epoch.get("id"):
         headers["X-KubeTEE-Backend-Epoch"] = str(epoch["id"])
     if epoch.get("issued_at"):
