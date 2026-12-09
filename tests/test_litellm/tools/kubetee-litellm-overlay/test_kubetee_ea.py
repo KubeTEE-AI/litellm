@@ -27,6 +27,7 @@ _SPEC.loader.exec_module(kea)
 
 def _load_gateway():
     for name in (
+        "kubetee_backend_mrconfigid",
         "kubetee_binding",
         "kubetee_ear",
         "kubetee_proof",

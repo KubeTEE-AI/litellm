@@ -25,6 +25,11 @@ set -eu
 # configured metrics identity is not checked, or one without its configured
 # btauth/1 attachment (no-op when KUBETEE_GAMMA_AUTH_FACTORY is unset).
 /app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
+# A malformed per-backend MRCONFIGID map stops the start here: the gateway
+# never serves with a backend gate it could not read.
+if [ -n "${KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS+set}" ]; then
+  /app/.venv/bin/python -c 'import kubetee_backend_mrconfigid; kubetee_backend_mrconfigid.assert_from_env()'
+fi
 if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
   /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
 fi
