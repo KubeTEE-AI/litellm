@@ -367,7 +367,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py Dockerfile; do
+          for f in kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_affinity_config.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -376,6 +376,7 @@ jobs:
           # This is a shell manifest, not part of the base-image Python -c;
           # the following step imports each named module from this directory.
           expected='kubetee_acme.py
+          kubetee_affinity_config.py
           kubetee_attestation.py
           kubetee_binding.py
           kubetee_bootstrap.py
@@ -419,6 +420,10 @@ jobs:
           grep -q 'COPY.*kubetee_code_guard' Dockerfile
           grep -q 'COPY.*kubetee_metrics_auth' Dockerfile
           grep -q 'COPY.*kubetee_import_hooks' Dockerfile
+          grep -q 'COPY.*kubetee_affinity_config' Dockerfile
+          grep -q '^kubetee_affinity_config.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_affinity_config.assert_installed()' kubetee-entrypoint.sh
+          grep -q 'model_group_affinity_config' kubetee_affinity_config.py
           grep -q '^kubetee_code_guard.install_on_import()$' sitecustomize.py
           grep -q '^kubetee_metrics_auth.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()' kubetee-entrypoint.sh
@@ -551,6 +556,9 @@ jobs:
           import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
           kubetee_code_guard.assert_installed()
           kubetee_metrics_auth.assert_installed()
+          # sitecustomize (imported above) applies a stored affinity map live.
+          import kubetee_affinity_config
+          kubetee_affinity_config.assert_installed()
           # Opt-in lane: importable, and installable on the real scan module.
           import kubetee_skill_scanner_trust
           kubetee_skill_scanner_trust.install_on_import()

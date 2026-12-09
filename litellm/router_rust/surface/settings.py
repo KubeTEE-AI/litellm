@@ -14,8 +14,6 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
-from pydantic import TypeAdapter, ValidationError
-
 from litellm._logging import verbose_router_logger
 from litellm.constants import RUNTIME_UPDATABLE_ROUTER_SETTINGS
 from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
@@ -26,8 +24,6 @@ if TYPE_CHECKING:
     from litellm.router_python_host import PythonHost
 
 MISSING: Final = object()
-
-_AFFINITY_CONFIG: Final = TypeAdapter(dict[str, list[str]])
 
 # `update_settings` casts these with `int(value)`.
 _INT_SETTINGS: Final = frozenset({"timeout", "num_retries", "retry_after", "allowed_fails", "cooldown_time"})
@@ -97,7 +93,6 @@ class SettingsUpdate:
     continuation: object = MISSING  # the continuation flag, when given
     routing_groups: object = MISSING  # the routing groups input, when given
     optional_pre_call_checks: object = MISSING  # the optional pre-call checks, when given
-    model_group_affinity_config: dict[str, list[str]] | None = None  # mutable-ok: a fresh copy, when valid
     failure: Exception | None = None  # what stopped the reading; the settings before it stay applied
 
 
@@ -112,7 +107,6 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
     continuation: object = MISSING  # rebind-ok: set when the flag is given
     routing_groups: object = MISSING  # rebind-ok: set when routing groups are given
     optional_checks: object = MISSING  # rebind-ok: set when the optional pre-call checks are given
-    affinity_config: dict[str, list[str]] | None = None  # rebind-ok: set when given  # mutable-ok: see the field
     failure: Exception | None = None  # rebind-ok: set when a setting raises
     try:
         for name, value in settings.items():
@@ -126,8 +120,6 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
                 # `set_optional_pre_call_checks` reads a list it is given as a set.
                 _ = frozenset[object](value) if value is not None else None  # pyright: ignore[reportArgumentType]  # as given: a bad value raises frozenset's own error
                 optional_checks = value
-            elif name == "model_group_affinity_config":
-                affinity_config = _valid_affinity_config(value)
             elif name == CONTINUATION_SETTING:
                 continuation = value
             elif name == "retry_policy":
@@ -148,20 +140,8 @@ def read_settings_update(settings: Mapping[str, object], routing_strategy: objec
         continuation=continuation,
         routing_groups=routing_groups,
         optional_pre_call_checks=optional_checks,
-        model_group_affinity_config=affinity_config,
         failure=failure,
     )
-
-
-def _valid_affinity_config(value: object) -> dict[str, list[str]] | None:  # mutable-ok: a fresh validated copy
-    """The per-group affinity map as a fresh ``{group: [flags]}`` copy, where ``None`` clears it. A
-    malformed map is logged and leaves the live one in place (``None``), so a bad stored value cannot
-    stop the other settings the proxy applies with it."""
-    try:
-        return {} if value is None else _AFFINITY_CONFIG.validate_python(value)
-    except ValidationError as invalid:
-        verbose_router_logger.error("Ignoring invalid model_group_affinity_config: %s", invalid)
-        return None
 
 
 def _normalized(strategy: object) -> object:

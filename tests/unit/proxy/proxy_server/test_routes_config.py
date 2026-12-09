@@ -124,30 +124,6 @@ def test_config_update_persists_model_group_affinity_config(client, auth_as, moc
     assert persisted["model_group_affinity_config"] == model_group_affinity_config
 
 
-@pytest.mark.parametrize(
-    "malformed",
-    [
-        pytest.param({"gpt-4": "session_affinity"}, id="flags not a list"),
-        pytest.param(["gpt-4"], id="not a map"),
-    ],
-)
-def test_config_update_refuses_a_malformed_model_group_affinity_config(
-    client, auth_as, mock_prisma, monkeypatch, malformed
-):
-    from litellm.proxy import proxy_server as ps
-    from litellm.proxy._types import LitellmUserRoles
-
-    table = _install_litellm_config(mock_prisma)
-    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
-    monkeypatch.setattr(ps.proxy_config, "add_deployment", AsyncMock())
-
-    with auth_as(LitellmUserRoles.PROXY_ADMIN):
-        response = client.post("/config/update", json={"router_settings": {"model_group_affinity_config": malformed}})
-
-    assert response.status_code == 422
-    table.upsert.assert_not_called()
-
-
 def test_config_update_persists_disable_cooldowns(client, auth_as, mock_prisma, monkeypatch):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -175,12 +151,6 @@ def test_config_update_persists_disable_cooldowns(client, auth_as, mock_prisma, 
         ("general_settings", "settings", {"alerting": ["slack"]}, {"alerting": ["email"]}),
         ("litellm_settings", "litellm_settings", {"success_callback": ["langfuse"]}, {"success_callback": ["otel"]}),
         ("router_settings", "router_settings", {"num_retries": 0}, {"num_retries": 2}),
-        (
-            "router_settings",
-            "router_settings",
-            {"model_group_affinity_config": {"gpt-4": ["session_affinity"]}},
-            {"model_group_affinity_config": {"gpt-4-tee": ["session_affinity"]}},
-        ),
     ],
 )
 def test_config_update_rejects_config_owned_keys_and_accepts_the_same_value(

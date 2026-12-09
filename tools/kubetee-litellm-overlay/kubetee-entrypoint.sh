@@ -25,6 +25,9 @@ set -eu
 # configured metrics identity is not checked, or one without its configured
 # btauth/1 attachment (no-op when KUBETEE_GAMMA_AUTH_FACTORY is unset).
 /app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
+# A stored affinity map must reach the router; a gateway that would silently
+# drop it does not start.
+/app/.venv/bin/python -c 'import kubetee_affinity_config; kubetee_affinity_config.assert_installed()'
 if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
   /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
 fi

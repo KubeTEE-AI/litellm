@@ -255,20 +255,6 @@ class OptionalChecks:
             return
         self._own(self._affinity_check(False, False, False))
 
-    def set_model_group_affinity_config(self, config: dict[str, list[str]]) -> None:  # mutable-ok: read live
-        """A runtime per-group affinity map: every live affinity check reads the new map from the next
-        request on, and a map that turns a group on builds the check it needs. The global
-        ``optional_pre_call_checks`` flags are left as they are."""
-        if config != self.model_group_affinity_config:
-            warn_on_unknown_model_group_affinity_flags(config)
-        self.model_group_affinity_config = config
-        for callback in self.optional_callbacks or ():
-            if isinstance(callback, DeploymentAffinityCheck | EncryptedContentAffinityCheck):
-                callback.model_group_affinity_config = config
-        if config:
-            self.ensure_deployment_affinity_callback()
-        self._add_encrypted_content_affinity(False)
-
     def _add_affinity(self, checks: Sequence[object]) -> None:
         user_key: Final = "deployment_affinity" in checks
         responses_api: Final = "responses_api_deployment_check" in checks

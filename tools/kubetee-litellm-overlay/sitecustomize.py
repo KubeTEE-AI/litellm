@@ -43,6 +43,14 @@ import kubetee_metrics_auth  # noqa: E402
 kubetee_code_guard.install_on_import()
 kubetee_metrics_auth.install_on_import()
 
+# router_settings.model_group_affinity_config stored through the admin API
+# reaches a running router, applies at startup when the config file has none,
+# and follows a model rename. Patches upstream objects right after their
+# module executes; kubetee-entrypoint.sh asserts it.
+import kubetee_affinity_config  # noqa: E402
+
+kubetee_affinity_config.install_on_import()
+
 # Opt-in btauth/1 (Gamma V1.3). Only a gateway with KUBETEE_GAMMA_AUTH_FACTORY
 # set loads it, and only once litellm.proxy.proxy_server is imported in this
 # process: the middleware then verifies btauth/1 and injects the hotkey's

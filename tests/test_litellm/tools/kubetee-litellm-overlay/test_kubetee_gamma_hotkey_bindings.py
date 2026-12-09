@@ -459,6 +459,10 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     proxy_server = _fake_native_header_modules(monkeypatch)
     proxy_server.app = app
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
+    # The affinity overlay patches the real proxy module; this one is a stand-in.
+    affinity_stub = ModuleType("kubetee_affinity_config")
+    affinity_stub.install_on_import = lambda: None
+    monkeypatch.setitem(sys.modules, "kubetee_affinity_config", affinity_stub)
     factory_calls = []
     _configure_factory(monkeypatch, _valid_provider_bindings(), factory_calls)
 
@@ -472,11 +476,11 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
 def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
-    # The custom-code refusal and the metrics identity install themselves on
+    # The custom-code refusal, the metrics identity and the affinity map install themselves on
     # every start; record that sitecustomize asks, without hooking this
     # process (their own tests cover what they install).
     installs = []
-    for name in ("kubetee_code_guard", "kubetee_metrics_auth"):
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_affinity_config"):
         stub = ModuleType(name)
         stub.install_on_import = lambda name=name: installs.append(name)
         monkeypatch.setitem(sys.modules, name, stub)
@@ -485,7 +489,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     runpy.run_path(str(OVERLAY / "sitecustomize.py"))
 
     assert sys.meta_path == before
-    assert installs == ["kubetee_code_guard", "kubetee_metrics_auth"]
+    assert installs == ["kubetee_code_guard", "kubetee_metrics_auth", "kubetee_affinity_config"]
 
 
 _REAL_PROXY_PROBE = textwrap.dedent("""
