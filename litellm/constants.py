@@ -80,6 +80,7 @@ RUNTIME_UPDATABLE_ROUTER_SETTINGS: Final[frozenset[str]] = frozenset(
         "enable_tag_filtering",
         "tag_routing_prefix",
         "optional_pre_call_checks",
+        "model_group_affinity_config",
         "fallback_on_unsupported_params",
     }
 )

@@ -2197,6 +2197,8 @@ class RustCore(
         # `apply_changes` assigns before it runs `update_settings`: a budget config assigned beside
         # `optional_pre_call_checks` builds the budget limiter with the new config.
         self._assign_host_settings(changes.assign)
+        if update.model_group_affinity_config is not None:
+            self._checks.set_model_group_affinity_config(update.model_group_affinity_config)
         if update.optional_pre_call_checks is not MISSING:
             self._checks.set(update.optional_pre_call_checks)
         if update.continuation is not MISSING:

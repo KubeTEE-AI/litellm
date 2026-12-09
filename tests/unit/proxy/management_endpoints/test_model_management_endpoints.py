@@ -8724,6 +8724,7 @@ class TestAccessGroupModelSync:
     _MOD = "litellm.proxy.management_endpoints.model_management_endpoints"
     _INVALIDATE = "litellm.proxy.management_helpers.access_group_model_sync.invalidate_access_group_caches"
     _EVICT = "litellm.proxy.management_helpers.model_allowlist_rename_sync.evict_and_broadcast"
+    _INVALIDATE_CONFIG = "litellm.proxy.management_helpers.affinity_config_rename_sync.invalidate_config_param"
     _ALLOWLIST_TABLES = (
         "LiteLLM_TeamTable",
         "LiteLLM_VerificationToken",
@@ -8762,6 +8763,11 @@ class TestAccessGroupModelSync:
                 return [{"access_group_id": "ag-1"}]
             if sql.startswith(("SELECT 1 AS locked FROM", 'SELECT team_id FROM "LiteLLM_TeamTable"')):
                 return []
+            if sql.startswith("""SELECT ("param_value"->'model_group_affinity_config')"""):
+                return [{"config": json.dumps(mock_prisma.stored_affinity_config)}]
+            if sql.startswith('UPDATE "LiteLLM_Config"'):
+                mock_prisma.stored_affinity_config = json.loads(params[0])
+                return [{"param_name": "router_settings"}]
             assert sql.startswith("WITH ")
             return TestAccessGroupModelSync._ALLOWLIST_ROWS
 
@@ -8770,6 +8776,7 @@ class TestAccessGroupModelSync:
             yield mock_prisma.db
 
         mock_prisma = MagicMock()
+        mock_prisma.stored_affinity_config = {model_name: ["session_affinity"], "glm": ["session_affinity"]}
         mock_prisma.db = MagicMock()
         mock_prisma.db.query_raw = AsyncMock(side_effect=query_raw)
         mock_prisma.db.tx = MagicMock(side_effect=transaction)
@@ -8806,6 +8813,7 @@ class TestAccessGroupModelSync:
                 patch(f"{self._PS}.proxy_logging_obj", MagicMock()),
                 patch(f"{self._PS}.user_api_key_cache", MagicMock()),
                 patch(self._EVICT, new=evict or AsyncMock()),
+                patch(self._INVALIDATE_CONFIG, new=AsyncMock()),
                 patch(
                     f"{self._MOD}.ModelManagementAuthChecks.can_user_make_model_call", new=AsyncMock(return_value=None)
                 ),
@@ -8976,6 +8984,37 @@ class TestAccessGroupModelSync:
             "project_id:proj-1",
             "user-1",
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    async def test_rename_carries_the_stored_affinity_entry_to_the_new_name(self, endpoint):
+        from litellm.proxy.management_endpoints.model_management_endpoints import patch_model, update_model
+
+        mock_prisma = self._prisma_with_row("m-rename", "gpt-5.6", deployment_count=0)
+        router = MagicMock()
+        router.registry.return_value.names.return_value = ["m-rename"]
+
+        with self._endpoint_env(mock_prisma, router):
+            if endpoint == "patch":
+                await patch_model(
+                    model_id="m-rename",
+                    patch_data=updateDeployment(model_name="gpt-5.6-eu"),
+                    user_api_key_dict=self._admin(),
+                )
+            else:
+                await update_model(
+                    model_params=updateDeployment(
+                        model_name="gpt-5.6-eu",
+                        litellm_params=updateLiteLLMParams(model="openai/gpt-5.6"),
+                        model_info=ModelInfo(id="m-rename"),
+                    ),
+                    user_api_key_dict=self._admin(),
+                )
+
+        assert mock_prisma.stored_affinity_config == {
+            "gpt-5.6-eu": ["session_affinity"],
+            "glm": ["session_affinity"],
+        }
 
     @pytest.mark.asyncio
     async def test_rename_appends_to_allowlists_when_a_sibling_deployment_keeps_the_old_name(self):

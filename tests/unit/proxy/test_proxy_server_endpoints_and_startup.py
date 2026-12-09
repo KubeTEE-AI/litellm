@@ -5752,6 +5752,42 @@ async def test_valid_db_routing_groups_still_replace_router_groups():
     assert _routing_groups_of(router) == {"g2": (["m2"], "least-busy")}
 
 
+def _router_settings_db_row(values: Mapping[str, object]) -> MagicMock:
+    row: Final = MagicMock()
+    row.param_value = dict(values)
+    prisma: Final = MagicMock()
+    prisma.db.litellm_config.find_first = AsyncMock(return_value=row)
+    return prisma
+
+
+@pytest.mark.asyncio
+async def test_a_stored_affinity_map_pins_sessions_at_startup_when_the_config_file_has_none():
+    from tests.unit.router_rust.steps.affinity_helpers import SESSION_AFFINITY, affinity_router, session_is_pinned
+
+    proxy_config: Final = proxy_server_module.ProxyConfig()
+    async with affinity_router() as router:
+        await proxy_config._add_router_settings_from_db_config(
+            llm_router=router,
+            prisma_client=_router_settings_db_row({"model_group_affinity_config": SESSION_AFFINITY}),
+        )
+
+        assert await session_is_pinned(router)
+
+
+@pytest.mark.asyncio
+async def test_a_config_file_affinity_map_wins_over_the_stored_one():
+    from tests.unit.router_rust.steps.affinity_helpers import SESSION_AFFINITY, affinity_router, session_is_pinned
+
+    proxy_config: Final = proxy_server_module.ProxyConfig()
+    proxy_config.router_settings.load_yaml({"model_group_affinity_config": SESSION_AFFINITY})
+    async with affinity_router(model_group_affinity_config=SESSION_AFFINITY) as router:
+        await proxy_config._add_router_settings_from_db_config(
+            llm_router=router, prisma_client=_router_settings_db_row({"model_group_affinity_config": {}})
+        )
+
+        assert await session_is_pinned(router)
+
+
 def _content_policy_router(**router_kwargs: object) -> litellm.Router:
     return litellm.Router(
         model_list=[

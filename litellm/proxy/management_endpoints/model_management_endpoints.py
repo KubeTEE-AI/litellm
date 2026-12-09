@@ -106,6 +106,7 @@ from litellm.proxy.management_helpers.access_group_model_sync import (
     sync_access_groups_for_deleted_model,
     sync_access_groups_for_renamed_model,
 )
+from litellm.proxy.management_helpers.affinity_config_rename_sync import sync_affinity_config_for_renamed_model
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.management_helpers.auto_router_permissions import (
     MemberAutoRouterWrite,
@@ -1999,6 +2000,13 @@ async def patch_model(
                 llm_router=llm_router,
                 user_api_key_cache=user_api_key_cache,
             )
+            await sync_affinity_config_for_renamed_model(
+                prisma_client=prisma_client,
+                model_id=model_id,
+                old_name=db_model.model_name,
+                new_name=stored_model_name,
+                llm_router=llm_router,
+            )
 
         # Clear cache and reload models (uses config setting or defaults to preserving config models for DB updates)
         live_before_reload: Final = live_model_ids_snapshot()
@@ -3655,6 +3663,13 @@ async def update_model(
                     new_name=renamed_to,
                     llm_router=llm_router,
                     user_api_key_cache=user_api_key_cache,
+                )
+                await sync_affinity_config_for_renamed_model(
+                    prisma_client=prisma_client,
+                    model_id=_model_id,
+                    old_name=deployment.model_name,
+                    new_name=renamed_to,
+                    llm_router=llm_router,
                 )
 
             # Clear cache and reload models (uses config setting or defaults to preserving config models for DB updates)
