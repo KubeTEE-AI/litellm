@@ -54,6 +54,14 @@ if os.environ.get("KUBETEE_GAMMA_AUTH_FACTORY") is not None:
 
     _install_gamma_hotkey_auth()
 
+# Always on: Skills Hub downloads need a LiteLLM key or btauth/1, the list stays
+# public (kubetee_skill_download_gate). Registered after btauth/1 so its import
+# hook runs the btauth/1 one; it installs itself innermost, inside btauth/1.
+# kubetee-entrypoint.sh asserts it.
+from kubetee_skill_download_gate import install_on_import as _install_skill_download_gate  # noqa: E402
+
+_install_skill_download_gate()
+
 # Opt-in east-west mutual TLS 1.3 for the Skills Hub scanner. Only a gateway
 # with KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS set loads it; the scan client then
 # reaches the named hosts with the east-west CA and client identity and every

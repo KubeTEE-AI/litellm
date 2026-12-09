@@ -460,6 +460,34 @@ class WorkflowInvariantTests(unittest.TestCase):
         )
         self.overlay_gate("test_kubetee_gamma_hotkey_auth.py")
 
+    def test_skill_download_gate_is_measured_installed_and_asserted(self) -> None:
+        module = "kubetee_skill_download_gate.py"
+        overlay = _REPO_ROOT / "tools/kubetee-litellm-overlay"
+        dockerfile = (overlay / "Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertIn(module, manifest)
+
+        self.assertEqual(self.overlay_gate("test_kubetee_skill_download_gate.py")["network"], "network=off")
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertIn(f"'{module}'", built_image_check)
+        self.assertIn("assert_download_gate(proxy_server.app)", built_image_check)
+        # Always on: sitecustomize installs it after btauth/1, and the entrypoint asserts it unconditionally.
+        sitecustomize = (overlay / "sitecustomize.py").read_text(encoding="utf-8")
+        gamma = sitecustomize.index("from kubetee_gamma_hotkey_bindings import install_on_import")
+        download_gate = sitecustomize.index("from kubetee_skill_download_gate import install_on_import")
+        self.assertLess(gamma, download_gate)
+        gate_line = next(line for line in sitecustomize.splitlines() if "kubetee_skill_download_gate" in line)
+        self.assertFalse(gate_line.startswith(" "), "the gate must not be opt-in")
+        entrypoint = (overlay / "kubetee-entrypoint.sh").read_text(encoding="utf-8")
+        line = next(line for line in entrypoint.splitlines() if "assert_installed as assert_download_gate" in line)
+        self.assertFalse(line.startswith(" "), "the gate assertion must not sit inside a conditional block")
+
     def test_hotkey_bindings_are_measured_and_fully_exercised(self) -> None:
         module = "kubetee_gamma_hotkey_bindings.py"
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
