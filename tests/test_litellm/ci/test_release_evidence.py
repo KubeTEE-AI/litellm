@@ -430,6 +430,29 @@ class WorkflowInvariantTests(unittest.TestCase):
         built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
         self.assertIn(f"'{module}'", built_image_check)
 
+    def test_retired_glm_effort_module_is_absent_from_every_inventory(self) -> None:
+        # Retired 2026-12-09: the hook matched only pre-`-tee` GLM names, so it never fired after
+        # the hard cut-over. The gates must keep it out of the image, not merely stop listing it.
+        module = "kubetee_glm_effort.py"
+        overlay = _REPO_ROOT / "tools/kubetee-litellm-overlay"
+        self.assertFalse((overlay / module).exists())
+        dockerfile = (overlay / "Dockerfile").read_text(encoding="utf-8")
+        copy_command = next(
+            line for line in dockerfile.splitlines() if line.startswith("COPY") and "sitecustomize.py" in line
+        )
+        self.assertNotIn(module, copy_command.split())
+        presence_loop = next(line for line in self.workflow.splitlines() if line.strip().startswith("for f in "))
+        self.assertNotIn(module, presence_loop.split())
+        manifest = self.workflow.split("expected='", 1)[1].split("'", 1)[0].split()
+        self.assertNotIn(module, manifest)
+        self.assertIn(f"test ! -e {module}", self.workflow)
+        self.assertIn("find_spec('kubetee_glm_effort') is None", self.workflow)
+        built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
+        self.assertNotIn("kubetee_glm_effort", built_image_check)
+        self.assertNotIn("KubeTEEGlmEffort", self.workflow)
+        sitecustomize = (overlay / "sitecustomize.py").read_text(encoding="utf-8")
+        self.assertNotIn("kubetee_glm_effort", sitecustomize)
+
     def test_hotkey_auth_gate_uses_pinned_sdk_and_runs_entire_file(self) -> None:
         self.assertIn(
             'cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"',

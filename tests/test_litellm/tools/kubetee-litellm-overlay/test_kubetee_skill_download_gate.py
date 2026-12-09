@@ -141,7 +141,7 @@ async def test_a_verified_credential_reaches_the_route_unchanged(path):
         seen.append(request.headers.get("authorization"))
         return SimpleNamespace(user_id="caller")
 
-    app, reached = _gated(verify=verify)
+    app, _ = _gated(verify=verify)
 
     response = await _get(app, path, {"authorization": "Bearer sk-good"})
 
@@ -330,7 +330,7 @@ def _gamma_then_gate(verify) -> tuple[FastAPI, list[str]]:
         reconciler_client=lambda: httpx.AsyncClient(),
         public_base_url="https://llm.kubetee.ai",
         native_credential_headers=lambda: frozenset({"x-litellm-api-key"}),
-        openapi_source=lambda: {},
+        openapi_source=dict,
     )
     gate.install(app, has_credential=_native_presence, verify_credential=verify)
     return app, reached
@@ -385,7 +385,7 @@ async def test_btauth_headers_alone_do_not_open_a_download_without_the_gamma_mid
 
 
 def _gamma_like(app: FastAPI) -> None:
-    app.add_middleware(GammaHotkeyMiddleware, **{})  # recorded only; never built in these tests
+    app.add_middleware(GammaHotkeyMiddleware)  # recorded only; never built in these tests
 
 
 def test_install_puts_the_gate_innermost_whatever_the_order(monkeypatch):

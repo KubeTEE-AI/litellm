@@ -64,12 +64,8 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 #   measured anchor + certifi). Pinned by tests/.../test_kubetee_mcp_trust.py.
 # kubetee_pricing.py is retired on 1.108.9: FLUX.2 and MiniMax-H3 are not
 # live gateways lanes. Upstream's cost map remains unmodified.
-# kubetee_glm_effort.py: validates/maps reasoning_effort for GLM models
-#   (Belarel audit item 10). GLM-5.3/Flash are always-on reasoners — the
-#   chat template only accepts low/high/max and silently coerces anything
-#   else (incl. "none") to "max"; the hook 400s unsupported values.
-#   GLM-5.2 keeps the native enable_thinking toggle: "none" maps to
-#   chat_template_kwargs={"enable_thinking": false} and is honored.
+# kubetee_glm_effort.py is retired (2026-12-09): it matched only the
+#   pre-`-tee` GLM names, so it never fired after the hard cut-over.
 # kubetee_ear.py: Trustee EAR / AR4SI appraisal (the bundle's appraisal{}
 #   block) + evidence.vm_config from the measured initdata + the tee_pubkey
 #   JWK helper for the RCAR mint. The EAR is a per-boot RCAR mint; the
@@ -100,7 +96,7 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 # kubetee_skill_scanner_trust.py: opt-in (KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS);
 #   the Skills Hub scan client reaches the named scanner hosts over mutual
 #   TLS 1.3 with the east-west CA and client identity, never public trust.
-COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_glm_effort.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
+COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 
