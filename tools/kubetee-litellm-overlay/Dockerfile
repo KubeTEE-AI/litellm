@@ -91,12 +91,16 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 #   only for the guest-minted Kubernetes metrics identity, verified against
 #   the cluster's service-account signing keys. No LiteLLM key in a Secret.
 # kubetee_import_hooks.py: the after-import finder they use.
+# kubetee_videos.py: always on; POST /v1/videos is billed from the deployment's
+#   own litellm_params price (upstream drops it on the create path and logs $0),
+#   and repeated input_references uploads reach the hosted_vllm (vLLM-Omni)
+#   backend as one file part each, in order, instead of an UploadFile repr.
 # kubetee_skill_download_gate.py: always on; Skills Hub archive/content
 #   downloads need a LiteLLM key or btauth/1, the Hub list stays public.
 # kubetee_skill_scanner_trust.py: opt-in (KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS);
 #   the Skills Hub scan client reaches the named scanner hosts over mutual
 #   TLS 1.3 with the east-west CA and client identity, never public trust.
-COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py /app/.venv/lib/python3.13/site-packages/
+COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 
