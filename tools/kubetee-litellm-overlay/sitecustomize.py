@@ -43,6 +43,13 @@ import kubetee_metrics_auth  # noqa: E402
 kubetee_code_guard.install_on_import()
 kubetee_metrics_auth.install_on_import()
 
+# Always on: the video create call is billed from its deployment's own price, and
+# repeated input_references uploads reach the vLLM-Omni backend as file parts
+# (kubetee_videos). kubetee-entrypoint.sh asserts it.
+import kubetee_videos  # noqa: E402
+
+kubetee_videos.install_on_import()
+
 # Opt-in btauth/1 (Gamma V1.3). Only a gateway with KUBETEE_GAMMA_AUTH_FACTORY
 # set loads it, and only once litellm.proxy.proxy_server is imported in this
 # process: the middleware then verifies btauth/1 and injects the hotkey's

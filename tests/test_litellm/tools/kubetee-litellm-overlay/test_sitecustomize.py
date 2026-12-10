@@ -23,7 +23,7 @@ def _no_import_hooks(monkeypatch):
     It also imports the Firecrawl patch, which is not on this process's path
     when the file runs alone (its own container in CI); a stub stands in.
     """
-    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_skill_download_gate"):
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_videos", "kubetee_skill_download_gate"):
         stub = ModuleType(name)
         stub.install_on_import = lambda: None
         monkeypatch.setitem(sys.modules, name, stub)

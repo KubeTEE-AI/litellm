@@ -1844,17 +1844,26 @@ async def _proof_headers(
     # Bind the response when its body is available (non-streaming); on the
     # streaming path the body is not assembled at header-freeze -> fall back to
     # request-binding and SAY SO (mode: request-bound).
-    is_stream = bool((data or {}).get("stream"))
-    content, model = kubetee_proof.extract_response_content(response)
-    req_digest = kubetee_proof.request_digest((data or {}).get("messages"), (data or {}).get("model"))
-    if not is_stream and content:
-        mode = kubetee_proof.MODE_RESPONSE_BOUND
-        r_input = kubetee_proof.RECIPE_RESPONSE
-        r_digest = kubetee_proof.response_digest(content, model)
+    # Decision routes (/v1/systemone, /v1/decisions) have no messages/choices:
+    # bind their answers and decision request instead (kubetee_proof).
+    decision = kubetee_proof.decision_proof_inputs(data, response)
+    if decision is not None:
+        mode = decision.response_mode
+        r_input = decision.response_input
+        r_digest = decision.response_digest
+        req_digest = decision.request_digest
     else:
-        mode = kubetee_proof.MODE_REQUEST_BOUND
-        r_input = kubetee_proof.RECIPE_REQUEST
-        r_digest = req_digest
+        is_stream = bool((data or {}).get("stream"))
+        content, model = kubetee_proof.extract_response_content(response)
+        req_digest = kubetee_proof.request_digest((data or {}).get("messages"), (data or {}).get("model"))
+        if not is_stream and content:
+            mode = kubetee_proof.MODE_RESPONSE_BOUND
+            r_input = kubetee_proof.RECIPE_RESPONSE
+            r_digest = kubetee_proof.response_digest(content, model)
+        else:
+            mode = kubetee_proof.MODE_REQUEST_BOUND
+            r_input = kubetee_proof.RECIPE_REQUEST
+            r_digest = req_digest
 
     # The caller's anchor: X-KubeTEE-Proof: <64hex> binds their nonce (strongest);
     # X-KubeTEE-Proof: 1 binds a request-digest anchor instead.
@@ -1863,6 +1872,8 @@ async def _proof_headers(
         anchor = {"kind": "nonce", "value": anchor_val.lower()}
     else:
         anchor = {"kind": "request-digest", "value": req_digest}
+        if decision is not None:
+            anchor["input"] = decision.request_input
 
     evidence_digest = backend_headers.get("X-KubeTEE-Backend-Evidence-Digest", "")
     endpoint = backend_headers.get("X-KubeTEE-Backend-Endpoint", "")
