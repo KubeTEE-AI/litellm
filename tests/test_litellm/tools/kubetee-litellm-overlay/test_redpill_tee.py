@@ -412,6 +412,105 @@ def test_dotted_callback_loader_instantiates_redpill_policy():
     assert get_instance_fn("redpill_tee.redpill_tee_logger") is redpill_tee.redpill_tee_logger
 
 
+def upstream_row(upstream, upstream_model, *, tee, **overrides):
+    tags = [upstream.origin_tag, "tee"] if tee else [upstream.origin_tag]
+    info = {"id": "db-id", "tags": tags, "allow_fail_open": False,
+            "upstream_tracking": "receipt-forwarded-unverified"}
+    return {"model": f"openai/{upstream_model}", "api_base": upstream.api_base,
+            "api_key": f"os.environ/{upstream.key_env}", "num_retries": 0,
+            "model_info": {**info, **overrides.pop("model_info", {})}, **overrides}
+
+
+# Model ids from the providers' own catalogs, where the suffix matches their confidential flag
+# (llm.chutes.ai/v1/models confidential_compute, api.saygm.com/v1/models confidential; 2026-12-10).
+LABELLED_MODELS = [
+    (redpill_tee.CHUTES, "Amazon-FMR/Ergo-TEE", True),
+    (redpill_tee.CHUTES, "deepseek-ai/DeepSeek-V4-Pro-0813", False),
+    (redpill_tee.SAYGM, "ergo-1.0-tee", True),
+    (redpill_tee.SAYGM, "claude-opus-5-5", False),
+]
+
+
+@pytest.mark.parametrize(("upstream", "model", "tee"), LABELLED_MODELS)
+def test_mixed_upstreams_accept_rows_labelled_as_their_upstream_model(upstream, model, tee):
+    redpill_tee.validate_public_upstream_deployment(upstream_row(upstream, model, tee=tee))
+
+
+@pytest.mark.parametrize(("upstream", "model", "tee"), LABELLED_MODELS)
+def test_mixed_upstreams_refuse_a_tee_label_that_contradicts_the_upstream_model(upstream, model, tee):
+    with pytest.raises(ValueError, match="tag 'tee' exactly when"):
+        redpill_tee.validate_public_upstream_deployment(upstream_row(upstream, model, tee=not tee))
+
+
+@pytest.mark.parametrize("changes", [
+    {"api_base": redpill_tee.TEE_API_BASE},
+    {"api_base": "https://llm.chutes.ai.evil.example/v1"},
+    {"api_base": "http://llm.chutes.ai/v1"},
+    {"api_base": "https://llm.chutes.ai/v2"},
+    {"api_key": "os.environ/REDPILL_API_KEY"},
+    {"api_key": "cpk_leaked-literal"},
+    {"num_retries": 1},
+    {"fallbacks": ["internal-model"]},
+    {"model": "hosted_vllm/Amazon-FMR/Ergo-TEE"},
+    {"model_info": {"upstream_tracking": "verified"}},
+    {"model_info": {"allow_fail_open": True}},
+    {"model_info": {"tags": ["origin=chutes", "tee", "default"]}},
+])
+def test_chutes_rows_keep_the_forwarded_row_contract(changes):
+    with pytest.raises(ValueError, match="Chutes deployments require"):
+        redpill_tee.validate_public_upstream_deployment(upstream_row(redpill_tee.CHUTES, "Amazon-FMR/Ergo-TEE", tee=True, **changes))
+
+
+@pytest.mark.parametrize(("row", "message"), [
+    ({"model": "openai/glm-5.3", "api_base": "https://api.saygm.com/v1", "api_key": "os.environ/SAYGM_API_KEY"},
+     "sayGM deployments require"),
+    ({"model": "openai/x", "api_base": "https://llm.chutes.ai/v1", "model_info": {"tags": ["origin=chutes", "origin=saygm"]}},
+     "one upstream origin"),
+    ({"model": "openai/x", "api_base": redpill_tee.TEE_API_BASE, "model_info": {"tags": ["origin=saygm"]}},
+     "sayGM deployments require"),
+])
+def test_rows_aimed_at_an_upstream_must_name_exactly_that_upstream(row, message):
+    with pytest.raises(ValueError, match=message):
+        redpill_tee.validate_public_upstream_deployment(row)
+
+
+def test_mixed_upstream_rows_need_no_redpill_access_group():
+    row = upstream_row(redpill_tee.SAYGM, "claude-opus-5-5", tee=False)
+    assert "access_groups" not in row["model_info"]
+    redpill_tee.validate_public_upstream_deployment(row)
+    with pytest.raises(ValueError, match="access_groups"):
+        redpill_tee.validate_public_upstream_deployment(redpill_deployment_values(model_info=redpill_deployment_model_info(access_groups=None)))
+
+
+@pytest.mark.parametrize(("upstream", "model", "tee"), LABELLED_MODELS)
+def test_real_adapter_builds_web_pki_client_for_each_upstream(upstream, model, tee):
+    redpill_tee.apply_redpill_tee_trust()
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+    row = upstream_row(upstream, model, tee=tee)
+    client = OpenAIChatCompletion()._get_openai_client(
+        is_async=True, api_base=upstream.api_base, litellm_params={"model_info": row["model_info"]},
+        api_key="unit-key", model=model,
+    )
+    assert client._base_url.host == upstream.host
+    tls = context(client)
+    assert tls.check_hostname and tls.verify_mode == ssl.CERT_REQUIRED
+    assert tls.cert_store_stats()["x509_ca"] == ssl.create_default_context(cafile=certifi.where()).cert_store_stats()["x509_ca"]
+    assert not tls.cert_store_stats().get("x509_client", 0)
+    close(client)
+    for litellm_params in (None, {}, {"model_info": {"tags": ["origin=redpill", "tee"]}}):
+        with pytest.raises(ValueError, match=upstream.name):
+            OpenAIChatCompletion()._get_openai_client(
+                is_async=True, api_base=upstream.api_base, litellm_params=litellm_params,
+                api_key="unit-key", model=model,
+            )
+    with pytest.raises(ValueError, match="tag 'tee' exactly when"):
+        OpenAIChatCompletion()._get_openai_client(
+            is_async=True, api_base=upstream.api_base,
+            litellm_params={"model_info": upstream_row(upstream, model, tee=not tee)["model_info"]},
+            api_key="unit-key", model=model,
+        )
+
+
 def _priced_chat_response(upstream_cost, charge):
     from litellm.types.utils import ModelResponse, Usage
 

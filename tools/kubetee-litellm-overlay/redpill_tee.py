@@ -1,8 +1,13 @@
-"""Public Web-PKI transport for tagged models on RedPill's TEE endpoint.
+"""Public Web-PKI transport for tagged models on third-party upstreams (RedPill, Chutes, sayGM).
 
 The OpenAI adapter remains LiteLLM's native request/streaming/response path.
 Only admin-declared deployment tags replace its HTTP client. The KBS east-west
 CA and client certificate remain on all other OpenAI clients.
+
+RedPill serves TEE models only, so every RedPill row carries 'tee'. Chutes and
+sayGM also serve non-TEE models: a row there carries 'tee' exactly when its
+upstream model is the provider's TEE SKU, which both mark with a name suffix
+that matches their own confidential flag.
 """
 from __future__ import annotations
 
@@ -10,6 +15,7 @@ import contextvars
 import os
 import ssl
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -21,11 +27,44 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
-TEE_API_BASE: Final = "https://tee.redpill.ai/v1"
-ERROR: Final = (
-    "TEE-only RedPill deployments require tags ['origin=redpill', 'tee'], "
-    f"HTTPS api_base {TEE_API_BASE}, and os.environ/REDPILL_API_KEY"
-)
+
+@dataclass(frozen=True, slots=True)
+class PublicUpstream:
+    name: str
+    origin: str
+    host: str
+    key_env: str
+    tee_suffix: str | None
+    access_group: str | None
+
+    @property
+    def api_base(self) -> str:
+        return f"https://{self.host}/v1"
+
+    @property
+    def origin_tag(self) -> str:
+        return f"origin={self.origin}"
+
+    @property
+    def error(self) -> str:
+        if self.tee_suffix is None:
+            return (
+                f"TEE-only {self.name} deployments require tags ['{self.origin_tag}', 'tee'], "
+                f"HTTPS api_base {self.api_base}, and os.environ/{self.key_env}"
+            )
+        return (
+            f"{self.name} deployments require tag '{self.origin_tag}', HTTPS api_base {self.api_base}, "
+            f"and os.environ/{self.key_env}; tag 'tee' exactly when the upstream model ends with '{self.tee_suffix}'"
+        )
+
+
+REDPILL: Final = PublicUpstream("RedPill", "redpill", "tee.redpill.ai", "REDPILL_API_KEY", None, "origin-redpill-models")
+CHUTES: Final = PublicUpstream("Chutes", "chutes", "llm.chutes.ai", "CHUTES_API_KEY", "-TEE", None)
+SAYGM: Final = PublicUpstream("sayGM", "saygm", "api.saygm.com", "SAYGM_API_KEY", "-tee", None)
+UPSTREAMS: Final = (REDPILL, CHUTES, SAYGM)
+
+TEE_API_BASE: Final = REDPILL.api_base
+ERROR: Final = REDPILL.error
 
 
 def deployment_tags(params: object) -> set[str]:
@@ -46,32 +85,69 @@ def effective_params(litellm_params: Any, tags_only: bool = False, **_: Any) -> 
     return {"model_info": info, "model": values.get("model")}
 
 
-def resolve_redpill_api_base(params: object, api_base: object, **_: object) -> str | None:
-    if not {"origin=redpill", "tee"}.issubset(deployment_tags(params)):
+def _host(api_base: object) -> str | None:
+    if not isinstance(api_base, str):
+        return None
+    try:
+        return urlsplit(api_base).hostname
+    except ValueError:
+        return None
+
+
+def upstream_for(params: object, api_base: object) -> PublicUpstream | None:
+    """The upstream a row is governed by: its origin tag, else the host its api_base names."""
+    tags = deployment_tags(params)
+    tagged = tuple(upstream for upstream in UPSTREAMS if upstream.origin_tag in tags)
+    if len(tagged) > 1:
+        raise ValueError(f"a deployment names one upstream origin, not {sorted(u.origin_tag for u in tagged)}")
+    if tagged:
+        return tagged[0]
+    host = _host(api_base)
+    return next((upstream for upstream in UPSTREAMS if upstream.host == host), None)
+
+
+def resolve_upstream_api_base(upstream: PublicUpstream, params: object, api_base: object) -> str | None:
+    required = {upstream.origin_tag, "tee"} if upstream.tee_suffix is None else {upstream.origin_tag}
+    if not required.issubset(deployment_tags(params)):
         return None
     if not isinstance(api_base, str):
-        raise ValueError(ERROR)  # noqa: TRY004 — config validation is a ValueError API boundary
+        raise ValueError(upstream.error)  # noqa: TRY004 — config validation is a ValueError API boundary
     url = urlsplit(api_base)
     try:
         permitted_port = url.port in (None, 443)
     except ValueError as error:
-        raise ValueError(ERROR) from error
+        raise ValueError(upstream.error) from error
     if (
-        url.scheme != "https" or url.hostname != "tee.redpill.ai"
+        url.scheme != "https" or url.hostname != upstream.host
         or url.username is not None or url.password is not None
         or not permitted_port or url.path.rstrip("/") != "/v1"
         or url.query or url.fragment
     ):
-        raise ValueError(ERROR)
+        raise ValueError(upstream.error)
     return api_base
 
 
-def build_redpill_tee_client(*, is_async: bool, api_base: str, api_key: str | None = None,
-                             timeout: Any = 600, max_retries: int = 2,
-                             organization: str | None = None,
-                             litellm_params: Any = None, **_: Any):
-    if resolve_redpill_api_base(litellm_params, api_base) is None:
-        raise ValueError(ERROR)
+def resolve_redpill_api_base(params: object, api_base: object, **_: object) -> str | None:
+    return resolve_upstream_api_base(REDPILL, params, api_base)
+
+
+def _check_tee_label(upstream: PublicUpstream, tags: set[str], model: object) -> None:
+    if upstream.tee_suffix is None or not isinstance(model, str):
+        return
+    if ("tee" in tags) != model.endswith(upstream.tee_suffix):
+        raise ValueError(f"{upstream.error}; {model!r} is labelled {'tee' if 'tee' in tags else 'non-TEE'}")
+
+
+def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str | None = None,
+                                 timeout: Any = 600, max_retries: int = 2,
+                                 organization: str | None = None,
+                                 litellm_params: Any = None, model: object = None, **_: Any):
+    upstream = next((candidate for candidate in UPSTREAMS if candidate.host == _host(api_base)), REDPILL)
+    if upstream_for(litellm_params, api_base) is not upstream or resolve_upstream_api_base(
+        upstream, litellm_params, api_base,
+    ) is None:
+        raise ValueError(upstream.error)
+    _check_tee_label(upstream, deployment_tags(litellm_params), model)
     context = ssl.create_default_context(cafile=certifi.where())
     if is_async:
         transport = httpx.AsyncHTTPTransport(verify=context)
@@ -84,46 +160,53 @@ def build_redpill_tee_client(*, is_async: bool, api_base: str, api_key: str | No
                http_client=http)
 
 
-def validate_redpill_deployment(params: Mapping | Any, model_info: Mapping | Any = None) -> None:
+build_redpill_tee_client = build_public_upstream_client
+
+
+def validate_public_upstream_deployment(params: Mapping | Any, model_info: Mapping | Any = None) -> None:
     values = effective_params(params)
     info = dict(values.get("model_info") or {})
     if model_info:
         info.update(effective_params(model_info))
     values["model_info"] = info
     tags = deployment_tags(values)
-    url = urlsplit(values.get("api_base") or "") if isinstance(values.get("api_base"), str) else None
-    if "origin=redpill" not in tags and (url is None or url.hostname != "tee.redpill.ai"):
+    upstream = upstream_for(values, values.get("api_base"))
+    if upstream is None:
         return
-    if resolve_redpill_api_base(values, values.get("api_base")) is None:
-        raise ValueError(ERROR)
+    if resolve_upstream_api_base(upstream, values, values.get("api_base")) is None:
+        raise ValueError(upstream.error)
     model = values.get("model")
     if not isinstance(model, str) or not model.startswith("openai/") or not model.removeprefix("openai/").strip("/"):
-        raise ValueError(f"{ERROR}; internal provider must be native openai/<any-upstream-model>")
-    # The management API persists only os.environ/REDPILL_API_KEY. LiteLLM's
-    # Router resolves that same pointer from the validated environment before
-    # passing its deployment to get_litellm_params. Do not treat it as raw
-    # admin input: after the config/router trust boundary below, the only raw
-    # key accepted is the one from that exact environment variable.
+        raise ValueError(f"{upstream.error}; internal provider must be native openai/<any-upstream-model>")
+    _check_tee_label(upstream, tags, model.removeprefix("openai/"))
+    # The management API persists only os.environ/<KEY_ENV>. LiteLLM's Router
+    # resolves that same pointer from the validated environment before passing
+    # its deployment to get_litellm_params. Do not treat it as raw admin input:
+    # after the config/router trust boundary below, the only raw key accepted is
+    # the one from that exact environment variable.
+    pointer = f"os.environ/{upstream.key_env}"
     api_key = values.get("api_key")
     credential_source = values.pop("_redpill_credential_source", None)
-    environment_key = os.environ.get("REDPILL_API_KEY")
+    environment_key = os.environ.get(upstream.key_env)
     if not environment_key and credential_source == "runtime":
-        raise ValueError(f"{ERROR}; REDPILL_API_KEY must come from pod Secret env")
-    if (api_key not in (("os.environ/REDPILL_API_KEY", environment_key)
-                        if credential_source == "runtime" else ("os.environ/REDPILL_API_KEY",))
+        raise ValueError(f"{upstream.error}; {upstream.key_env} must come from pod Secret env")
+    if (api_key not in ((pointer, environment_key) if credential_source == "runtime" else (pointer,))
             or "default" in tags):
-        raise ValueError(ERROR)
+        raise ValueError(upstream.error)
     if values.get("num_retries") != 0:
-        raise ValueError(f"{ERROR}; num_retries must be 0: never retry into a non-TEE deployment")
-    if list(info.get("access_groups") or []) != ["origin-redpill-models"]:
-        raise ValueError(f"{ERROR}; access_groups must be exactly ['origin-redpill-models']")
+        raise ValueError(f"{upstream.error}; num_retries must be 0: never retry into another deployment")
+    if upstream.access_group is not None and list(info.get("access_groups") or []) != [upstream.access_group]:
+        raise ValueError(f"{upstream.error}; access_groups must be exactly ['{upstream.access_group}']")
     if info.get("upstream_tracking") != "receipt-forwarded-unverified":
-        raise ValueError(f"{ERROR}; upstream_tracking must be receipt-forwarded-unverified")
+        raise ValueError(f"{upstream.error}; upstream_tracking must be receipt-forwarded-unverified")
     if info.get("allow_fail_open") is not False:
-        raise ValueError(f"{ERROR}; allow_fail_open must be false")
+        raise ValueError(f"{upstream.error}; allow_fail_open must be false")
     for forbidden in ("allow_fallbacks", "fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
         if values.get(forbidden):
-            raise ValueError(f"{ERROR}; no automatic non-TEE fallback")
+            raise ValueError(f"{upstream.error}; no automatic fallback to another deployment")
+
+
+validate_redpill_deployment: Final = validate_public_upstream_deployment
 
 
 def validate_redpill_config(config: Mapping, *, resolved: bool = False) -> None:
@@ -131,7 +214,7 @@ def validate_redpill_config(config: Mapping, *, resolved: bool = False) -> None:
         params = effective_params(deployment.get("litellm_params") or {})
         if resolved:
             params["_redpill_credential_source"] = "runtime"
-        validate_redpill_deployment(params, deployment.get("model_info"))
+        validate_public_upstream_deployment(params, deployment.get("model_info"))
 
 
 # The tags of the deployment a health probe is running for, read by the ahealth_check wrapper.
@@ -140,14 +223,14 @@ _PROBE_ROW_TAGS: Final[contextvars.ContextVar[tuple[str, ...] | None]] = context
 )
 
 
-def is_redpill_row(params: Mapping, info: Mapping) -> bool:
-    """The rows ``validate_redpill_deployment`` governs: tagged origin=redpill, or aimed at tee.redpill.ai."""
-    api_base = params.get("api_base")
-    try:
-        host = urlsplit(api_base).hostname if isinstance(api_base, str) else None
-    except ValueError:
-        host = None
-    return "origin=redpill" in deployment_tags({**params, "model_info": info}) or host == "tee.redpill.ai"
+def is_public_upstream_row(params: Mapping, info: Mapping) -> bool:
+    """The rows ``validate_public_upstream_deployment`` governs: an upstream origin tag, or an upstream host."""
+    tags = deployment_tags({**params, "model_info": info})
+    host = _host(params.get("api_base"))
+    return any(upstream.origin_tag in tags or upstream.host == host for upstream in UPSTREAMS)
+
+
+is_redpill_row: Final = is_public_upstream_row
 
 
 def apply_redpill_probe_tags() -> bool:
@@ -221,9 +304,10 @@ def apply_redpill_tee_trust() -> bool:
 
     original_get_client = OpenAIChatCompletion._get_openai_client
     if not getattr(original_get_client, "_redpill_guard", False):
+        hosts: Final = frozenset(upstream.host for upstream in UPSTREAMS)
+
         def guarded_get_client(self: Any, *args: Any, **kwargs: Any) -> Any:
-            endpoint = kwargs.get("api_base")
-            if isinstance(endpoint, str) and urlsplit(endpoint).hostname == "tee.redpill.ai":
+            if _host(kwargs.get("api_base")) in hosts:
                 return build_redpill_tee_client(**kwargs)
             return original_get_client(self, *args, **kwargs)
         guarded_get_client._redpill_guard = True
@@ -253,8 +337,8 @@ def apply_redpill_tee_trust() -> bool:
 
     # v1.110.0 DB writes: wrap the upstream auth seam and persistence helpers,
     # never replace the core management endpoint implementation.
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
     from litellm.proxy.common_utils.credential_hydration import submitted_litellm_params
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
     from litellm.proxy.management_endpoints import model_management_endpoints as management
     from litellm.proxy.management_endpoints.model_management_endpoints import ModelManagementAuthChecks
 
