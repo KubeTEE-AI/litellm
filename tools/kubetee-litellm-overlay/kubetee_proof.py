@@ -1,7 +1,9 @@
 """KubeTEE proof-of-inference (kubetee.proof.v1) + fresh-mint rate limiting.
 
-This module is PURE: it imports only `kubetee_binding` (sibling, pure) and the
-`cryptography` signing primitives. It never imports `kubetee_attestation`, so
+This module is PURE: it imports only `kubetee_binding` (sibling, pure), the
+`cryptography` signing primitives and, lazily, FastAPI's `jsonable_encoder`
+(the proxy's own response encoder, with a plain fallback). It never imports
+`kubetee_attestation`, so
 it is trivially testable offline and cannot create an import cycle. The
 LiteLLM hook (`kubetee_attestation`) calls into it with resolved inputs.
 
@@ -33,7 +35,13 @@ A per-response signature over a canonical statement commits to:
                          not yet assembled at header-freeze).
   * `request_anchor`   – the client nonce (X-KubeTEE-Proof: <64hex>) or a
                          request digest (X-KubeTEE-Proof: 1). Binds the client's
-                         request/freshness anchor.
+                         request/freshness anchor. On the decision routes a
+                         request-digest anchor also names its recipe (`input`,
+                         header X-KubeTEE-Proof-Anchor-Input); chat anchors keep
+                         the {kind, value} shape.
+
+Decision routes (/v1/systemone, /v1/decisions) bind `answers` + `model` of the
+returned JSON body and the decision request fields; see `decision_proof_inputs`.
   * `backend_evidence_digest` – sha256 digest of the attached pod evidence bytes.
   * `keyset_digest`    – the gateway keyset commitment (the signing key is a
                          member of this keyset, so the quote pins the key).
@@ -56,8 +64,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import kubetee_binding
 
@@ -248,6 +260,9 @@ def proof_headers(
         keyset_digest=keyset_digest,
         issued_at=issued_at,
     )
+    if "input" in request_anchor:
+        # Only decision routes carry an anchor recipe; chat output is unchanged.
+        out["X-KubeTEE-Proof-Anchor-Input"] = request_anchor["input"]
     out["X-KubeTEE-Proof-Statement"] = statement
     if signing_key is None:
         out["X-KubeTEE-Proof-Error"] = "signing key unavailable"
@@ -256,6 +271,209 @@ def proof_headers(
     out["X-KubeTEE-Proof-Signature"] = sig
     out["X-KubeTEE-Proof-Signature-Alg"] = alg
     return out
+
+
+# ---------------------------------------------------------------------------
+# Decision routes: /v1/systemone (call type asystemone) and /v1/decisions
+# (call type adecisions). Their requests carry no `messages` and their
+# responses no `choices`, so the chat recipes above would bind nothing but the
+# model name. These recipes bind the decision request and the returned answers.
+#
+# Response digest: `answers` and `model` exactly as the JSON body returns them
+# (a missing `model` counts as null). `usage` (billing counters) and
+# `provenance` (provider metadata) are deliberately outside the digest: they are
+# not model output.
+#
+# Request digest: `pick(request, [...])` is the object of those top-level request
+# fields the request carries, a field it does not send is left out (not null).
+#
+# Numbers follow RFC 8785 (ECMAScript Number serialization). The gateway hashes
+# the same parsed values the response serializer writes as shortest
+# round-trip floats, so a client that parses the body and runs any RFC 8785
+# implementation gets the same bytes; it never depends on the body's own number
+# formatting, whitespace or key order.
+# ---------------------------------------------------------------------------
+ROUTE_SYSTEMONE: Final = "systemone"
+ROUTE_DECISIONS: Final = "decisions"
+RECIPE_DECISION_RESPONSE: Final = "sha256(utf8(jcs({answers,model})))"
+SYSTEMONE_REQUEST_FIELDS: Final = ("assets", "audio", "images", "model", "questions", "state", "videos")
+DECISIONS_REQUEST_FIELDS: Final = ("audio", "input", "model", "questions", "videos")
+RECIPE_SYSTEMONE_REQUEST: Final = "sha256(utf8(jcs(pick(request,[" + ",".join(SYSTEMONE_REQUEST_FIELDS) + "]))))"
+RECIPE_DECISIONS_REQUEST: Final = "sha256(utf8(jcs(pick(request,[" + ",".join(DECISIONS_REQUEST_FIELDS) + "]))))"
+_DECISION_PATH_SUFFIXES: Final = (("/systemone", ROUTE_SYSTEMONE), ("/decisions", ROUTE_DECISIONS))
+_DECISION_RESPONSE_TYPES: Final = {
+    "DecisionsResponse": ROUTE_SYSTEMONE,
+    "OpenAIDecisionResponse": ROUTE_DECISIONS,
+}
+
+
+def _jcs_number(value: float) -> str:
+    """RFC 8785 section 3.2.2.3: ECMAScript Number::toString of an IEEE double."""
+    if isinstance(value, int):
+        if -(2**53) < value < 2**53:
+            return str(value)
+        value = float(value)
+    if value == 0:
+        return "0"  # also -0
+    sign = "-" if value < 0 else ""
+    # repr() is the shortest round-trip decimal, the digits ECMAScript requires.
+    mantissa, _, exp_text = repr(abs(value)).partition("e")
+    int_part, _, frac_part = mantissa.partition(".")
+    digits = (int_part + frac_part).lstrip("0")
+    exponent = (int(exp_text) if exp_text else 0) - len(frac_part)
+    trimmed = digits.rstrip("0")
+    exponent += len(digits) - len(trimmed)
+    digits = trimmed
+    k = len(digits)
+    n = k + exponent  # value = 0.<digits> * 10**n
+    if k <= n <= 21:
+        text = digits + "0" * (n - k)
+    elif 0 < n <= 21:
+        text = digits[:n] + "." + digits[n:]
+    elif -6 < n <= 0:
+        text = "0." + "0" * (-n) + digits
+    else:
+        e = n - 1
+        text = digits[0] + ("." + digits[1:] if k > 1 else "") + "e" + ("+" if e >= 0 else "-") + str(abs(e))
+    return sign + text
+
+
+def jcs_json(obj: Any) -> str:
+    """RFC 8785 canonical JSON for any JSON value (numbers, booleans, null too).
+
+    `kubetee_binding.jcs` stays limited to the attestation input class (strings,
+    objects, arrays); decision answers carry probabilities, so they need the
+    full value space. A non-finite float is written as null, as the response
+    serializer does on the wire.
+    """
+    if obj is None:
+        return "null"
+    if obj is True:
+        return "true"
+    if obj is False:
+        return "false"
+    if isinstance(obj, str):
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(obj, float):
+        return _jcs_number(obj) if math.isfinite(obj) else "null"
+    if isinstance(obj, int):
+        return _jcs_number(obj)
+    if isinstance(obj, Mapping):
+        items = sorted(((str(k), v) for k, v in obj.items()), key=lambda kv: kv[0].encode("utf-16-be"))
+        return "{" + ",".join(jcs_json(k) + ":" + jcs_json(v) for k, v in items) + "}"
+    if isinstance(obj, (list, tuple)):
+        return "[" + ",".join(jcs_json(v) for v in obj) + "]"
+    raise TypeError(f"JCS: unsupported type {type(obj).__name__}")
+
+
+def json_tree(obj: Any) -> Any:
+    """The JSON value tree the proxy serializes for `obj`.
+
+    FastAPI renders an endpoint's returned object through `jsonable_encoder`
+    (aliases applied, excluded fields dropped) before the JSON response class
+    writes it, so the same call gives the exact values the client receives.
+    """
+    try:
+        from fastapi.encoders import jsonable_encoder
+    except Exception:
+        dump = getattr(obj, "model_dump", None)
+        return dump(mode="json", by_alias=True) if callable(dump) else obj
+    return jsonable_encoder(obj)
+
+
+def _sha256_jcs(obj: Any) -> str:
+    return _sha256_hex(jcs_json(obj).encode("utf-8"))
+
+
+def decision_route(data: Mapping[str, Any] | None, response: Any) -> str | None:
+    """`systemone`, `decisions`, or None for every other route (chat included).
+
+    The request URL path decides; without one, the response type, then the
+    request shape (a decision request has `questions` and no `messages`).
+    """
+    data = data or {}
+    server_request = data.get("proxy_server_request")
+    url = server_request.get("url") if isinstance(server_request, Mapping) else None
+    if isinstance(url, str) and url:
+        path = urlsplit(url).path.rstrip("/")
+        for suffix, route in _DECISION_PATH_SUFFIXES:
+            if path.endswith(suffix):
+                return route
+        return None
+    by_type = _DECISION_RESPONSE_TYPES.get(type(response).__name__)
+    if by_type is not None:
+        return by_type
+    if "questions" in data and "messages" not in data:
+        if "state" in data:
+            return ROUTE_SYSTEMONE
+        if "input" in data:
+            return ROUTE_DECISIONS
+    return None
+
+
+def decision_request_digest(route: str, request: Mapping[str, Any]) -> tuple[str, str]:
+    """(digest, recipe) over pick(request, fields) for the decision route."""
+    if route == ROUTE_SYSTEMONE:
+        fields, recipe = SYSTEMONE_REQUEST_FIELDS, RECIPE_SYSTEMONE_REQUEST
+    else:
+        fields, recipe = DECISIONS_REQUEST_FIELDS, RECIPE_DECISIONS_REQUEST
+    picked = {k: json_tree(request[k]) for k in fields if k in request}
+    return _sha256_jcs(picked), recipe
+
+
+def decision_response_digest(body: Mapping[str, Any]) -> str:
+    """sha256 over jcs({answers, model}) of the decision response JSON body.
+
+    This is also the client's recomputation: pass the parsed response body.
+    """
+    return _sha256_jcs({"answers": body["answers"], "model": body.get("model")})
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionProof:
+    route: str
+    response_mode: str
+    response_input: str
+    response_digest: str
+    request_digest: str
+    request_input: str
+
+
+def decision_proof_inputs(data: Mapping[str, Any] | None, response: Any) -> DecisionProof | None:
+    """Proof inputs for a decision route, or None for any other route.
+
+    Response-bound when the response body has `answers`; otherwise (no body,
+    a streaming request, an unexpected shape) request-bound on the decision
+    request digest, and the mode says so. Never a digest of an empty input.
+    """
+    route = decision_route(data, response)
+    if route is None:
+        return None
+    data = data or {}
+    req_digest, req_recipe = decision_request_digest(route, data)
+    body: Any = None
+    if not data.get("stream") and response is not None:
+        try:
+            body = json_tree(response)
+        except Exception:
+            body = None
+    if isinstance(body, Mapping) and isinstance(body.get("answers"), (Mapping, list, tuple)):
+        return DecisionProof(
+            route=route,
+            response_mode=MODE_RESPONSE_BOUND,
+            response_input=RECIPE_DECISION_RESPONSE,
+            response_digest=decision_response_digest(body),
+            request_digest=req_digest,
+            request_input=req_recipe,
+        )
+    return DecisionProof(
+        route=route,
+        response_mode=MODE_REQUEST_BOUND,
+        response_input=req_recipe,
+        response_digest=req_digest,
+        request_digest=req_digest,
+        request_input=req_recipe,
+    )
 
 
 # ---------------------------------------------------------------------------
