@@ -960,6 +960,10 @@ CUSTOMER_OPERATIONS: tuple[tuple[str, str, str, str, str, bool], ...] = (
     ("/key/delete", "post", "deleteKey", "Delete a key", "keys", False),
     ("/gamma/balance", "get", "getBalance", "Read your gamma balance", "balance", False),
 )
+# The services document's ``keys`` block: the signed operations ``btcli service key --netuid 90
+# {create,list,revoke}`` (bittensor >= 11.3.11) calls by operationId. btcli passes each operation's inputs
+# and answer through unchanged, so these are the same operations ``btcli service call`` reaches by name.
+SERVICE_KEY_OPERATIONS: Mapping[str, str] = {"create": "generateKey", "list": "listKeys", "revoke": "deleteKey"}
 _TAGS = [
     {"name": "inference", "description": "OpenAI- and Anthropic-compatible model APIs, paid from your gamma balance."},
     {"name": "keys", "description": "Manage the sk- keys of your hotkey for agents that take only an API key."},
@@ -1219,6 +1223,7 @@ def build_services_document(public_base_url: str, netuid: int, receiver_hotkey: 
             {"type": "mcp", "endpoint": f"{public_base_url}/mcp/"},
         ],
         "payments": [{"type": "gamma", "signature": "btauth/1", "balance": f"{public_base_url}{_BALANCE_PATH}"}],
+        "keys": {action: {"operationId": operation_id} for action, operation_id in SERVICE_KEY_OPERATIONS.items()},
         "pricing": f"{public_base_url}{_PRICING_PATH}",
         "docs": "https://kubetee.ai",
     }

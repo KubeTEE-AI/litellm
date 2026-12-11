@@ -2244,10 +2244,107 @@ async def test_services_document_is_public_with_cors():
             {"type": "mcp", "endpoint": f"{PUBLIC_BASE_URL}/mcp/"},
         ],
         "payments": [{"type": "gamma", "signature": "btauth/1", "balance": f"{PUBLIC_BASE_URL}/gamma/balance"}],
+        "keys": {
+            "create": {"operationId": "generateKey"},
+            "list": {"operationId": "listKeys"},
+            "revoke": {"operationId": "deleteKey"},
+        },
         "pricing": f"{PUBLIC_BASE_URL}/gamma/pricing.json",
         "docs": "https://kubetee.ai",
     }
     assert fixture.verifications == []
+
+
+@pytest.mark.asyncio
+async def test_services_document_keys_name_signed_key_operations_of_the_spec():
+    """The contract of ``btcli service key`` (bittensor 11.3.11, services.Service.resolve_key_operations):
+    each ``keys.<action>.operationId`` names exactly one operation of the loaded specs, that operation
+    accepts btauth/1, and ``create`` is present. btcli then calls it like ``service call``, with the
+    operation's own inputs, so these stay the operations the onboarding calls by name."""
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    document = (await call(app, "GET", "/gamma/services.json")).json()
+    spec = (await call(app, "GET", "/gamma/openapi.json")).json()
+
+    keys = document["keys"]
+    assert set(keys) == {"create", "list", "revoke"}
+    by_id: dict[str, list] = {}
+    for (path, method), operation in operations_of(spec).items():
+        by_id.setdefault(operation["operationId"], []).append((path, method, operation))
+    found = {}
+    for action, entry in keys.items():
+        assert set(entry) == {"operationId"}, action
+        matches = by_id.get(entry["operationId"], [])
+        assert len(matches) == 1, (action, entry)
+        path, method, operation = matches[0]
+        assert operation["security"] == [{"btauth": []}], action
+        assert operation["tags"] == ["keys"], action
+        found[action] = (method, path, operation)
+
+    assert {action: (method, path) for action, (method, path, _) in found.items()} == {
+        "create": ("post", "/key/generate"),
+        "list": ("get", "/key/list"),
+        "revoke": ("post", "/key/delete"),
+    }
+    # The routes the middleware forwards to the reconciler, so a key command never reaches native LiteLLM.
+    for method, path, _ in found.values():
+        assert (method.upper(), path) in hotkey_auth.KEY_ADMIN_ACTIONS
+
+    def body(operation):
+        return operation["requestBody"]["content"]["application/json"]["schema"]
+
+    assert body(found["create"][2])["required"] == ["key_alias"]
+    assert "requestBody" not in found["list"][2] and "parameters" not in found["list"][2]
+    assert body(found["revoke"][2])["required"] == ["key"]
+    assert set(body(found["revoke"][2])["properties"]) == {"key"}
+
+
+@pytest.mark.asyncio
+async def test_btcli_resolves_the_service_key_operations():
+    """btcli's own resolver, where the installed bittensor has it (11.3.11 and later), reads the documents
+    the gateway serves: three signed key actions and no key errors."""
+    services = pytest.importorskip("bittensor.services")
+    if not hasattr(services.Service, "resolve_key_operations"):
+        pytest.skip(f"bittensor {bt.__version__} has no `service key` (11.3.11 added it)")
+    import http.server
+    import threading
+
+    served: dict[str, dict] = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            content = json.dumps(served[self.path]).encode() if self.path in served else b""
+            self.send_response(200 if content else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    served["/gamma/services.json"] = hotkey_auth.build_services_document(base, 90, SignedGatewayFixture().receiver)
+    served["/gamma/openapi.json"] = hotkey_auth.build_customer_openapi(native_openapi(), base)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        service = await services.load_url(f"{base}/gamma/services.json")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    actions, problems = service.resolve_key_operations()
+    assert problems == {}
+    assert {action: op.id for action, op in actions.items()} == {
+        "create": "generateKey",
+        "list": "listKeys",
+        "revoke": "deleteKey",
+    }
+    assert all(op.auth == "hotkey" for op in actions.values())
+    assert [(item.name, item.must_supply) for item in actions["revoke"].inputs] == [("key", True)]
+    assert ("key_alias", True) in [(item.name, item.must_supply) for item in actions["create"].inputs]
 
 
 @pytest.mark.asyncio
