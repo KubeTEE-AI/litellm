@@ -755,6 +755,9 @@ jobs:
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'for p in openssl-4.0 openssl-4.0-libcrypto openssl-4.0-libssl; do apk info -e "$p=4.0.4-r0" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4-r0"'
+          docker run --rm --entrypoint sh \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'apk info -e "nodejs-26=26.15.0-r0" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.0-r0"'
           test "$(docker image inspect -f '{{.Config.User}}' ${REGISTRY}/${IMAGE_NAME}:${TAG})" = root
           test "$(docker run --rm --entrypoint id ${REGISTRY}/${IMAGE_NAME}:${TAG} -u)" = 0
           echo "image ${REGISTRY}/${IMAGE_NAME}:${TAG} verified"
