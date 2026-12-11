@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
 import sys
 import unittest
 from pathlib import Path
@@ -119,7 +121,8 @@ class RetryTest(unittest.TestCase):
             calls.append(list(command))
             return statuses[len(calls) - 1]
 
-        rekor.retry(self.command, sleep=sleeps.append, call=call)
+        with contextlib.redirect_stderr(io.StringIO()):
+            rekor.retry(self.command, sleep=sleeps.append, call=call)
         return calls, sleeps
 
     def test_stops_at_the_first_success(self) -> None:
@@ -130,7 +133,8 @@ class RetryTest(unittest.TestCase):
     def test_three_failures_fail_without_any_other_command(self) -> None:
         calls: list[list[str]] = []
         sleeps: list[float] = []
-        with self.assertRaisesRegex(rekor.RekorV2Error, "no fallback to Rekor v1"):
+        with self.assertRaisesRegex(rekor.RekorV2Error, "no fallback to Rekor v1"), \
+                contextlib.redirect_stderr(io.StringIO()):
             rekor.retry(self.command, sleep=sleeps.append, call=lambda command: calls.append(list(command)) or 1)
         self.assertEqual(calls, [self.command] * 3)
         self.assertEqual(sleeps, [15, 45])
@@ -149,12 +153,14 @@ class PreflightTest(unittest.TestCase):
             command = tuple(arguments[1:-1])
             return "\n".join(f"    {flag}='':" for flag in rekor.REQUIRED_FLAGS[command])
 
-        rekor.preflight(help_for)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rekor.preflight(help_for)
         for command in rekor.REQUIRED_FLAGS:
             def missing(arguments: list[str], command: tuple[str, ...] = command) -> str:
                 return "    --out='':" if tuple(arguments[1:-1]) == command else help_for(arguments)
 
-            with self.subTest(command=command), self.assertRaisesRegex(rekor.RekorV2Error, " ".join(command)):
+            with self.subTest(command=command), self.assertRaisesRegex(rekor.RekorV2Error, " ".join(command)), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 rekor.preflight(missing)
 
 
