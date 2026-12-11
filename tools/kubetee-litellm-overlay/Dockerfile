@@ -33,6 +33,9 @@ USER root
 # still the 4.0.3-r8 libcrypto/libssl. apk verifies with the image's signing keys.
 RUN apk add --no-cache openssl-4.0=4.0.4-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0
 
+# CVE-2026-143941, -143942, -143943 and -143948: the base ships nodejs-26 26.14.0-r0.
+RUN apk add --no-cache nodejs-26=26.15.0-r0
+
 # The Gamma SDK target holds only closure packages absent from this exact base.
 # Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter
 # startup, preserving inherited versions. This adds imports, not middleware wiring.

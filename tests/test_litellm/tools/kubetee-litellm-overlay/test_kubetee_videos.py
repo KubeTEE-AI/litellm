@@ -167,7 +167,7 @@ async def _logged_cost(capture: CostCapture) -> object:
     raise AssertionError("no success log for the create call")
 
 
-FORM = {"model": MODEL, "prompt": "a cat on a couch", "seconds": str(SECONDS)}
+FORM = {"model": MODEL, "prompt": "a cat on a couch", "seconds": str(SECONDS), "aspect_ratio": "16:9"}
 
 
 # --- billing -----------------------------------------------------------------
@@ -263,6 +263,47 @@ async def test_a_single_input_reference_is_unchanged(installed, gateway):
     assert [(name, body) for name, _, _, body in files] == [("input_reference", PNG)]
     assert not [part for part in _parts(sent) if part[0] == "input_references"]
     assert await _logged_cost(gateway.capture) == pytest.approx(RATE * SECONDS)
+
+
+# --- creates the backend would accept and then fail ----------------------------
+
+
+async def test_text_to_video_without_aspect_ratio_is_refused_unbilled(installed, gateway):
+    response = await _create({key: value for key, value in FORM.items() if key != "aspect_ratio"})
+
+    assert response.status_code == 400, response.text
+    assert "aspect_ratio is required" in response.text
+    assert gateway.backend.requests == []
+    await asyncio.sleep(0.2)
+    assert gateway.capture.costs == []
+
+
+async def test_seconds_below_the_minimum_are_refused_unbilled(installed, gateway):
+    response = await _create({**FORM, "seconds": "3"})
+
+    assert response.status_code == 400, response.text
+    assert "seconds must be at least 4" in response.text
+    assert gateway.backend.requests == []
+    await asyncio.sleep(0.2)
+    assert gateway.capture.costs == []
+
+
+async def test_a_reference_needs_no_aspect_ratio(installed, gateway):
+    form = {key: value for key, value in FORM.items() if key != "aspect_ratio"}
+    response = await _create(form, [("input_reference", ("frame.png", PNG, "image/png"))])
+
+    assert response.status_code == 200, response.text
+    assert len(gateway.backend.requests) == 1
+
+
+def test_refusal_rules():
+    assert videos.refusal({"seconds": "4", "aspect_ratio": "1:1"}) is None
+    assert videos.refusal({"aspect_ratio": "1:1"}) is None
+    assert videos.refusal({"seconds": 3.9, "aspect_ratio": "1:1"}) == "seconds must be at least 4"
+    assert videos.refusal({"seconds": "abc", "aspect_ratio": "1:1"}) is None
+    assert "aspect_ratio is required" in (videos.refusal({"seconds": "5"}) or "")
+    assert "aspect_ratio is required" in (videos.refusal({"seconds": "5", "aspect_ratio": "", "input_references": []}) or "")
+    assert videos.refusal({"seconds": "5", "image_reference": "{}"}) is None
 
 
 def _transform(params: dict):
