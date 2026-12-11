@@ -25,12 +25,29 @@ Two upstream gaps on the proxy path, both closed here without touching core:
    create request sends each one as its own ``input_references`` file part.
    Non-file values keep upstream's form-field behaviour.
 
-3. A create the backend can only fail is accepted and billed. vLLM-Omni
-   queues the job and reports the fault on the first status read, after the
-   create call succeeded and was charged for the requested seconds. Two such
-   requests are refused here with a 400, before anything is sent or billed:
-   text-to-video (no reference of any kind) without ``aspect_ratio``, and
-   ``seconds`` below the backend's minimum of 4.
+3. A create is billed at submission for the backend's ``seconds`` echo
+   (``usage.duration_seconds``), which is the request's ``seconds`` or "4"
+   when it is absent. The clip length MiniMax H3 generates comes from other
+   fields first: ``extra_params.target.duration_seconds``, then
+   ``extra_params.duration_seconds``, then ``extra_params.duration`` (which
+   replaces the value ``seconds`` sets), then ``num_frames``, then its own
+   default of 209 frames (124 for Ref2VA). ``num_outputs_per_prompt`` makes up
+   to 10 clips on one charge. So the create is refused with a 400, before
+   anything is sent or billed, unless the billed length is the generated
+   length: ``seconds`` is required and must be a whole number; a length key in
+   ``extra_params`` must equal it; ``num_frames`` is refused (set ``seconds``);
+   ``num_outputs_per_prompt`` must be 1. Output dimensions come only from the
+   top-level ``size`` (or the default canvas from ``aspect_ratio``): every
+   other dimension key, top level, in ``extra_params`` or its ``target``, is
+   refused, and ``size`` is capped at 2K (``MAX_OUTPUT_EDGE``,
+   ``MAX_OUTPUT_PIXELS``) after the backend's flooring to multiples of 32.
+
+   A create the backend can only fail is also accepted and billed: vLLM-Omni
+   queues the job and reports the fault on the first status read. These are
+   refused the same way: ``seconds`` below 4 or above the backend's limit
+   (15, or with ``extra_params.long_video`` 30 in full mode and 300 in Ref2VA
+   continuation), and text-to-video (no reference of any kind) without
+   ``aspect_ratio``.
 
 sitecustomize installs all three patches after their modules execute;
 kubetee-entrypoint.sh asserts them before LiteLLM starts.
@@ -39,8 +56,11 @@ kubetee-entrypoint.sh asserts them before LiteLLM starts.
 from __future__ import annotations
 
 import io
+import json
+import math
 import mimetypes
 import os
+import re
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
@@ -52,6 +72,42 @@ _MARKER: Final = "_kubetee_videos"
 _DEFAULT_CONTENT_TYPE: Final = "application/octet-stream"
 _REFERENCE_FIELDS: Final = (FIELD, "input_reference", "image_reference", "video_reference", "audio_reference")
 MIN_SECONDS: Final = 4.0
+MAX_SECONDS: Final = 15.0
+MAX_LONG_FULL_SECONDS: Final = 30.0
+MAX_LONG_CONTINUATION_SECONDS: Final = 300.0
+# vLLM-Omni's ``SecondStr``: the backend refuses any other form of ``seconds``.
+_WHOLE_SECONDS: Final = re.compile(r"[1-9][0-9]*")
+# extra_params keys that set the clip length (MiniMax H3 reads the first two;
+# MAGI-style pipelines read ``seconds``), and target.duration_seconds.
+_EXTRA_LENGTH_KEYS: Final = ("duration_seconds", "duration", "seconds")
+_LENGTH_HINT: Final = "set the clip length with seconds only"
+# The price is flat per second and the backend sets no size limit: cap the output at 2K (after its 32-px flooring).
+MAX_OUTPUT_EDGE: Final = 2560
+MAX_OUTPUT_PIXELS: Final = 2560 * 1440
+_SIZE: Final = re.compile(r"([0-9]+)x([0-9]+)")
+_SIZE_ALIGN: Final = 32
+_SIZE_HINT: Final = "set the output size with the top-level size (WIDTHxHEIGHT) or aspect_ratio only"
+# Output dimensions come only from the top-level ``size`` (or the default
+# canvas from ``aspect_ratio``). Every other key vLLM-Omni 14d4fb9b76a5 lets set
+# them is refused: top-level width/height (serving_video.py:489), short_edge
+# (:502); in extra_params, which replace those values (:555), aspect_ratio and
+# short_edge and the same under target (encoder_processing.py:245,253),
+# latent_upscale (latent_upscaler.py:589) and regenerate
+# (pipeline_minimax_h3.py:3224). The rest are names other providers or a
+# later backend could read.
+_TOP_DIMENSION_KEYS: Final = ("width", "height", "short_edge", "resolution", "video_params", "canvas")
+_EXTRA_DIMENSION_KEYS: Final = (
+    "size",
+    "width",
+    "height",
+    "short_edge",
+    "aspect_ratio",
+    "resolution",
+    "canvas",
+    "latent_upscale",
+    "regenerate",
+)
+_TARGET_DIMENSION_KEYS: Final = ("size", "width", "height", "short_edge", "aspect_ratio", "resolution", "canvas")
 
 
 class ReferenceUpload(io.BytesIO):
@@ -216,16 +272,146 @@ def _present(value: object) -> bool:
     return value is not None and value != "" and value != [] and value != ()
 
 
-def refusal(params: Mapping[str, object]) -> str | None:
-    """Why the backend would accept and then fail this create, or None."""
-    seconds = params.get("seconds")
-    if _present(seconds):
+def _number(value: object) -> float | None:
+    """A finite number from an int, float or numeric string; None for anything else (bool included)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _seconds(value: object) -> float | str:
+    """The billed length in seconds, or why it is refused."""
+    if not _present(value):
+        return f"seconds is required: the clip is billed by seconds ({MIN_SECONDS:g} to {MAX_SECONDS:g})"
+    number = _number(value)
+    if number is not None and number < MIN_SECONDS:
+        return f"seconds must be at least {MIN_SECONDS:g}"
+    text = value if isinstance(value, str) else str(value)
+    if number is None or isinstance(value, bool) or not _WHOLE_SECONDS.fullmatch(text):
+        return 'seconds must be a whole number of seconds, for example "8"'
+    return number
+
+
+def _extra_params(value: object) -> Mapping[str, object] | str:
+    """extra_params as the backend will parse it (a JSON object), or why it is refused."""
+    if value is None or value == "":
+        return {}
+    if isinstance(value, str):
         try:
-            too_short = float(seconds) < MIN_SECONDS  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            too_short = False
-        if too_short:
-            return f"seconds must be at least {MIN_SECONDS:g}"
+            value = json.loads(value)
+        except ValueError:
+            return "extra_params must be a JSON object"
+    if not isinstance(value, Mapping):
+        return "extra_params must be a JSON object"
+    return value
+
+
+def _length_disagreement(extra: Mapping[str, object], seconds: float) -> str | None:
+    """A length-setting extra_params key that is not exactly ``seconds``, or None."""
+    target = extra.get("target")
+    if target is not None and not isinstance(target, Mapping):
+        return "extra_params.target must be an object"
+    named = [(f"extra_params.{key}", extra[key]) for key in _EXTRA_LENGTH_KEYS if key in extra]
+    if isinstance(target, Mapping) and "duration_seconds" in target:
+        named.insert(0, ("extra_params.target.duration_seconds", target["duration_seconds"]))
+    for name, value in named:
+        if _number(value) != seconds:
+            shown = repr(value)[:40]
+            return f"{name} ({shown}) must equal seconds ({seconds:g}): the clip is billed by seconds; {_LENGTH_HINT}"
+    if "num_frames" in extra:
+        return f"extra_params.num_frames is not accepted: {_LENGTH_HINT}"
+    return None
+
+
+def _size_refusal(params: Mapping[str, object], extra: Mapping[str, object]) -> str | None:
+    """Output dimensions only from the top-level ``size``, within 2K as the backend floors it."""
+    for key in _TOP_DIMENSION_KEYS:
+        if _present(params.get(key)):
+            return f"{key} is not accepted: {_SIZE_HINT}"
+    for key in _EXTRA_DIMENSION_KEYS:
+        if key in extra:
+            return f"extra_params.{key} is not accepted: {_SIZE_HINT}"
+    target = extra.get("target")
+    if isinstance(target, Mapping):
+        for key in _TARGET_DIMENSION_KEYS:
+            if key in target:
+                return f"extra_params.target.{key} is not accepted: {_SIZE_HINT}"
+    size = params.get("size")
+    if "continue_from" in extra and not _present(size) and not _present(params.get("aspect_ratio")):
+        # Without either, the backend keeps the source clip's canvas, which this request does not show.
+        return "a continue_from request must name its size or aspect_ratio"
+    if not _present(size):
+        return None
+    match = _SIZE.fullmatch(size) if isinstance(size, str) else None
+    if match is None:
+        return "size must be WIDTHxHEIGHT, for example 1280x720"
+    width, height = (int(match[1]) // _SIZE_ALIGN * _SIZE_ALIGN, int(match[2]) // _SIZE_ALIGN * _SIZE_ALIGN)
+    if max(width, height) > MAX_OUTPUT_EDGE or width * height > MAX_OUTPUT_PIXELS:
+        return (
+            f"size {size} is above the 2K output limit "
+            f"(at most {MAX_OUTPUT_EDGE} px per edge and 2560x1440 pixels in all)"
+        )
+    return None
+
+
+def _max_seconds(params: Mapping[str, object], extra: Mapping[str, object]) -> float | str:
+    """The backend's length limit for this request, or why it is refused."""
+    long_video = extra.get("long_video", False)
+    if not isinstance(long_video, bool):
+        return "extra_params.long_video must be true or false"
+    mode = extra.get("long_video_mode")
+    if mode is not None and mode not in ("full", "continuation"):
+        return "extra_params.long_video_mode must be full or continuation"
+    if not long_video:
+        return MAX_SECONDS
+    if mode == "continuation":
+        return MAX_LONG_CONTINUATION_SECONDS
+    if mode == "full":
+        return MAX_LONG_FULL_SECONDS
+    # The backend defaults to continuation for Ref2VA only. Without a reference
+    # the task is text-to-video; with one, an explicit task decides, and
+    # otherwise the backend's own check applies.
+    task = extra.get("task")
+    has_reference = any(_present(params.get(name)) for name in _REFERENCE_FIELDS)
+    if (task is None and not has_reference) or str(task).lower() in ("t2va", "fl2va"):
+        return MAX_LONG_FULL_SECONDS
+    return MAX_LONG_CONTINUATION_SECONDS
+
+
+def refusal(params: Mapping[str, object]) -> str | None:
+    """Why this create must not be sent and billed, or None.
+
+    The billed length (``seconds``) must be the generated length, and the
+    backend must not be able to accept the job only to fail it.
+    """
+    seconds = _seconds(params.get("seconds"))
+    if isinstance(seconds, str):
+        return seconds
+    outputs = params.get("num_outputs_per_prompt")
+    if _present(outputs) and (isinstance(outputs, bool) or _number(outputs) != 1):
+        return "num_outputs_per_prompt must be 1: each create makes and bills one video"
+    if _present(params.get("num_frames")):
+        return f"num_frames is not accepted: {_LENGTH_HINT}"
+    extra = _extra_params(params.get("extra_params"))
+    if isinstance(extra, str):
+        return extra
+    disagreement = _length_disagreement(extra, seconds) or _size_refusal(params, extra)
+    if disagreement is not None:
+        return disagreement
+    limit = _max_seconds(params, extra)
+    if isinstance(limit, str):
+        return limit
+    if seconds > limit:
+        if limit == MAX_SECONDS:
+            return (
+                f"seconds must be at most {MAX_SECONDS:g}; longer clips need extra_params.long_video=true "
+                f"(up to {MAX_LONG_FULL_SECONDS:g}, or {MAX_LONG_CONTINUATION_SECONDS:g} for reference-to-video continuation)"
+            )
+        return f"seconds must be at most {limit:g} for this long-video request"
     if not _present(params.get("aspect_ratio")) and not any(_present(params.get(name)) for name in _REFERENCE_FIELDS):
         return "aspect_ratio is required for a text-to-video request (for example 16:9, 9:16 or 1:1)"
     return None
