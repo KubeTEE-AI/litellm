@@ -571,3 +571,130 @@ def test_response_without_an_upstream_cost_gets_none_added():
     asyncio.run(redpill_tee.redpill_tee_logger.async_post_call_success_hook({}, None, response))
 
     assert getattr(response.usage, "cost", None) is None
+
+
+# A provider row as /model/delete reads it from the DB: every litellm_params string is encrypted,
+# so the stored row alone never satisfies the registration policy.
+PROVIDER_ROWS = [
+    pytest.param(lambda: redpill_deployment_values(), id="redpill"),
+    pytest.param(lambda: upstream_row(redpill_tee.CHUTES, "Amazon-FMR/Ergo-TEE", tee=True), id="chutes"),
+]
+
+
+def stored_provider_row(encrypt, values):
+    from litellm.proxy._types import LiteLLM_ProxyModelTable
+    values = dict(values)
+    info = values.pop("model_info")
+    return LiteLLM_ProxyModelTable(
+        model_id=info["id"], model_name="provider-model-tee",
+        litellm_params={key: encrypt.encrypt_value_helper(value) if isinstance(value, str) else value
+                        for key, value in values.items()},
+        model_info=info, created_by="admin", updated_by="admin", blocked=True,
+    )
+
+
+def stored_deployment(encrypt, values):
+    from litellm.proxy.management_endpoints.model_management_endpoints import _dump_model_row
+    return _dump_model_row(stored_provider_row(encrypt, values)).deployment
+
+
+def user(role):
+    from litellm.proxy._types import UserAPIKeyAuth
+    return UserAPIKeyAuth(user_id="caller", user_role=role)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("values", PROVIDER_ROWS)
+async def test_admin_delete_of_a_stored_provider_row_passes_the_write_guard(encrypt, values):
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.management_endpoints.model_management_endpoints import ModelManagementAuthChecks
+    redpill_tee.apply_redpill_tee_trust()
+    assert await ModelManagementAuthChecks.can_user_make_model_call(
+        model_params=stored_deployment(encrypt, values()), user_api_key_dict=user(LitellmUserRoles.PROXY_ADMIN),
+        prisma_client=Mock(), premium_user=False, incoming_params=None, allow_missing_team=True,
+    ) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("values", PROVIDER_ROWS)
+async def test_delete_endpoint_removes_a_blocked_provider_row(encrypt, monkeypatch, values):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.management_endpoints import model_management_endpoints as endpoint
+    from litellm.router import Router
+    redpill_tee.apply_redpill_tee_trust()
+    row = stored_provider_row(encrypt, values())
+    table = SimpleNamespace(find_unique=AsyncMock(return_value=row), delete=AsyncMock(return_value=row))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_proxymodeltable=table)))
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[]))
+    monkeypatch.setattr(endpoint, "sync_access_groups_for_deleted_model", AsyncMock())
+    monkeypatch.setattr(endpoint, "create_object_audit_log", AsyncMock())
+
+    result = await endpoint.delete_model(endpoint.ModelInfoDelete(id=row.model_id), user(LitellmUserRoles.PROXY_ADMIN))
+
+    assert result == {"message": f"Model: {row.model_id} deleted successfully"}
+    table.delete.assert_awaited_once_with(where={"model_id": row.model_id})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("values", PROVIDER_ROWS)
+async def test_delete_of_a_provider_row_still_needs_a_proxy_admin(encrypt, values):
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.management_endpoints.model_management_endpoints import ModelManagementAuthChecks
+    redpill_tee.apply_redpill_tee_trust()
+    for role in (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
+        with pytest.raises(HTTPException) as refused:
+            await ModelManagementAuthChecks.can_user_make_model_call(
+                model_params=stored_deployment(encrypt, values()), user_api_key_dict=user(role),
+                prisma_client=Mock(), premium_user=False, incoming_params=None, allow_missing_team=True,
+            )
+        assert refused.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("values", PROVIDER_ROWS)
+@pytest.mark.parametrize("write", [
+    # PATCH /model/{id}/update that only retags the row: no litellm_params, so incoming_params is None.
+    pytest.param({"incoming_params": None, "member_operation": "update",
+                  "incoming_model_params": {"model_info": {"tags": ["ORIGIN", "default"]}}}, id="patch-retag"),
+    pytest.param({"incoming_params": {"api_base": "https://internal.example/v1"}, "member_operation": "update",
+                  "incoming_model_params": {"litellm_params": {"api_base": "https://internal.example/v1"}}},
+                 id="update-api-base"),
+    pytest.param({"incoming_params": {}, "member_operation": "create"}, id="create"),
+    # The delete-only flag never exempts a call that carries a write.
+    pytest.param({"incoming_params": {"api_key": "leaked-literal"}, "allow_missing_team": True}, id="flagged-write"),
+    pytest.param({"incoming_params": None, "allow_missing_team": True,
+                  "incoming_model_params": {"model_info": {"tags": ["ORIGIN", "default"]}}}, id="flagged-retag"),
+])
+async def test_creates_and_updates_of_a_stored_provider_row_are_still_refused(encrypt, values, write):
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.management_endpoints.model_management_endpoints import ModelManagementAuthChecks
+    from litellm.types.router import updateDeployment
+    redpill_tee.apply_redpill_tee_trust()
+    write = dict(write)
+    origin = values()["model_info"]["tags"][0]
+    if "incoming_model_params" in write:
+        row = json.loads(json.dumps(write["incoming_model_params"]).replace("ORIGIN", origin))
+        write["incoming_model_params"] = updateDeployment.model_validate(row)
+    with pytest.raises(ValueError, match="deployments require"):
+        await ModelManagementAuthChecks.can_user_make_model_call(
+            model_params=stored_deployment(encrypt, values()), user_api_key_dict=user(LitellmUserRoles.PROXY_ADMIN),
+            prisma_client=Mock(), premium_user=False, **write,
+        )
+
+
+@pytest.mark.parametrize("values", PROVIDER_ROWS)
+def test_stripping_the_provider_tags_from_a_stored_row_is_still_refused(encrypt, values):
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+    from litellm.types.router import updateDeployment
+    redpill_tee.apply_redpill_tee_trust()
+    with pytest.raises(ValueError, match="deployments require"):
+        update_db_model(stored_deployment(encrypt, values()), updateDeployment(model_info={"tags": ["internal"]}))
