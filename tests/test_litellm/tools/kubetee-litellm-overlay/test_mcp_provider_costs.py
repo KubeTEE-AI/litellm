@@ -1085,3 +1085,284 @@ async def test_unrelated_meta_preserves_pending_and_paginated_results(payload: d
     assert forwarded.is_error is not True
     assert MCPCostCalculator.calculate_mcp_tool_call_cost(logging) == 0.0
     assert store.writes == []
+
+
+# --- Realistic provider responses -------------------------------------------
+# Shapes follow the deployed Firecrawl API (KubeTEE-AI/firecrawl v2.11.900-kubetee.2,
+# apps/api/src/controllers/v2/scrape.ts and search.ts) as relayed by
+# firecrawl-mcp-server v3.42.0 (src/server.ts scrape tool: structuredText of the
+# SDK document; src/core-http-error.ts and the tool wrapper for failed requests).
+
+FIRECRAWL_SCRAPE_DOCUMENT: Final[dict[str, object]] = {
+    "markdown": "# Example Domain\n\nThis domain is for use in documentation examples.",
+    "metadata": {
+        "title": "Example Domain",
+        "language": "en",
+        "sourceURL": "https://example.com",
+        "url": "https://example.com/",
+        "statusCode": 200,
+        "contentType": "text/html",
+        "proxyUsed": "basic",
+        "creditsUsed": 1,
+        "concurrencyLimited": False,
+    },
+}
+# The self-hosted v2 scrape schema is strict and has no `maxAge` (the index cache
+# is SaaS-only), so `maxAge: 0` is a 400 BAD_REQUEST that the MCP server relays as
+# an MCP error result.
+FIRECRAWL_LIVE_SCRAPE_REFUSED: Final = (
+    "Unrecognized key in body -- please review the v2 API documentation for request body changes"
+)
+FIRECRAWL_SEARCH_WITH_SCRAPE: Final[dict[str, object]] = {
+    "web": [
+        {
+            "url": "https://example.com/a",
+            "title": "A",
+            "description": "first",
+            "markdown": "page a",
+            "metadata": {"statusCode": 200, "creditsUsed": 1},
+        },
+        {
+            "url": "https://example.com/b",
+            "title": "B",
+            "description": "second",
+            "markdown": "page b",
+            "metadata": {"statusCode": 200, "creditsUsed": 1},
+        },
+    ],
+    "creditsUsed": 4,
+}
+
+
+def _firecrawl_kwargs(tool_name: str, *, fallback: object = None) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"user_api_key_hash": "synthetic-key-hash"}},
+        "mcp_tool_call_metadata": {
+            "name": tool_name,
+            "mcp_server_name": "firecrawl",
+            "arguments": {"url": "https://example.com"},
+            "mcp_server_cost_info": {
+                "response_cost_field": "creditsUsed",
+                "credit_rate_usd": 0.0003,
+                "idempotent_per_job": "firecrawl_check_crawl_status",
+                **({"fallback_credits_by_tool": fallback} if fallback is not None else {}),
+            },
+        },
+    }
+
+
+def _desearch_kwargs(tool_name: str = "x-search") -> dict[str, object]:
+    return {
+        "mcp_tool_call_metadata": {
+            "name": tool_name,
+            "mcp_server_name": "desearch",
+            "arguments": {"query": "bittensor"},
+            "mcp_server_cost_info": {"response_cost_field": "cost_usd"},
+        }
+    }
+
+
+async def _through_logging(
+    kwargs: dict[str, object], result: CallToolResult, store: FakeJobStore | None = None
+) -> tuple[CallToolResult, float]:
+    logging: Final = _logging_with_store(store or FakeJobStore())
+    forwarded: Final = await logging.async_post_mcp_tool_call_hook(
+        kwargs=kwargs, response_obj=result, start_time=NOW, end_time=NOW
+    )
+    return forwarded, MCPCostCalculator.calculate_mcp_tool_call_cost(logging)
+
+
+def _structured_result(payload: dict[str, object]) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(payload, indent=2))],
+        structured_content=payload,
+    )
+
+
+@pytest.mark.asyncio
+async def test_scrape_served_without_max_age_is_billed_from_the_document_metadata() -> None:
+    result = _structured_result(FIRECRAWL_SCRAPE_DOCUMENT)
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_scrape"), result)
+    assert cost == pytest.approx(0.0003)
+    assert forwarded.content == result.content
+    assert forwarded.structured_content == FIRECRAWL_SCRAPE_DOCUMENT
+    assert forwarded.is_error is not True
+
+
+@pytest.mark.asyncio
+async def test_live_scrape_refused_by_the_provider_returns_the_provider_error_and_costs_nothing() -> None:
+    text = f"Tool 'firecrawl_scrape' execution failed: {FIRECRAWL_LIVE_SCRAPE_REFUSED}"
+    structured = {"success": False, "error": {"code": "BAD_REQUEST", "status": 400, "message": FIRECRAWL_LIVE_SCRAPE_REFUSED}}
+    result = CallToolResult(
+        content=[TextContent(type="text", text=text)], structured_content=structured, is_error=True
+    )
+    store = FakeJobStore()
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_scrape"), result, store)
+    assert cost == 0.0
+    assert forwarded.is_error is True
+    assert forwarded.content == [TextContent(type="text", text=text)]
+    assert forwarded.structured_content == structured
+    assert store.writes == []
+
+
+@pytest.mark.asyncio
+async def test_live_scrape_that_succeeds_is_billed_like_a_cached_one() -> None:
+    document = {**FIRECRAWL_SCRAPE_DOCUMENT, "metadata": {**FIRECRAWL_SCRAPE_DOCUMENT["metadata"], "cacheState": "miss"}}  # pyright: ignore[reportGeneralTypeIssues]
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_scrape"), _structured_result(document))
+    assert cost == pytest.approx(0.0003)
+    assert forwarded.is_error is not True
+
+
+@pytest.mark.asyncio
+async def test_search_with_scrape_options_bills_the_top_level_total_not_the_per_result_costs() -> None:
+    result = _structured_result(FIRECRAWL_SEARCH_WITH_SCRAPE)
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_search"), result)
+    assert cost == pytest.approx(4 * 0.0003)
+    assert forwarded.content == result.content
+    assert forwarded.is_error is not True
+
+
+@pytest.mark.asyncio
+async def test_top_level_total_takes_precedence_over_document_metadata_in_the_same_payload() -> None:
+    payload = {"creditsUsed": 3, "metadata": {"creditsUsed": 1}, "markdown": "x"}
+    _, cost = await _through_logging(_firecrawl_kwargs("firecrawl_scrape"), _structured_result(payload))
+    assert cost == pytest.approx(3 * 0.0003)
+
+
+@pytest.mark.asyncio
+async def test_search_without_any_total_is_still_refused() -> None:
+    payload = {key: value for key, value in FIRECRAWL_SEARCH_WITH_SCRAPE.items() if key != "creditsUsed"}
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_search"), _structured_result(payload))
+    assert cost == 0.0
+    assert forwarded.is_error is True
+    content = forwarded.content[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == EXPECTED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_two_conflicting_totals_are_refused() -> None:
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text=json.dumps({**FIRECRAWL_SEARCH_WITH_SCRAPE, "creditsUsed": 4})),
+            TextContent(type="text", text=json.dumps({**FIRECRAWL_SEARCH_WITH_SCRAPE, "creditsUsed": 6})),
+        ]
+    )
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_search"), result)
+    assert cost == 0.0
+    assert forwarded.is_error is True
+
+
+@pytest.mark.parametrize("credits", [-1, float("nan"), "1", None, True])
+@pytest.mark.asyncio
+async def test_invalid_cost_on_a_successful_scrape_is_still_refused(credits: object) -> None:
+    payload = {**FIRECRAWL_SCRAPE_DOCUMENT, "metadata": {"creditsUsed": credits}}
+    result = CallToolResult(content=[TextContent(type="text", text=json.dumps(payload))])
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_scrape"), result)
+    assert cost == 0.0
+    assert forwarded.is_error is True
+    content = forwarded.content[0]
+    assert isinstance(content, TextContent)
+    assert json.loads(content.text) == EXPECTED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_missing_cost_with_a_configured_fallback_is_billed_and_logged_without_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_link = "https://example.com/private-path-in-response"
+    result = _structured_result({"links": [secret_link], "id": "map-1"})
+    with caplog.at_level("WARNING", logger="litellm.mcp_provider_costs"):
+        forwarded, cost = await _through_logging(
+            _firecrawl_kwargs("firecrawl_map", fallback={"firecrawl_map": 1}), result
+        )
+    assert cost == pytest.approx(0.0003)
+    assert forwarded.content == result.content
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("fallback" in message and "firecrawl/firecrawl_map" in message for message in messages)
+    assert all(secret_link not in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_provider_error_never_bills_the_configured_fallback() -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text="Tool 'firecrawl_map' execution failed: timeout")], is_error=True
+    )
+    forwarded, cost = await _through_logging(_firecrawl_kwargs("firecrawl_map", fallback={"firecrawl_map": 1}), result)
+    assert cost == 0.0
+    assert forwarded.content == result.content
+    assert forwarded.is_error is True
+
+
+@pytest.mark.asyncio
+async def test_provider_error_on_a_crawl_poll_claims_nothing() -> None:
+    store = FakeJobStore()
+    kwargs = _firecrawl_kwargs("firecrawl_check_crawl_status")
+    metadata = module._mapping(kwargs["mcp_tool_call_metadata"]) or {}
+    kwargs["mcp_tool_call_metadata"] = {**metadata, "arguments": {"id": CRAWL_JOB_ID}}
+    result = CallToolResult(
+        content=[TextContent(type="text", text="Tool 'firecrawl_check_crawl_status' execution failed: Job not found")],
+        is_error=True,
+    )
+    forwarded, cost = await _through_logging(kwargs, result, store)
+    assert cost == 0.0
+    assert forwarded.content == result.content
+    assert store.writes == []
+
+
+@pytest.mark.asyncio
+async def test_provider_error_bills_what_the_provider_itself_reported() -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text="Error: the page could not be fetched")],
+        meta={"cost_usd": 0.0005},
+        is_error=True,
+    )
+    forwarded, cost = await _through_logging(_desearch_kwargs("fetch"), result)
+    assert cost == pytest.approx(0.0005)
+    assert forwarded.content == result.content
+    assert forwarded.is_error is True
+
+
+@pytest.mark.asyncio
+async def test_blocked_page_error_from_desearch_is_returned_unchanged_and_free() -> None:
+    text = "Error: Request failed with status code 403 (linkedin.com blocks automated access)"
+    result = CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+    forwarded, cost = await _through_logging(_desearch_kwargs("extract"), result)
+    assert cost == 0.0
+    assert forwarded.content == [TextContent(type="text", text=text)]
+    assert forwarded.is_error is True
+
+
+@pytest.mark.parametrize("reported", [-0.001, "0.001", float("nan"), True])
+@pytest.mark.asyncio
+async def test_provider_error_with_an_unusable_cost_is_returned_unchanged_and_free(reported: object) -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text="Error: upstream failure")], meta={"cost_usd": reported}, is_error=True
+    )
+    forwarded, cost = await _through_logging(_desearch_kwargs(), result)
+    assert cost == 0.0
+    assert forwarded.content == result.content
+    assert forwarded.is_error is True
+
+
+@pytest.mark.asyncio
+async def test_desearch_success_with_meta_cost_is_billed() -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text="1. @bittensor: a post")], meta={"cost_usd": EXAMPLE_COST}
+    )
+    forwarded, cost = await _through_logging(_desearch_kwargs(), result)
+    assert cost == EXAMPLE_COST
+    assert forwarded.content == result.content
+
+
+@pytest.mark.asyncio
+async def test_provider_error_flag_applies_to_the_callback_directly() -> None:
+    kwargs = {**_desearch_kwargs(), module._PROVIDER_ERROR: True}
+    response = MCPPostCallResponseObject(
+        mcp_tool_call_response=[TextContent(type="text", text="Error: upstream failure")], hidden_params={}
+    )
+    returned = await module.proxy_handler_instance.async_post_mcp_tool_call_hook(
+        kwargs=kwargs, response_obj=response, start_time=NOW, end_time=NOW
+    )
+    assert returned.hidden_params.response_cost == 0.0
+    assert returned.mcp_tool_call_response == response.mcp_tool_call_response

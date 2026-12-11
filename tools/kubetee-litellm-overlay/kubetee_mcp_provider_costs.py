@@ -1,3 +1,31 @@
+"""Price provider-invoiced MCP tool calls from the cost the provider reports.
+
+A server opts in with ``mcp_info.mcp_server_cost_info.response_cost_field`` (Firecrawl:
+``creditsUsed`` times ``credit_rate_usd``; Desearch: ``cost_usd``). The accounting rule:
+
+1. Provider error (the upstream ``CallToolResult`` has ``isError: true``, e.g. Firecrawl's
+   400 for a request option the self-hosted API refuses, a blocked or unreachable page):
+   the provider's own error reaches the caller unchanged, never replaced by a billing
+   error. It costs what the provider reported if that is exactly one valid number,
+   otherwise 0. No configured fallback applies and no crawl job is claimed. A 0 is logged.
+2. Successful result, where the cost is read:
+   - the result's ``_meta.<field>``;
+   - in each JSON text block, the top-level ``<field>`` (a request total, e.g. a search's
+     ``creditsUsed``), or, only when that is absent, ``metadata.<field>`` (a scrape
+     document). Per-item costs nested deeper (search ``data.web[i].metadata``) are
+     never read: the top-level total already includes them.
+   Identical values found in several places count once. Two different values are refused.
+3. Every value read must be a finite, non-negative JSON number (not a string, boolean,
+   null, NaN or infinity), or the call is refused, even if a fallback is configured.
+4. Successful result without any cost: bill ``fallback_credits_by_tool[<tool>]`` when the
+   server configures one (logged as a warning, without response content); a Firecrawl
+   crawl creation costs 0 (its job is charged once at the terminal status poll);
+   otherwise the call is refused.
+5. A refusal replaces the content with ``invalid_provider_cost``, marks the result as an
+   MCP error and bills 0. It only happens for a successful, billable provider response
+   whose invoice cannot be trusted, so money is never guessed.
+"""
+
 from __future__ import annotations
 
 import functools
@@ -126,6 +154,7 @@ def _usd(quantity: float, rate: float | None) -> float:
 
 
 _RAW_RESULT_META: Final = "_kubetee_mcp_raw_result_meta"
+_PROVIDER_ERROR: Final = "_kubetee_mcp_provider_error"
 _NO_META: Final = object()
 _ERROR_TEXT: Final = json.dumps(_ERROR, sort_keys=True)
 
@@ -248,6 +277,47 @@ def _job_terminal(payload: Mapping[str, object]) -> bool | None:
     return None
 
 
+def _call_names(kwargs: dict[str, object]) -> tuple[str, str]:
+    """Server and tool names for log lines: never arguments or response content."""
+    metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata")) or {}
+    server: Final = metadata.get("mcp_server_name")
+    tool: Final = metadata.get("name")
+    return (
+        server if isinstance(server, str) and server else "?",
+        tool if isinstance(tool, str) and tool else "?",
+    )
+
+
+def _provider_error_cost(kwargs: dict[str, object], response_obj: MCPPostCallResponseObject, field: str) -> float:
+    """What a failed provider call costs: the provider's own single valid charge, else nothing.
+
+    The provider's error result reaches the caller unchanged; it is never replaced
+    by a billing error. No configured fallback applies and no job is claimed.
+    """
+    server, tool = _call_names(kwargs)
+    try:
+        cost: Final = _response_cost(
+            response_obj,
+            field,
+            kwargs.get(_RAW_RESULT_META, _NO_META),
+            credit_rate_usd=_credit_rate_usd(kwargs),
+        )
+    except (TypeError, ValueError) as exc:
+        _LOGGER.warning(
+            "MCP provider error result from %s/%s carried an unusable %s (%s): billed 0",
+            server,
+            tool,
+            field,
+            type(exc).__name__,
+        )
+        return 0.0
+    if cost is None:
+        _LOGGER.info("MCP provider error result from %s/%s reported no %s: billed 0", server, tool, field)
+        return 0.0
+    _LOGGER.info("MCP provider error result from %s/%s: billed the provider's reported %s", server, tool, field)
+    return cost
+
+
 def _invoice_error(response_obj: MCPPostCallResponseObject) -> MCPPostCallResponseObject:
     _LOGGER.error(_ERROR["error"]["message"])
     content: Final = TextContent(type="text", text=_ERROR_TEXT)
@@ -294,7 +364,17 @@ class MCPResponseCostLogger(CustomLogger):
             tool_name: Final = (metadata or {}).get("name")
             if fallback_by_tool is None or not isinstance(tool_name, str) or tool_name not in fallback_by_tool:
                 return None
-            cost = _usd(_numeric_cost(fallback_by_tool[tool_name], "fallback_credits_by_tool"), rate)
+            fallback_quantity: Final = _numeric_cost(fallback_by_tool[tool_name], "fallback_credits_by_tool")
+            cost = _usd(fallback_quantity, rate)
+            server, tool = _call_names(kwargs)
+            _LOGGER.warning(
+                "MCP provider reported no %s for %s/%s: billed the configured fallback of %s (USD %s)",
+                field,
+                server,
+                tool,
+                fallback_quantity,
+                cost,
+            )
         if not claims:
             return cost
         created: Final = (poller, _reported_job_id(payloads or ())) if poller is not None else None
@@ -319,6 +399,14 @@ class MCPResponseCostLogger(CustomLogger):
             return _invoice_error(response_obj)
         if field is None:
             return response_obj
+        if kwargs.get(_PROVIDER_ERROR) is True:
+            return response_obj.model_copy(
+                update={
+                    "hidden_params": response_obj.hidden_params.model_copy(
+                        update={"response_cost": _provider_error_cost(kwargs, response_obj, field)}
+                    )
+                }
+            )
         try:
             one_shot: Final = _idempotent_per_job(kwargs)
             cost = await self._invoice_cost(kwargs, response_obj, field)
@@ -327,6 +415,8 @@ class MCPResponseCostLogger(CustomLogger):
         if cost is None:
             metadata: Final = _mapping(kwargs.get("mcp_tool_call_metadata"))
             if field == "creditsUsed" and not one_shot and (metadata or {}).get("name") == "firecrawl_crawl":
+                # Crawl creation returns a job id; its pages are charged at the terminal status poll.
+                _LOGGER.info("MCP crawl creation reported no %s: billed 0 until the job's terminal poll", field)
                 cost = 0.0
             else:
                 return _invoice_error(response_obj)
@@ -375,7 +465,9 @@ def _install_metadata_bridge() -> None:
             invoice: object = result_meta
             if metadata is not None:
                 invoice = {field: metadata[field]} if field in metadata else {}
-            local_kwargs = {**kwargs, _RAW_RESULT_META: invoice}
+            local_kwargs = {**local_kwargs, _RAW_RESULT_META: invoice}
+        if getattr(response_obj, "is_error", None) is True:
+            local_kwargs = {**local_kwargs, _PROVIDER_ERROR: True}
         result = await original(self, local_kwargs, response_obj, start_time, end_time)
         if any(isinstance(content, TextContent) and content.text == _ERROR_TEXT for content in result.content):
             result.is_error = True
