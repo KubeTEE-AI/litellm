@@ -36,10 +36,11 @@ Two upstream gaps on the proxy path, both closed here without touching core:
    anything is sent or billed, unless the billed length is the generated
    length: ``seconds`` is required and must be a whole number; a length key in
    ``extra_params`` must equal it; ``num_frames`` is refused (set ``seconds``);
-   ``num_outputs_per_prompt`` must be 1. The output size is capped at 2K
-   (``MAX_OUTPUT_EDGE``, ``MAX_OUTPUT_PIXELS``), after the backend's flooring
-   to multiples of 32, for ``size`` and ``width``/``height`` at the top level and
-   in ``extra_params``; an ``extra_params.size`` must equal ``size``.
+   ``num_outputs_per_prompt`` must be 1. Output dimensions come only from the
+   top-level ``size`` (or the default canvas from ``aspect_ratio``): every
+   other dimension key, top level, in ``extra_params`` or its ``target``, is
+   refused, and ``size`` is capped at 2K (``MAX_OUTPUT_EDGE``,
+   ``MAX_OUTPUT_PIXELS``) after the backend's flooring to multiples of 32.
 
    A create the backend can only fail is also accepted and billed: vLLM-Omni
    queues the job and reports the fault on the first status read. These are
@@ -85,6 +86,28 @@ MAX_OUTPUT_EDGE: Final = 2560
 MAX_OUTPUT_PIXELS: Final = 2560 * 1440
 _SIZE: Final = re.compile(r"([0-9]+)x([0-9]+)")
 _SIZE_ALIGN: Final = 32
+_SIZE_HINT: Final = "set the output size with the top-level size (WIDTHxHEIGHT) or aspect_ratio only"
+# Output dimensions come only from the top-level ``size`` (or the default
+# canvas from ``aspect_ratio``). Every other key vLLM-Omni 14d4fb9b76a5 lets set
+# them is refused: top-level width/height (serving_video.py:489), short_edge
+# (:502); in extra_params, which replace those values (:555), aspect_ratio and
+# short_edge and the same under target (encoder_processing.py:245,253),
+# latent_upscale (latent_upscaler.py:589) and regenerate
+# (pipeline_minimax_h3.py:3224). The rest are names other providers or a
+# later backend could read.
+_TOP_DIMENSION_KEYS: Final = ("width", "height", "short_edge", "resolution", "video_params", "canvas")
+_EXTRA_DIMENSION_KEYS: Final = (
+    "size",
+    "width",
+    "height",
+    "short_edge",
+    "aspect_ratio",
+    "resolution",
+    "canvas",
+    "latent_upscale",
+    "regenerate",
+)
+_TARGET_DIMENSION_KEYS: Final = ("size", "width", "height", "short_edge", "aspect_ratio", "resolution", "canvas")
 
 
 class ReferenceUpload(io.BytesIO):
@@ -304,60 +327,34 @@ def _length_disagreement(extra: Mapping[str, object], seconds: float) -> str | N
     return None
 
 
-def _pixels(name: str, value: object) -> int | str:
-    """A whole number of pixels, or why it is refused."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.isascii() and value.isdigit():
-        return int(value)
-    return f"{name} must be a whole number of pixels"
-
-
-def _size(name: str, value: object) -> tuple[int, int] | str:
-    match = _SIZE.fullmatch(value) if isinstance(value, str) else None
+def _size_refusal(params: Mapping[str, object], extra: Mapping[str, object]) -> str | None:
+    """Output dimensions only from the top-level ``size``, within 2K as the backend floors it."""
+    for key in _TOP_DIMENSION_KEYS:
+        if _present(params.get(key)):
+            return f"{key} is not accepted: {_SIZE_HINT}"
+    for key in _EXTRA_DIMENSION_KEYS:
+        if key in extra:
+            return f"extra_params.{key} is not accepted: {_SIZE_HINT}"
+    target = extra.get("target")
+    if isinstance(target, Mapping):
+        for key in _TARGET_DIMENSION_KEYS:
+            if key in target:
+                return f"extra_params.target.{key} is not accepted: {_SIZE_HINT}"
+    size = params.get("size")
+    if "continue_from" in extra and not _present(size) and not _present(params.get("aspect_ratio")):
+        # Without either, the backend keeps the source clip's canvas, which this request does not show.
+        return "a continue_from request must name its size or aspect_ratio"
+    if not _present(size):
+        return None
+    match = _SIZE.fullmatch(size) if isinstance(size, str) else None
     if match is None:
-        return f"{name} must be WIDTHxHEIGHT, for example 1280x720"
-    return int(match[1]), int(match[2])
-
-
-def _above_limit(name: str, width: int | None, height: int | None) -> str | None:
-    """Refuse an output above 2K, measured as the backend floors it to multiples of 32."""
-    edges = [edge // _SIZE_ALIGN * _SIZE_ALIGN for edge in (width, height) if edge is not None]
-    if any(edge > MAX_OUTPUT_EDGE for edge in edges) or (len(edges) == 2 and edges[0] * edges[1] > MAX_OUTPUT_PIXELS):
-        shown = "x".join(str(edge) for edge in (width, height) if edge is not None)
+        return "size must be WIDTHxHEIGHT, for example 1280x720"
+    width, height = (int(match[1]) // _SIZE_ALIGN * _SIZE_ALIGN, int(match[2]) // _SIZE_ALIGN * _SIZE_ALIGN)
+    if max(width, height) > MAX_OUTPUT_EDGE or width * height > MAX_OUTPUT_PIXELS:
         return (
-            f"{name} {shown} is above the 2K output limit "
+            f"size {size} is above the 2K output limit "
             f"(at most {MAX_OUTPUT_EDGE} px per edge and 2560x1440 pixels in all)"
         )
-    return None
-
-
-def _size_refusal(params: Mapping[str, object], extra: Mapping[str, object]) -> str | None:
-    """The output size, wherever it is given, must be within 2K; an extra_params size must equal size."""
-    top_size = _size("size", params["size"]) if _present(params.get("size")) else None
-    if isinstance(top_size, str):
-        return top_size
-    if "size" in extra:
-        extra_size = _size("extra_params.size", extra["size"])
-        if isinstance(extra_size, str):
-            return extra_size
-        if extra_size != top_size:
-            return f"extra_params.size ({repr(extra['size'])[:40]}) must equal size ({params.get('size')!r})"
-    if top_size is not None and (reason := _above_limit("size", *top_size)):
-        return reason
-    for prefix, source in (("", params), ("extra_params.", extra)):
-        dimensions: list[int | None] = []
-        for key in ("width", "height"):
-            value = source.get(key)
-            if not _present(value):
-                dimensions.append(None)
-                continue
-            pixels = _pixels(f"{prefix}{key}", value)
-            if isinstance(pixels, str):
-                return pixels
-            dimensions.append(pixels)
-        if reason := _above_limit(f"{prefix}width/height", *dimensions):
-            return reason
     return None
 
 

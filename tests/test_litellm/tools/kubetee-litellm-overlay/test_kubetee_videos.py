@@ -225,7 +225,7 @@ REFERENCES = [
     ("input_references", ("background.mov", MOV, "video/quicktime")),
     ("input_references", ("frame.png", PNG, "image/png")),
 ]
-EXTRA = {"extra_params": json.dumps({"task": "ref2va", "duration": 5.0}), "width": "1344", "height": "768"}
+EXTRA = {"extra_params": json.dumps({"task": "ref2va", "duration": 5.0}), "size": "1344x768"}
 
 
 async def test_upstream_sends_the_repr_of_one_upload(upstream, gateway):
@@ -255,7 +255,7 @@ async def test_repeated_input_references_are_sent_as_files_in_order(installed, g
     assert fields["model"] == MODEL
     assert fields["seconds"] == str(SECONDS)
     assert json.loads(fields["extra_params"]) == {"task": "ref2va", "duration": 5.0}
-    assert fields["width"] == "1344" and fields["height"] == "768"
+    assert fields["size"] == "1344x768"
     assert await _logged_cost(gateway.capture) == pytest.approx(RATE * SECONDS)
 
 
@@ -370,8 +370,8 @@ def test_a_length_the_bill_does_not_match_is_refused(params, reason):
         {**T2V, "extra_params": {"duration": 8}},
         {**T2V, "extra_params": {"duration": 8.0, "duration_seconds": "8"}},
         {**T2V, "extra_params": json.dumps({"task": "t2va", "duration": 8.0, "seed": 7})},
-        {**T2V, "extra_params": {"target": {"duration_seconds": 8, "aspect_ratio": "16:9"}}},
-        {**T2V, "extra_params": {"target": {"aspect_ratio": "16:9"}}},
+        {**T2V, "extra_params": {"target": {"duration_seconds": 8}}},
+        {**T2V, "extra_params": {"target": {"frame_indices": [0, -1]}}},
         {**T2V, "extra_params": ""},
         {**T2V, "num_outputs_per_prompt": 1},
         {**T2V, "num_outputs_per_prompt": "1"},
@@ -437,11 +437,10 @@ def test_a_long_video_within_the_backend_limit_is_sent(params):
         {**T2V, "size": "1440x2560"},
         {**T2V, "size": "2591x1471"},  # the backend floors it to 2560x1440
         {**T2V, "size": "1280x720"},
-        {**T2V, "width": 2560, "height": 1440},
-        {**T2V, "width": "1440", "height": "2560"},
-        {**T2V, "width": 2560},
-        {**T2V, "extra_params": {"width": 2560, "height": 1440}},
-        {**T2V, "size": "1280x720", "extra_params": {"size": "1280x720"}},
+        {**T2V, "size": "32x32"},
+        {**T2V, "extra_params": {"target": {"duration_seconds": 8, "frame_index": 0}}},
+        {**T2V, "extra_params": {"continue_from": "video_abc"}},
+        {"seconds": "8", "size": "1280x720", "video_reference": "{}", "extra_params": {"continue_from": "video_abc"}},
     ],
 )
 def test_an_output_within_2k_is_sent(params):
@@ -451,26 +450,69 @@ def test_an_output_within_2k_is_sent(params):
 @pytest.mark.parametrize(
     ("params", "reason"),
     [
+        # the cap, on the one size the backend uses, after its 32-pixel flooring
         ({**T2V, "size": "2592x1440"}, "size 2592x1440 is above the 2K output limit"),
         ({**T2V, "size": "2560x1472"}, "size 2560x1472 is above the 2K output limit"),
         ({**T2V, "size": "1472x2560"}, "size 1472x2560 is above the 2K output limit"),
         ({**T2V, "size": "2048x2048"}, "size 2048x2048 is above the 2K output limit"),
         ({**T2V, "size": "4096x4096"}, "is above the 2K output limit"),
-        ({**T2V, "width": 2592}, "width/height 2592 is above the 2K output limit"),
-        ({**T2V, "height": "3000"}, "width/height 3000 is above the 2K output limit"),
-        ({**T2V, "width": 2560, "height": 1472}, "width/height 2560x1472 is above the 2K output limit"),
-        ({**T2V, "extra_params": {"width": 4096, "height": 2160}}, "extra_params.width/height 4096x2160 is above"),
-        ({**T2V, "extra_params": {"height": 2592}}, "extra_params.width/height 2592 is above"),
-        ({**T2V, "size": "1280x720", "extra_params": {"size": "2560x1440"}}, "extra_params.size ('2560x1440') must equal size"),
-        ({**T2V, "extra_params": {"size": "1280x720"}}, "extra_params.size ('1280x720') must equal size (None)"),
-        ({**T2V, "extra_params": {"size": 720}}, "extra_params.size must be WIDTHxHEIGHT"),
         ({**T2V, "size": "1280*720"}, "size must be WIDTHxHEIGHT"),
-        ({**T2V, "width": "12.5", "height": 720}, "width must be a whole number of pixels"),
-        ({**T2V, "width": True, "height": 720}, "width must be a whole number of pixels"),
+        ({**T2V, "size": 1280}, "size must be WIDTHxHEIGHT"),
+        # a lone edge, a pair, and conflicting places at the top level
+        ({**T2V, "width": 4096}, "width is not accepted"),
+        ({**T2V, "height": 4096}, "height is not accepted"),
+        ({**T2V, "width": 1280, "height": 720}, "width is not accepted"),
+        ({**T2V, "size": "1280x720", "width": 4096, "height": 4096}, "width is not accepted"),
+        ({**T2V, "short_edge": 768}, "short_edge is not accepted"),
+        ({**T2V, "resolution": "2k"}, "resolution is not accepted"),
+        ({**T2V, "video_params": {"width": 4096, "height": 4096}}, "video_params is not accepted"),
+        ({**T2V, "canvas": "4096x4096"}, "canvas is not accepted"),
+        # every dimension key in extra_params, which override the top level
+        ({**T2V, "size": "1280x720", "extra_params": {"size": "1280x720"}}, "extra_params.size is not accepted"),
+        ({**T2V, "extra_params": {"width": 4096}}, "extra_params.width is not accepted"),
+        ({**T2V, "extra_params": {"height": 4096}}, "extra_params.height is not accepted"),
+        ({**T2V, "extra_params": {"short_edge": 1440}}, "extra_params.short_edge is not accepted"),
+        ({**T2V, "extra_params": {"aspect_ratio": "21:9"}}, "extra_params.aspect_ratio is not accepted"),
+        ({**T2V, "extra_params": {"resolution": "2k"}}, "extra_params.resolution is not accepted"),
+        ({**T2V, "extra_params": {"canvas": [4096, 4096]}}, "extra_params.canvas is not accepted"),
+        ({**T2V, "extra_params": {"latent_upscale": 2}}, "extra_params.latent_upscale is not accepted"),
+        (
+            {**T2V, "extra_params": {"latent_upscale": {"width": 4096, "height": 4096}}},
+            "extra_params.latent_upscale is not accepted",
+        ),
+        ({**T2V, "extra_params": {"latent_upscale": False}}, "extra_params.latent_upscale is not accepted"),
+        ({**T2V, "extra_params": {"regenerate": True}}, "extra_params.regenerate is not accepted"),
+        # and nested under target
+        ({**T2V, "extra_params": {"target": {"short_edge": 1440}}}, "extra_params.target.short_edge is not accepted"),
+        ({**T2V, "extra_params": {"target": {"aspect_ratio": "21:9"}}}, "extra_params.target.aspect_ratio is not"),
+        ({**T2V, "extra_params": {"target": {"width": 4096}}}, "extra_params.target.width is not accepted"),
+        ({**T2V, "extra_params": {"target": {"height": 4096}}}, "extra_params.target.height is not accepted"),
+        ({**T2V, "extra_params": {"target": {"size": "4096x4096"}}}, "extra_params.target.size is not accepted"),
+        ({**T2V, "extra_params": {"target": {"resolution": "4k"}}}, "extra_params.target.resolution is not"),
+        ({**T2V, "extra_params": {"target": {"canvas": "4096x4096"}}}, "extra_params.target.canvas is not"),
+        ({**T2V, "extra_params": json.dumps({"target": {"short_edge": 1440}})}, "extra_params.target.short_edge"),
+        # a continuation that would keep an unseen source canvas
+        (
+            {"seconds": "8", "video_reference": "{}", "extra_params": {"continue_from": "video_abc"}},
+            "a continue_from request must name its size or aspect_ratio",
+        ),
     ],
 )
-def test_an_output_above_2k_is_refused(params, reason):
+def test_an_output_above_2k_or_sized_elsewhere_is_refused(params, reason):
     assert reason in (videos.refusal(params) or "")
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"width": "4096"}, "width is not accepted"),
+        ({"height": "4096"}, "height is not accepted"),
+        ({"extra_params": json.dumps({"target": {"short_edge": 1440}})}, "extra_params.target.short_edge is not"),
+        ({"extra_params": json.dumps({"latent_upscale": {"megapixels": 16}})}, "extra_params.latent_upscale is not"),
+    ],
+)
+async def test_a_size_given_elsewhere_is_refused_unbilled(installed, gateway, change, reason):
+    await _refused_unbilled(gateway, await _create({**FORM, **change}), reason)
 
 
 async def test_a_size_above_2k_is_refused_unbilled(installed, gateway):
