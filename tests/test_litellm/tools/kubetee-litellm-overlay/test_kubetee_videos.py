@@ -63,7 +63,12 @@ CAPTURE = CostCapture()
 
 
 class FakeBackend:
-    """vLLM-Omni's create answer; records every request the gateway sends."""
+    """vLLM-Omni's create answer; records every request the gateway sends.
+
+    Like ``video_response_from_request`` at the deployed vLLM-Omni commit, the
+    answer echoes the request's ``seconds``, or "4" when it has none, whatever
+    length ``extra_params`` or ``num_frames`` asked the pipeline for.
+    """
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
@@ -71,6 +76,7 @@ class FakeBackend:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         request.read()
         self.requests.append(request)
+        fields = {name: body.decode() for name, filename, _, body in _parts(request) if filename is None}
         return httpx.Response(
             200,
             json={
@@ -78,9 +84,8 @@ class FakeBackend:
                 "object": "video",
                 "status": "queued",
                 "model": MODEL,
-                "seconds": str(SECONDS),
+                "seconds": fields.get("seconds") or "4",
                 "created_at": 1,
-                "usage": {"duration_seconds": float(SECONDS)},
             },
         )
 
@@ -294,16 +299,230 @@ async def test_a_reference_needs_no_aspect_ratio(installed, gateway):
 
     assert response.status_code == 200, response.text
     assert len(gateway.backend.requests) == 1
+    # Wait for this call's own success log, so it cannot land in the next test's capture.
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * SECONDS)
 
 
 def test_refusal_rules():
     assert videos.refusal({"seconds": "4", "aspect_ratio": "1:1"}) is None
-    assert videos.refusal({"aspect_ratio": "1:1"}) is None
+    assert videos.refusal({"seconds": 8, "aspect_ratio": "1:1"}) is None
     assert videos.refusal({"seconds": 3.9, "aspect_ratio": "1:1"}) == "seconds must be at least 4"
-    assert videos.refusal({"seconds": "abc", "aspect_ratio": "1:1"}) is None
     assert "aspect_ratio is required" in (videos.refusal({"seconds": "5"}) or "")
     assert "aspect_ratio is required" in (videos.refusal({"seconds": "5", "aspect_ratio": "", "input_references": []}) or "")
     assert videos.refusal({"seconds": "5", "image_reference": "{}"}) is None
+
+
+# --- the billed length is the generated length --------------------------------
+#
+# vLLM-Omni bills nothing itself: the gateway charges at create for the echoed
+# ``seconds`` ("4" when absent). MiniMax H3 takes its length from
+# extra_params.target.duration_seconds, extra_params.duration_seconds,
+# extra_params.duration (which replaces the one ``seconds`` sets), num_frames,
+# then its own default (209 frames, 8.7 s; 124 for Ref2VA), and makes
+# num_outputs_per_prompt clips.
+
+T2V = {"seconds": "8", "aspect_ratio": "16:9"}
+
+
+@pytest.mark.parametrize(
+    ("params", "reason"),
+    [
+        ({"aspect_ratio": "16:9"}, "seconds is required"),
+        ({"aspect_ratio": "16:9", "extra_params": {"duration": 15}}, "seconds is required"),
+        ({**T2V, "seconds": "abc"}, "seconds must be a whole number"),
+        ({**T2V, "seconds": "4.5"}, "seconds must be a whole number"),
+        ({**T2V, "seconds": 8.0}, "seconds must be a whole number"),
+        ({**T2V, "seconds": True}, "seconds must be a whole number"),
+        ({**T2V, "seconds": " 8"}, "seconds must be a whole number"),
+        ({**T2V, "extra_params": {"duration": 15}}, "extra_params.duration (15) must equal seconds (8)"),
+        ({**T2V, "extra_params": json.dumps({"duration": 15.0})}, "extra_params.duration (15.0) must equal seconds"),
+        ({**T2V, "extra_params": {"duration": None}}, "extra_params.duration (None) must equal seconds"),
+        ({**T2V, "extra_params": {"duration": True}}, "extra_params.duration (True) must equal seconds"),
+        ({**T2V, "extra_params": {"duration": "15"}}, "extra_params.duration ('15') must equal seconds"),
+        ({**T2V, "extra_params": {"duration_seconds": 15}}, "extra_params.duration_seconds (15) must equal"),
+        ({**T2V, "extra_params": {"seconds": 15}}, "extra_params.seconds (15) must equal"),
+        (
+            {**T2V, "extra_params": {"duration": 8, "target": {"duration_seconds": 15}}},
+            "extra_params.target.duration_seconds (15) must equal",
+        ),
+        ({**T2V, "extra_params": {"target": "15s"}}, "extra_params.target must be an object"),
+        ({**T2V, "extra_params": {"num_frames": 360}}, "extra_params.num_frames is not accepted"),
+        ({**T2V, "extra_params": "not json"}, "extra_params must be a JSON object"),
+        ({**T2V, "extra_params": "[8]"}, "extra_params must be a JSON object"),
+        ({**T2V, "num_frames": 360}, "num_frames is not accepted"),
+        ({**T2V, "num_frames": "360"}, "num_frames is not accepted"),
+        ({**T2V, "num_outputs_per_prompt": 10}, "num_outputs_per_prompt must be 1"),
+        ({**T2V, "num_outputs_per_prompt": "2"}, "num_outputs_per_prompt must be 1"),
+        ({**T2V, "num_outputs_per_prompt": 0}, "num_outputs_per_prompt must be 1"),
+        ({**T2V, "num_outputs_per_prompt": True}, "num_outputs_per_prompt must be 1"),
+    ],
+)
+def test_a_length_the_bill_does_not_match_is_refused(params, reason):
+    assert reason in (videos.refusal(params) or "")
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        T2V,
+        {**T2V, "seconds": 8},
+        {**T2V, "seconds": "15"},
+        {**T2V, "extra_params": {"duration": 8}},
+        {**T2V, "extra_params": {"duration": 8.0, "duration_seconds": "8"}},
+        {**T2V, "extra_params": json.dumps({"task": "t2va", "duration": 8.0, "seed": 7})},
+        {**T2V, "extra_params": {"target": {"duration_seconds": 8, "aspect_ratio": "16:9"}}},
+        {**T2V, "extra_params": {"target": {"aspect_ratio": "16:9"}}},
+        {**T2V, "extra_params": ""},
+        {**T2V, "num_outputs_per_prompt": 1},
+        {**T2V, "num_outputs_per_prompt": "1"},
+    ],
+)
+def test_a_length_the_bill_matches_is_sent(params):
+    assert videos.refusal(params) is None
+
+
+@pytest.mark.parametrize(
+    ("params", "reason"),
+    [
+        ({**T2V, "seconds": "16"}, "seconds must be at most 15; longer clips need extra_params.long_video=true"),
+        ({**T2V, "seconds": "30"}, "seconds must be at most 15"),
+        ({**T2V, "seconds": "31", "extra_params": {"long_video": True}}, "at most 30 for this long-video"),
+        (
+            {**T2V, "seconds": "31", "extra_params": {"long_video": True, "long_video_mode": "full"}},
+            "at most 30 for this long-video",
+        ),
+        (
+            {"seconds": "31", "image_reference": "{}", "extra_params": {"long_video": True, "task": "fl2va"}},
+            "at most 30 for this long-video",
+        ),
+        (
+            {"seconds": "301", "video_reference": "{}", "extra_params": {"long_video": True}},
+            "at most 300 for this long-video",
+        ),
+        (
+            {"seconds": "301", "video_reference": "{}", "extra_params": {"long_video": True, "long_video_mode": "continuation"}},
+            "at most 300 for this long-video",
+        ),
+        ({**T2V, "extra_params": {"long_video": "true"}}, "extra_params.long_video must be true or false"),
+        ({**T2V, "extra_params": {"long_video": True, "long_video_mode": "windowed"}}, "long_video_mode must be full or"),
+        (
+            {"seconds": "30", "video_reference": "{}", "extra_params": {"long_video": True, "duration": 300}},
+            "extra_params.duration (300) must equal seconds (30)",
+        ),
+    ],
+)
+def test_a_long_video_beyond_the_backend_limit_is_refused(params, reason):
+    assert reason in (videos.refusal(params) or "")
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {**T2V, "seconds": "30", "extra_params": {"long_video": True}},
+        {**T2V, "seconds": "30", "extra_params": {"long_video": True, "long_video_mode": "full", "duration": 30}},
+        {"seconds": "300", "video_reference": "{}", "extra_params": {"long_video": True}},
+        {"seconds": "300", "input_references": [b"clip"], "extra_params": {"long_video": True, "task": "ref2va"}},
+        {"seconds": "120", "audio_reference": "{}", "extra_params": {"long_video": True, "long_video_mode": "continuation"}},
+        {**T2V, "extra_params": {"long_video": False}},
+    ],
+)
+def test_a_long_video_within_the_backend_limit_is_sent(params):
+    assert videos.refusal(params) is None
+
+
+async def test_without_the_refusal_a_15_second_clip_is_billed_4_seconds(upstream, gateway):
+    videos.install_handler(handler_module)  # price the call; the create transform stays upstream's
+    form = {key: value for key, value in FORM.items() if key != "seconds"}
+    response = await _create({**form, "extra_params": json.dumps({"duration": 15})})
+
+    assert response.status_code == 200, response.text
+    (sent,) = gateway.backend.requests
+    fields = {name: body.decode() for name, filename, _, body in _parts(sent) if filename is None}
+    assert "seconds" not in fields
+    assert json.loads(fields["extra_params"]) == {"duration": 15}
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * 4)
+
+
+async def _refused_unbilled(gateway, response: httpx.Response, reason: str) -> None:
+    assert response.status_code == 400, response.text
+    assert reason in response.text
+    assert gateway.backend.requests == []
+    await asyncio.sleep(0.2)
+    assert gateway.capture.costs == []
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"seconds": None}, "seconds is required"),
+        ({"seconds": None, "extra_params": json.dumps({"duration": 15})}, "seconds is required"),
+        ({"seconds": "4", "extra_params": json.dumps({"duration": 15})}, "extra_params.duration (15) must equal seconds (4)"),
+        (
+            {"extra_params": json.dumps({"target": {"duration_seconds": 15}})},
+            "extra_params.target.duration_seconds (15) must equal seconds (5)",
+        ),
+        ({"num_frames": "360"}, "num_frames is not accepted"),
+        ({"num_outputs_per_prompt": "10"}, "num_outputs_per_prompt must be 1"),
+        ({"seconds": "30"}, "seconds must be at most 15"),
+        ({"seconds": "31", "extra_params": json.dumps({"long_video": True})}, "at most 30 for this long-video"),
+    ],
+)
+async def test_a_mismatched_length_is_refused_unbilled(installed, gateway, change, reason):
+    form = {key: value for key, value in {**FORM, **change}.items() if value is not None}
+
+    await _refused_unbilled(gateway, await _create(form), reason)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"seconds": None}, "seconds is required"),
+        ({"seconds": None, "extra_params": {"duration": 15}}, "seconds is required"),
+        ({"seconds": "4", "extra_params": {"duration": 15}}, "extra_params.duration (15) must equal seconds (4)"),
+        ({"seconds": "4", "extra_body": {"extra_params": {"duration": 15}}}, "extra_params.duration (15) must equal"),
+        ({"seconds": "4", "extra_body": {"num_frames": 360}}, "num_frames is not accepted"),
+        ({"seconds": "4", "num_outputs_per_prompt": 10}, "num_outputs_per_prompt must be 1"),
+        ({"seconds": 30}, "seconds must be at most 15"),
+    ],
+)
+async def test_a_json_body_is_checked_the_same_way(installed, gateway, change, reason):
+    body = {key: value for key, value in {**FORM, **change}.items() if value is not None}
+    transport = httpx.ASGITransport(app=proxy_server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+        response = await client.post("/v1/videos", json=body, headers={"Authorization": f"Bearer {MASTER_KEY}"})
+
+    await _refused_unbilled(gateway, response, reason)
+
+
+async def test_an_agreeing_duration_is_sent_and_billed_for_seconds(installed, gateway):
+    response = await _create({**FORM, "seconds": "6", "extra_params": json.dumps({"task": "t2va", "duration": 6.0})})
+
+    assert response.status_code == 200, response.text
+    (sent,) = gateway.backend.requests
+    fields = {name: body.decode() for name, filename, _, body in _parts(sent) if filename is None}
+    assert fields["seconds"] == "6"
+    assert json.loads(fields["extra_params"]) == {"task": "t2va", "duration": 6.0}
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * 6)
+
+
+async def test_a_long_text_to_video_is_billed_for_its_30_seconds(installed, gateway):
+    response = await _create({**FORM, "seconds": "30", "extra_params": json.dumps({"long_video": True})})
+
+    assert response.status_code == 200, response.text
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * 30)
+
+
+async def test_a_long_reference_continuation_is_billed_for_its_300_seconds(installed, gateway):
+    form = {key: value for key, value in FORM.items() if key != "aspect_ratio"}
+    response = await _create(
+        {**form, "seconds": "300", "extra_params": json.dumps({"task": "ref2va", "long_video": True})},
+        [("input_references", ("subject.mp4", MP4, "video/mp4"))],
+    )
+
+    assert response.status_code == 200, response.text
+    (sent,) = gateway.backend.requests
+    assert [part[1] for part in _parts(sent) if part[0] == "input_references"] == ["subject.mp4"]
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * 300)
 
 
 def _transform(params: dict):

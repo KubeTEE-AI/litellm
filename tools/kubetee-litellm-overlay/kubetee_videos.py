@@ -25,12 +25,25 @@ Two upstream gaps on the proxy path, both closed here without touching core:
    create request sends each one as its own ``input_references`` file part.
    Non-file values keep upstream's form-field behaviour.
 
-3. A create the backend can only fail is accepted and billed. vLLM-Omni
-   queues the job and reports the fault on the first status read, after the
-   create call succeeded and was charged for the requested seconds. Two such
-   requests are refused here with a 400, before anything is sent or billed:
-   text-to-video (no reference of any kind) without ``aspect_ratio``, and
-   ``seconds`` below the backend's minimum of 4.
+3. A create is billed at submission for the backend's ``seconds`` echo
+   (``usage.duration_seconds``), which is the request's ``seconds`` or "4"
+   when it is absent. The clip length MiniMax H3 generates comes from other
+   fields first: ``extra_params.target.duration_seconds``, then
+   ``extra_params.duration_seconds``, then ``extra_params.duration`` (which
+   replaces the value ``seconds`` sets), then ``num_frames``, then its own
+   default of 209 frames (124 for Ref2VA). ``num_outputs_per_prompt`` makes up
+   to 10 clips on one charge. So the create is refused with a 400, before
+   anything is sent or billed, unless the billed length is the generated
+   length: ``seconds`` is required and must be a whole number; a length key in
+   ``extra_params`` must equal it; ``num_frames`` is refused (set ``seconds``);
+   ``num_outputs_per_prompt`` must be 1.
+
+   A create the backend can only fail is also accepted and billed: vLLM-Omni
+   queues the job and reports the fault on the first status read. These are
+   refused the same way: ``seconds`` below 4 or above the backend's limit
+   (15, or with ``extra_params.long_video`` 30 in full mode and 300 in Ref2VA
+   continuation), and text-to-video (no reference of any kind) without
+   ``aspect_ratio``.
 
 sitecustomize installs all three patches after their modules execute;
 kubetee-entrypoint.sh asserts them before LiteLLM starts.
@@ -39,8 +52,11 @@ kubetee-entrypoint.sh asserts them before LiteLLM starts.
 from __future__ import annotations
 
 import io
+import json
+import math
 import mimetypes
 import os
+import re
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
@@ -52,6 +68,15 @@ _MARKER: Final = "_kubetee_videos"
 _DEFAULT_CONTENT_TYPE: Final = "application/octet-stream"
 _REFERENCE_FIELDS: Final = (FIELD, "input_reference", "image_reference", "video_reference", "audio_reference")
 MIN_SECONDS: Final = 4.0
+MAX_SECONDS: Final = 15.0
+MAX_LONG_FULL_SECONDS: Final = 30.0
+MAX_LONG_CONTINUATION_SECONDS: Final = 300.0
+# vLLM-Omni's ``SecondStr``: the backend refuses any other form of ``seconds``.
+_WHOLE_SECONDS: Final = re.compile(r"[1-9][0-9]*")
+# extra_params keys that set the clip length (MiniMax H3 reads the first two;
+# MAGI-style pipelines read ``seconds``), and target.duration_seconds.
+_EXTRA_LENGTH_KEYS: Final = ("duration_seconds", "duration", "seconds")
+_LENGTH_HINT: Final = "set the clip length with seconds only"
 
 
 class ReferenceUpload(io.BytesIO):
@@ -216,16 +241,115 @@ def _present(value: object) -> bool:
     return value is not None and value != "" and value != [] and value != ()
 
 
-def refusal(params: Mapping[str, object]) -> str | None:
-    """Why the backend would accept and then fail this create, or None."""
-    seconds = params.get("seconds")
-    if _present(seconds):
+def _number(value: object) -> float | None:
+    """A finite number from an int, float or numeric string; None for anything else (bool included)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _seconds(value: object) -> float | str:
+    """The billed length in seconds, or why it is refused."""
+    if not _present(value):
+        return f"seconds is required: the clip is billed by seconds ({MIN_SECONDS:g} to {MAX_SECONDS:g})"
+    number = _number(value)
+    if number is not None and number < MIN_SECONDS:
+        return f"seconds must be at least {MIN_SECONDS:g}"
+    text = value if isinstance(value, str) else str(value)
+    if number is None or isinstance(value, bool) or not _WHOLE_SECONDS.fullmatch(text):
+        return 'seconds must be a whole number of seconds, for example "8"'
+    return number
+
+
+def _extra_params(value: object) -> Mapping[str, object] | str:
+    """extra_params as the backend will parse it (a JSON object), or why it is refused."""
+    if value is None or value == "":
+        return {}
+    if isinstance(value, str):
         try:
-            too_short = float(seconds) < MIN_SECONDS  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            too_short = False
-        if too_short:
-            return f"seconds must be at least {MIN_SECONDS:g}"
+            value = json.loads(value)
+        except ValueError:
+            return "extra_params must be a JSON object"
+    if not isinstance(value, Mapping):
+        return "extra_params must be a JSON object"
+    return value
+
+
+def _length_disagreement(extra: Mapping[str, object], seconds: float) -> str | None:
+    """A length-setting extra_params key that is not exactly ``seconds``, or None."""
+    target = extra.get("target")
+    if target is not None and not isinstance(target, Mapping):
+        return "extra_params.target must be an object"
+    named = [(f"extra_params.{key}", extra[key]) for key in _EXTRA_LENGTH_KEYS if key in extra]
+    if isinstance(target, Mapping) and "duration_seconds" in target:
+        named.insert(0, ("extra_params.target.duration_seconds", target["duration_seconds"]))
+    for name, value in named:
+        if _number(value) != seconds:
+            shown = repr(value)[:40]
+            return f"{name} ({shown}) must equal seconds ({seconds:g}): the clip is billed by seconds; {_LENGTH_HINT}"
+    if "num_frames" in extra:
+        return f"extra_params.num_frames is not accepted: {_LENGTH_HINT}"
+    return None
+
+
+def _max_seconds(params: Mapping[str, object], extra: Mapping[str, object]) -> float | str:
+    """The backend's length limit for this request, or why it is refused."""
+    long_video = extra.get("long_video", False)
+    if not isinstance(long_video, bool):
+        return "extra_params.long_video must be true or false"
+    mode = extra.get("long_video_mode")
+    if mode is not None and mode not in ("full", "continuation"):
+        return "extra_params.long_video_mode must be full or continuation"
+    if not long_video:
+        return MAX_SECONDS
+    if mode == "continuation":
+        return MAX_LONG_CONTINUATION_SECONDS
+    if mode == "full":
+        return MAX_LONG_FULL_SECONDS
+    # The backend defaults to continuation for Ref2VA only. Without a reference
+    # the task is text-to-video; with one, an explicit task decides, and
+    # otherwise the backend's own check applies.
+    task = extra.get("task")
+    has_reference = any(_present(params.get(name)) for name in _REFERENCE_FIELDS)
+    if (task is None and not has_reference) or str(task).lower() in ("t2va", "fl2va"):
+        return MAX_LONG_FULL_SECONDS
+    return MAX_LONG_CONTINUATION_SECONDS
+
+
+def refusal(params: Mapping[str, object]) -> str | None:
+    """Why this create must not be sent and billed, or None.
+
+    The billed length (``seconds``) must be the generated length, and the
+    backend must not be able to accept the job only to fail it.
+    """
+    seconds = _seconds(params.get("seconds"))
+    if isinstance(seconds, str):
+        return seconds
+    outputs = params.get("num_outputs_per_prompt")
+    if _present(outputs) and (isinstance(outputs, bool) or _number(outputs) != 1):
+        return "num_outputs_per_prompt must be 1: each create makes and bills one video"
+    if _present(params.get("num_frames")):
+        return f"num_frames is not accepted: {_LENGTH_HINT}"
+    extra = _extra_params(params.get("extra_params"))
+    if isinstance(extra, str):
+        return extra
+    disagreement = _length_disagreement(extra, seconds)
+    if disagreement is not None:
+        return disagreement
+    limit = _max_seconds(params, extra)
+    if isinstance(limit, str):
+        return limit
+    if seconds > limit:
+        if limit == MAX_SECONDS:
+            return (
+                f"seconds must be at most {MAX_SECONDS:g}; longer clips need extra_params.long_video=true "
+                f"(up to {MAX_LONG_FULL_SECONDS:g}, or {MAX_LONG_CONTINUATION_SECONDS:g} for reference-to-video continuation)"
+            )
+        return f"seconds must be at most {limit:g} for this long-video request"
     if not _present(params.get("aspect_ratio")) and not any(_present(params.get(name)) for name in _REFERENCE_FIELDS):
         return "aspect_ratio is required for a text-to-video request (for example 16:9, 9:16 or 1:1)"
     return None
