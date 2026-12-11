@@ -25,6 +25,13 @@ Two upstream gaps on the proxy path, both closed here without touching core:
    create request sends each one as its own ``input_references`` file part.
    Non-file values keep upstream's form-field behaviour.
 
+3. A create the backend can only fail is accepted and billed. vLLM-Omni
+   queues the job and reports the fault on the first status read, after the
+   create call succeeded and was charged for the requested seconds. Two such
+   requests are refused here with a 400, before anything is sent or billed:
+   text-to-video (no reference of any kind) without ``aspect_ratio``, and
+   ``seconds`` below the backend's minimum of 4.
+
 sitecustomize installs all three patches after their modules execute;
 kubetee-entrypoint.sh asserts them before LiteLLM starts.
 """
@@ -43,6 +50,8 @@ ENDPOINTS_MODULE: Final = "litellm.proxy.video_endpoints.endpoints"
 FIELD: Final = "input_references"
 _MARKER: Final = "_kubetee_videos"
 _DEFAULT_CONTENT_TYPE: Final = "application/octet-stream"
+_REFERENCE_FIELDS: Final = (FIELD, "input_reference", "image_reference", "video_reference", "audio_reference")
+MIN_SECONDS: Final = 4.0
 
 
 class ReferenceUpload(io.BytesIO):
@@ -203,6 +212,31 @@ def _references(value: object) -> list[object]:
     return [value]
 
 
+def _present(value: object) -> bool:
+    return value is not None and value != "" and value != [] and value != ()
+
+
+def refusal(params: Mapping[str, object]) -> str | None:
+    """Why the backend would accept and then fail this create, or None."""
+    seconds = params.get("seconds")
+    if _present(seconds):
+        try:
+            too_short = float(seconds) < MIN_SECONDS  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            too_short = False
+        if too_short:
+            return f"seconds must be at least {MIN_SECONDS:g}"
+    if not _present(params.get("aspect_ratio")) and not any(_present(params.get(name)) for name in _REFERENCE_FIELDS):
+        return "aspect_ratio is required for a text-to-video request (for example 16:9, 9:16 or 1:1)"
+    return None
+
+
+def _refuse(model: str, message: str) -> None:
+    import litellm
+
+    raise litellm.BadRequestError(message=message, model=model, llm_provider="hosted_vllm")
+
+
 def _multi_reference_transform(module: Any, original: Callable[..., Any]) -> Callable[..., Any]:
     def transform_video_create_request(
         self: Any,
@@ -213,6 +247,9 @@ def _multi_reference_transform(module: Any, original: Callable[..., Any]) -> Cal
         litellm_params: Any,
         headers: dict,
     ) -> Any:
+        reason = refusal(video_create_optional_request_params)
+        if reason is not None:
+            _refuse(model, reason)
         references = video_create_optional_request_params.get(FIELD)
         items = _references(references) if references is not None else []
         parts = [_file_part(index, item) for index, item in enumerate(items)]
@@ -281,5 +318,6 @@ __all__ = [
     "install_handler",
     "install_hosted_vllm",
     "install_on_import",
+    "refusal",
     "with_reference_uploads",
 ]
