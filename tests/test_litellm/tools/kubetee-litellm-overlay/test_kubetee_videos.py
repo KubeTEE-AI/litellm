@@ -430,6 +430,63 @@ def test_a_long_video_within_the_backend_limit_is_sent(params):
     assert videos.refusal(params) is None
 
 
+@pytest.mark.parametrize(
+    "params",
+    [
+        {**T2V, "size": "2560x1440"},
+        {**T2V, "size": "1440x2560"},
+        {**T2V, "size": "2591x1471"},  # the backend floors it to 2560x1440
+        {**T2V, "size": "1280x720"},
+        {**T2V, "width": 2560, "height": 1440},
+        {**T2V, "width": "1440", "height": "2560"},
+        {**T2V, "width": 2560},
+        {**T2V, "extra_params": {"width": 2560, "height": 1440}},
+        {**T2V, "size": "1280x720", "extra_params": {"size": "1280x720"}},
+    ],
+)
+def test_an_output_within_2k_is_sent(params):
+    assert videos.refusal(params) is None
+
+
+@pytest.mark.parametrize(
+    ("params", "reason"),
+    [
+        ({**T2V, "size": "2592x1440"}, "size 2592x1440 is above the 2K output limit"),
+        ({**T2V, "size": "2560x1472"}, "size 2560x1472 is above the 2K output limit"),
+        ({**T2V, "size": "1472x2560"}, "size 1472x2560 is above the 2K output limit"),
+        ({**T2V, "size": "2048x2048"}, "size 2048x2048 is above the 2K output limit"),
+        ({**T2V, "size": "4096x4096"}, "is above the 2K output limit"),
+        ({**T2V, "width": 2592}, "width/height 2592 is above the 2K output limit"),
+        ({**T2V, "height": "3000"}, "width/height 3000 is above the 2K output limit"),
+        ({**T2V, "width": 2560, "height": 1472}, "width/height 2560x1472 is above the 2K output limit"),
+        ({**T2V, "extra_params": {"width": 4096, "height": 2160}}, "extra_params.width/height 4096x2160 is above"),
+        ({**T2V, "extra_params": {"height": 2592}}, "extra_params.width/height 2592 is above"),
+        ({**T2V, "size": "1280x720", "extra_params": {"size": "2560x1440"}}, "extra_params.size ('2560x1440') must equal size"),
+        ({**T2V, "extra_params": {"size": "1280x720"}}, "extra_params.size ('1280x720') must equal size (None)"),
+        ({**T2V, "extra_params": {"size": 720}}, "extra_params.size must be WIDTHxHEIGHT"),
+        ({**T2V, "size": "1280*720"}, "size must be WIDTHxHEIGHT"),
+        ({**T2V, "width": "12.5", "height": 720}, "width must be a whole number of pixels"),
+        ({**T2V, "width": True, "height": 720}, "width must be a whole number of pixels"),
+    ],
+)
+def test_an_output_above_2k_is_refused(params, reason):
+    assert reason in (videos.refusal(params) or "")
+
+
+async def test_a_size_above_2k_is_refused_unbilled(installed, gateway):
+    await _refused_unbilled(gateway, await _create({**FORM, "size": "4096x4096"}), "is above the 2K output limit")
+
+
+async def test_a_2k_size_is_sent_and_billed_for_seconds(installed, gateway):
+    response = await _create({**FORM, "size": "1440x2560"})
+
+    assert response.status_code == 200, response.text
+    (sent,) = gateway.backend.requests
+    fields = {name: body.decode() for name, filename, _, body in _parts(sent) if filename is None}
+    assert fields["size"] == "1440x2560"
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * SECONDS)
+
+
 async def test_without_the_refusal_a_15_second_clip_is_billed_4_seconds(upstream, gateway):
     videos.install_handler(handler_module)  # price the call; the create transform stays upstream's
     form = {key: value for key, value in FORM.items() if key != "seconds"}

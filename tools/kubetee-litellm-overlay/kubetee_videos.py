@@ -36,7 +36,10 @@ Two upstream gaps on the proxy path, both closed here without touching core:
    anything is sent or billed, unless the billed length is the generated
    length: ``seconds`` is required and must be a whole number; a length key in
    ``extra_params`` must equal it; ``num_frames`` is refused (set ``seconds``);
-   ``num_outputs_per_prompt`` must be 1.
+   ``num_outputs_per_prompt`` must be 1. The output size is capped at 2K
+   (``MAX_OUTPUT_EDGE``, ``MAX_OUTPUT_PIXELS``), after the backend's flooring
+   to multiples of 32, for ``size`` and ``width``/``height`` at the top level and
+   in ``extra_params``; an ``extra_params.size`` must equal ``size``.
 
    A create the backend can only fail is also accepted and billed: vLLM-Omni
    queues the job and reports the fault on the first status read. These are
@@ -77,6 +80,11 @@ _WHOLE_SECONDS: Final = re.compile(r"[1-9][0-9]*")
 # MAGI-style pipelines read ``seconds``), and target.duration_seconds.
 _EXTRA_LENGTH_KEYS: Final = ("duration_seconds", "duration", "seconds")
 _LENGTH_HINT: Final = "set the clip length with seconds only"
+# The price is flat per second and the backend sets no size limit: cap the output at 2K (after its 32-px flooring).
+MAX_OUTPUT_EDGE: Final = 2560
+MAX_OUTPUT_PIXELS: Final = 2560 * 1440
+_SIZE: Final = re.compile(r"([0-9]+)x([0-9]+)")
+_SIZE_ALIGN: Final = 32
 
 
 class ReferenceUpload(io.BytesIO):
@@ -296,6 +304,63 @@ def _length_disagreement(extra: Mapping[str, object], seconds: float) -> str | N
     return None
 
 
+def _pixels(name: str, value: object) -> int | str:
+    """A whole number of pixels, or why it is refused."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    return f"{name} must be a whole number of pixels"
+
+
+def _size(name: str, value: object) -> tuple[int, int] | str:
+    match = _SIZE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return f"{name} must be WIDTHxHEIGHT, for example 1280x720"
+    return int(match[1]), int(match[2])
+
+
+def _above_limit(name: str, width: int | None, height: int | None) -> str | None:
+    """Refuse an output above 2K, measured as the backend floors it to multiples of 32."""
+    edges = [edge // _SIZE_ALIGN * _SIZE_ALIGN for edge in (width, height) if edge is not None]
+    if any(edge > MAX_OUTPUT_EDGE for edge in edges) or (len(edges) == 2 and edges[0] * edges[1] > MAX_OUTPUT_PIXELS):
+        shown = "x".join(str(edge) for edge in (width, height) if edge is not None)
+        return (
+            f"{name} {shown} is above the 2K output limit "
+            f"(at most {MAX_OUTPUT_EDGE} px per edge and 2560x1440 pixels in all)"
+        )
+    return None
+
+
+def _size_refusal(params: Mapping[str, object], extra: Mapping[str, object]) -> str | None:
+    """The output size, wherever it is given, must be within 2K; an extra_params size must equal size."""
+    top_size = _size("size", params["size"]) if _present(params.get("size")) else None
+    if isinstance(top_size, str):
+        return top_size
+    if "size" in extra:
+        extra_size = _size("extra_params.size", extra["size"])
+        if isinstance(extra_size, str):
+            return extra_size
+        if extra_size != top_size:
+            return f"extra_params.size ({repr(extra['size'])[:40]}) must equal size ({params.get('size')!r})"
+    if top_size is not None and (reason := _above_limit("size", *top_size)):
+        return reason
+    for prefix, source in (("", params), ("extra_params.", extra)):
+        dimensions: list[int | None] = []
+        for key in ("width", "height"):
+            value = source.get(key)
+            if not _present(value):
+                dimensions.append(None)
+                continue
+            pixels = _pixels(f"{prefix}{key}", value)
+            if isinstance(pixels, str):
+                return pixels
+            dimensions.append(pixels)
+        if reason := _above_limit(f"{prefix}width/height", *dimensions):
+            return reason
+    return None
+
+
 def _max_seconds(params: Mapping[str, object], extra: Mapping[str, object]) -> float | str:
     """The backend's length limit for this request, or why it is refused."""
     long_video = extra.get("long_video", False)
@@ -337,7 +402,7 @@ def refusal(params: Mapping[str, object]) -> str | None:
     extra = _extra_params(params.get("extra_params"))
     if isinstance(extra, str):
         return extra
-    disagreement = _length_disagreement(extra, seconds)
+    disagreement = _length_disagreement(extra, seconds) or _size_refusal(params, extra)
     if disagreement is not None:
         return disagreement
     limit = _max_seconds(params, extra)
