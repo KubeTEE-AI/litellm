@@ -36,7 +36,8 @@ Two upstream gaps on the proxy path, both closed here without touching core:
    anything is sent or billed, unless the billed length is the generated
    length: ``seconds`` is required and must be a whole number; a length key in
    ``extra_params`` must equal it; ``num_frames`` is refused (set ``seconds``);
-   ``num_outputs_per_prompt`` must be 1. Output dimensions come only from the
+   every output-count key (``num_outputs_per_prompt``, ``n``, ...) must be 1,
+   top level, in ``extra_params`` or its ``target``. Output dimensions come only from the
    top-level ``size`` (or the default canvas from ``aspect_ratio``): every
    other dimension key, top level, in ``extra_params`` or its ``target``, is
    refused, and ``size`` is capped at 2K (``MAX_OUTPUT_EDGE``,
@@ -81,6 +82,10 @@ _WHOLE_SECONDS: Final = re.compile(r"[1-9][0-9]*")
 # MAGI-style pipelines read ``seconds``), and target.duration_seconds.
 _EXTRA_LENGTH_KEYS: Final = ("duration_seconds", "duration", "seconds")
 _LENGTH_HINT: Final = "set the clip length with seconds only"
+# Output-count keys: each must be 1 wherever it appears. vLLM-Omni 14d4fb9b76a5 reads only the
+# top-level form field num_outputs_per_prompt (helpers.py:1118 -> serving_video.py:495, up to 10
+# clips); the others are names other providers or a later backend could read.
+_OUTPUT_COUNT_KEYS: Final = ("num_outputs_per_prompt", "num_outputs", "n", "num_videos", "video_count", "batch_size")
 # The price is flat per second and the backend sets no size limit: cap the output at 2K (after its 32-px flooring).
 MAX_OUTPUT_EDGE: Final = 2560
 MAX_OUTPUT_PIXELS: Final = 2560 * 1440
@@ -382,6 +387,22 @@ def _max_seconds(params: Mapping[str, object], extra: Mapping[str, object]) -> f
     return MAX_LONG_CONTINUATION_SECONDS
 
 
+def _output_count_refusal(params: Mapping[str, object], extra: Mapping[str, object]) -> str | None:
+    """Any output-count key, top level, in extra_params or under its target, that is not 1."""
+    target = extra.get("target")
+    places = [("", params), ("extra_params.", extra)]
+    if isinstance(target, Mapping):
+        places.append(("extra_params.target.", target))
+    for prefix, source in places:
+        for key in _OUTPUT_COUNT_KEYS:
+            if key not in source or (prefix == "" and not _present(source[key])):
+                continue
+            value = source[key]
+            if isinstance(value, bool) or _number(value) != 1:
+                return f"{prefix}{key} must be 1: each create makes and bills one video"
+    return None
+
+
 def refusal(params: Mapping[str, object]) -> str | None:
     """Why this create must not be sent and billed, or None.
 
@@ -391,14 +412,14 @@ def refusal(params: Mapping[str, object]) -> str | None:
     seconds = _seconds(params.get("seconds"))
     if isinstance(seconds, str):
         return seconds
-    outputs = params.get("num_outputs_per_prompt")
-    if _present(outputs) and (isinstance(outputs, bool) or _number(outputs) != 1):
-        return "num_outputs_per_prompt must be 1: each create makes and bills one video"
-    if _present(params.get("num_frames")):
-        return f"num_frames is not accepted: {_LENGTH_HINT}"
     extra = _extra_params(params.get("extra_params"))
     if isinstance(extra, str):
         return extra
+    outputs = _output_count_refusal(params, extra)
+    if outputs is not None:
+        return outputs
+    if _present(params.get("num_frames")):
+        return f"num_frames is not accepted: {_LENGTH_HINT}"
     disagreement = _length_disagreement(extra, seconds) or _size_refusal(params, extra)
     if disagreement is not None:
         return disagreement
