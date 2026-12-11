@@ -285,6 +285,30 @@ def apply_redpill_probe_tags() -> bool:
     return True
 
 
+def is_row_delete(incoming_params: object, auth_kwargs: Mapping[str, Any]) -> bool:
+    """Whether a ``can_user_make_model_call`` call is ``POST /model/delete`` removing a stored row.
+
+    The registration policy governs what a row may say, so it applies to every write that creates
+    or changes one. A delete writes nothing: ``delete_model`` submits only the row id, passes no
+    incoming params, and removes the row from the DB and the router. Validating the stored row
+    instead would always fail, because its ``litellm_params`` are encrypted at rest (the guard reads
+    an encrypted ``api_base`` and ``api_key``), so a valid provider row could never be deleted.
+
+    Only the exact shape upstream's delete call has is exempt: no incoming params, no incoming row,
+    no member operation, and ``allow_missing_team`` set (the delete-only flag). Creates, ``/model/update``
+    and ``PATCH /model/{id}/update`` always carry a member operation or an incoming row, so they keep
+    every check. Upstream's own role checks still run on a delete: only a proxy admin, or the admin of
+    the row's team, may delete. A provider row need not be blocked first: blocking is not an
+    authorization barrier for the same admin, and a deleted row leaves the router at once.
+    """
+    return (
+        incoming_params is None
+        and auth_kwargs.get("allow_missing_team") is True
+        and auth_kwargs.get("member_operation") is None
+        and auth_kwargs.get("incoming_model_params") is None
+    )
+
+
 def apply_redpill_tee_trust() -> bool:
     """Activate from the startup hook, before Router creation/import."""
     from litellm.litellm_core_utils import get_litellm_params
@@ -348,7 +372,9 @@ def apply_redpill_tee_trust() -> bool:
     original_write_check = ModelManagementAuthChecks.can_user_make_model_call
     if not getattr(original_write_check, "_redpill_guard", False):
         async def checked_write(model_params: Any, *args: Any, incoming_params: Any = None, **kwargs: Any) -> Any:
-            patch = submitted_litellm_params(incoming_params) if hasattr(incoming_params, "model_dump") else dict(incoming_params or {})
+            if is_row_delete(incoming_params, kwargs):
+                return await original_write_check(model_params, *args, incoming_params=incoming_params, **kwargs)
+            patch =submitted_litellm_params(incoming_params) if hasattr(incoming_params, "model_dump") else dict(incoming_params or {})
             stored = dict(effective_params(model_params.litellm_params))
             info = dict(effective_params(model_params.model_info))
             patch_row = kwargs.get("incoming_model_params")

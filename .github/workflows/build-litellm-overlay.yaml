@@ -20,6 +20,7 @@ on:
       - "tests/test_litellm/ci/**"
       - "litellm/scripts/type_check_gate.py"
       - ".github/scripts/kubetee_release_evidence.py"
+      - ".github/scripts/kubetee_rekor_v2.py"
       - ".github/scripts/kubetee-overlay-tests.sh"
       - ".github/workflows/build-litellm-overlay.yaml"
 
@@ -127,6 +128,7 @@ jobs:
         run: |
           python3 tests/test_litellm/ci/test_release_evidence.py
           python3 tests/test_litellm/ci/test_type_check_gate.py
+          python3 tests/test_litellm/ci/test_rekor_v2.py
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
@@ -157,6 +159,12 @@ jobs:
               else:
                   print(f"Cosign {subcommand} CLI available")
           PY
+
+      - name: Check the Rekor v2 signing interface and print the cosign version
+        # The public Rekor v1 log refused uploads in December 2026 (storage limit),
+        # leaving the kubetee.19 and kubetee.20 tags unsigned. Every signature of this workflow goes to Rekor v2 through a signing
+        # config fetched from the Sigstore TUF root in the run.
+        run: python3 .github/scripts/kubetee_rekor_v2.py preflight
 
       - name: Require production source branch for publishing
         run: |
@@ -583,9 +591,19 @@ jobs:
         run: |
           set -o pipefail
           echo "IMAGE_REF=${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" >> "$GITHUB_ENV"
+          # The signing config comes from the Sigstore TUF root in this run and
+          # keeps only its Rekor v2 log (and the timestamp authority v2 needs).
+          # The trusted root is fetched the same way, for the assertions and
+          # the offline bundle check below. No log URL is written here.
+          python3 .github/scripts/kubetee_rekor_v2.py signing-config \
+            --out /tmp/kubetee-signing-config.json \
+            --trusted-root-out /tmp/kubetee-trusted-root.json
           # --bundle writes everything required to verify the signature; it is
-          # kept as release evidence next to the manifest.
-          cosign sign --yes --bundle /tmp/kubetee-cosign-bundle.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+          # kept as release evidence next to the manifest. Each upload gets at
+          # most three attempts on Rekor v2 and never falls back to Rekor v1.
+          python3 .github/scripts/kubetee_rekor_v2.py retry -- cosign sign --yes --signing-config /tmp/kubetee-signing-config.json --bundle /tmp/kubetee-cosign-bundle.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+          python3 .github/scripts/kubetee_rekor_v2.py assert-bundle /tmp/kubetee-cosign-bundle.json \
+            --signing-config /tmp/kubetee-signing-config.json --trusted-root /tmp/kubetee-trusted-root.json
           python3 - <<'PY' > /tmp/kubetee-overlay-provenance.json
           import json, os
           print(json.dumps({
@@ -598,7 +616,13 @@ jobs:
               },
           }))
           PY
-          cosign attest --yes --type slsaprovenance --predicate /tmp/kubetee-overlay-provenance.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+          python3 .github/scripts/kubetee_rekor_v2.py retry -- cosign attest --yes --type slsaprovenance --signing-config /tmp/kubetee-signing-config.json --bundle /tmp/kubetee-provenance-bundle.json --predicate /tmp/kubetee-overlay-provenance.json "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
+          python3 .github/scripts/kubetee_rekor_v2.py assert-bundle /tmp/kubetee-provenance-bundle.json \
+            --signing-config /tmp/kubetee-signing-config.json --trusted-root /tmp/kubetee-trusted-root.json
+          # Online verification with cosign 3.1.6, the version every verifier of
+          # this image runs (this workflow and kubetee-website's production
+          # promotion). Cosign 3.0.5 and later verify a Rekor v2 entry against
+          # the bundle's RFC 3161 timestamp.
           cosign verify --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod' \
             --certificate-github-workflow-ref "${GITHUB_REF}" \
             --certificate-github-workflow-sha "${GITHUB_SHA}" \
@@ -617,6 +641,15 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" \
             | tee /tmp/kubetee-overlay-provenance-verification.json
+          # The published bundle alone, against the trusted root fetched above:
+          # what a verifier holding only the release evidence can check.
+          cosign verify-blob-attestation --bundle /tmp/kubetee-cosign-bundle.json \
+            --trusted-root /tmp/kubetee-trusted-root.json \
+            --type https://sigstore.dev/cosign/sign/v1 \
+            --digest "${IMAGE_DIGEST#sha256:}" --digestAlg sha256 \
+            --certificate-identity-regexp 'https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod' \
+            --certificate-github-workflow-sha "${GITHUB_SHA}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
       - name: Resolve local or published scan target
         id: scan-target
@@ -694,6 +727,9 @@ jobs:
             /tmp/kubetee-overlay-provenance-verification.json
             /tmp/kubetee-cosign-bundle.json
             /tmp/kubetee-cosign-verification.json
+            /tmp/kubetee-provenance-bundle.json
+            /tmp/kubetee-signing-config.json
+            /tmp/kubetee-trusted-root.json
             /tmp/kubetee-trivy-report.json
           if-no-files-found: error
           retention-days: 90

@@ -1,0 +1,219 @@
+name: Rehearse Rekor v2 signing
+
+# Runs the gateway's signing commands (build-litellm-overlay.yaml, "Record and
+# sign immutable digest") on throwaway material: a scratch image under
+# ghcr.io/kubetee-ai/litellm-signing-rehearsal, never the release image name,
+# and a small text blob. No release tag is resolved or published. Every upload
+# makes a public Rekor v2 entry whose certificate names this repository,
+# workflow, ref and commit; the signed payloads hold only the scratch image
+# digest, the blob digest and the run URL.
+
+on:
+  pull_request:
+    branches:
+      - kubetee-prod
+    paths:
+      - ".github/workflows/rehearse-rekor-v2-signing.yaml"
+      - ".github/workflows/build-litellm-overlay.yaml"
+      - ".github/scripts/kubetee_rekor_v2.py"
+      - "tests/test_litellm/ci/test_rekor_v2.py"
+  workflow_dispatch:
+
+concurrency:
+  group: rehearse-rekor-v2-signing-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  REHEARSAL_IMAGE: ghcr.io/kubetee-ai/litellm-signing-rehearsal
+  IDENTITY: https://github.com/${{ github.workflow_ref }}
+  ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  sign:
+    # A pull request from a fork gets no OIDC token; same-repository branches only.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Cosign
+        # The same installer and cosign release as build-litellm-overlay.yaml.
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          cosign-release: v3.1.6
+
+      - name: Test the Rekor v2 helper
+        run: python3 tests/test_litellm/ci/test_rekor_v2.py
+
+      - name: Check the Rekor v2 signing interface and print the cosign version
+        run: python3 .github/scripts/kubetee_rekor_v2.py preflight
+
+      - name: Push a throwaway scratch image
+        id: image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir -p /tmp/rehearsal-image
+          cd /tmp/rehearsal-image
+          printf 'kubetee rekor v2 signing rehearsal, run %s attempt %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > rehearsal.txt
+          printf 'FROM scratch\nCOPY rehearsal.txt /rehearsal.txt\n' > Dockerfile
+          docker buildx build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.description=Throwaway image for the Rekor v2 signing rehearsal; not a release" \
+            --metadata-file /tmp/rehearsal-image-metadata.json \
+            -t "${REHEARSAL_IMAGE}:run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --push .
+          digest="$(python3 -c 'import json; print(json.load(open("/tmp/rehearsal-image-metadata.json"))["containerimage.digest"])')"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_DIGEST=${digest}" >> "$GITHUB_ENV"
+          echo "Pushed ${REHEARSAL_IMAGE}@${digest}"
+
+      - name: Sign and attest the scratch image on Rekor v2 (the release commands)
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/kubetee_rekor_v2.py signing-config \
+            --out /tmp/kubetee-signing-config.json \
+            --trusted-root-out /tmp/kubetee-trusted-root.json
+          python3 .github/scripts/kubetee_rekor_v2.py retry -- cosign sign --yes --signing-config /tmp/kubetee-signing-config.json --bundle /tmp/kubetee-cosign-bundle.json "${REHEARSAL_IMAGE}@${IMAGE_DIGEST}"
+          python3 .github/scripts/kubetee_rekor_v2.py assert-bundle /tmp/kubetee-cosign-bundle.json \
+            --signing-config /tmp/kubetee-signing-config.json --trusted-root /tmp/kubetee-trusted-root.json
+          python3 - <<'PY' > /tmp/kubetee-overlay-provenance.json
+          import json, os
+          print(json.dumps({
+              "buildType": "kubetee-litellm-overlay/rekor-v2-rehearsal",
+              "builder": {"id": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"},
+          }))
+          PY
+          python3 .github/scripts/kubetee_rekor_v2.py retry -- cosign attest --yes --type slsaprovenance --signing-config /tmp/kubetee-signing-config.json --bundle /tmp/kubetee-provenance-bundle.json --predicate /tmp/kubetee-overlay-provenance.json "${REHEARSAL_IMAGE}@${IMAGE_DIGEST}"
+          python3 .github/scripts/kubetee_rekor_v2.py assert-bundle /tmp/kubetee-provenance-bundle.json \
+            --signing-config /tmp/kubetee-signing-config.json --trusted-root /tmp/kubetee-trusted-root.json
+
+      - name: Sign and attest a throwaway blob on Rekor v2
+        run: |
+          set -euo pipefail
+          printf 'kubetee rekor v2 signing rehearsal, run %s attempt %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > /tmp/rehearsal-blob.txt
+          python3 .github/scripts/kubetee_rekor_v2.py retry -- cosign sign-blob --yes --signing-config /tmp/kubetee-signing-config.json --bundle /tmp/rehearsal-blob.sigstore.json /tmp/rehearsal-blob.txt
+          python3 .github/scripts/kubetee_rekor_v2.py assert-bundle /tmp/rehearsal-blob.sigstore.json \
+            --signing-config /tmp/kubetee-signing-config.json --trusted-root /tmp/kubetee-trusted-root.json
+          python3 .github/scripts/kubetee_rekor_v2.py retry -- cosign attest-blob --yes --type slsaprovenance --signing-config /tmp/kubetee-signing-config.json --bundle /tmp/rehearsal-blob-attestation.sigstore.json --predicate /tmp/kubetee-overlay-provenance.json /tmp/rehearsal-blob.txt
+          python3 .github/scripts/kubetee_rekor_v2.py assert-bundle /tmp/rehearsal-blob-attestation.sigstore.json \
+            --signing-config /tmp/kubetee-signing-config.json --trusted-root /tmp/kubetee-trusted-root.json
+
+      - name: Show the transparency-log entries
+        run: |
+          for bundle in /tmp/kubetee-cosign-bundle.json /tmp/kubetee-provenance-bundle.json \
+                        /tmp/rehearsal-blob.sigstore.json /tmp/rehearsal-blob-attestation.sigstore.json; do
+            python3 - "$bundle" <<'PY'
+          import json, sys
+          bundle = json.load(open(sys.argv[1]))
+          material = bundle["verificationMaterial"]
+          for entry in material["tlogEntries"]:
+              entry = {key: value for key, value in entry.items() if key != "canonicalizedBody"}
+              entry.get("inclusionProof", {}).pop("hashes", None)
+              print(sys.argv[1], bundle["mediaType"], json.dumps(entry, sort_keys=True))
+          print(sys.argv[1], "rfc3161 timestamps:", len(material["timestampVerificationData"]["rfc3161Timestamps"]))
+          PY
+          done
+
+      - name: Save the rehearsal bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rekor-v2-rehearsal
+          path: |
+            /tmp/kubetee-signing-config.json
+            /tmp/kubetee-trusted-root.json
+            /tmp/kubetee-cosign-bundle.json
+            /tmp/kubetee-provenance-bundle.json
+            /tmp/kubetee-overlay-provenance.json
+            /tmp/rehearsal-blob.txt
+            /tmp/rehearsal-blob.sigstore.json
+            /tmp/rehearsal-blob-attestation.sigstore.json
+          if-no-files-found: error
+          retention-days: 30
+
+  verify:
+    needs: sign
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # v3.1.6: the version every verifier of the gateway image runs, the
+        # oldest one required. v3.0.5: the first release that checks a Rekor v2
+        # entry against the bundle's RFC 3161 timestamp by itself; informative.
+        cosign: [v3.1.6, v3.0.5]
+    continue-on-error: ${{ matrix.cosign != 'v3.1.6' }}
+    env:
+      IMAGE_DIGEST: ${{ needs.sign.outputs.digest }}
+    steps:
+      - name: Install Cosign ${{ matrix.cosign }}
+        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        with:
+          cosign-release: ${{ matrix.cosign }}
+
+      - name: Print the cosign version
+        run: cosign version
+
+      - name: Fetch the rehearsal bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rekor-v2-rehearsal
+          path: /tmp/rehearsal
+
+      - name: Verify the scratch image online (registry and Sigstore TUF root)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          cosign verify \
+            --certificate-identity "$IDENTITY" \
+            --certificate-github-workflow-ref "$GITHUB_REF" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --certificate-github-workflow-trigger "$GITHUB_EVENT_NAME" \
+            --certificate-oidc-issuer "$ISSUER" \
+            "${REHEARSAL_IMAGE}@${IMAGE_DIGEST}"
+          cosign verify-attestation --type slsaprovenance \
+            --certificate-identity "$IDENTITY" \
+            --certificate-github-workflow-ref "$GITHUB_REF" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --certificate-github-workflow-trigger "$GITHUB_EVENT_NAME" \
+            --certificate-oidc-issuer "$ISSUER" \
+            "${REHEARSAL_IMAGE}@${IMAGE_DIGEST}" > /dev/null
+
+      - name: Verify the bundles offline (no network, trusted root from the sign job)
+        working-directory: /tmp/rehearsal
+        run: |
+          set -euo pipefail
+          offline() { sudo unshare --net -- "$(command -v cosign)" "$@"; }
+          offline verify-blob-attestation --bundle kubetee-cosign-bundle.json \
+            --trusted-root kubetee-trusted-root.json \
+            --type https://sigstore.dev/cosign/sign/v1 \
+            --digest "${IMAGE_DIGEST#sha256:}" --digestAlg sha256 \
+            --certificate-identity "$IDENTITY" --certificate-github-workflow-sha "$GITHUB_SHA" \
+            --certificate-oidc-issuer "$ISSUER"
+          offline verify-blob-attestation --bundle kubetee-provenance-bundle.json \
+            --trusted-root kubetee-trusted-root.json --type slsaprovenance \
+            --digest "${IMAGE_DIGEST#sha256:}" --digestAlg sha256 \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER"
+          offline verify-blob --bundle rehearsal-blob.sigstore.json \
+            --trusted-root kubetee-trusted-root.json \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" rehearsal-blob.txt
+          offline verify-blob-attestation --bundle rehearsal-blob-attestation.sigstore.json \
+            --trusted-root kubetee-trusted-root.json --type slsaprovenance \
+            --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" rehearsal-blob.txt
