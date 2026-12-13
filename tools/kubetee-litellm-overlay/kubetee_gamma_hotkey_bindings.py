@@ -139,6 +139,9 @@ class _InstallAfterImport(importlib.abc.MetaPathFinder):
 
     def __init__(self, module_name: str) -> None:
         self.module_name = module_name
+        # A later finder that walks the whole of sys.meta_path (ddtrace's
+        # ModuleWatchdog) calls back into this one: that inner call finds nothing.
+        self._finding = False
 
     def _later_spec(self, fullname: str, path: Any, target: Any) -> importlib.machinery.ModuleSpec | None:
         finders = list(sys.meta_path)
@@ -153,9 +156,13 @@ class _InstallAfterImport(importlib.abc.MetaPathFinder):
         return None
 
     def find_spec(self, fullname: str, path: Any, target: Any = None) -> importlib.machinery.ModuleSpec | None:
-        if fullname != self.module_name:
+        if fullname != self.module_name or self._finding:
             return None
-        spec = self._later_spec(fullname, path, target)
+        self._finding = True
+        try:
+            spec = self._later_spec(fullname, path, target)
+        finally:
+            self._finding = False
         if spec is None or spec.loader is None:
             return None
         loader = spec.loader
