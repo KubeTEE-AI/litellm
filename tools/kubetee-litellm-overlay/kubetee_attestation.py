@@ -1965,6 +1965,107 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
 
 
 
+# ---------------------------------------------------------------------------
+# Who served the response: KubeTEE hardware or an outside provider.
+#
+# Decided from the row that actually served the request (the response's
+# deployment id, then its api_base), never from the requested model name: a
+# fallback can serve a KubeTEE-hosted model name from a RedPill row. Public
+# upstreams are the ones redpill_tee governs (RedPill, Chutes, sayGM). A row is
+# KubeTEE-hosted only on positive evidence: the origin=kubetee tag, or an
+# api_base on KubeTEE's own inference domain. Anything else is "unknown", and
+# unknown is treated as an outside provider: never labelled as KubeTEE.
+# ---------------------------------------------------------------------------
+PROVIDER_HEADER: Final = "X-KubeTEE-Provider"
+PROVIDER_KUBETEE: Final = "kubetee"
+PROVIDER_UNKNOWN: Final = "unknown"
+_KUBETEE_ORIGIN_TAG: Final = "origin=kubetee"
+_KUBETEE_INFERENCE_SUFFIX: Final = ".inference.kubetee.ai"
+
+
+def _served_row(model_id: Any) -> dict[str, Any] | None:
+    """The router's own record of the deployment that served, by its id."""
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    try:
+        from litellm.proxy.proxy_server import llm_router
+    except Exception:  # noqa: BLE001  # no proxy in this process
+        return None
+    if llm_router is None:
+        return None
+    try:
+        row = llm_router.registry().deployment_dict(model_id)
+    except Exception:  # noqa: BLE001  # an unreadable row is no row
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _row_tags(params: dict[str, Any], info: dict[str, Any]) -> set[str]:
+    tags = set()
+    for source in (params.get("tags"), info.get("tags")):
+        if isinstance(source, (list, tuple)):
+            tags.update(t for t in source if isinstance(t, str))
+    return tags
+
+
+def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
+    """The served row's identity: provider, row name, id and api_base.
+
+    None when the response names no deployment (an error, a route that is not
+    a model call): there is no served backend to describe.
+    """
+    info = litellm_call_info or {}
+    model_info = info.get("model_info") if isinstance(info.get("model_info"), dict) else {}
+    model_id = info.get("model_id") or model_info.get("id") or model_info.get("model_id")
+    row = _served_row(model_id)
+    params: dict[str, Any] = {}
+    row_info: dict[str, Any] = {}
+    name = None
+    if row is not None:
+        params = dict(row.get("litellm_params") or {})
+        row_info = dict(row.get("model_info") or {})
+        name = row.get("model_name")
+    api_base = params.get("api_base") or info.get("api_base")
+    if not model_id and not api_base:
+        return None
+
+    provider = PROVIDER_UNKNOWN
+    try:
+        import redpill_tee
+
+        upstream = redpill_tee.upstream_for({**params, "model_info": row_info}, api_base)
+    except ValueError:
+        upstream = None  # a row naming two origins: not KubeTEE, not one provider
+    except Exception:  # noqa: BLE001  # guard module absent: decide by KubeTEE evidence only
+        upstream = None
+    if upstream is not None:
+        provider = upstream.origin
+    else:
+        host = _backend_host(api_base) if api_base else None
+        on_kubetee_domain = bool(host) and str(host).endswith(_KUBETEE_INFERENCE_SUFFIX)
+        tags = _row_tags(params, row_info)
+        foreign_origin = any(t.startswith("origin=") and t != _KUBETEE_ORIGIN_TAG for t in tags)
+        if not foreign_origin and (_KUBETEE_ORIGIN_TAG in tags or on_kubetee_domain):
+            provider = PROVIDER_KUBETEE
+    return {
+        "provider": provider,
+        "name": name or model_id,
+        "model_id": model_id,
+        "api_base": api_base,
+    }
+
+
+def provider_headers(backend: dict[str, Any] | None) -> dict[str, str]:
+    """`X-KubeTEE-Provider` for a response that a deployment served."""
+    if backend is None:
+        return {}
+    return {PROVIDER_HEADER: str(backend["provider"])}
+
+
+def _not_available_label(provider: str) -> str:
+    return f"not available (provider: {provider})"
+
+
 async def _backend_identity_headers(
     data: dict, litellm_call_info: dict | None, nonce: str | None = None
 ) -> dict[str, str]:
@@ -1989,17 +2090,37 @@ async def _backend_identity_headers(
     model_info = info.get("model_info") or {}
     model_id = info.get("model_id") or model_info.get("model_id")
     api_base = info.get("api_base") or model_info.get("api_base")
+    backend = served_backend(litellm_call_info)
 
-    model_name = None
-    if isinstance(data, dict):
+    # The row or group that SERVED, not the one requested: a fallback serves a
+    # requested name from another group's row.
+    model_name = backend["name"] if backend is not None else None
+    if not model_name and isinstance(data, dict):
         model_name = data.get("model")
     if not model_name and isinstance(model_info, dict):
         model_name = model_info.get("model_name")
+    if backend is not None and backend.get("api_base"):
+        api_base = backend["api_base"]
 
     if model_name or model_id:
         headers["X-KubeTEE-Backend"] = str(model_name or model_id)
     if api_base:
         headers["X-KubeTEE-Backend-Endpoint"] = str(api_base)
+
+    # An outside provider (or one we cannot name) has no KubeTEE backend
+    # evidence: no Trustee EAR, no east-west mTLS, no relayed quote. Say so and
+    # name the provider. Never contact the provider for KubeTEE evidence, and
+    # never fall through to the boot-time or hardware-evidence labels below.
+    if backend is not None and backend["provider"] != PROVIDER_KUBETEE:
+        headers.update(provider_headers(backend))
+        headers["X-KubeTEE-Backend-Attested"] = _not_available_label(str(backend["provider"]))
+        return headers
+    if backend is None:
+        # No deployment served this response (an error before or at the
+        # backend): there is no backend to attest.
+        headers["X-KubeTEE-Backend-Attested"] = "not available (no served backend)"
+        return headers
+    headers.update(provider_headers(backend))
 
     evidence: dict[str, Any] | None = None
     if api_base:
@@ -2303,31 +2424,37 @@ class KubeTEEAttestationLogger(CustomLogger):
         request_headers: dict[str, str] | None = None,
         litellm_call_info: dict[str, Any] | None = None,
     ) -> dict[str, str] | None:
-        """Opt-in inline AMD SEV-SNP evidence on chat responses.
+        """Provider header on every served response; opt-in inline evidence.
 
-        Fires when the client sent X-KubeTEE-Nonce on the request. Returns
-        X-KubeTEE-* headers that LiteLLM merges into the HTTP response.
+        `X-KubeTEE-Provider` names who served (kubetee, redpill, chutes, saygm,
+        or unknown) on every response a deployment served. The inline SNP
+        evidence and proof headers fire when the client sent X-KubeTEE-Nonce
+        or X-KubeTEE-Proof. Returns X-KubeTEE-* headers that LiteLLM merges
+        into the HTTP response.
         """
         headers = request_headers or {}
+        # Every response a deployment served names its provider, with or
+        # without a proof request (kubetee for KubeTEE hardware).
+        served = provider_headers(served_backend(litellm_call_info))
         nonce = _request_header(headers, _NONCE_HEADER)
         raw_nonce = _validate_nonce(nonce)
         if nonce is not None and raw_nonce is None:
             # Malformed nonce: signal, don't fail the completion.
             return _latin1_headers(
-                {"X-KubeTEE-Attestation-Error": "invalid nonce (need 64 hex)"}
+                {**served, "X-KubeTEE-Attestation-Error": "invalid nonce (need 64 hex)"}
             )
         proof_val = (_request_header(headers, _PROOF_HEADER) or "").strip()
         wants_proof = proof_val != ""
         if raw_nonce is None and not wants_proof:
-            return None  # no opt-in header — no-op
+            return _latin1_headers(served) if served else None
 
-        out: dict[str, str] = {}
+        out: dict[str, str] = dict(served)
         try:
             if raw_nonce is not None:
                 payload = await get_attestation_payload(raw_nonce)
                 if payload is None:
                     return _latin1_headers(
-                        {"X-KubeTEE-Attestation-Error": "invalid nonce (need 64 hex)"}
+                        {**served, "X-KubeTEE-Attestation-Error": "invalid nonce (need 64 hex)"}
                     )
                 out.update(
                     _attestation_headers(
@@ -2339,7 +2466,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         except Exception as e:
             # The exception text is free-form and may not be latin-1; sanitize.
             return _latin1_headers(
-                {"X-KubeTEE-Attestation-Error": f"attestation evidence unavailable: {e}"}
+                {**served, "X-KubeTEE-Attestation-Error": f"attestation evidence unavailable: {e}"}
             )
 
         # The routed backend pod's evidence — fetched ONCE and shared by the
