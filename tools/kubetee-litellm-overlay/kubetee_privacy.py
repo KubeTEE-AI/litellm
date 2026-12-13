@@ -107,7 +107,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "and failed attempt); metrics fields stay. Only in-process consumers named one by one (proxy accounting, "
         "limits and routing, Prometheus labels, measured overlay loggers) keep the unscrubbed copy. Legacy "
         "string-named integrations, bare function callbacks and V2 exporters, which would receive the live call "
-        "details, never run.",
+        "details, never run, and an exporter's logging_hook (which receives the live details and replaces them "
+        "with what it returns) is not called.",
     ),
     Invariant(
         "request-debug",
@@ -116,6 +117,12 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     Invariant(
         "stdout-floor",
         "LiteLLM's loggers never emit records below INFO.",
+    ),
+    Invariant(
+        "guardrail-types",
+        "Only guardrails that run inside the gateway (type tool_permission) can be created, whether from the "
+        "config, the database or the admin API; a guardrail type that sends the request to an outside service is "
+        "refused.",
     ),
     Invariant(
         "startup-config",
@@ -128,6 +135,9 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     ),
 )
 
+# Guardrail types that run inside the gateway; others call an outside service with the request.
+ALLOWED_GUARDRAILS: Final = frozenset({"tool_permission"})
+
 WITHHELD: Final = "[withheld by kubetee_privacy]"
 EMPTY_JSON: Final = "{}"
 _MARKER: Final = "_kubetee_privacy"
@@ -139,6 +149,7 @@ REDACT_MODULE: Final = "litellm.litellm_core_utils.redact_messages"
 PRE_CALL_MODULE: Final = "litellm.proxy.litellm_pre_call_utils"
 LOGGING_MODULE: Final = "litellm.litellm_core_utils.litellm_logging"
 CUSTOM_LOGGER_MODULE: Final = "litellm.integrations.custom_logger"
+GUARDRAIL_REGISTRY_MODULE: Final = "litellm.proxy.guardrails.guardrail_registry"
 CUSTOM_LOGGER_V2_MODULE: Final = "litellm.integrations.custom_logger_v2.logger"
 LITELLM_LOGGERS: Final = ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router")
 # The measured overlay modules whose loggers the config may name.
@@ -673,11 +684,42 @@ def _receiver(function: Callable[..., Any], kwargs_index: int, messages_index: i
     return _marked(hook)
 
 
+# Hooks that receive the live call details and the result and return the pair
+# LiteLLM logs from then on (meant for masking). An exporter's override is not
+# called: it would see the live details, and what it returns would replace them
+# for every later callback. The details and result come back unchanged.
+_MASKING_HOOKS: Final = ("logging_hook", "async_logging_hook")
+
+
+def _skipped_for_exporters(function: Callable[..., Any]) -> Callable[..., Any]:
+    if inspect.iscoroutinefunction(function):
+
+        @functools.wraps(function)
+        async def async_hook(self: Any, kwargs: Any, result: Any, call_type: Any = None, **kw: Any) -> Any:
+            if is_in_process_consumer(self):
+                return await function(self, kwargs, result, call_type, **kw)
+            return kwargs, result
+
+        return _marked(async_hook)
+
+    @functools.wraps(function)
+    def hook(self: Any, kwargs: Any, result: Any, call_type: Any = None, **kw: Any) -> Any:
+        if is_in_process_consumer(self):
+            return function(self, kwargs, result, call_type, **kw)
+        return kwargs, result
+
+    return _marked(hook)
+
+
 def _wrap_receivers(cls: type) -> None:
     for name, (kwargs_index, messages_index) in _RECEIVER_HOOKS.items():
         function = cls.__dict__.get(name)
         if inspect.isfunction(function) and not _is_marked(function):
             setattr(cls, name, _receiver(function, kwargs_index, messages_index))
+    for name in _MASKING_HOOKS:
+        function = cls.__dict__.get(name)
+        if inspect.isfunction(function) and not _is_marked(function):
+            setattr(cls, name, _skipped_for_exporters(function))
 
 
 def _subclasses(cls: type) -> list[type]:
@@ -696,7 +738,7 @@ def unwrapped_receivers(cls: type) -> list[str]:
     return [
         f"{subclass.__module__}.{subclass.__qualname__}.{name}"
         for subclass in _subclasses(cls)
-        for name in _RECEIVER_HOOKS
+        for name in (*_RECEIVER_HOOKS, *_MASKING_HOOKS)
         if inspect.isfunction(subclass.__dict__.get(name)) and not _is_marked(subclass.__dict__[name])
     ]
 
@@ -730,6 +772,32 @@ def install_custom_logger(module: Any) -> None:
         _wrap_receivers(subclass)
 
 
+def guardrail_type(guardrail: Mapping[str, object]) -> object:
+    params: Final = guardrail.get("litellm_params")
+    if isinstance(params, Mapping):
+        return params.get("guardrail")
+    return getattr(params, "guardrail", None)
+
+
+def install_guardrail_registry(module: Any) -> None:
+    """Every guardrail LiteLLM creates (config, database poll, admin API) must be an allowed type."""
+    handler: Final = module.InMemoryGuardrailHandler
+    original: Final = handler.initialize_guardrail
+    if _is_marked(original):
+        return
+
+    def initialize_guardrail(self: Any, guardrail: Any, *args: Any, **kw: Any) -> Any:
+        kind = guardrail_type(guardrail) if isinstance(guardrail, Mapping) else None
+        if kind not in ALLOWED_GUARDRAILS:
+            raise ValueError(
+                f"kubetee_privacy: guardrail type {kind!r} is not allowed "
+                f"(allowed: {', '.join(sorted(ALLOWED_GUARDRAILS))})"
+            )
+        return original(self, guardrail, *args, **kw)
+
+    handler.initialize_guardrail = _marked(functools.wraps(original)(initialize_guardrail))
+
+
 class _InfoFloor(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         return record.levelno >= logging.INFO
@@ -753,6 +821,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (PRE_CALL_MODULE, install_pre_call),
     (LOGGING_MODULE, install_logging),
     (CUSTOM_LOGGER_MODULE, install_custom_logger),
+    (GUARDRAIL_REGISTRY_MODULE, install_guardrail_registry),
 )
 
 
@@ -775,6 +844,7 @@ def assert_installed() -> None:
     pre_call: Final = importlib.import_module(PRE_CALL_MODULE)
     custom_logger: Final = importlib.import_module(CUSTOM_LOGGER_MODULE)
     track_cost: Final = importlib.import_module("litellm.proxy.hooks.proxy_track_cost_callback")
+    guardrail_registry: Final = importlib.import_module(GUARDRAIL_REGISTRY_MODULE)
     request_debug: Final = logging_module.Logging.__dict__.get("litellm_request_debug")
     checks: Final = (
         ("prompt storage gate", spend.should_store_prompts_and_responses_in_spend_logs),
@@ -794,6 +864,7 @@ def assert_installed() -> None:
             "callback hook wrapper",
             getattr(custom_logger.CustomLogger.__dict__.get("__init_subclass__"), "__func__", None),
         ),
+        ("guardrail type allowlist", guardrail_registry.InMemoryGuardrailHandler.initialize_guardrail),
     )
     for name, patched in checks:
         if not _is_marked(patched):
@@ -812,8 +883,6 @@ def assert_installed() -> None:
 
 # Config callbacks the gateway may load: metrics, and measured overlay loggers.
 ALLOWED_CALLBACKS: Final = frozenset({"prometheus"})
-# Guardrail types that run inside the gateway; others call an outside service with the request.
-ALLOWED_GUARDRAILS: Final = frozenset({"tool_permission"})
 _CALLBACK_KEYS: Final = ("callbacks", "success_callback", "failure_callback", "service_callback", "input_callback")
 _TRUTHY_STRINGS: Final = frozenset({"1", "true", "yes", "on"})
 # Read by LiteLLM before (CONFIG_FILE_PATH wins over --config) or instead of the config file.
@@ -895,8 +964,7 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
         violations.append("guardrails must be a list")
     else:
         for index, guardrail in enumerate(guardrails):
-            params = guardrail.get("litellm_params") if isinstance(guardrail, Mapping) else None
-            kind = params.get("guardrail") if isinstance(params, Mapping) else None
+            kind = guardrail_type(guardrail) if isinstance(guardrail, Mapping) else None
             if kind not in ALLOWED_GUARDRAILS:
                 violations.append(
                     f"guardrails[{index}] type {kind!r} is not allowed (allowed: {', '.join(sorted(ALLOWED_GUARDRAILS))})"
@@ -1014,6 +1082,7 @@ __all__ = [
     "check_config",
     "config_violations",
     "environment_violations",
+    "guardrail_type",
     "install_on_import",
     "is_in_process_consumer",
     "proxy_arguments",

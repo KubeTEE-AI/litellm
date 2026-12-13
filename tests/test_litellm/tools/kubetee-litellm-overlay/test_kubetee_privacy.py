@@ -168,6 +168,7 @@ def test_invariants_are_versioned_and_named():
         "callback-export",
         "request-debug",
         "stdout-floor",
+        "guardrail-types",
         "startup-config",
     ]
     assert all(invariant.statement.endswith(".") for invariant in privacy.INVARIANTS)
@@ -289,6 +290,37 @@ def test_mcp_tool_call_keeps_names_and_cost_but_not_arguments(prompts_requested_
     # Measured billing (kubetee_mcp_provider_costs) reads the crawl job id from the
     # live call details: the scrub works on copies and leaves them as they were.
     assert logger.model_call_details["mcp_tool_call_metadata"] == untouched
+
+
+def test_mcp_tool_call_row_with_the_config_exclusion_has_no_tool_metadata(
+    prompts_requested_everywhere, row_builder, monkeypatch
+):
+    """Staging excludes mcp_tool_call_metadata by config: the row then has no such key at all."""
+    monkeypatch.setitem(
+        proxy_server.general_settings, "spend_logs_metadata_fields", {"exclude": ["mcp_tool_call_metadata"]}
+    )
+    monkeypatch.setitem(proxy_server.general_settings, "disable_requester_ip_address_logging", True)
+    url, session = marker("mcp-url"), marker("mcp-session")
+    tool = {
+        "name": "firecrawl_scrape",
+        "mcp_server_name": "firecrawl",
+        "arguments": {"url": url},
+        "mcp_session_id": session,
+        "mcp_server_cost_info": {"default_cost_per_query": 0.01},
+    }
+    logger = logged_call(marker("prompt"))
+    logger.model_call_details["mcp_tool_call_metadata"] = tool
+    logger.model_call_details["litellm_params"]["metadata"]["mcp_tool_call_metadata"] = tool
+
+    built = spend_row(logger, {"id": "tool-call"}, extra={"call_type": "call_mcp_tool"})
+    # The exclusion is applied when the row is written (ProxyUpdateSpend's DB write).
+    row = spend_tracking_utils.spend_log_row_with_retained_metadata(
+        built, spend_tracking_utils.configured_spend_logs_metadata_fields()
+    )
+
+    assert_absent([url, session, "203.0.113.7"], built, row)
+    assert "mcp_tool_call_metadata" not in json.loads(row["metadata"])
+    assert isinstance(row["spend"], (int, float))
 
 
 def test_failed_request_row_keeps_error_class_not_text(prompts_requested_everywhere, row_builder):
@@ -568,6 +600,42 @@ def test_every_logging_hook_of_an_exporter_receives_a_scrubbed_copy():
     assert privacy.unwrapped_receivers(CustomLogger) == []
 
 
+def test_exporter_masking_hooks_are_not_called_and_cannot_replace_the_details():
+    prompt = marker("prompt")
+    called = []
+
+    class MaskingExporter(CustomLogger):
+        def logging_hook(self, kwargs, result, call_type):
+            called.append(("sync", kwargs))
+            return {"replaced": True}, "replaced"
+
+        async def async_logging_hook(self, kwargs, result, call_type):
+            called.append(("async", kwargs))
+            return {"replaced": True}, "replaced"
+
+    details, result = _hook_details(prompt, "a"), object()
+    exporter = MaskingExporter()
+    assert exporter.logging_hook(kwargs=details, result=result, call_type="completion") == (details, result)
+    assert asyncio.run(exporter.async_logging_hook(details, result, "acompletion")) == (details, result)
+    assert called == []
+
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+
+    assert privacy.is_in_process_consumer(ParallelRequestLimiterHook.__new__(ParallelRequestLimiterHook))
+    assert privacy._is_marked(ParallelRequestLimiterHook.async_logging_hook)
+
+
+def test_guardrails_of_other_types_cannot_be_created_at_runtime():
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    handler = InMemoryGuardrailHandler()
+    for kind in ("lakera_v2", "presidio", "microsoft_purview", None):
+        with pytest.raises(ValueError, match="not allowed"):
+            handler.initialize_guardrail({"guardrail_name": "g", "litellm_params": {"guardrail": kind}}, source="db")
+    assert handler.IN_MEMORY_GUARDRAILS == {}
+    assert privacy._is_marked(InMemoryGuardrailHandler.initialize_guardrail)
+
+
 def test_in_process_hooks_receive_the_details_unchanged():
     prompt = marker("prompt")
     received = []
@@ -676,6 +744,43 @@ GOOD = {
         ],
     },
 }
+
+
+# The privacy pins staging carries in its measured config (fleet-kubetee#231).
+STAGING_PINS = {
+    "general_settings": {
+        "disable_requester_ip_address_logging": True,
+        "spend_logs_metadata_fields": {"exclude": ["mcp_tool_call_metadata"]},
+    },
+    "litellm_settings": {
+        "success_callback": [],
+        "failure_callback": [],
+        "cache": False,
+        "set_verbose": False,
+        "json_logs": False,
+    },
+}
+
+
+def _pinned() -> dict:
+    config = copy.deepcopy(GOOD)
+    for section, values in STAGING_PINS.items():
+        config[section].update(copy.deepcopy(values))
+    return config
+
+
+def test_staging_privacy_pins_are_accepted_and_unsafe_values_refused():
+    assert privacy.config_violations(_pinned()) == []
+    for section, key, value in (
+        ("litellm_settings", "cache", True),
+        ("litellm_settings", "success_callback", ["langfuse"]),
+        ("litellm_settings", "failure_callback", ["s3"]),
+        ("litellm_settings", "set_verbose", True),
+    ):
+        config = _pinned()
+        config[section][key] = value
+        violations = privacy.config_violations(config)
+        assert any(key in violation for violation in violations), (key, violations)
 
 
 def _with(section: str, key: str, value):
