@@ -130,15 +130,32 @@ def assert_installed(app: Any) -> None:
 
 
 class _InstallAfterImport(importlib.abc.MetaPathFinder):
-    """Run ``install(module.app)`` right after ``module_name`` executes in this process."""
+    """Run ``install(module.app)`` right after ``module_name`` executes in this process.
+
+    The spec comes from the finders after this one, so other overlay hooks on the
+    same module (kubetee_privacy's) still run: their loaders run first, then this
+    install. Taking it from ``PathFinder`` directly would skip them.
+    """
 
     def __init__(self, module_name: str) -> None:
         self.module_name = module_name
 
+    def _later_spec(self, fullname: str, path: Any, target: Any) -> importlib.machinery.ModuleSpec | None:
+        finders = list(sys.meta_path)
+        later = finders[finders.index(self) + 1 :] if self in finders else finders
+        for finder in later:
+            find_spec = getattr(finder, "find_spec", None)
+            if find_spec is None:
+                continue
+            spec = find_spec(fullname, path, target)
+            if spec is not None:
+                return spec
+        return None
+
     def find_spec(self, fullname: str, path: Any, target: Any = None) -> importlib.machinery.ModuleSpec | None:
         if fullname != self.module_name:
             return None
-        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        spec = self._later_spec(fullname, path, target)
         if spec is None or spec.loader is None:
             return None
         loader = spec.loader
