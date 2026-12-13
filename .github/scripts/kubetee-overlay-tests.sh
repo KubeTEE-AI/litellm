@@ -105,6 +105,9 @@ spec() {
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;
+        # Reads the installed (pinned) LiteLLM source; imports only kubetee_privacy.
+        test_kubetee_privacy_callback_inventory.py)
+          NET=off ;;
         # The entrypoint's assertion lines in fresh interpreters, with the sitecustomize hooks.
         test_kubetee_entrypoint_asserts.py)
           NET=off ;;
