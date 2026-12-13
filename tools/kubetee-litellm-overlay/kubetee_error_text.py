@@ -98,9 +98,9 @@ _COOLDOWN: Final = re.compile(r"\s*Passed model=[^\n]*?pre-call-checks=\S+,\s*co
 _TRACEBACK_HEAD: Final = re.compile(r"^\s*Traceback \(most recent call last\):\s*$")
 _TRACEBACK_FRAME: Final = re.compile(r"^\s*File \"[^\"]*\", line \d+(?:, in .*)?$")
 _LOG_STAMP: Final = re.compile(r"\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*")
-# Atomic path token (no backtracking into it), anchored at a token start; the
+# Atomic path token, absolute or relative (no backtracking into it), anchored at a token start; the
 # extension is checked in Python, so a long path-like input stays linear.
-_PATH_TOKEN: Final = re.compile(r"(?<![\w.\-+@/\\])(?:[A-Za-z]:)?(?>(?:[/\\][\w.\-+@]+)+)(?::\d+)*:?\s*")
+_PATH_TOKEN: Final = re.compile(r"(?<![\w.\-+@/\\])(?:[A-Za-z]:|(?>[\w.\-+@]+))?(?>(?:[/\\][\w.\-+@]+)+)(?::\d+)*:?\s*")
 _SOURCE_EXT: Final = re.compile(r"\.(?:py|pyx|pyi|cc|cpp|cxx|c|h|hh|hpp|cu|cuh|rs|go|js|ts|java|so)(?::\d+)*:?\s*$")
 _INTERNAL_PATH: Final = re.compile(
     r"(?<![\w/])/(?:sgl-workspace|vllm-workspace|workspace|project|app|opt|usr|root|home|tmp|models|mnt|var|srv"
@@ -398,7 +398,11 @@ def clean_message(
     model_group: str | None = None,
 ) -> tuple[str, str | None]:
     """``(client message, param)`` for one error message; param is None unless one field is named."""
-    text = message[:CLEAN_MAX].replace("\r\n", "\n")
+    text = message
+    if len(text) > CLEAN_MAX:
+        # Never leave half a host or path at the cut, where the patterns would miss it.
+        text = re.sub(r"\S*\Z", "", text[:CLEAN_MAX]) + " …"
+    text = text.replace("\r\n", "\n")
     text = text.split(_ROUTER_OUTCOME, 1)[0]
     text = _ORIGINAL_EXCEPTION.sub("", text)
     text = _RETRIED.sub("", text)

@@ -564,3 +564,31 @@ def test_cleaning_stays_bounded_on_hostile_input(hostile):
     cleaned, _ = et.clean_message(hostile)
     assert time.perf_counter() - started < 1.0
     assert len(cleaned) <= et.CLEAN_MAX
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "vllm/entrypoints/openai/serving_chat.py:212",
+        "sglang/srt/entrypoints/http_server.py",
+        "/sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py:1914:",
+        "C:\\build\\project\\cpp\\json_schema_converter.cc:4175",
+        "./src/main.rs:10",
+    ],
+)
+def test_relative_and_absolute_source_paths_are_removed(path):
+    cleaned, _ = et.clean_message(f"engine failed at {path} while parsing")
+    assert cleaned == "engine failed at while parsing", cleaned
+
+
+def test_url_paths_without_a_source_extension_stay():
+    cleaned, _ = et.clean_message("Call `/v1/models` or see docs/providers for the list.")
+    assert "`/v1/models`" in cleaned and "docs/providers" in cleaned
+
+
+def test_a_host_cut_by_the_length_cap_is_not_left_half_visible():
+    host = "backend-1.cluster-a.inference.kubetee.ai"
+    for shift in range(0, len(host) + 1, 4):
+        message = "x " * ((et.CLEAN_MAX - shift) // 2) + host + " tail"
+        cleaned, _ = et.clean_message(message)
+        assert "cluster-a" not in cleaned and "backend-1" not in cleaned, shift
