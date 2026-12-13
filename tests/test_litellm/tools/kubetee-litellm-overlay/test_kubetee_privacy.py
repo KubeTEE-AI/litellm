@@ -167,6 +167,7 @@ def test_invariants_are_versioned_and_named():
         "message-redaction",
         "callback-export",
         "request-debug",
+        "alerting-off",
         "stdout-floor",
         "guardrail-types",
         "startup-config",
@@ -343,6 +344,118 @@ def test_failed_request_row_keeps_error_class_not_text(prompts_requested_everywh
     assert error_information.get("error_class") == "BadRequestError"
     assert error_information.get("error_message") in (None, privacy.WITHHELD)
     assert not error_information.get("traceback")
+
+
+def test_latest_turn_prompt_storage_writes_no_content(prompts_requested_everywhere, row_builder, monkeypatch):
+    """spend_logs_prompt_storage (which the database could set) stores nothing once the gate is shut."""
+    monkeypatch.setitem(proxy_server.general_settings, "spend_logs_prompt_storage", "latest_turn")
+    prompt, answer = marker("prompt"), marker("answer")
+    response = litellm.ModelResponse(
+        model="gpt-4o-mini",
+        choices=[{"message": {"role": "assistant", "content": answer}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+    )
+    row = spend_row(logged_call(prompt), response)
+    assert_absent([prompt, answer], row)
+    assert row["messages"] == "{}" and row["response"] == "{}"
+
+
+# Metadata keys a spend-log row carries on the pinned base image: the same set for both builders and for
+# success, failure and MCP rows.
+# The metadata scrub drops named keys and keeps the rest: a base-image bump that adds
+# a key fails here until someone reads what the new key holds.
+RECORDED_ROW_METADATA_KEYS = sorted(
+    [
+        "actor_agent_id",
+        "additional_usage_values",
+        "agent_execution_mode",
+        "applied_guardrails",
+        "attempted_fallbacks",
+        "attempted_retries",
+        "autorouter_baseline_observation",
+        "autorouter_savings",
+        "autorouter_savings_estimate",
+        "azure_spillover",
+        "batch_failed_requests",
+        "batch_models",
+        "batch_successful_requests",
+        "billed_retry_attempt",
+        "billing_agent_id",
+        "claude_subscription_usage",
+        "cold_storage_object_key",
+        "compression_savings",
+        "cost_breakdown",
+        "error_information",
+        "eval_information",
+        "guardrail_information",
+        "internal_call_origin",
+        "kubernetes_pod_routing",
+        "litellm_call_id",
+        "litellm_gateway_injected_cache",
+        "litellm_overhead_time_ms",
+        "litellm_roi_estimator",
+        "max_retries",
+        "mcp_tool_call_metadata",
+        "model_map_information",
+        "original_model_group",
+        "proxy_server_request",
+        "requester_ip_address",
+        "router_metadata",
+        "routing_decision",
+        "spend_logs_metadata",
+        "status",
+        "target_agent_id",
+        "usage_object",
+        "used_client_oauth_token",
+        "user_agent",
+        "user_api_key",
+        "user_api_key_alias",
+        "user_api_key_customer_usage",
+        "user_api_key_org_id",
+        "user_api_key_project_alias",
+        "user_api_key_project_id",
+        "user_api_key_team_alias",
+        "user_api_key_team_id",
+        "user_api_key_user_email",
+        "user_api_key_user_id",
+        "vector_store_request_metadata",
+        "verified_human_user_id",
+    ]
+)
+
+
+def _row_metadata_keys(case: str) -> list[str]:
+    if case == "success":
+        response = litellm.ModelResponse(
+            model="gpt-4o-mini",
+            choices=[{"message": {"role": "assistant", "content": "a"}}],
+            usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        )
+        row = spend_row(logged_call("p"), response)
+    elif case == "failure":
+        from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata
+
+        error = litellm.BadRequestError(message="bad", model="gpt-4o-mini", llm_provider="openai")
+        key = UserAPIKeyAuth(api_key="hashed-key", key_alias="privacy-test", team_id="team-1")
+        logger = logged_call("p", extra_metadata=dict(_failure_metadata(key, error, "Traceback")))
+        row = spend_row(logger, error, status="failure", error_str=str(error), exception=error)
+    else:
+        tool = {"name": "t", "mcp_server_name": "s", "arguments": {}, "mcp_server_cost_info": {}}
+        logger = logged_call("p")
+        logger.model_call_details["mcp_tool_call_metadata"] = tool
+        logger.model_call_details["litellm_params"]["metadata"]["mcp_tool_call_metadata"] = tool
+        row = spend_row(logger, {"id": "tool-call"}, extra={"call_type": "call_mcp_tool"})
+    return sorted(json.loads(row["metadata"]))
+
+
+def test_row_metadata_keys_are_the_recorded_set(row_builder):
+    for case in ("success", "failure", "mcp"):
+        keys = _row_metadata_keys(case)
+        added, gone = (
+            sorted(set(keys) - set(RECORDED_ROW_METADATA_KEYS)),
+            sorted(set(RECORDED_ROW_METADATA_KEYS) - set(keys)),
+        )
+        assert keys == RECORDED_ROW_METADATA_KEYS, f"{row_builder} {case} row: new keys {added}, missing keys {gone}"
 
 
 def test_guardrail_and_vector_store_text_is_scrubbed():
@@ -664,6 +777,118 @@ def test_legacy_guardrails_and_settings_callbacks_load_only_allowed_names(monkey
     assert any("refusing to load callbacks" in record.getMessage() for record in caplog.records)
 
 
+def test_alerting_cannot_be_turned_on_and_sends_nothing(monkeypatch):
+    """The config or the database (``_apply_alerting_settings``) can set alerting: it stays off and sends nothing."""
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.proxy.utils import ProxyLogging
+
+    prompt = marker("alert-prompt")
+    proxy_logging = ProxyLogging(user_api_key_cache=proxy_server.user_api_key_cache)
+    sent: list[object] = []
+
+    async def record(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "send_alert", record)
+    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "response_taking_too_long", record)
+    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "failed_tracking_alert", record)
+    error = litellm.InternalServerError(message=f"provider echoed {prompt}", model="m", llm_provider="openai")
+
+    async def run():
+        proxy_logging.update_values(
+            alerting=["slack", "webhook", "email"],
+            alert_types=["llm_exceptions", "db_exceptions", "llm_too_slow", "failed_tracking_spend"],
+            alert_to_webhook_url={"llm_exceptions": "https://alerts.invalid/hook"},
+        )
+        await proxy_logging.post_call_failure_hook(
+            request_data={"litellm_call_id": "c", "metadata": {}, "messages": [{"role": "user", "content": prompt}]},
+            original_exception=error,
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        )
+        await proxy_logging.failure_handler(error, 0.1, "acompletion")
+        await proxy_logging.alerting_handler(message=prompt, level="High", alert_type="llm_exceptions")
+        proxy_logging._init_response_taking_too_long_task(data={"messages": prompt})
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert sent == []
+    assert proxy_logging.alerting is None and proxy_logging.slack_alerting_instance.alerting is None
+    assert SlackAlerting(alerting=["slack"]).alerting is None
+
+    # The config's alerting integrations (a v1 alerting logger per name) are not loaded either.
+    before = list(litellm.callbacks)
+    proxy_server.ProxyConfig()._load_alerting_settings({"alerting": ["pagerduty", "slack"]})
+    assert list(litellm.callbacks) == before
+
+
+def _call_details_with_parameters(prompt_markers: dict[str, str]) -> dict:
+    optional_params = {
+        "temperature": 0.2,
+        "max_tokens": 64,
+        "seed": 7,
+        "stream": False,
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "lookup", "description": prompt_markers["tool"], "parameters": {}},
+            }
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "s", "schema": {"description": prompt_markers["schema"]}},
+        },
+        "prediction": {"type": "content", "content": prompt_markers["prediction"]},
+        "stop": [prompt_markers["stop"]],
+        "extra_body": {"note": prompt_markers["extra"]},
+    }
+    logger = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=NOW,
+        litellm_call_id=str(uuid.uuid4()),
+        function_id="privacy",
+    )
+    logger.update_environment_variables(
+        optional_params=optional_params,
+        custom_llm_provider="openai",
+        litellm_params={"metadata": {"user_api_key_hash": "hashed-key"}},
+    )
+    response = litellm.ModelResponse(
+        model="gpt-4o-mini",
+        choices=[{"message": {"role": "assistant", "content": "ok"}}],
+        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    )
+    standard = get_standard_logging_object_payload(
+        kwargs=logger.model_call_details,
+        init_response_obj=response,
+        start_time=NOW,
+        end_time=NOW,
+        logging_obj=logger,
+        status="success",
+    )
+    return {**logger.model_call_details, "standard_logging_object": standard}
+
+
+def test_exporters_get_only_scalar_sampling_parameters():
+    markers = {name: marker(name) for name in ("tool", "schema", "prediction", "stop", "extra")}
+    details = _call_details_with_parameters(markers)
+    # Upstream hands these to every callback: the markers are really there before the scrub.
+    assert all(value in json.dumps(details, default=str) for value in markers.values())
+
+    exported = privacy.scrub_callback_kwargs(details)
+
+    assert_absent(list(markers.values()), exported)
+    kept = {"temperature": 0.2, "max_tokens": 64, "seed": 7, "stream": False}
+    assert exported["optional_params"] == kept
+    assert exported["standard_logging_object"]["model_parameters"] == kept
+    assert exported["standard_logging_object"]["standard_built_in_tools_params"] is None
+    assert exported["model"] == "gpt-4o-mini" and exported["standard_logging_object"]["total_tokens"] == 2
+    assert "tools" in details and details["optional_params"]["tools"]  # the live details are untouched
+    assert privacy.scrub_model_parameters({"temperature": [1], "top_p": 0.9, "user": "u"}) == {"top_p": 0.9}
+
+
 def test_in_process_hooks_receive_the_details_unchanged():
     prompt = marker("prompt")
     received = []
@@ -756,9 +981,29 @@ def test_litellm_loggers_never_emit_below_info(caplog):
 
 # --- startup-config ----------------------------------------------------------
 
-GOOD = {
-    "general_settings": {"store_prompts_in_spend_logs": False},
+# Every pin the startup check requires, as literal values (a key the config sets is config-owned).
+REQUIRED_PINS = {
+    "general_settings": {
+        "alerting": [],
+        "disable_requester_ip_address_logging": True,
+        "spend_logs_metadata_fields": {"exclude": ["mcp_tool_call_metadata"]},
+    },
     "litellm_settings": {
+        "success_callback": [],
+        "failure_callback": [],
+        "cache": False,
+        "set_verbose": False,
+        "json_logs": False,
+        "json_logs_include_request": False,
+        "enable_end_user_cost_tracking_prometheus_only": False,
+        "custom_prometheus_metadata_labels": [],
+    },
+}
+
+GOOD = {
+    "general_settings": {"store_prompts_in_spend_logs": False, **REQUIRED_PINS["general_settings"]},
+    "litellm_settings": {
+        **REQUIRED_PINS["litellm_settings"],
         "turn_off_message_logging": True,
         "log_raw_request_response": False,
         "callbacks": [
@@ -774,7 +1019,7 @@ GOOD = {
 }
 
 
-# The privacy pins staging carries in its measured config (fleet-kubetee#231).
+# The privacy pins staging carries since fleet-kubetee#231; the pins it does not carry yet are refused by name.
 STAGING_PINS = {
     "general_settings": {
         "disable_requester_ip_address_logging": True,
@@ -790,25 +1035,45 @@ STAGING_PINS = {
 }
 
 
-def _pinned() -> dict:
+def test_staging_pins_and_unsafe_values():
     config = copy.deepcopy(GOOD)
+    for section, values in REQUIRED_PINS.items():
+        for key in values:
+            config[section].pop(key)
     for section, values in STAGING_PINS.items():
         config[section].update(copy.deepcopy(values))
-    return config
-
-
-def test_staging_privacy_pins_are_accepted_and_unsafe_values_refused():
-    assert privacy.config_violations(_pinned()) == []
+    missing = [v.split(" must ")[0] for v in privacy.config_violations(config)]
+    assert missing == [
+        "litellm_settings.json_logs_include_request",
+        "litellm_settings.enable_end_user_cost_tracking_prometheus_only",
+        "litellm_settings.custom_prometheus_metadata_labels",
+        "general_settings.alerting",
+    ]
     for section, key, value in (
         ("litellm_settings", "cache", True),
         ("litellm_settings", "success_callback", ["langfuse"]),
         ("litellm_settings", "failure_callback", ["s3"]),
         ("litellm_settings", "set_verbose", True),
     ):
-        config = _pinned()
-        config[section][key] = value
-        violations = privacy.config_violations(config)
+        unsafe = copy.deepcopy(GOOD)
+        unsafe[section][key] = value
+        violations = privacy.config_violations(unsafe)
         assert any(key in violation for violation in violations), (key, violations)
+
+
+_PINNED = [(section, key) for section, values in REQUIRED_PINS.items() for key in values]
+
+
+@pytest.mark.parametrize("section,key", _PINNED, ids=[key for _, key in _PINNED])
+@pytest.mark.parametrize("value", [..., None, "os.environ/PRIVACY_SETTING", "false", "true", 0])
+def test_each_required_pin_must_be_its_literal_safe_value(section, key, value):
+    """Absent, null, an environment reference or a look-alike string leaves the key to the database: refused."""
+    if value == REQUIRED_PINS[section][key] and type(value) is type(REQUIRED_PINS[section][key]):
+        pytest.skip("the safe value itself")
+    if key.endswith("_callback") and value is None:
+        pytest.skip("a null callback list is a present key and enables nothing")
+    violations = privacy.config_violations(_with(section, key, value))
+    assert any(key in violation for violation in violations), (key, value, violations)
 
 
 def _with(section: str, key: str, value):

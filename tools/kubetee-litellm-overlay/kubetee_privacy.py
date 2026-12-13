@@ -41,13 +41,23 @@ What it does (``INVARIANTS`` below is the versioned list):
    never run. The shared in-memory call details keep the MCP arguments,
    because measured billing (``kubetee_mcp_provider_costs``) reads a crawl
    job id from them before anything is logged.
+   Request parameters reach an exporter only as an allowlist of scalar
+   sampling and size settings: tool definitions, response schemas, stop
+   sequences, prediction content and request metadata are dropped.
 4. A request's ``litellm_request_debug`` cannot make the gateway print the
    provider request (a curl command with the body) or the raw response.
+   Alerting is off: ``ProxyLogging.alerting`` and ``SlackAlerting.alerting``
+   always read None and the config's alerting integrations are not loaded,
+   whatever the config or the database sets, so no alert (which can carry a
+   provider error that echoes the request) leaves the gateway.
 5. LiteLLM's loggers never emit below INFO, whatever ``LITELLM_LOG``,
    ``--detailed_debug`` or a runtime ``setLevel`` says.
 6. The gateway refuses to start unless its measured config pins the no-logging
    settings and enables no content exporter (``check_config``, run by
-   kubetee-entrypoint.sh before LiteLLM starts).
+   kubetee-entrypoint.sh before LiteLLM starts). A key the config file sets is
+   owned by the config and the database cannot change it, so the check
+   requires an explicit literal safe value for each setting the database
+   could otherwise turn on (a string such as ``os.environ/X`` is refused).
 
 Nothing here touches billing, cost, Prometheus metrics, attestation or the
 response stream: the scrubs run on logging copies after the call, add no
@@ -104,7 +114,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "callback-export",
         "Every exporting callback, key and team callbacks included, receives no request or response content "
         "and the spend-log metadata scrub in every logging event (pre-call, post-call, stream, success, failure "
-        "and failed attempt); metrics fields stay. Only in-process consumers named one by one (proxy accounting, "
+        "and failed attempt); metrics fields stay. Request parameters reach it only as scalar sampling and size "
+        "settings (no tool definitions, response schemas, stop sequences, prediction content or request metadata). Only in-process consumers named one by one (proxy accounting, "
         "limits and routing, Prometheus labels, measured overlay loggers) keep the unscrubbed copy. Legacy "
         "string-named integrations, bare function callbacks and V2 exporters, which would receive the live call "
         "details, never run, and an exporter's logging_hook (which receives the live details and replaces them "
@@ -113,6 +124,11 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     Invariant(
         "request-debug",
         "A request cannot make the gateway print the provider request or the raw provider response.",
+    ),
+    Invariant(
+        "alerting-off",
+        "No alert leaves the gateway: the proxy's alerting reads as off and the config's alerting integrations "
+        "are not loaded, whatever the config or the database sets.",
     ),
     Invariant(
         "stdout-floor",
@@ -129,10 +145,13 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "startup-config",
         "The gateway does not start unless it runs the LiteLLM proxy on the one config file LiteLLM will load "
         "(read with LiteLLM's own command-line parser, no include, no config from the environment or a bucket), "
-        "and that config sets store_prompts_in_spend_logs: false, turn_off_message_logging: true and "
-        "log_raw_request_response: false, and enables no content exporter (callback or guardrail outside the "
-        "allowlist, response cache, verbose or debug logging, tracing, alerting, end-user or request-metadata "
-        "metric labels).",
+        "and that config pins, as literal values the database cannot override, store_prompts_in_spend_logs: false, "
+        "turn_off_message_logging: true, log_raw_request_response: false, success_callback and failure_callback "
+        "(allowed entries only), cache, set_verbose, json_logs, json_logs_include_request and "
+        "enable_end_user_cost_tracking_prometheus_only: false, custom_prometheus_metadata_labels: [], alerting: [], "
+        "disable_requester_ip_address_logging: true and a spend_logs_metadata_fields exclude of "
+        "mcp_tool_call_metadata, and enables no content exporter (callback or guardrail outside the allowlist, "
+        "legacy guardrails, prompt storage mode, verbose or debug logging, tracing).",
     ),
 )
 
@@ -152,6 +171,9 @@ LOGGING_MODULE: Final = "litellm.litellm_core_utils.litellm_logging"
 CUSTOM_LOGGER_MODULE: Final = "litellm.integrations.custom_logger"
 GUARDRAIL_REGISTRY_MODULE: Final = "litellm.proxy.guardrails.guardrail_registry"
 CALLBACK_UTILS_MODULE: Final = "litellm.proxy.common_utils.callback_utils"
+PROXY_UTILS_MODULE: Final = "litellm.proxy.utils"
+SLACK_ALERTING_MODULE: Final = "litellm.integrations.SlackAlerting.slack_alerting"
+PROXY_SERVER_MODULE: Final = "litellm.proxy.proxy_server"
 CUSTOM_LOGGER_V2_MODULE: Final = "litellm.integrations.custom_logger_v2.logger"
 LITELLM_LOGGERS: Final = ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router")
 # The measured overlay modules whose loggers the config may name.
@@ -329,12 +351,86 @@ _CALLBACK_BLANKED: Final[tuple[tuple[str, object], ...]] = (
 )
 
 
+# Request parameters an exporter may see: scalar sampling and size settings.
+# Everything else (tools and functions, response_format schemas, prediction,
+# stop sequences, user, metadata, extra_body, ...) can carry request content.
+_MODEL_PARAMETERS_KEPT: Final = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "max_new_tokens",
+        "n",
+        "stream",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "logprobs",
+        "top_logprobs",
+        "parallel_tool_calls",
+        "reasoning_effort",
+        "service_tier",
+    }
+)
+# Call-detail keys LiteLLM sets itself; an optional parameter of the same name does not remove them.
+_CALL_DETAIL_KEYS: Final = frozenset(
+    {
+        "model",
+        "messages",
+        "optional_params",
+        "litellm_params",
+        "start_time",
+        "end_time",
+        "stream",
+        "user",
+        "call_type",
+        "litellm_call_id",
+        "completion_start_time",
+        "standard_callback_dynamic_params",
+        "standard_logging_object",
+        "custom_llm_provider",
+        "response_cost",
+    }
+)
+
+
+def _is_scalar(value: object) -> bool:
+    return value is None or isinstance(value, bool | int | float | str)
+
+
+def scrub_model_parameters(value: object) -> dict[str, object]:
+    """Only the allowlisted scalar sampling and size parameters of a parameter mapping."""
+    if not isinstance(value, Mapping):
+        return {}
+    return {key: item for key, item in value.items() if key in _MODEL_PARAMETERS_KEPT and _is_scalar(item)}
+
+
 def scrub_callback_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:
     """The copy an exporting callback receives: the row-builder scrub, and no request or response content."""
     scrubbed: Final = scrub_logging_kwargs(kwargs)
     for key, blank in _CALLBACK_BLANKED:
         if scrubbed.get(key) is not None:
             scrubbed[key] = blank
+    optional: Final = scrubbed.get("optional_params")
+    if isinstance(optional, Mapping):
+        kept = scrub_model_parameters(optional)
+        # LiteLLM also spreads the optional parameters over the top level of the call details.
+        for key in optional.keys() - kept.keys() - _CALL_DETAIL_KEYS:
+            scrubbed.pop(key, None)
+        scrubbed["optional_params"] = kept
+    payload: Final = scrubbed.get("standard_logging_object")
+    if isinstance(payload, Mapping):
+        stripped = dict(payload)
+        if "model_parameters" in stripped:
+            stripped["model_parameters"] = scrub_model_parameters(stripped["model_parameters"])
+        if stripped.get("standard_built_in_tools_params") is not None:
+            stripped["standard_built_in_tools_params"] = None
+        scrubbed["standard_logging_object"] = stripped
     exception: Final = scrubbed.get("exception")
     if isinstance(exception, BaseException) and not isinstance(exception, WithheldError):
         scrubbed["exception"] = WithheldError(type(exception).__name__)
@@ -499,6 +595,46 @@ def _request_debug_off(self: object) -> bool:
 
 def _ignore_request_debug(self: object, value: object) -> None:
     return None
+
+
+def _alerting_off(self: object) -> None:
+    return None
+
+
+def _ignore_alerting(self: object, value: object) -> None:
+    return None
+
+
+def _pin_alerting_off(cls: Any) -> None:
+    current: Final = cls.__dict__.get("alerting")
+    if not (isinstance(current, property) and _is_marked(current.fget)):
+        cls.alerting = property(_marked(_alerting_off), _ignore_alerting)
+
+
+def install_proxy_alerting(module: Any) -> None:
+    """``ProxyLogging.alerting`` reads None (alerting off) and ignores every value the config or database sets."""
+    _pin_alerting_off(module.ProxyLogging)
+
+
+def install_slack_alerting(module: Any) -> None:
+    _pin_alerting_off(module.SlackAlerting)
+
+
+def install_alerting_loader(module: Any) -> None:
+    """The config's alerting integrations (``general_settings.alerting``) are not loaded."""
+    proxy_config: Final = module.ProxyConfig
+    original: Final = proxy_config._load_alerting_settings
+    if _is_marked(original):
+        return
+
+    def _load_alerting_settings(self: object, general_settings: Any) -> None:
+        alerting = general_settings.get("alerting") if isinstance(general_settings, Mapping) else None
+        if alerting:
+            logging.getLogger("LiteLLM Proxy").error(
+                "kubetee_privacy: alerting %s is not loaded: alerts can carry request text", alerting
+            )
+
+    proxy_config._load_alerting_settings = _marked(functools.wraps(original)(_load_alerting_settings))
 
 
 def install_logging(module: Any) -> None:
@@ -860,6 +996,9 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (CUSTOM_LOGGER_MODULE, install_custom_logger),
     (GUARDRAIL_REGISTRY_MODULE, install_guardrail_registry),
     (CALLBACK_UTILS_MODULE, install_callback_loader),
+    (PROXY_UTILS_MODULE, install_proxy_alerting),
+    (SLACK_ALERTING_MODULE, install_slack_alerting),
+    (PROXY_SERVER_MODULE, install_alerting_loader),
 )
 
 
@@ -885,8 +1024,12 @@ def assert_installed() -> None:
     guardrail_registry: Final = importlib.import_module(GUARDRAIL_REGISTRY_MODULE)
     callback_utils: Final = importlib.import_module(CALLBACK_UTILS_MODULE)
     init_guardrails: Final = importlib.import_module("litellm.proxy.guardrails.init_guardrails")
-    proxy_server: Final = importlib.import_module("litellm.proxy.proxy_server")
+    proxy_server: Final = importlib.import_module(PROXY_SERVER_MODULE)
+    proxy_utils: Final = importlib.import_module(PROXY_UTILS_MODULE)
+    slack_alerting: Final = importlib.import_module(SLACK_ALERTING_MODULE)
     request_debug: Final = logging_module.Logging.__dict__.get("litellm_request_debug")
+    proxy_alerting: Final = proxy_utils.ProxyLogging.__dict__.get("alerting")
+    slack_alerting_flag: Final = slack_alerting.SlackAlerting.__dict__.get("alerting")
     checks: Final = (
         ("prompt storage gate", spend.should_store_prompts_and_responses_in_spend_logs),
         ("prompt storage gate (per call)", spend.should_store_prompts_for_call),
@@ -909,6 +1052,9 @@ def assert_installed() -> None:
         ("callback loader", callback_utils.initialize_callbacks_on_proxy),
         ("callback loader (legacy guardrails)", init_guardrails.initialize_callbacks_on_proxy),
         ("callback loader (proxy config)", proxy_server.initialize_callbacks_on_proxy),
+        ("proxy alerting off", proxy_alerting.fget if isinstance(proxy_alerting, property) else None),
+        ("slack alerting off", slack_alerting_flag.fget if isinstance(slack_alerting_flag, property) else None),
+        ("alerting loader", proxy_server.ProxyConfig._load_alerting_settings),
     )
     for name, patched in checks:
         if not _is_marked(patched):
@@ -966,6 +1112,46 @@ def _callback_violations(section: str, settings: Mapping[str, object]) -> list[s
     return violations
 
 
+# litellm_settings the config must pin to literal false: the database could turn each one on otherwise.
+_REQUIRED_FALSE_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
+    ("cache", "a response cache stores prompts and responses outside the guest"),
+    ("set_verbose", "verbose logging prints request content"),
+    ("json_logs", "pins the log format"),
+    ("json_logs_include_request", "logs would carry request content"),
+    ("enable_end_user_cost_tracking_prometheus_only", "metrics would carry end-user ids"),
+)
+_MCP_METADATA_EXCLUSION: Final = "mcp_tool_call_metadata"
+
+
+def required_pin_violations(general: Mapping[str, object], settings: Mapping[str, object]) -> list[str]:
+    """Settings the config must set to a literal safe value, so the config owns them and the database cannot.
+
+    A key the config file declares is config-owned (``SettingsStore.owned_by_config``):
+    a value stored in the database for it is never applied. A string such as
+    ``os.environ/X`` is refused, because LiteLLM resolves it at load time.
+    """
+    violations: Final[list[str]] = []
+    for key, why in _REQUIRED_FALSE_SETTINGS:
+        if settings.get(key) is not False:
+            violations.append(f"litellm_settings.{key} must be set to false: {why}")
+    for key in ("success_callback", "failure_callback"):
+        if key not in settings:
+            violations.append(f"litellm_settings.{key} must be set ([] or allowed callbacks only)")
+    if settings.get("custom_prometheus_metadata_labels") != []:
+        violations.append(
+            "litellm_settings.custom_prometheus_metadata_labels must be set to []: metrics would carry request metadata"
+        )
+    if general.get("alerting") != []:
+        violations.append("general_settings.alerting must be set to []: alerts can carry request text")
+    if general.get("disable_requester_ip_address_logging") is not True:
+        violations.append("general_settings.disable_requester_ip_address_logging must be set to true")
+    fields: Final = general.get("spend_logs_metadata_fields")
+    exclude: Final = fields.get("exclude") if isinstance(fields, Mapping) else None
+    if not (isinstance(exclude, list) and _MCP_METADATA_EXCLUSION in exclude):
+        violations.append(f"general_settings.spend_logs_metadata_fields.exclude must include {_MCP_METADATA_EXCLUSION}")
+    return violations
+
+
 def config_violations(config: Mapping[str, object]) -> list[str]:
     """Every privacy invariant the config breaks, each naming its setting."""
     general = config.get("general_settings") or {}
@@ -981,26 +1167,13 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
         violations.append("litellm_settings.log_raw_request_response must be false")
     if general.get("spend_logs_prompt_storage") is not None:
         violations.append("general_settings.spend_logs_prompt_storage must not be set")
-    if _truthy(general.get("alerting")):
-        violations.append("general_settings.alerting must not be set (alerts can carry request text)")
+    violations.extend(required_pin_violations(general, settings))
     violations.extend(_callback_violations("litellm_settings", settings))
     team_defaults = settings.get("default_team_settings")
     if isinstance(team_defaults, list):
         for index, team in enumerate(team_defaults):
             if isinstance(team, Mapping):
                 violations.extend(_callback_violations(f"litellm_settings.default_team_settings[{index}]", team))
-    for key, why in (
-        ("cache", "a response cache stores prompts and responses outside the guest"),
-        ("set_verbose", "verbose logging prints request content"),
-        ("json_logs_include_request", "logs would carry request content"),
-        ("enable_end_user_cost_tracking_prometheus_only", "metrics would carry end-user ids"),
-    ):
-        if _truthy(settings.get(key)):
-            violations.append(f"litellm_settings.{key} must not be enabled: {why}")
-    if settings.get("custom_prometheus_metadata_labels"):
-        violations.append(
-            "litellm_settings.custom_prometheus_metadata_labels must be empty: metrics would carry request metadata"
-        )
     if settings.get("guardrails"):
         violations.append(
             "litellm_settings.guardrails must not be set: legacy guardrails load outside callbacks "
@@ -1136,10 +1309,12 @@ __all__ = [
     "is_in_process_consumer",
     "proxy_arguments",
     "proxy_cli_params",
+    "required_pin_violations",
     "scrub_callback_kwargs",
     "scrub_logging_kwargs",
     "scrub_logging_payload",
     "scrub_metadata",
+    "scrub_model_parameters",
     "scrub_row_input",
     "scrub_spend_log_payload",
     "split_callback_names",

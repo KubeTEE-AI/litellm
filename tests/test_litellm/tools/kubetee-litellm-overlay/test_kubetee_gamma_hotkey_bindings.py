@@ -459,6 +459,10 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     proxy_server = _fake_native_header_modules(monkeypatch)
     proxy_server.app = app
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
+    # The privacy patches target the real proxy module; this fake one stands in for it here.
+    privacy_stub = ModuleType("kubetee_privacy")
+    privacy_stub.install_on_import = lambda: None
+    monkeypatch.setitem(sys.modules, "kubetee_privacy", privacy_stub)
     factory_calls = []
     _configure_factory(monkeypatch, _valid_provider_bindings(), factory_calls)
 
