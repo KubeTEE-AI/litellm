@@ -785,6 +785,26 @@ jobs:
               assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
           print('Gamma SDK 11.3.7, adapter and gateway factory import with base dependency precedence verified')
           "
+          # The image's own entrypoint patch assertions with btauth/1 on, as staging
+          # and production run them: the Gamma import hook must not hide another
+          # overlay's hook on the proxy module (kubetee.24 crash-looped on that).
+          # The factory is a stand-in with valid bindings; sitecustomize is the image's.
+          FACTORY_DIR="$(mktemp -d)"
+          cat > "$FACTORY_DIR/entrypoint_test_factory.py" <<'PY'
+          import httpx
+          async def _verify(method, target, headers, body):
+              raise RuntimeError("not used")
+          def build():
+              return {"verify_identity": _verify, "key_for_hotkey": lambda hotkey: "sk-unused",
+                      "receiver_hotkey": "5EKtGWqskt8qBqdAZ78pSWRCYRuYmDc5XbwJPDqH1EpiSTEE", "netuid": 90,
+                      "reconciler_url": "https://reconciler.gamma.svc:8443",
+                      "reconciler_client": lambda: httpx.AsyncClient(), "public_base_url": "https://llm.kubetee.ai"}
+          PY
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v "$FACTORY_DIR:/factory:ro" -e PYTHONPATH=/factory \
+            -e KUBETEE_GAMMA_AUTH_FACTORY=entrypoint_test_factory:build -e LITELLM_LOCAL_MODEL_COST_MAP=True \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'line="$(grep "^/app/.venv/bin/python -c .from litellm.proxy.proxy_server import app" /app/docker/kubetee-entrypoint.sh)"; test -n "$line" && eval "$line" && echo "entrypoint patch assertions pass with btauth/1 on"'
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
