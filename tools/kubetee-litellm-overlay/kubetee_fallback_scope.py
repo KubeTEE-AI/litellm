@@ -16,6 +16,10 @@ public-upstream row runs only when the error that ended the group before it is a
 Any other error raises as it is, with no hop. So does an error this module cannot read: it fails
 closed. Hops between KubeTEE-hosted groups, retries inside a group and order tiers are unchanged.
 
+Scope: the gate sees cross-group hops only. Retries, order tiers and weighted failover stay inside
+one model group, so a group that mixed KubeTEE and public-upstream rows would bypass it. Keep the
+two in separate groups (as every live group is, 2026-12-13) and join them with a fallback.
+
 The gate wraps ``_Driver.allow_fallback`` in ``litellm.router_rust.core``, the host step the Rust
 router core calls before each cross-group fallback target (upstream's
 ``_is_fallback_target_authorized``). The error the hop would answer is the driver's record of the
