@@ -1,0 +1,783 @@
+"""Privacy invariants of the confidential gateway, enforced by measured code.
+
+The gateway's Postgres (spend logs) and Redis run outside the confidential
+guest, and its stdout is readable by the host. Whether request content reaches
+them is decided upstream by settings: ``store_prompts_in_spend_logs``,
+``turn_off_message_logging`` and ``log_raw_request_response`` in the config,
+but also database-stored general settings and environment variables, key and
+team metadata, request headers and request body fields. A client cannot audit
+any of those. This module makes the no-content guarantee a property of the
+image instead, so it follows from the image measurement and this source.
+
+What it does (``INVARIANTS`` below is the versioned list):
+
+1. Spend-log rows never carry content. Both row builders are wrapped: the
+   Rust ledger's row input (``rust_spend_log_rows.spend_log_row_input``,
+   success and failure rows) and the legacy Python builder
+   (``legacy_spend_log_rows.logging_payload``). ``messages``, ``response`` and
+   ``proxy_server_request`` are written as ``"{}"``, and the metadata loses MCP
+   tool arguments, results and session id, error text and tracebacks,
+   guardrail and eval text, vector-store queries and results, the requester
+   IP, user agent, client headers and client metadata echoes. The prompt
+   storage gate (``should_store_prompts_and_responses_in_spend_logs``) always
+   answers no, whatever the config, the database, the environment or a key or
+   team says, so every upstream reader of it (guardrail, vector-store and
+   error sanitizers, the Responses bridge) takes its content-free branch.
+2. Message redaction is always on. ``should_redact_message_logging`` always
+   answers yes, so the ``LiteLLM-Disable-Message-Redaction`` header, a request
+   or key ``turn_off_message_logging: false`` and the key/team flag
+   ``allow_client_message_redaction_opt_out`` (also forced off) cannot turn
+   it off for any callback.
+3. Every callback that exports what it receives (an integration named by a
+   key, a team, the database or the config) gets a copy with no request or
+   response content and the metadata scrub of 1 (the supported
+   ``redact_standard_logging_payload_from_model_call_details`` seam). Metrics
+   survive: tokens, cost, model, key and team ids, latency, status, error
+   class and code. In-process consumers keep their copy unchanged: the
+   proxy's own accounting and spend-log writer (its rows are scrubbed by 1),
+   LiteLLM's Prometheus logger (its labels are unchanged) and the measured
+   overlay loggers. Legacy string-named integrations and bare function
+   callbacks, which LiteLLM hands the live call details past that copy,
+   never run. The shared in-memory call details keep the MCP arguments,
+   because measured billing (``kubetee_mcp_provider_costs``) reads a crawl
+   job id from them before anything is logged.
+4. A request's ``litellm_request_debug`` cannot make the gateway print the
+   provider request (a curl command with the body) or the raw response.
+5. LiteLLM's loggers never emit below INFO, whatever ``LITELLM_LOG``,
+   ``--detailed_debug`` or a runtime ``setLevel`` says.
+6. The gateway refuses to start unless its measured config pins the no-logging
+   settings and enables no content exporter (``check_config``, run by
+   kubetee-entrypoint.sh before LiteLLM starts).
+
+Nothing here touches billing, cost, Prometheus metrics, attestation or the
+response stream: the scrubs run on logging copies after the call, add no
+buffering and only copy small mappings.
+
+The patches use the overlay's after-import finder (``kubetee_import_hooks``),
+so each one is in place before any importer binds the patched name.
+sitecustomize installs them in every process and kubetee-entrypoint.sh
+asserts them on the real modules before LiteLLM starts.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import logging
+import os
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Final
+
+PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
+PRIVACY_INVARIANTS_VERSION: Final = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Invariant:
+    id: str
+    statement: str
+
+
+INVARIANTS: Final[tuple[Invariant, ...]] = (
+    Invariant(
+        "spend-log-content",
+        "LiteLLM_SpendLogs rows never hold request or response content: messages, response and "
+        "proxy_server_request are written empty, whatever store_prompts_in_spend_logs says in the config, "
+        "the database, the environment or key or team metadata.",
+    ),
+    Invariant(
+        "spend-log-metadata",
+        "Spend-log metadata holds no MCP tool arguments, results or session id, no error message text or "
+        "traceback, no guardrail or eval text, no vector-store query or results, and no requester IP, user "
+        "agent, client headers or client metadata echo.",
+    ),
+    Invariant(
+        "message-redaction",
+        "Every logging callback receives messages and responses redacted; no request header, request or key "
+        "field, or key or team flag can turn redaction off.",
+    ),
+    Invariant(
+        "callback-export",
+        "Every exporting callback, key and team callbacks included, receives no request or response content "
+        "and the spend-log metadata scrub; metrics fields stay. Only in-process consumers (proxy accounting, "
+        "Prometheus labels, measured overlay loggers) keep the unscrubbed copy. Legacy string-named integrations "
+        "and bare function callbacks, which would receive the live call details, never run.",
+    ),
+    Invariant(
+        "request-debug",
+        "A request cannot make the gateway print the provider request or the raw provider response.",
+    ),
+    Invariant(
+        "stdout-floor",
+        "LiteLLM's loggers never emit records below INFO.",
+    ),
+    Invariant(
+        "startup-config",
+        "The gateway does not start unless its measured config sets store_prompts_in_spend_logs: false, "
+        "turn_off_message_logging: true and log_raw_request_response: false, and enables no content exporter "
+        "(callback outside the allowlist, response cache, verbose logging, alerting, end-user or "
+        "request-metadata metric labels).",
+    ),
+)
+
+WITHHELD: Final = "[withheld by kubetee_privacy]"
+EMPTY_JSON: Final = "{}"
+_MARKER: Final = "_kubetee_privacy"
+
+SPEND_TRACKING_MODULE: Final = "litellm.proxy.spend_tracking.spend_tracking_utils"
+RUST_ROWS_MODULE: Final = "litellm.proxy.spend_tracking.rust_spend_log_rows"
+LEGACY_ROWS_MODULE: Final = "litellm.proxy.spend_tracking.legacy_spend_log_rows"
+REDACT_MODULE: Final = "litellm.litellm_core_utils.redact_messages"
+PRE_CALL_MODULE: Final = "litellm.proxy.litellm_pre_call_utils"
+LOGGING_MODULE: Final = "litellm.litellm_core_utils.litellm_logging"
+CUSTOM_LOGGER_MODULE: Final = "litellm.integrations.custom_logger"
+CUSTOM_LOGGER_V2_MODULE: Final = "litellm.integrations.custom_logger_v2.logger"
+LITELLM_LOGGERS: Final = ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router")
+# The measured overlay modules whose loggers the config may name.
+_OVERLAY_CALLBACK_MODULES: Final = frozenset(
+    {
+        "kubetee_attestation",
+        "kubetee_route_guard",
+        "kubetee_mcp_trust",
+        "kubetee_health_latest",
+        "redpill_tee",
+        "kubetee_mcp_provider_costs",
+    }
+)
+
+# ---------------------------------------------------------------------------
+# Scrubbers: pure, return new objects and never mutate their input (the
+# shared call details also feed billing and the response path).
+# ---------------------------------------------------------------------------
+
+_MCP_KEPT: Final = frozenset(
+    {
+        "name",
+        "mcp_server_name",
+        "namespaced_tool_name",
+        "mcp_server_cost_info",
+        "mcp_server_logo_url",
+        "mcp_auth_mode",
+        "mcp_server_resource",
+    }
+)
+_ERROR_KEPT: Final = frozenset(
+    {"error_code", "error_class", "llm_provider", "error_provider_request_id", "error_rate_limit_category"}
+)
+_GUARDRAIL_DROPPED: Final = frozenset(
+    {"guardrail_request", "guardrail_response", "match_details", "classification", "reasoning"}
+)
+_EVAL_DROPPED: Final = frozenset({"reasoning"})
+_VECTOR_STORE_KEPT: Final = frozenset({"vector_store_id", "custom_llm_provider", "start_time", "end_time"})
+# Present-and-typed keys are nulled, so typed readers still find them.
+_NULLED_METADATA_KEYS: Final = frozenset(
+    {"requester_ip_address", "user_agent", "requester_custom_headers", "requester_metadata", "proxy_server_request"}
+)
+_DROPPED_METADATA_KEYS: Final = frozenset({"headers", "raw_request_typed_dict"})
+_GUARDRAIL_METADATA_KEYS: Final = frozenset({"guardrail_information", "standard_logging_guardrail_information"})
+
+
+def scrub_mcp_tool_call(value: object) -> object:
+    """Tool and server names and cost info only: no arguments, result or session id."""
+    if not isinstance(value, Mapping):
+        return None
+    return {key: item for key, item in value.items() if key in _MCP_KEPT}
+
+
+def scrub_error_information(value: object) -> object:
+    """Error class, code and provider only; the message text is withheld and the traceback dropped."""
+    if not isinstance(value, Mapping):
+        return None
+    kept: Final = {key: item for key, item in value.items() if key in _ERROR_KEPT}
+    if "error_message" in value:
+        kept["error_message"] = WITHHELD
+    return kept
+
+
+def _scrub_entries(value: object, dropped: frozenset[str]) -> object:
+    if isinstance(value, Mapping):
+        return {key: item for key, item in value.items() if key not in dropped}
+    if isinstance(value, list | tuple):
+        return [_scrub_entries(entry, dropped) if isinstance(entry, Mapping) else None for entry in value]
+    return None
+
+
+def scrub_guardrail_information(value: object) -> object:
+    return _scrub_entries(value, _GUARDRAIL_DROPPED)
+
+
+def scrub_vector_store_requests(value: object) -> object:
+    if not isinstance(value, list | tuple):
+        return None
+    return [
+        {key: item for key, item in entry.items() if key in _VECTOR_STORE_KEPT} if isinstance(entry, Mapping) else None
+        for entry in value
+    ]
+
+
+def scrub_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
+    """A copy of a metadata mapping (request, logging payload or spend-log row) without content."""
+    scrubbed: Final = {key: item for key, item in metadata.items() if key not in _DROPPED_METADATA_KEYS}
+    for key in _NULLED_METADATA_KEYS & scrubbed.keys():
+        scrubbed[key] = None
+    if "mcp_tool_call_metadata" in scrubbed:
+        scrubbed["mcp_tool_call_metadata"] = scrub_mcp_tool_call(scrubbed["mcp_tool_call_metadata"])
+    if "error_information" in scrubbed:
+        scrubbed["error_information"] = scrub_error_information(scrubbed["error_information"])
+    for key in _GUARDRAIL_METADATA_KEYS & scrubbed.keys():
+        scrubbed[key] = scrub_guardrail_information(scrubbed[key])
+    if "eval_information" in scrubbed:
+        scrubbed["eval_information"] = _scrub_entries(scrubbed["eval_information"], _EVAL_DROPPED)
+    if "vector_store_request_metadata" in scrubbed:
+        scrubbed["vector_store_request_metadata"] = scrub_vector_store_requests(
+            scrubbed["vector_store_request_metadata"]
+        )
+    return scrubbed
+
+
+def scrub_logging_payload(payload: Mapping[str, object]) -> dict[str, object]:
+    """A StandardLoggingPayload copy with no content and the metadata scrub applied."""
+    scrubbed: Final = dict(payload)
+    if "messages" in scrubbed:
+        scrubbed["messages"] = None
+    if "response" in scrubbed:
+        scrubbed["response"] = {}
+    if scrubbed.get("error_str") is not None:
+        scrubbed["error_str"] = WITHHELD
+    if "error_information" in scrubbed:
+        scrubbed["error_information"] = scrub_error_information(scrubbed["error_information"])
+    for key in ("requester_ip_address", "user_agent"):
+        if key in scrubbed:
+            scrubbed[key] = None
+    if "guardrail_information" in scrubbed:
+        scrubbed["guardrail_information"] = scrub_guardrail_information(scrubbed["guardrail_information"])
+    metadata: Final = scrubbed.get("metadata")
+    if isinstance(metadata, Mapping):
+        scrubbed["metadata"] = scrub_metadata(metadata)
+    return scrubbed
+
+
+def _scrub_litellm_params(params: Mapping[str, object]) -> dict[str, object]:
+    scrubbed: Final = {key: item for key, item in params.items() if key != "proxy_server_request"}
+    for key in ("metadata", "litellm_metadata"):
+        value = scrubbed.get(key)
+        if isinstance(value, Mapping):
+            scrubbed[key] = scrub_metadata(value)
+    return scrubbed
+
+
+def scrub_logging_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:
+    """A copy of logging kwargs (call details) for a row builder: payload, params and MCP metadata scrubbed.
+
+    The response objects stay: the builders read usage and cost from them and
+    write no content once the gate is closed and their output is scrubbed.
+    """
+    scrubbed: Final = dict(kwargs)
+    payload: Final = scrubbed.get("standard_logging_object")
+    if isinstance(payload, Mapping):
+        scrubbed["standard_logging_object"] = scrub_logging_payload(payload)
+    if "mcp_tool_call_metadata" in scrubbed:
+        scrubbed["mcp_tool_call_metadata"] = scrub_mcp_tool_call(scrubbed["mcp_tool_call_metadata"])
+    params: Final = scrubbed.get("litellm_params")
+    if isinstance(params, Mapping):
+        scrubbed["litellm_params"] = _scrub_litellm_params(params)
+    scrubbed.pop("raw_request_typed_dict", None)
+    dynamic: Final = scrubbed.get("standard_callback_dynamic_params")
+    if isinstance(dynamic, Mapping):
+        scrubbed["standard_callback_dynamic_params"] = {**dynamic, "turn_off_message_logging": True}
+    return scrubbed
+
+
+class WithheldError(Exception):
+    """Stands in for a failed call's exception in an exporting callback's copy: class only, no text."""
+
+    def __init__(self, error_class: str) -> None:
+        super().__init__(f"{error_class}: {WITHHELD}")
+        self.error_class = error_class
+
+
+_CALLBACK_BLANKED: Final[tuple[tuple[str, object], ...]] = (
+    ("traceback_exception", WITHHELD),
+    ("messages", []),
+    ("prompt", ""),
+    ("input", ""),
+    ("original_response", WITHHELD),
+    ("additional_args", {}),
+    ("complete_streaming_response", None),
+    ("async_complete_streaming_response", None),
+)
+
+
+def scrub_callback_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:
+    """The copy an exporting callback receives: the row-builder scrub, and no request or response content."""
+    scrubbed: Final = scrub_logging_kwargs(kwargs)
+    for key, blank in _CALLBACK_BLANKED:
+        if scrubbed.get(key) is not None:
+            scrubbed[key] = blank
+    exception: Final = scrubbed.get("exception")
+    if isinstance(exception, BaseException) and not isinstance(exception, WithheldError):
+        scrubbed["exception"] = WithheldError(type(exception).__name__)
+    return scrubbed
+
+
+_ROW_KWARGS_DROPPED: Final = frozenset({"realtime_tools", "realtime_tool_calls"})
+_ROW_PAYLOAD_DROPPED: Final = frozenset({"response", "messages"})
+
+
+def scrub_row_input(row: Mapping[str, object]) -> dict[str, object]:
+    """The Rust spend-log row input with prompt storage off and no content left to write."""
+    scrubbed: Final = dict(row)
+    scrubbed["stores_prompts"] = False
+    params: Final = scrubbed.get("litellm_params")
+    if isinstance(params, Mapping):
+        scrubbed["litellm_params"] = _scrub_litellm_params(params)
+    metadata: Final = scrubbed.get("metadata")
+    if isinstance(metadata, Mapping):
+        scrubbed["metadata"] = scrub_metadata(metadata)
+    kwargs: Final = scrubbed.get("kwargs")
+    if isinstance(kwargs, Mapping):
+        scrubbed["kwargs"] = {
+            **{key: item for key, item in kwargs.items() if key not in _ROW_KWARGS_DROPPED},
+            "turn_off_message_logging": True,
+        }
+    payload: Final = scrubbed.get("standard_logging_object")
+    if isinstance(payload, Mapping):
+        clean = {key: item for key, item in payload.items() if key not in _ROW_PAYLOAD_DROPPED}
+        if "guardrail_information" in clean:
+            clean["guardrail_information"] = scrub_guardrail_information(clean["guardrail_information"])
+        payload_metadata = clean.get("metadata")
+        if isinstance(payload_metadata, Mapping):
+            clean["metadata"] = scrub_metadata(payload_metadata)
+        scrubbed["standard_logging_object"] = clean
+    return scrubbed
+
+
+def _dumps(value: object) -> str:
+    from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+
+    return safe_dumps(value, non_finite_as_null=True)
+
+
+def scrub_spend_log_payload(payload: Mapping[str, object]) -> dict[str, object]:
+    """A built SpendLogsPayload with the content columns empty and the metadata scrubbed."""
+    scrubbed: Final = dict(payload)
+    for column in ("messages", "response", "proxy_server_request"):
+        if column in scrubbed:
+            scrubbed[column] = EMPTY_JSON
+    if "requester_ip_address" in scrubbed:
+        scrubbed["requester_ip_address"] = None
+    metadata: Final = scrubbed.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            decoded = json.loads(metadata)
+        except ValueError:
+            decoded = None
+        # Fail closed: metadata that cannot be read is not written.
+        scrubbed["metadata"] = _dumps(scrub_metadata(decoded)) if isinstance(decoded, Mapping) else EMPTY_JSON
+    elif isinstance(metadata, Mapping):
+        scrubbed["metadata"] = scrub_metadata(metadata)
+    return scrubbed
+
+
+# ---------------------------------------------------------------------------
+# Import-time patches.
+# ---------------------------------------------------------------------------
+
+
+def _marked(function: Callable[..., Any]) -> Callable[..., Any]:
+    setattr(function, _MARKER, True)
+    return function
+
+
+def _is_marked(value: object) -> bool:
+    return getattr(value, _MARKER, False) is True
+
+
+def _replace(module: Any, name: str, replacement: Callable[..., Any]) -> None:
+    """Set ``module.name`` and every already-imported alias of the original function.
+
+    Installed from sitecustomize, the patch runs right after ``module`` executes,
+    before anything imports the name, so there is no alias yet. Installed late
+    (a process that imported LiteLLM first), the modules that already did
+    ``from module import name`` are rebound too, so no caller keeps the original.
+    """
+    original: Final = getattr(module, name)
+    patched: Final = _marked(replacement)
+    setattr(module, name, patched)
+    for importer in list(sys.modules.values()):
+        if importer is not module and getattr(importer, name, None) is original:
+            setattr(importer, name, patched)
+
+
+def install_spend_tracking(module: Any) -> None:
+    """The prompt storage gate always answers no."""
+    if _is_marked(module.should_store_prompts_and_responses_in_spend_logs):
+        return
+
+    def should_store_prompts_and_responses_in_spend_logs(metadata: object = None) -> bool:
+        return False
+
+    def should_store_prompts_for_call(kwargs: object) -> bool:
+        return False
+
+    _replace(
+        module, "should_store_prompts_and_responses_in_spend_logs", should_store_prompts_and_responses_in_spend_logs
+    )
+    _replace(module, "should_store_prompts_for_call", should_store_prompts_for_call)
+
+
+def install_rust_rows(module: Any) -> None:
+    original: Final = module.spend_log_row_input
+    if _is_marked(original):
+        return
+
+    def spend_log_row_input(kwargs: Any, response_obj: Any, *args: Any, **kw: Any) -> Mapping[str, object]:
+        return scrub_row_input(original(scrub_logging_kwargs(kwargs), response_obj, *args, **kw))
+
+    _replace(module, "spend_log_row_input", spend_log_row_input)
+
+
+def install_legacy_rows(module: Any) -> None:
+    original: Final = module.logging_payload
+    if _is_marked(original):
+        return
+
+    def logging_payload(kwargs: Any, response_obj: Any, *args: Any, **kw: Any) -> Any:
+        return scrub_spend_log_payload(original(scrub_logging_kwargs(kwargs), response_obj, *args, **kw))
+
+    _replace(module, "logging_payload", logging_payload)
+
+
+def install_redaction(module: Any) -> None:
+    if _is_marked(module.should_redact_message_logging):
+        return
+
+    def should_redact_message_logging(model_call_details: object) -> bool:
+        return True
+
+    _replace(module, "should_redact_message_logging", should_redact_message_logging)
+
+
+def install_pre_call(module: Any) -> None:
+    if _is_marked(module._key_or_team_allows_client_message_redaction_opt_out):
+        return
+
+    def _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict: object) -> bool:
+        return False
+
+    _replace(
+        module,
+        "_key_or_team_allows_client_message_redaction_opt_out",
+        _key_or_team_allows_client_message_redaction_opt_out,
+    )
+
+
+def _request_debug_off(self: object) -> bool:
+    return False
+
+
+def _ignore_request_debug(self: object, value: object) -> None:
+    return None
+
+
+def install_logging(module: Any) -> None:
+    """``Logging.litellm_request_debug`` reads False and ignores the request's value; exporters are filtered."""
+    current: Final = module.Logging.__dict__.get("litellm_request_debug")
+    if not (isinstance(current, property) and _is_marked(current.fget)):
+        module.Logging.litellm_request_debug = property(_marked(_request_debug_off), _ignore_request_debug)
+    install_combined_callbacks(module)
+
+
+# Callbacks that keep what they receive inside the gateway process: the proxy's
+# own accounting, limits and spend-log writer (whose rows the row-builder
+# wrappers scrub), LiteLLM's Prometheus metrics (labels only, unchanged), and
+# the measured overlay loggers. Every other callback (an integration a key,
+# team or the database names, or a config callback) exports what it receives.
+_IN_PROCESS_MODULE_PREFIXES: Final = ("litellm.proxy.",)
+_IN_PROCESS_MODULES: Final = frozenset({"litellm.integrations.prometheus"}) | _OVERLAY_CALLBACK_MODULES
+
+
+def is_in_process_consumer(callback: object) -> bool:
+    module: Final = type(callback).__module__
+    return module in _IN_PROCESS_MODULES or module.startswith(_IN_PROCESS_MODULE_PREFIXES)
+
+
+def _is_scrubbable_callback(callback: object) -> bool:
+    """CustomLogger (and V2) instances get their payload through the scrubbed seam; names and bare functions do not."""
+    if isinstance(callback, str):
+        return False
+    custom_logger: Final = sys.modules.get(CUSTOM_LOGGER_MODULE)
+    v2: Final = sys.modules.get(CUSTOM_LOGGER_V2_MODULE)
+    classes: Final = tuple(
+        cls
+        for cls in (getattr(custom_logger, "CustomLogger", None), getattr(v2, "CustomLoggerV2", None))
+        if isinstance(cls, type)
+    )
+    return bool(classes) and isinstance(callback, classes)
+
+
+def install_combined_callbacks(module: Any) -> None:
+    """Legacy string-named integrations and bare function callbacks never run.
+
+    LiteLLM hands them the live call details directly, past the per-callback
+    copy that ``install_custom_logger`` scrubs, so they cannot be given a
+    content-free payload: a key, team or database setting that names one is
+    dropped instead. Names LiteLLM knows as CustomLogger-compatible are turned
+    into instances before this point and keep running, scrubbed.
+    """
+    original: Final = module.Logging.get_combined_callback_list
+    if _is_marked(original):
+        return
+
+    def get_combined_callback_list(self: Any, dynamic_success_callbacks: Any, global_callbacks: Any) -> list:
+        return [
+            callback
+            for callback in original(self, dynamic_success_callbacks, global_callbacks)
+            if _is_scrubbable_callback(callback)
+        ]
+
+    module.Logging.get_combined_callback_list = _marked(get_combined_callback_list)
+
+
+def install_custom_logger(module: Any) -> None:
+    original: Final = module.CustomLogger.redact_standard_logging_payload_from_model_call_details
+    if _is_marked(original):
+        return
+
+    def redact_standard_logging_payload_from_model_call_details(self: Any, model_call_details: dict) -> dict:
+        redacted = original(self, model_call_details)
+        return redacted if is_in_process_consumer(self) else scrub_callback_kwargs(redacted)
+
+    module.CustomLogger.redact_standard_logging_payload_from_model_call_details = _marked(
+        redact_standard_logging_payload_from_model_call_details
+    )
+
+
+class _InfoFloor(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= logging.INFO
+
+
+_FLOOR: Final = _InfoFloor()
+
+
+def install_stdout_floor() -> None:
+    for name in LITELLM_LOGGERS:
+        logger = logging.getLogger(name)
+        if _FLOOR not in logger.filters:
+            logger.addFilter(_FLOOR)
+
+
+_INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
+    (SPEND_TRACKING_MODULE, install_spend_tracking),
+    (RUST_ROWS_MODULE, install_rust_rows),
+    (LEGACY_ROWS_MODULE, install_legacy_rows),
+    (REDACT_MODULE, install_redaction),
+    (PRE_CALL_MODULE, install_pre_call),
+    (LOGGING_MODULE, install_logging),
+    (CUSTOM_LOGGER_MODULE, install_custom_logger),
+)
+
+
+def install_on_import() -> None:
+    from kubetee_import_hooks import after_import
+
+    install_stdout_floor()
+    for module_name, install in _INSTALLERS:
+        after_import(module_name, install)
+
+
+def assert_installed() -> None:
+    """Fail unless every patch is in place on the real modules of this process."""
+    spend: Final = importlib.import_module(SPEND_TRACKING_MODULE)
+    rust_rows: Final = importlib.import_module(RUST_ROWS_MODULE)
+    rust_inputs: Final = importlib.import_module("litellm.proxy.spend_tracking.rust_spend_log_inputs")
+    legacy: Final = importlib.import_module(LEGACY_ROWS_MODULE)
+    redact: Final = importlib.import_module(REDACT_MODULE)
+    logging_module: Final = importlib.import_module(LOGGING_MODULE)
+    pre_call: Final = importlib.import_module(PRE_CALL_MODULE)
+    custom_logger: Final = importlib.import_module(CUSTOM_LOGGER_MODULE)
+    track_cost: Final = importlib.import_module("litellm.proxy.hooks.proxy_track_cost_callback")
+    request_debug: Final = logging_module.Logging.__dict__.get("litellm_request_debug")
+    checks: Final = (
+        ("prompt storage gate", spend.should_store_prompts_and_responses_in_spend_logs),
+        ("prompt storage gate (per call)", spend.should_store_prompts_for_call),
+        ("prompt storage gate (cost callback)", track_cost.should_store_prompts_for_call),
+        ("Rust spend-log row input", rust_rows.spend_log_row_input),
+        ("Rust spend-log row input (inputs)", rust_inputs.spend_log_row_input),
+        ("legacy spend-log row", legacy.logging_payload),
+        ("message redaction", redact.should_redact_message_logging),
+        ("message redaction (logging)", logging_module.should_redact_message_logging),
+        ("client redaction opt-out", pre_call._key_or_team_allows_client_message_redaction_opt_out),
+        ("request debug", request_debug.fget if isinstance(request_debug, property) else None),
+        ("combined callback list", logging_module.Logging.get_combined_callback_list),
+        ("callback payload", custom_logger.CustomLogger.redact_standard_logging_payload_from_model_call_details),
+    )
+    for name, patched in checks:
+        if not _is_marked(patched):
+            raise RuntimeError(f"kubetee_privacy: {name} patch is not installed in pid {os.getpid()}")
+    for name in LITELLM_LOGGERS:
+        if _FLOOR not in logging.getLogger(name).filters:
+            raise RuntimeError(f"kubetee_privacy: the INFO floor is not installed on logger {name!r}")
+
+
+# ---------------------------------------------------------------------------
+# Startup check of the measured config (kubetee-entrypoint.sh).
+# ---------------------------------------------------------------------------
+
+# Config callbacks the gateway may load: metrics, and measured overlay loggers.
+ALLOWED_CALLBACKS: Final = frozenset({"prometheus"})
+_CALLBACK_KEYS: Final = ("callbacks", "success_callback", "failure_callback", "service_callback")
+_TRUTHY_STRINGS: Final = frozenset({"1", "true", "yes", "on"})
+_DEBUG_FLAGS: Final = frozenset({"--debug", "--detailed_debug"})
+
+
+def _is_allowed_callback(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    if value in ALLOWED_CALLBACKS:
+        return True
+    module, dot, attribute = value.partition(".")
+    return bool(dot and attribute and "." not in attribute and module in _OVERLAY_CALLBACK_MODULES)
+
+
+def _truthy(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY_STRINGS
+    return bool(value)
+
+
+def _callback_violations(section: str, settings: Mapping[str, object]) -> list[str]:
+    violations: Final[list[str]] = []
+    for key in _CALLBACK_KEYS:
+        value = settings.get(key)
+        if value is None:
+            continue
+        entries = [value] if isinstance(value, str) else value if isinstance(value, list) else None
+        if entries is None:
+            violations.append(f"{section}.{key} must be a list of allowed callbacks")
+            continue
+        refused = [str(entry) for entry in entries if not _is_allowed_callback(entry)]
+        if refused:
+            violations.append(f"{section}.{key} enables callbacks outside the allowlist: {', '.join(refused)}")
+    return violations
+
+
+def config_violations(config: Mapping[str, object]) -> list[str]:
+    """Every privacy invariant the config breaks, each naming its setting."""
+    general = config.get("general_settings") or {}
+    settings = config.get("litellm_settings") or {}
+    if not isinstance(general, Mapping) or not isinstance(settings, Mapping):
+        return ["general_settings and litellm_settings must be mappings"]
+    violations: Final[list[str]] = []
+    if general.get("store_prompts_in_spend_logs") is not False:
+        violations.append("general_settings.store_prompts_in_spend_logs must be false")
+    if settings.get("turn_off_message_logging") is not True:
+        violations.append("litellm_settings.turn_off_message_logging must be true")
+    if settings.get("log_raw_request_response") is not False:
+        violations.append("litellm_settings.log_raw_request_response must be false")
+    if general.get("spend_logs_prompt_storage") is not None:
+        violations.append("general_settings.spend_logs_prompt_storage must not be set")
+    if _truthy(general.get("alerting")):
+        violations.append("general_settings.alerting must not be set (alerts can carry request text)")
+    violations.extend(_callback_violations("litellm_settings", settings))
+    team_defaults = settings.get("default_team_settings")
+    if isinstance(team_defaults, list):
+        for index, team in enumerate(team_defaults):
+            if isinstance(team, Mapping):
+                violations.extend(_callback_violations(f"litellm_settings.default_team_settings[{index}]", team))
+    for key, why in (
+        ("cache", "a response cache stores prompts and responses outside the guest"),
+        ("set_verbose", "verbose logging prints request content"),
+        ("json_logs_include_request", "logs would carry request content"),
+        ("enable_end_user_cost_tracking_prometheus_only", "metrics would carry end-user ids"),
+    ):
+        if _truthy(settings.get(key)):
+            violations.append(f"litellm_settings.{key} must not be enabled: {why}")
+    if settings.get("custom_prometheus_metadata_labels"):
+        violations.append(
+            "litellm_settings.custom_prometheus_metadata_labels must be empty: metrics would carry request metadata"
+        )
+    return violations
+
+
+def environment_violations(environ: Mapping[str, str], argv: Sequence[str]) -> list[str]:
+    violations: Final[list[str]] = []
+    if _truthy(environ.get("STORE_PROMPTS_IN_SPEND_LOGS", "")):
+        violations.append("STORE_PROMPTS_IN_SPEND_LOGS must not be true")
+    if environ.get("LITELLM_LOG", "").strip().upper() == "DEBUG":
+        violations.append("LITELLM_LOG must not be DEBUG")
+    flags = sorted(_DEBUG_FLAGS & set(argv))
+    if flags:
+        violations.append(f"the gateway must not start with {', '.join(flags)}")
+    return violations
+
+
+def _config_path(argv: Sequence[str]) -> str | None:
+    for index, argument in enumerate(argv):
+        if argument == "--config" and index + 1 < len(argv):
+            return argv[index + 1]
+        if argument.startswith("--config="):
+            return argument.partition("=")[2]
+    return None
+
+
+def check_config(argv: Sequence[str], environ: Mapping[str, str] | None = None) -> list[str]:
+    """Violations for the gateway command line ``argv`` (the CMD args) and its environment."""
+    import yaml
+
+    environment: Final = os.environ if environ is None else environ
+    path: Final = _config_path(argv)
+    if path is None:
+        return ["the gateway must start with --config <measured config>"]
+    try:
+        with open(path, encoding="utf-8") as handle:
+            config = yaml.safe_load(handle)
+    except (OSError, yaml.YAMLError) as error:
+        return [f"cannot read the config {path}: {type(error).__name__}"]
+    if not isinstance(config, Mapping):
+        return [f"the config {path} is not a mapping"]
+    return config_violations(config) + environment_violations(environment, argv)
+
+
+def main(argv: Iterable[str]) -> int:
+    arguments: Final = list(argv)
+    violations: Final = check_config(arguments)
+    if violations:
+        sys.stderr.write("".join(f"kubetee_privacy: refusing to start: {violation}\n" for violation in violations))
+        sys.stderr.flush()
+        return 1
+    sys.stdout.write(
+        f"kubetee_privacy: {PRIVACY_INVARIANTS_ID} v{PRIVACY_INVARIANTS_VERSION}: config holds every invariant\n"
+    )
+    sys.stdout.flush()
+    return 0
+
+
+__all__ = [
+    "ALLOWED_CALLBACKS",
+    "INVARIANTS",
+    "PRIVACY_INVARIANTS_ID",
+    "PRIVACY_INVARIANTS_VERSION",
+    "WITHHELD",
+    "Invariant",
+    "WithheldError",
+    "assert_installed",
+    "check_config",
+    "config_violations",
+    "environment_violations",
+    "install_on_import",
+    "is_in_process_consumer",
+    "scrub_callback_kwargs",
+    "scrub_logging_kwargs",
+    "scrub_logging_payload",
+    "scrub_metadata",
+    "scrub_row_input",
+    "scrub_spend_log_payload",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
