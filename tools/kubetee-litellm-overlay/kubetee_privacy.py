@@ -185,6 +185,7 @@ PROXY_UTILS_MODULE: Final = "litellm.proxy.utils"
 SLACK_ALERTING_MODULE: Final = "litellm.integrations.SlackAlerting.slack_alerting"
 PROXY_SERVER_MODULE: Final = "litellm.proxy.proxy_server"
 CUSTOM_LOGGER_V2_MODULE: Final = "litellm.integrations.custom_logger_v2.logger"
+RUST_LOGGER_MODULE: Final = "litellm.integrations.custom_logger_v2.rust"
 LITELLM_LOGGERS: Final = ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router")
 # The measured overlay modules whose loggers the config may name.
 _OVERLAY_CALLBACK_MODULES: Final = frozenset(
@@ -913,6 +914,23 @@ def is_in_process_consumer(callback: object) -> bool:
     return type(callback).__module__ in _IN_PROCESS_MODULES
 
 
+def _v2_module(callback: object) -> str:
+    """The module that defines a V2 callback.
+
+    ``rust_logger()`` builds each Rust logger's class with ``type()`` inside its
+    own module, over the base class its caller passes: the proxy's spend-log
+    writer is a generated subclass of ``rust_spend_logger._SpendLogRustLogger``.
+    The generated class carries the factory's module name, so the base names the
+    callback. A logger built over the bare ``RustLogger`` names the factory and
+    stays out.
+    """
+    cls: Final = type(callback)
+    rust_logger: Final = getattr(sys.modules.get(RUST_LOGGER_MODULE), "RustLogger", None)
+    if cls.__module__ == RUST_LOGGER_MODULE and cls is not rust_logger and len(cls.__bases__) == 1:
+        return cls.__bases__[0].__module__
+    return cls.__module__
+
+
 def _is_scrubbable_callback(callback: object) -> bool:
     """Whether LiteLLM may dispatch to ``callback``.
 
@@ -928,7 +946,7 @@ def _is_scrubbable_callback(callback: object) -> bool:
     if isinstance(custom_logger, type) and isinstance(callback, custom_logger):
         return True
     v2: Final = getattr(sys.modules.get(CUSTOM_LOGGER_V2_MODULE), "CustomLoggerV2", None)
-    return isinstance(v2, type) and isinstance(callback, v2) and type(callback).__module__ in _IN_PROCESS_V2_MODULES
+    return isinstance(v2, type) and isinstance(callback, v2) and _v2_module(callback) in _IN_PROCESS_V2_MODULES
 
 
 def install_combined_callbacks(module: Any) -> None:
