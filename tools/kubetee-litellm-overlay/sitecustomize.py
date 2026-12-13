@@ -50,6 +50,14 @@ import kubetee_videos  # noqa: E402
 
 kubetee_videos.install_on_import()
 
+# Always on: no request or response content in spend-log rows or logging
+# callbacks, whatever the config, database, key, team or request says
+# (kubetee_privacy, versioned invariants). kubetee-entrypoint.sh checks the
+# config before LiteLLM starts and asserts the patches.
+import kubetee_privacy  # noqa: E402
+
+kubetee_privacy.install_on_import()
+
 # Opt-in btauth/1 (Gamma V1.3). Only a gateway with KUBETEE_GAMMA_AUTH_FACTORY
 # set loads it, and only once litellm.proxy.proxy_server is imported in this
 # process: the middleware then verifies btauth/1 and injects the hotkey's
