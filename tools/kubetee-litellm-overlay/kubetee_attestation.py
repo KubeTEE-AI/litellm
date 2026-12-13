@@ -1972,15 +1972,22 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
 # deployment id, then its api_base), never from the requested model name: a
 # fallback can serve a KubeTEE-hosted model name from a RedPill row. Public
 # upstreams are the ones redpill_tee governs (RedPill, Chutes, sayGM). A row is
-# KubeTEE-hosted only on positive evidence: the origin=kubetee tag, or an
-# api_base on KubeTEE's own inference domain. Anything else is "unknown", and
-# unknown is treated as an outside provider: never labelled as KubeTEE.
+# KubeTEE-hosted only when the request went to KubeTEE's own inference domain
+# (the east-west mTLS hosts) and the row names no other origin. A tag is row
+# metadata, not where the request went: origin=kubetee alone is not enough.
+# Anything else is "unknown", and unknown is treated as an outside provider:
+# never labelled as KubeTEE.
 # ---------------------------------------------------------------------------
 PROVIDER_HEADER: Final = "X-KubeTEE-Provider"
 PROVIDER_KUBETEE: Final = "kubetee"
 PROVIDER_UNKNOWN: Final = "unknown"
 _KUBETEE_ORIGIN_TAG: Final = "origin=kubetee"
 _KUBETEE_INFERENCE_SUFFIX: Final = ".inference.kubetee.ai"
+
+
+def _on_kubetee_inference_domain(host: Any) -> bool:
+    """True for a host under KubeTEE's own inference domain."""
+    return isinstance(host, str) and host.lower().endswith(_KUBETEE_INFERENCE_SUFFIX)
 
 
 def _served_row(model_id: Any) -> dict[str, Any] | None:
@@ -2011,8 +2018,9 @@ def _row_tags(params: dict[str, Any], info: dict[str, Any]) -> set[str]:
 def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
     """The served row's identity: provider, row name, id and api_base.
 
-    None when the response names no deployment (an error, a route that is not
-    a model call): there is no served backend to describe.
+    None when the response names no deployment (a route that is not a model
+    call): there is no served backend to describe. Called only for a response;
+    on the error path the hook passes no response and there is no backend.
     """
     info = litellm_call_info or {}
     model_info = info.get("model_info") if isinstance(info.get("model_info"), dict) else {}
@@ -2025,7 +2033,9 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
         params = dict(row.get("litellm_params") or {})
         row_info = dict(row.get("model_info") or {})
         name = row.get("model_name")
-    api_base = params.get("api_base") or info.get("api_base")
+    # The api_base the response reports (where the request went) first, as the
+    # evidence endpoint always was; the row's own value only when it is absent.
+    api_base = info.get("api_base") or params.get("api_base")
     if not model_id and not api_base:
         return None
 
@@ -2042,10 +2052,9 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
         provider = upstream.origin
     else:
         host = _backend_host(api_base) if api_base else None
-        on_kubetee_domain = bool(host) and str(host).endswith(_KUBETEE_INFERENCE_SUFFIX)
         tags = _row_tags(params, row_info)
         foreign_origin = any(t.startswith("origin=") and t != _KUBETEE_ORIGIN_TAG for t in tags)
-        if not foreign_origin and (_KUBETEE_ORIGIN_TAG in tags or on_kubetee_domain):
+        if not foreign_origin and _on_kubetee_inference_domain(host):
             provider = PROVIDER_KUBETEE
     return {
         "provider": provider,
@@ -2084,6 +2093,9 @@ async def _backend_identity_headers(
     A warm cache hit (or a fresh mint) emits the relayed quote evidence. A
     cold/expired fetch failure falls back to the boot-time boundary label and
     says so — never a silent downgrade from a quote to a label.
+
+    Called only for a response a deployment served; the hook handles the error
+    path (no response) without it.
     """
     headers: dict[str, str] = {}
     info = litellm_call_info or {}
@@ -2435,7 +2447,12 @@ class KubeTEEAttestationLogger(CustomLogger):
         headers = request_headers or {}
         # Every response a deployment served names its provider, with or
         # without a proof request (kubetee for KubeTEE hardware).
-        served = provider_headers(served_backend(litellm_call_info))
+        # The error path calls this hook with response=None. Its routing
+        # metadata still names the first attempted row (data.metadata keeps the
+        # row tried first even when its fallback also failed), so an error is
+        # never described as served by any backend.
+        was_served = response is not None
+        served = provider_headers(served_backend(litellm_call_info)) if was_served else {}
         nonce = _request_header(headers, _NONCE_HEADER)
         raw_nonce = _validate_nonce(nonce)
         if nonce is not None and raw_nonce is None:
@@ -2475,9 +2492,13 @@ class KubeTEEAttestationLogger(CustomLogger):
         # cached epoch otherwise).
         backend_headers: dict[str, str] = {}
         if raw_nonce is not None or wants_proof:
-            backend_headers = await _backend_identity_headers(
-                data, litellm_call_info, nonce=raw_nonce
-            )
+            if was_served:
+                backend_headers = await _backend_identity_headers(
+                    data, litellm_call_info, nonce=raw_nonce
+                )
+            else:
+                # No deployment served: no backend to name, attest or contact.
+                backend_headers = {"X-KubeTEE-Backend-Attested": "not available (no served backend)"}
             out.update(backend_headers)
 
         if wants_proof:
