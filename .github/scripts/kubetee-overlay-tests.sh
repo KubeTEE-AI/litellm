@@ -102,6 +102,9 @@ spec() {
         # Real proxy app, router and video handler against a fake backend transport.
         test_kubetee_videos.py)
           NET=off ;;
+        # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
+        test_kubetee_privacy.py)
+          NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;
       esac ;;

@@ -25,6 +25,9 @@ set -eu
 # configured metrics identity is not checked, or one without its configured
 # btauth/1 attachment, or one that serves Skills Hub downloads anonymously.
 /app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
+# The gateway never starts with a config (or environment, or debug flag) that
+# stores or exports request content; the refusal names the setting.
+/app/.venv/bin/python -m kubetee_privacy "$@"
 # A malformed per-backend MRCONFIGID map stops the start here: the gateway
 # never serves with a backend gate it could not read.
 if [ -n "${KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS+set}" ]; then
@@ -36,8 +39,9 @@ fi
 # The Skills Hub download gate is always on; btauth/1 is asserted only when
 # KUBETEE_GAMMA_AUTH_FACTORY is set (its assert_installed is a no-op otherwise).
 # One proxy import checks both, and that the gate sits inside btauth/1. The same
-# import checks the video create patches (pricing, repeated input_references).
-/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed()'
+# import checks the video create patches (pricing, repeated input_references)
+# and the privacy patches (spend-log rows, redaction, callback payloads).
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed()'
 
 # A refusal (no dns-persist-01, wrong certificate, CA unreachable) stops the
 # start: the gateway never serves a key other than the one generated here.
