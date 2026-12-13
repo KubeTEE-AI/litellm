@@ -16,8 +16,8 @@ What it does (``INVARIANTS`` below is the versioned list):
    success and failure rows) and the legacy Python builder
    (``legacy_spend_log_rows.logging_payload``). ``messages``, ``response`` and
    ``proxy_server_request`` are written as ``"{}"``, and the metadata loses MCP
-   tool arguments, results and session id (the tool and server names and cost
-   info stay), error text and tracebacks, guardrail and eval text,
+   tool arguments and results (the tool and server names, cost info and the
+   MCP session id stay), error text and tracebacks, guardrail and eval text,
    vector-store queries and results, the requester IP, client headers and
    client metadata echoes. The client's User-Agent header stays, as the
    ``user_agent`` field and LiteLLM's automatic ``request_tags`` entry. The prompt
@@ -120,8 +120,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     ),
     Invariant(
         "spend-log-metadata",
-        "Spend-log metadata holds no MCP tool arguments, results or session id (an MCP call keeps its tool name, "
-        "namespaced name, server name, cost info, logo, auth mode and server resource), no error message text or "
+        "Spend-log metadata holds no MCP tool arguments or results (an MCP call keeps its tool name, "
+        "namespaced name, server name, cost info, logo, auth mode, server resource and MCP session id), no error message text or "
         "traceback, no guardrail or eval text, no vector-store query or results, and no requester IP, client "
         "headers or client metadata echo. The client's User-Agent header value is kept, as the user_agent field "
         "and as LiteLLM's automatic request tag (request_tags).",
@@ -239,6 +239,10 @@ _MCP_KEPT: Final = frozenset(
         "mcp_server_logo_url",
         "mcp_auth_mode",
         "mcp_server_resource",
+        # The client's mcp-session-id: an identifier that groups one stateful session's calls.
+        # LiteLLM binds the session to the creating key (another key gets 403), and the upstream
+        # server issues its own session ids, so the value authorizes nothing on its own.
+        "mcp_session_id",
     }
 )
 _ERROR_KEPT: Final = frozenset(
@@ -260,7 +264,7 @@ _GUARDRAIL_METADATA_KEYS: Final = frozenset({"guardrail_information", "standard_
 
 
 def scrub_mcp_tool_call(value: object) -> object:
-    """Tool and server names and cost info only: no arguments, result or session id."""
+    """Tool and server names, cost info and the MCP session id only: no arguments or result."""
     if not isinstance(value, Mapping):
         return None
     return {key: item for key, item in value.items() if key in _MCP_KEPT}
@@ -1784,7 +1788,7 @@ def required_pin_violations(general: Mapping[str, object], settings: Mapping[str
     if general.get("disable_requester_ip_address_logging") is not True:
         violations.append("general_settings.disable_requester_ip_address_logging must be set to true")
     # No spend_logs_metadata_fields pin: the row scrub keeps MCP tool and server
-    # names and drops arguments, results and session id on both row builders.
+    # names and the session id and drops arguments and results on both row builders.
     return violations
 
 

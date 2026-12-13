@@ -268,7 +268,7 @@ def test_prompt_storage_gate_ignores_config_env_and_tenant(prompts_requested_eve
     assert proxy_track_cost_callback.should_store_prompts_for_call({"litellm_params": {}}) is False
 
 
-def test_mcp_tool_call_keeps_names_and_cost_but_not_arguments(prompts_requested_everywhere, row_builder):
+def test_mcp_tool_call_keeps_names_cost_and_session_but_not_arguments(prompts_requested_everywhere, row_builder):
     url, session, result = marker("mcp-url"), marker("mcp-session"), marker("mcp-result")
     tool = {
         "name": "firecrawl_scrape",
@@ -286,11 +286,13 @@ def test_mcp_tool_call_keeps_names_and_cost_but_not_arguments(prompts_requested_
 
     row = spend_row(logger, {"id": "tool-call"}, extra={"call_type": "call_mcp_tool"})
 
-    assert_absent([url, session, result], row)
+    assert_absent([url, result], row)
     stored = json.loads(row["metadata"])["mcp_tool_call_metadata"]
     assert stored["name"] == "firecrawl_scrape" and stored["mcp_server_name"] == "firecrawl"
     assert stored["mcp_server_cost_info"] == {"default_cost_per_query": 0.01}
-    assert "arguments" not in stored and "mcp_session_id" not in stored and "result" not in stored
+    # The session id groups one stateful session's calls; LiteLLM binds it to the creating key.
+    assert stored["mcp_session_id"] == session
+    assert "arguments" not in stored and "result" not in stored
     # Measured billing (kubetee_mcp_provider_costs) reads the crawl job id from the
     # live call details: the scrub works on copies and leaves them as they were.
     assert logger.model_call_details["mcp_tool_call_metadata"] == untouched
@@ -322,7 +324,9 @@ def test_mcp_tool_call_row_with_the_config_exclusion_has_no_tool_metadata(
         built, spend_tracking_utils.configured_spend_logs_metadata_fields()
     )
 
-    assert_absent([url, session, "203.0.113.7"], built, row)
+    assert_absent([url, "203.0.113.7"], built, row)
+    # The scrub keeps the session id in the built row; the exclusion removes the whole record when written.
+    assert_absent([session], row)
     assert "mcp_tool_call_metadata" not in json.loads(row["metadata"])
     assert isinstance(row["spend"], (int, float))
 
@@ -1223,7 +1227,7 @@ def test_the_proxys_rust_spend_log_writer_queues_one_scrubbed_row_per_success(mo
 
     The second call is an MCP tool call with no spend_logs_metadata_fields exclude
     (the start-up check no longer pins it): its row names the tool and server and
-    holds no arguments, result or MCP session id, from the scrub alone.
+    holds no arguments or result, from the scrub alone, and keeps the MCP session id.
     """
     argument, result, session = marker("mcp-argument"), marker("mcp-result"), marker("mcp-session")
     tool = {
@@ -1252,13 +1256,14 @@ def test_the_proxys_rust_spend_log_writer_queues_one_scrubbed_row_per_success(mo
     assert post_write[0]["billable_cost"] > 0
 
     assert len(mcp_rows) == 1
-    assert_absent([argument, result, session], mcp_rows[0])
+    assert_absent([argument, result], mcp_rows[0])
     stored = json.loads(mcp_rows[0]["metadata"])["mcp_tool_call_metadata"]
     assert stored["name"] == "firecrawl_scrape"
     assert stored["namespaced_tool_name"] == "firecrawl/firecrawl_scrape"
     assert stored["mcp_server_name"] == "firecrawl"
     assert stored["mcp_server_cost_info"] == {"default_cost_per_query": 0.01}
-    assert not {"arguments", "result", "mcp_session_id"} & stored.keys()
+    assert stored["mcp_session_id"] == session
+    assert not {"arguments", "result"} & stored.keys()
 
 
 # --- dropped and scrubbed callbacks are reported once -------------------------
@@ -1466,7 +1471,7 @@ def test_staging_pins_and_unsafe_values():
 
 
 def test_the_mcp_metadata_exclusion_is_not_required_and_still_allowed():
-    """The row scrub keeps MCP names and drops arguments, results and session id, so the config may drop the
+    """The row scrub keeps MCP names and the session id and drops arguments and results, so the config may drop the
     exclusion (rows then name the tool and server) or keep it (rows then carry no MCP record)."""
     assert "spend_logs_metadata_fields" not in GOOD["general_settings"]
     assert privacy.config_violations(GOOD) == []
