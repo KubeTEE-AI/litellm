@@ -1114,6 +1114,97 @@ def test_v2_exporters_and_input_callback_names_never_run(monkeypatch):
     assert logger._input_callbacks() == (exporter,)
 
 
+def test_a_rust_logger_built_over_the_bare_base_stays_an_exporter():
+    from litellm.integrations.custom_logger_v2.rust import RustLogger
+
+    generated = type("generated", (RustLogger,), {"__module__": privacy.RUST_LOGGER_MODULE})
+    assert logged_call(marker("prompt")).get_combined_callback_list([object.__new__(generated)], []) == []
+
+
+class _FakePrismaClient:
+    """What ``install_rust_spend_log_writer`` and the writer's flush request read from the Prisma client."""
+
+    def __init__(self) -> None:
+        self.spend_log_transactions: list[object] = []
+        self._spend_log_transactions_lock = asyncio.Lock()
+        self.spend_log_write_lock = asyncio.Lock()
+        self.spend_log_flush_requested: asyncio.Event | None = None
+
+    def jsonify_object(self, obj: object) -> object:
+        return obj
+
+
+def test_a_success_queues_one_scrubbed_row_in_the_proxys_rust_spend_log_writer(monkeypatch):
+    """The proxy's spend-log writer still receives every success, through the real writer and logger.
+
+    ``rust_logger()`` builds the writer's callback class inside the factory's module,
+    over ``_SpendLogRustLogger``. The callback filter must keep it: on kubetee.25 it
+    dropped it, so a success wrote no row and moved no key, team or Gamma spend.
+    """
+    from litellm.proxy.db.native_database import ServiceLoggingEvents
+    from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
+    from litellm.proxy.hooks.rust_spend_logger import spend_logger
+    from litellm.proxy.utils import PrismaClient
+    from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeSpendCounters
+
+    prompt, answer = marker("prompt"), marker("answer")
+    post_write: list[dict] = []
+
+    async def record_after_ledger_row(**call: object) -> None:
+        post_write.append(call)
+
+    async def run() -> list[dict]:
+        monkeypatch.setattr(PrismaClient, "spend_log_queue_bytes", 0)
+        database = await NativeDatabase.connect(
+            ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
+            await DatabaseEndpoint.resolve("postgresql://litellm:unused@db.invalid:5432/proxy?pool_timeout=1", 1),
+            None,
+        )
+        client = _FakePrismaClient()
+        writer = await install_rust_spend_log_writer(client, database, {"use_spend_logs_ledger": True})
+        assert writer is not None
+        handle = proxy_server.spend_counter_store.handle
+        assert isinstance(handle, NativeSpendCounters)
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
+        monkeypatch.setattr(proxy_server.proxy_logging_obj.slack_alerting_instance, "alerting", [])
+        monkeypatch.setattr(
+            proxy_server.proxy_logging_obj.db_spend_update_writer, "record_after_ledger_row", record_after_ledger_row
+        )
+        monkeypatch.setattr(litellm, "callbacks", [spend_logger(writer, handle)])
+        try:
+            await litellm.acompletion(
+                model="gpt-4o",
+                messages=[{"role": "user", "content": prompt}],
+                mock_response=answer,
+                metadata={"user_api_key": "hashed-key", "user_api_key_team_id": "team-1"},
+            )
+            for _ in range(300):
+                if len(writer) >= 1 and post_write:
+                    break
+                await asyncio.sleep(0.01)
+            return [json.loads(row) for row in writer.dequeue(100)]
+        finally:
+            await uninstall_rust_spend_log_writer(client)
+            proxy_server.spend_counter_store.flush_local()
+
+    rows = asyncio.run(run())
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["status"] == "success"
+    assert row["team_id"] == "team-1"
+    assert isinstance(row["spend"], float) and row["spend"] > 0
+    for column in ("messages", "response", "proxy_server_request"):
+        assert json.loads(row[column]) in ({}, None), column
+    assert row.get("requester_ip_address") in (None, "")
+    assert_absent([prompt, answer], row)
+    # The step after the row moves the key, team and Gamma (team) spend.
+    assert len(post_write) == 1
+    assert post_write[0]["team_id"] == "team-1"
+    assert post_write[0]["billable_cost"] > 0
+
+
 # --- request-debug and stdout-floor ------------------------------------------
 
 
