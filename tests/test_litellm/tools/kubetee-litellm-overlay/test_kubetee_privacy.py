@@ -949,6 +949,26 @@ def test_outage_alert_fires_from_the_real_exception_without_its_text(monkeypatch
     assert "Minor Service Outage" in sent[0] and "API Errors: 2" in sent[0]
 
 
+def test_config_alerting_loads_only_the_proxys_own_destinations(monkeypatch):
+    """Other names in general_settings.alerting would be loaded as logging integrations, past the callback allowlist."""
+    from litellm.proxy.utils import ProxyLogging
+
+    proxy_logging = ProxyLogging(user_api_key_cache=proxy_server.user_api_key_cache)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    before = list(litellm.callbacks)
+
+    async def run():
+        proxy_server.ProxyConfig()._load_alerting_settings(
+            {"alerting": ["slack", "email", "langfuse", "datadog", "pagerduty", "sentry"]}
+        )
+
+    asyncio.run(run())
+    # Only the proxy's own alerting logger (added for slack) joins the callbacks; no integration is loaded.
+    added = [callback for callback in litellm.callbacks if callback not in before]
+    assert all(callback is proxy_logging.slack_alerting_instance for callback in added), added
+    assert proxy_logging.alerting == ["slack", "email"]
+
+
 def test_sentry_is_never_initialised(monkeypatch):
     monkeypatch.setenv("SENTRY_DSN", "https://public@sentry.invalid/1")
     monkeypatch.setattr(logging_module, "sentry_sdk_instance", None)
@@ -1221,7 +1241,7 @@ def _with(section: str, key: str, value):
 @pytest.mark.parametrize(
     "section,key,value",
     [
-        ("general_settings", "alerting", ["slack", "email"]),
+        ("general_settings", "alerting", ["slack", "ms_teams", "email", "webhook"]),
         ("general_settings", "alerting", ...),
         ("litellm_settings", "json_logs", True),
         ("litellm_settings", "json_logs", ...),
@@ -1253,6 +1273,9 @@ def test_good_config_holds_every_invariant(tmp_path):
         (_with("litellm_settings", "log_raw_request_response", True), "log_raw_request_response"),
         (_with("litellm_settings", "log_raw_request_response", ...), "log_raw_request_response"),
         (_with("general_settings", "spend_logs_prompt_storage", "db"), "spend_logs_prompt_storage"),
+        (_with("general_settings", "alerting", ["slack", "langfuse"]), "langfuse"),
+        (_with("general_settings", "alerting", ["sentry"]), "sentry"),
+        (_with("general_settings", "alerting", "os.environ/ALERTING"), "alerting"),
         (_with("litellm_settings", "success_callback", ["langfuse"]), "success_callback"),
         (_with("litellm_settings", "failure_callback", ["s3"]), "failure_callback"),
         (_with("litellm_settings", "callbacks", ["prometheus", "otel"]), "callbacks"),

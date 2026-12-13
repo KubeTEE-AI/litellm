@@ -137,7 +137,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "Alerts carry no request or response text, whatever the settings: a failed call's alert names the "
         "exception class, status code, model group and call id, a failed database call's alert the exception "
         "class and call type, the slow-response alert never quotes the messages, a failed cost-tracking alert "
-        "names the model only, and Sentry is never initialised.",
+        "names the model only, Sentry is never initialised, and the config's alerting loads only the slack, "
+        "ms_teams, email and webhook destinations (other names would load a logging integration).",
     ),
     Invariant(
         "stdout-floor",
@@ -618,6 +619,11 @@ _FAILED_DB_CALL: Final[contextvars.ContextVar[tuple[BaseException, str] | None]]
 )
 # Alert destinations that would export more than the alert text.
 REFUSED_ALERT_DESTINATIONS: Final = frozenset({"sentry"})
+# The destinations ProxyLogging sends to itself. Any other name in the config's
+# general_settings.alerting is loaded by LiteLLM as a logging integration (a v1
+# alerting logger, but also langfuse, datadog, s3_v2...), past the callback
+# allowlist, so it is not loaded and the startup check refuses it.
+ALERT_DESTINATIONS: Final = frozenset({"slack", "ms_teams", "email", "webhook"})
 
 
 def _alert_type_name(alert_type: object) -> str:
@@ -771,6 +777,35 @@ def install_slack_alerts(module: Any) -> None:
             )
 
         slack_alerting.failed_tracking_alert = _marked(failed_tracking_alert)
+
+
+def install_alerting_loader(module: Any) -> None:
+    """The config's ``general_settings.alerting`` loads only the destinations in ``ALERT_DESTINATIONS``."""
+    proxy_config: Final = getattr(module, "ProxyConfig", None)
+    if proxy_config is None:
+        return
+    original: Final = proxy_config._load_alerting_settings
+    if _is_marked(original):
+        return
+
+    @functools.wraps(original)
+    def _load_alerting_settings(self: Any, general_settings: Any) -> Any:
+        alerting: Final = general_settings.get("alerting") if isinstance(general_settings, Mapping) else None
+        if isinstance(alerting, list):
+            refused: Final = [entry for entry in alerting if entry not in ALERT_DESTINATIONS]
+            if refused:
+                logging.getLogger("LiteLLM Proxy").error(
+                    "kubetee_privacy: alerting %s not loaded (allowed: %s)",
+                    sorted(str(entry) for entry in refused),
+                    ", ".join(sorted(ALERT_DESTINATIONS)),
+                )
+                general_settings = {
+                    **general_settings,
+                    "alerting": [entry for entry in alerting if entry in ALERT_DESTINATIONS],
+                }
+        return original(self, general_settings)
+
+    proxy_config._load_alerting_settings = _marked(_load_alerting_settings)
 
 
 def _sentry_refused() -> None:
@@ -1160,6 +1195,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (CALLBACK_UTILS_MODULE, install_callback_loader),
     (PROXY_UTILS_MODULE, install_proxy_alerts),
     (SLACK_ALERTING_MODULE, install_slack_alerts),
+    (PROXY_SERVER_MODULE, install_alerting_loader),
 )
 
 
@@ -1216,6 +1252,7 @@ def assert_installed() -> None:
         ("failed database call alert", proxy_utils.ProxyLogging.failure_handler),
         ("alert text", proxy_utils.ProxyLogging.alerting_handler),
         ("alert destinations", proxy_utils.ProxyLogging.update_values),
+        ("alert destinations (config)", proxy_server.ProxyConfig._load_alerting_settings),
         ("slow-response alert", slack_alerting.SlackAlerting._response_taking_too_long_callback_helper),
         ("failed cost-tracking alert", slack_alerting.SlackAlerting.failed_tracking_alert),
     )
@@ -1327,6 +1364,17 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
     if general.get("spend_logs_prompt_storage") is not None:
         violations.append("general_settings.spend_logs_prompt_storage must not be set")
     violations.extend(required_pin_violations(general, settings))
+    alerting = general.get("alerting")
+    if alerting is not None:
+        if not isinstance(alerting, list):
+            violations.append("general_settings.alerting must be a list of alert destinations")
+        else:
+            refused_destinations = [str(entry) for entry in alerting if entry not in ALERT_DESTINATIONS]
+            if refused_destinations:
+                violations.append(
+                    f"general_settings.alerting entries {refused_destinations} are not allowed: other names load a "
+                    f"logging integration (allowed: {', '.join(sorted(ALERT_DESTINATIONS))})"
+                )
     violations.extend(_callback_violations("litellm_settings", settings))
     team_defaults = settings.get("default_team_settings")
     if isinstance(team_defaults, list):
@@ -1451,6 +1499,7 @@ def main(argv: Iterable[str]) -> int:
 
 
 __all__ = [
+    "ALERT_DESTINATIONS",
     "ALLOWED_CALLBACKS",
     "ALLOWED_GUARDRAILS",
     "INVARIANTS",
