@@ -16,9 +16,11 @@ What it does (``INVARIANTS`` below is the versioned list):
    success and failure rows) and the legacy Python builder
    (``legacy_spend_log_rows.logging_payload``). ``messages``, ``response`` and
    ``proxy_server_request`` are written as ``"{}"``, and the metadata loses MCP
-   tool arguments, results and session id, error text and tracebacks,
-   guardrail and eval text, vector-store queries and results, the requester
-   IP, user agent, client headers and client metadata echoes. The prompt
+   tool arguments, results and session id (the tool and server names and cost
+   info stay), error text and tracebacks, guardrail and eval text,
+   vector-store queries and results, the requester IP, client headers and
+   client metadata echoes. The client's User-Agent header stays, as the
+   ``user_agent`` field and LiteLLM's automatic ``request_tags`` entry. The prompt
    storage gate (``should_store_prompts_and_responses_in_spend_logs``) always
    answers no, whatever the config, the database, the environment or a key or
    team says, so every upstream reader of it (guardrail, vector-store and
@@ -39,9 +41,18 @@ What it does (``INVARIANTS`` below is the versioned list):
    (its alerts carry no request text, see 4) and the measured overlay loggers.
    Legacy string-named integrations and bare function callbacks, which LiteLLM
    hands the live call details past that copy, never run, except the alerting
-   slow-response check (it quotes no messages, see 4). The shared in-memory call details keep the MCP arguments,
+   slow-response check (it quotes no messages, see 4). Each callback that is
+   not dispatched, or that receives the scrubbed copy, is reported once at
+   WARNING by class or name and module. Every logger the pinned LiteLLM source
+   can register is classified in this module, and a test fails on one that is
+   not. The shared in-memory call details keep the MCP arguments,
    because measured billing (``kubetee_mcp_provider_costs``) reads a crawl
    job id from them before anything is logged.
+   Keys, teams and requests cannot turn a logging integration on: an admin
+   write that names one is refused with a 400 naming the field, request
+   fields that name one are removed (reported once per field name), and
+   existing keys and teams that carry one keep serving, with the integration
+   never loaded (reported once per integration name).
    Request parameters reach an exporter only as an allowlist of scalar
    sampling and size settings: tool definitions, response schemas, stop
    sequences, prediction content and request metadata are dropped.
@@ -87,10 +98,11 @@ import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from types import MappingProxyType
+from typing import Any, Final, NoReturn
 
 PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
-PRIVACY_INVARIANTS_VERSION: Final = 1
+PRIVACY_INVARIANTS_VERSION: Final = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,9 +120,11 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     ),
     Invariant(
         "spend-log-metadata",
-        "Spend-log metadata holds no MCP tool arguments, results or session id, no error message text or "
-        "traceback, no guardrail or eval text, no vector-store query or results, and no requester IP, user "
-        "agent, client headers or client metadata echo.",
+        "Spend-log metadata holds no MCP tool arguments, results or session id (an MCP call keeps its tool name, "
+        "namespaced name, server name, cost info, logo, auth mode and server resource), no error message text or "
+        "traceback, no guardrail or eval text, no vector-store query or results, and no requester IP, client "
+        "headers or client metadata echo. The client's User-Agent header value is kept, as the user_agent field "
+        "and as LiteLLM's automatic request tag (request_tags).",
     ),
     Invariant(
         "message-redaction",
@@ -127,6 +141,15 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "string-named integrations, bare function callbacks and V2 exporters, which would receive the live call "
         "details, never run, and an exporter's logging_hook (which receives the live details and replaces them "
         "with what it returns) is not called.",
+    ),
+    Invariant(
+        "logging-integrations",
+        "No key, team or request can turn on a logging integration. An admin write that names one (key or team "
+        "metadata logging or callback_settings, the top-level logging field, the team callback endpoint, and "
+        "default_team_settings, default_key_generate_params or default_team_params stored in the database) is "
+        "refused with HTTP 400 naming the field. Request fields that name or configure one (dynamic callback "
+        "destinations and credentials, per-call callback lists) are removed before the call. Keys and teams that "
+        "already carry such settings keep serving, and their integrations are never loaded.",
     ),
     Invariant(
         "request-debug",
@@ -158,10 +181,9 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "and that config pins, as literal values the database cannot override, store_prompts_in_spend_logs: false, "
         "turn_off_message_logging: true, log_raw_request_response: false, success_callback and failure_callback "
         "(allowed entries only), cache, set_verbose and json_logs_include_request: false, "
-        "custom_prometheus_metadata_labels: [], disable_requester_ip_address_logging: true and a "
-        "spend_logs_metadata_fields exclude of "
-        "mcp_tool_call_metadata, and enables no content exporter (callback or guardrail outside the allowlist, "
-        "legacy guardrails, prompt storage mode, verbose or debug logging, tracing).",
+        "custom_prometheus_metadata_labels: [] and disable_requester_ip_address_logging: true, and enables no "
+        "content exporter (callback or guardrail outside the allowlist, default team or key settings that name a "
+        "logging integration, legacy guardrails, prompt storage mode, verbose or debug logging, tracing).",
     ),
 )
 
@@ -186,6 +208,10 @@ SLACK_ALERTING_MODULE: Final = "litellm.integrations.SlackAlerting.slack_alertin
 PROXY_SERVER_MODULE: Final = "litellm.proxy.proxy_server"
 CUSTOM_LOGGER_V2_MODULE: Final = "litellm.integrations.custom_logger_v2.logger"
 RUST_LOGGER_MODULE: Final = "litellm.integrations.custom_logger_v2.rust"
+CALLBACK_VALIDATION_MODULE: Final = "litellm.proxy.common_utils.callback_config_validation"
+MANAGEMENT_COMMON_MODULE: Final = "litellm.proxy.management_endpoints.common_utils"
+CUSTOMER_HEADERS_MODULE: Final = "litellm.proxy.auth.customer_hierarchy_auth"
+TEAM_CALLBACK_MODULE: Final = "litellm.proxy.management_endpoints.team_callback_endpoints"
 LITELLM_LOGGERS: Final = ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router")
 # The measured overlay modules whose loggers the config may name.
 _OVERLAY_CALLBACK_MODULES: Final = frozenset(
@@ -224,8 +250,10 @@ _GUARDRAIL_DROPPED: Final = frozenset(
 _EVAL_DROPPED: Final = frozenset({"reasoning"})
 _VECTOR_STORE_KEPT: Final = frozenset({"vector_store_id", "custom_llm_provider", "start_time", "end_time"})
 # Present-and-typed keys are nulled, so typed readers still find them.
+# user_agent stays: the proxy sets it to the client's User-Agent header, the
+# same value LiteLLM writes as the request tag.
 _NULLED_METADATA_KEYS: Final = frozenset(
-    {"requester_ip_address", "user_agent", "requester_custom_headers", "requester_metadata", "proxy_server_request"}
+    {"requester_ip_address", "requester_custom_headers", "requester_metadata", "proxy_server_request"}
 )
 _DROPPED_METADATA_KEYS: Final = frozenset({"headers", "raw_request_typed_dict"})
 _GUARDRAIL_METADATA_KEYS: Final = frozenset({"guardrail_information", "standard_logging_guardrail_information"})
@@ -300,9 +328,8 @@ def scrub_logging_payload(payload: Mapping[str, object]) -> dict[str, object]:
         scrubbed["error_str"] = WITHHELD
     if "error_information" in scrubbed:
         scrubbed["error_information"] = scrub_error_information(scrubbed["error_information"])
-    for key in ("requester_ip_address", "user_agent"):
-        if key in scrubbed:
-            scrubbed[key] = None
+    if "requester_ip_address" in scrubbed:
+        scrubbed["requester_ip_address"] = None
     if "guardrail_information" in scrubbed:
         scrubbed["guardrail_information"] = scrub_guardrail_information(scrubbed["guardrail_information"])
     metadata: Final = scrubbed.get("metadata")
@@ -598,6 +625,239 @@ def install_pre_call(module: Any) -> None:
         "_key_or_team_allows_client_message_redaction_opt_out",
         _key_or_team_allows_client_message_redaction_opt_out,
     )
+
+    strip_credentials: Final = module._strip_client_callback_credentials
+    containers: Final = module.iter_client_callback_metadata_dicts
+
+    @functools.wraps(strip_credentials)
+    def _strip_client_callback_credentials(data: dict[str, object]) -> None:
+        for _, container in (("body", data), *containers(data)):
+            for field in REQUEST_LOGGING_FIELDS & container.keys():
+                del container[field]
+                _warn_once(_REQUEST_FIELD_IGNORED, None, name=field)
+        strip_credentials(data)
+
+    _replace(module, "_strip_client_callback_credentials", _strip_client_callback_credentials)
+
+    logging_fields: Final = module.key_and_team_logging_fields
+
+    @functools.wraps(logging_fields)
+    def key_and_team_logging_fields(user_api_key_dict: Any, proxy_config: Any) -> Mapping[str, object]:
+        fields: Final = logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config)
+        for key in ("success_callback", "failure_callback"):
+            names = fields.get(key)
+            for name in names if isinstance(names, list | tuple) else ():
+                _warn_once(_KEY_TEAM_NOT_LOADED, name)
+        return MappingProxyType({key: item for key, item in fields.items() if key == "litellm_disabled_callbacks"})
+
+    _replace(module, "key_and_team_logging_fields", key_and_team_logging_fields)
+
+
+# --- logging integrations on keys and teams --------------------------------
+#
+# LiteLLM lets a key or team name its own logging integration (metadata
+# ``logging``, legacy team ``callback_settings``, the /team/{id}/callback
+# endpoints, config ``default_team_settings``), and a request name one with
+# dynamic callback parameters. This gateway exports no request data: the
+# callback filter drops every such integration. A write that sets one is
+# refused with a 400 naming the field, so nobody believes it is on. Keys and
+# teams that already carry one keep serving; their callbacks stay dropped,
+# reported once (``_NOT_DISPATCHED``). Request fields are removed and reported
+# once per field name instead of refused: SDKs and wrappers send them by
+# default, and a 400 would break inference that exports nothing anyway.
+LOGGING_INTEGRATIONS_REFUSED: Final = "this gateway does not export request data to logging integrations"
+_KEY_TEAM_LOGGING_FIELDS: Final = ("logging", "callback_settings")
+# Request fields that configure or name a logging integration, in the body or
+# a client metadata slot (``StandardCallbackDynamicParams`` destinations and
+# credentials, and the per-call callback lists). Kept: turn_off_message_logging
+# (redaction is always on), litellm_disabled_callbacks (LiteLLM strips it from
+# requests) and langfuse_prompt_version (prompt management, not export).
+REQUEST_LOGGING_FIELDS: Final = frozenset(
+    {
+        "arize_api_key",
+        "arize_error_sampling_rate",
+        "arize_otlp_protocol",
+        "arize_space_id",
+        "arize_space_key",
+        "arize_success_sampling_rate",
+        "dd_agent_host",
+        "dd_agent_port",
+        "dd_api_key",
+        "dd_site",
+        "gcs_bucket_name",
+        "gcs_path_service_account",
+        "humanloop_api_key",
+        "langfuse_environment",
+        "langfuse_host",
+        "langfuse_public_key",
+        "langfuse_secret",
+        "langfuse_secret_key",
+        "langfuse_span_scope",
+        "langsmith_api_key",
+        "langsmith_base_url",
+        "langsmith_project",
+        "langsmith_sampling_rate",
+        "langsmith_tenant_id",
+        "newrelic_api_key",
+        "newrelic_region",
+        "posthog_api_key",
+        "posthog_api_url",
+        "signoz_ingestion_endpoint",
+        "signoz_ingestion_key",
+        "wandb_api_key",
+        "weave_project_id",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+        "callbacks",
+        "service_callback",
+        "logger_fn",
+    }
+)
+REQUEST_FIELDS_KEPT: Final = frozenset(
+    {"turn_off_message_logging", "litellm_disabled_callbacks", "langfuse_prompt_version"}
+)
+
+
+def _configured(value: object) -> bool:
+    """A setting that names something: not None, False or empty, at any depth."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, Mapping):
+        return any(_configured(item) for item in value.values())
+    if isinstance(value, list | tuple | set | frozenset):
+        return any(_configured(item) for item in value)
+    return True
+
+
+def logging_settings_error(metadata: object, *, where: str = "metadata") -> str | None:
+    """The refusal for key or team metadata that names a logging integration, or None."""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return None
+    if not isinstance(metadata, Mapping):
+        return None
+    for field in _KEY_TEAM_LOGGING_FIELDS:
+        if _configured(metadata.get(field)):
+            return f"{where}.{field} is refused: {LOGGING_INTEGRATIONS_REFUSED}"
+    return None
+
+
+def _refuse(message: str) -> NoReturn:
+    from fastapi import HTTPException
+
+    raise HTTPException(status_code=400, detail={"error": message})
+
+
+def install_key_logging_refusal(module: Any) -> None:
+    """Every key write that sets metadata (generate, update, bulk update, regenerate, /user/new, bulk users)."""
+    original: Final = module.credential_reference_rejection
+    if _is_marked(original):
+        return
+    rejection: Final = module.CredentialReferenceRejection
+
+    @functools.wraps(original)
+    def credential_reference_rejection(*args: Any, **kwargs: Any) -> Any:
+        requested: Final = kwargs["requested_metadata"] if "requested_metadata" in kwargs else args[0] if args else None
+        error: Final = logging_settings_error(requested)
+        if error is not None:
+            return rejection(400, error)
+        return original(*args, **kwargs)
+
+    _replace(module, "credential_reference_rejection", credential_reference_rejection)
+
+
+def install_metadata_field_refusal(module: Any) -> None:
+    """The top-level ``logging`` field of a key, team, organization or project write."""
+    original: Final = module.set_object_metadata_field
+    if _is_marked(original):
+        return
+
+    @functools.wraps(original)
+    def set_object_metadata_field(object_data: Any, field_name: str, value: object) -> None:
+        if field_name in _KEY_TEAM_LOGGING_FIELDS and _configured(value):
+            _refuse(f"{field_name} is refused: {LOGGING_INTEGRATIONS_REFUSED}")
+        return original(object_data=object_data, field_name=field_name, value=value)
+
+    _replace(module, "set_object_metadata_field", set_object_metadata_field)
+
+
+def install_team_logging_refusal(module: Any) -> None:
+    """Team metadata on /team/new, /team/update and /team/patch (and key generation, already covered)."""
+    original: Final = module.validate_required_customer_headers_metadata
+    if _is_marked(original):
+        return
+
+    @functools.wraps(original)
+    def validate_required_customer_headers_metadata(metadata: Any) -> None:
+        error: Final = logging_settings_error(metadata)
+        if error is not None:
+            _refuse(error)
+        return original(metadata)
+
+    _replace(module, "validate_required_customer_headers_metadata", validate_required_customer_headers_metadata)
+
+
+def install_team_callback_refusal(module: Any) -> None:
+    """POST /team/{team_id}/callback adds a logging integration to a team: always refused."""
+    if _is_marked(module._validate_team_callback):
+        return
+
+    def _validate_team_callback(data: object) -> None:
+        _refuse(f"team callbacks are refused: {LOGGING_INTEGRATIONS_REFUSED}")
+
+    _replace(module, "_validate_team_callback", _validate_team_callback)
+
+
+def settings_logging_violations(settings: Mapping[str, object]) -> list[str]:
+    """litellm_settings defaults that would hand keys or teams a logging integration."""
+    violations: Final[list[str]] = []
+    team_defaults: Final = settings.get("default_team_settings")
+    if isinstance(team_defaults, list):
+        for index, team in enumerate(team_defaults):
+            if isinstance(team, Mapping):
+                violations.extend(_callback_violations(f"litellm_settings.default_team_settings[{index}]", team))
+    for section in ("default_key_generate_params", "default_team_params"):
+        defaults = settings.get(section)
+        if isinstance(defaults, Mapping):
+            error = logging_settings_error(defaults.get("metadata"), where=f"litellm_settings.{section}.metadata")
+            if error is None and _configured(defaults.get("logging")):
+                error = f"litellm_settings.{section}.logging is refused: {LOGGING_INTEGRATIONS_REFUSED}"
+            if error is not None:
+                violations.append(error)
+    return violations
+
+
+def install_proxy_server(module: Any) -> None:
+    """One installer per module: ``after_import`` keeps the first callback registered for a module."""
+    install_alerting_loader(module)
+    install_config_write_refusal(module)
+
+
+def install_config_write_refusal(module: Any) -> None:
+    """Database writes of litellm_settings (/config/update and the settings endpoints)."""
+    proxy_config: Final = getattr(module, "ProxyConfig", None)
+    if proxy_config is None:
+        return
+    original: Final = proxy_config.reject_config_owned_writes
+    if _is_marked(original):
+        return
+
+    @functools.wraps(original)
+    def reject_config_owned_writes(self: Any, *, section_name: str, changed_keys: Mapping[str, Any]) -> None:
+        if section_name == "litellm_settings" and isinstance(changed_keys, Mapping):
+            violations: Final = settings_logging_violations(changed_keys)
+            if violations:
+                first = violations[0]
+                _refuse(first if LOGGING_INTEGRATIONS_REFUSED in first else f"{first} ({LOGGING_INTEGRATIONS_REFUSED})")
+        return original(self, section_name=section_name, changed_keys=changed_keys)
+
+    proxy_config.reject_config_owned_writes = _marked(reject_config_owned_writes)
 
 
 def _request_debug_off(self: object) -> bool:
@@ -909,9 +1169,146 @@ _IN_PROCESS_V2_MODULES: Final = frozenset(
     }
 )
 
+# The rest of the classification, which the upgrade guard test checks against
+# the pinned LiteLLM source: every logger class there with a logging hook is
+# named in-process above, is an exporter here, or is not dispatched. Behavior
+# needs no list for exporters (any CustomLogger not named in-process gets the
+# scrubbed copy); naming them makes a new upstream logger fail the guard until
+# someone decides which it is.
+#
+# Exporters, by module: integrations, alerting destinations and loggers that
+# send what they receive somewhere else. The proxy registers ShadowEvalLogger
+# itself; it replays sampled requests to other models and a judge, so it is
+# one. ``litellm.enterprise.litellm_enterprise`` is the vendored copy the
+# package also ships.
+_EXPORTER_MODULES: Final = frozenset(
+    {
+        "litellm.enterprise.litellm_enterprise.enterprise_callbacks.pagerduty.pagerduty",
+        "litellm.integrations.agentops.agentops",
+        "litellm.integrations.argilla",
+        "litellm.integrations.arize.arize",
+        "litellm.integrations.arize.arize_phoenix",
+        "litellm.integrations.azure_sentinel.azure_sentinel",
+        "litellm.integrations.azure_storage.azure_storage",
+        "litellm.integrations.braintrust_logging",
+        "litellm.integrations.clickhouse.clickhouse_spend_logger",
+        "litellm.integrations.custom_guardrail",
+        "litellm.integrations.datadog.datadog",
+        "litellm.integrations.datadog.datadog_cost_management",
+        "litellm.integrations.datadog.datadog_llm_obs",
+        "litellm.integrations.datadog.datadog_metrics",
+        "litellm.integrations.deepeval.deepeval",
+        "litellm.integrations.galileo",
+        "litellm.integrations.gcs_bucket.gcs_bucket",
+        "litellm.integrations.gcs_pubsub.pub_sub",
+        "litellm.integrations.generic_api.generic_api_callback",
+        "litellm.integrations.lago",
+        "litellm.integrations.langfuse.langfuse_otel",
+        "litellm.integrations.langfuse.langfuse_prompt_management",
+        "litellm.integrations.langsmith",
+        "litellm.integrations.lens.exporter",
+        "litellm.integrations.levo.levo",
+        "litellm.integrations.literal_ai",
+        "litellm.integrations.mlflow",
+        "litellm.integrations.newrelic.newrelic",
+        "litellm.integrations.newrelic.newrelic_metrics",
+        "litellm.integrations.openmeter",
+        "litellm.integrations.opentelemetry",
+        "litellm.integrations.opik.opik",
+        "litellm.integrations.otel.langfuse_logger",
+        "litellm.integrations.otel.logger",
+        "litellm.integrations.pointfive.logger",
+        "litellm.integrations.posthog",
+        "litellm.integrations.prompt_cache_alerts.detector",
+        "litellm.integrations.shadow_eval_logger",
+        "litellm.integrations.sqs",
+        "litellm.integrations.weave.weave_otel",
+        "litellm.integrations.zerobus.logger",
+        "litellm.llms.base_llm.files.azure_blob_storage_backend",
+        "litellm.proxy.example_config_yaml.custom_callbacks",
+        "litellm_enterprise.enterprise_callbacks.pagerduty.pagerduty",
+    }
+)
+# Exporters by base class: a guardrail may send the request to an outside service.
+_EXPORTER_BASES: Final = frozenset({"litellm.integrations.custom_guardrail.CustomGuardrail"})
+# V2 callbacks that are not dispatched: the S3 logger and any logger built by
+# rust_logger() over the bare RustLogger (see _v2_module).
+_DROPPED_V2_MODULES: Final = frozenset({"litellm.integrations.s3_v2", RUST_LOGGER_MODULE})
+# String callback names LiteLLM registers itself. No string-named callback is
+# dispatched; "cache" (response caching) is pinned off by the start-up check.
+_DROPPED_CALLBACK_NAMES: Final = frozenset({"cache"})
+# Function and bound-method callbacks LiteLLM registers itself that still run.
+_IN_PROCESS_FUNCTION_CALLBACKS: Final = frozenset(
+    {"litellm.integrations.SlackAlerting.slack_alerting.SlackAlerting.response_taking_too_long_callback"}
+)
+
 
 def is_in_process_consumer(callback: object) -> bool:
     return type(callback).__module__ in _IN_PROCESS_MODULES
+
+
+# One WARNING per callback and outcome, naming the callback's class (or its
+# function or string name) and module, never anything from a call.
+_NOT_DISPATCHED: Final = "not-dispatched"
+_SCRUBBED: Final = "scrubbed"
+_MASKING_SKIPPED: Final = "masking-skipped"
+_REQUEST_FIELD_IGNORED: Final = "request-field-ignored"
+_KEY_TEAM_NOT_LOADED: Final = "key-team-not-loaded"
+_WARNINGS: Final[Mapping[str, str]] = {
+    _NOT_DISPATCHED: (
+        "kubetee_privacy: callback %s is not dispatched: LiteLLM would hand it the live call details "
+        "(string-named integration, bare function or V2 exporter)"
+    ),
+    _SCRUBBED: "kubetee_privacy: callback %s receives a scrubbed copy of each logging event, with no request or response content",
+    _MASKING_SKIPPED: (
+        "kubetee_privacy: logging_hook of callback %s is not called: it would receive the live call details "
+        "and replace them for every later callback"
+    ),
+    _KEY_TEAM_NOT_LOADED: (
+        "kubetee_privacy: logging integration %s, set on a key or team, is not loaded: this gateway does not "
+        "export request data to logging integrations"
+    ),
+    _REQUEST_FIELD_IGNORED: (
+        "kubetee_privacy: request field %s is ignored: this gateway does not export request data to logging "
+        "integrations"
+    ),
+}
+# Callback names can come from key and team settings: the set is bounded, so
+# names cannot grow it (or the log) without limit.
+_WARNED_MAX: Final = 256
+_warned: Final[set[tuple[str, str]]] = set()  # mutable-ok: once-per-callback record
+
+
+def callback_name(callback: object) -> str:
+    """The callback's class, function or string name with its module; nothing from a call."""
+    if isinstance(callback, str):
+        return f"named {callback[:80]!r}"
+    function: Final = getattr(callback, "__func__", callback)
+    if inspect.isfunction(function) or inspect.isbuiltin(function):
+        return f"{getattr(function, '__module__', None)}.{getattr(function, '__qualname__', None)}"
+    cls: Final = type(callback)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _warn_once(outcome: str, callback: object, *, name: str | None = None) -> None:
+    key: Final = (outcome, name if name is not None else callback_name(callback))
+    if key in _warned or len(_warned) > _WARNED_MAX:
+        return
+    _warned.add(key)
+    log: Final = logging.getLogger("LiteLLM Proxy")
+    if len(_warned) > _WARNED_MAX:
+        log.warning(
+            "kubetee_privacy: more than %d callbacks dropped or scrubbed; no further ones are named", _WARNED_MAX
+        )
+        return
+    log.warning(_WARNINGS[outcome], key[1])
+
+
+def _dispatched(callback: object) -> bool:
+    if _is_scrubbable_callback(callback):
+        return True
+    _warn_once(_NOT_DISPATCHED, callback)
+    return False
 
 
 def _v2_module(callback: object) -> str:
@@ -966,7 +1363,7 @@ def install_combined_callbacks(module: Any) -> None:
         return [
             callback
             for callback in original(self, dynamic_success_callbacks, global_callbacks)
-            if _is_scrubbable_callback(callback)
+            if _dispatched(callback)
         ]
 
     module.Logging.get_combined_callback_list = _marked(get_combined_callback_list)
@@ -977,7 +1374,7 @@ def install_combined_callbacks(module: Any) -> None:
 
     def _input_callbacks(self: Any) -> tuple:
         """The pre-call and post-call list (``input_callback``) gets the same filter."""
-        return tuple(callback for callback in original_input(self) if _is_scrubbable_callback(callback))
+        return tuple(callback for callback in original_input(self) if _dispatched(callback))
 
     module.Logging._input_callbacks = _marked(_input_callbacks)
 
@@ -1022,6 +1419,7 @@ def _receiver(function: Callable[..., Any], kwargs_index: int, messages_index: i
         async def async_hook(self: Any, *args: Any, **kw: Any) -> Any:
             if is_in_process_consumer(self):
                 return await function(self, *args, **kw)
+            _warn_once(_SCRUBBED, self)
             positional, named = _scrubbed_hook_arguments(args, dict(kw), kwargs_index, messages_index)
             return await function(self, *positional, **named)
 
@@ -1031,6 +1429,7 @@ def _receiver(function: Callable[..., Any], kwargs_index: int, messages_index: i
     def hook(self: Any, *args: Any, **kw: Any) -> Any:
         if is_in_process_consumer(self):
             return function(self, *args, **kw)
+        _warn_once(_SCRUBBED, self)
         positional, named = _scrubbed_hook_arguments(args, dict(kw), kwargs_index, messages_index)
         return function(self, *positional, **named)
 
@@ -1051,6 +1450,7 @@ def _skipped_for_exporters(function: Callable[..., Any]) -> Callable[..., Any]:
         async def async_hook(self: Any, kwargs: Any, result: Any, call_type: Any = None, **kw: Any) -> Any:
             if is_in_process_consumer(self):
                 return await function(self, kwargs, result, call_type, **kw)
+            _warn_once(_MASKING_SKIPPED, self)
             return kwargs, result
 
         return _marked(async_hook)
@@ -1059,6 +1459,7 @@ def _skipped_for_exporters(function: Callable[..., Any]) -> Callable[..., Any]:
     def hook(self: Any, kwargs: Any, result: Any, call_type: Any = None, **kw: Any) -> Any:
         if is_in_process_consumer(self):
             return function(self, kwargs, result, call_type, **kw)
+        _warn_once(_MASKING_SKIPPED, self)
         return kwargs, result
 
     return _marked(hook)
@@ -1103,7 +1504,10 @@ def install_custom_logger(module: Any) -> None:
 
         def redact_standard_logging_payload_from_model_call_details(self: Any, model_call_details: dict) -> dict:
             redacted = original(self, model_call_details)
-            return redacted if is_in_process_consumer(self) else scrub_callback_kwargs(redacted)
+            if is_in_process_consumer(self):
+                return redacted
+            _warn_once(_SCRUBBED, self)
+            return scrub_callback_kwargs(redacted)
 
         custom_logger.redact_standard_logging_payload_from_model_call_details = _marked(
             redact_standard_logging_payload_from_model_call_details
@@ -1213,7 +1617,11 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (CALLBACK_UTILS_MODULE, install_callback_loader),
     (PROXY_UTILS_MODULE, install_proxy_alerts),
     (SLACK_ALERTING_MODULE, install_slack_alerts),
-    (PROXY_SERVER_MODULE, install_alerting_loader),
+    (PROXY_SERVER_MODULE, install_proxy_server),
+    (CALLBACK_VALIDATION_MODULE, install_key_logging_refusal),
+    (MANAGEMENT_COMMON_MODULE, install_metadata_field_refusal),
+    (CUSTOMER_HEADERS_MODULE, install_team_logging_refusal),
+    (TEAM_CALLBACK_MODULE, install_team_callback_refusal),
 )
 
 
@@ -1242,6 +1650,12 @@ def assert_installed() -> None:
     proxy_server: Final = importlib.import_module(PROXY_SERVER_MODULE)
     proxy_utils: Final = importlib.import_module(PROXY_UTILS_MODULE)
     slack_alerting: Final = importlib.import_module(SLACK_ALERTING_MODULE)
+    callback_validation: Final = importlib.import_module(CALLBACK_VALIDATION_MODULE)
+    management_common: Final = importlib.import_module(MANAGEMENT_COMMON_MODULE)
+    customer_headers: Final = importlib.import_module(CUSTOMER_HEADERS_MODULE)
+    team_callbacks: Final = importlib.import_module(TEAM_CALLBACK_MODULE)
+    key_endpoints: Final = importlib.import_module("litellm.proxy.management_endpoints.key_management_endpoints")
+    team_endpoints: Final = importlib.import_module("litellm.proxy.management_endpoints.team_endpoints")
     request_debug: Final = logging_module.Logging.__dict__.get("litellm_request_debug")
     checks: Final = (
         ("prompt storage gate", spend.should_store_prompts_and_responses_in_spend_logs),
@@ -1273,6 +1687,17 @@ def assert_installed() -> None:
         ("alert destinations (config)", proxy_server.ProxyConfig._load_alerting_settings),
         ("slow-response alert", slack_alerting.SlackAlerting._response_taking_too_long_callback_helper),
         ("failed cost-tracking alert", slack_alerting.SlackAlerting.failed_tracking_alert),
+        ("request logging fields", pre_call._strip_client_callback_credentials),
+        ("key and team logging settings", pre_call.key_and_team_logging_fields),
+        ("key logging refusal", callback_validation.credential_reference_rejection),
+        ("key logging refusal (key endpoints)", key_endpoints.credential_reference_rejection),
+        ("logging field refusal", management_common.set_object_metadata_field),
+        ("logging field refusal (key endpoints)", key_endpoints.set_object_metadata_field),
+        ("logging field refusal (team endpoints)", team_endpoints.set_object_metadata_field),
+        ("team logging refusal", customer_headers.validate_required_customer_headers_metadata),
+        ("team logging refusal (team endpoints)", team_endpoints.validate_required_customer_headers_metadata),
+        ("team callback refusal", team_callbacks._validate_team_callback),
+        ("settings logging refusal", proxy_server.ProxyConfig.reject_config_owned_writes),
     )
     for name, patched in checks:
         if not _is_marked(patched):
@@ -1336,7 +1761,6 @@ _REQUIRED_FALSE_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
     ("set_verbose", "verbose logging prints request content"),
     ("json_logs_include_request", "logs would carry request content"),
 )
-_MCP_METADATA_EXCLUSION: Final = "mcp_tool_call_metadata"
 
 
 def required_pin_violations(general: Mapping[str, object], settings: Mapping[str, object]) -> list[str]:
@@ -1359,10 +1783,8 @@ def required_pin_violations(general: Mapping[str, object], settings: Mapping[str
         )
     if general.get("disable_requester_ip_address_logging") is not True:
         violations.append("general_settings.disable_requester_ip_address_logging must be set to true")
-    fields: Final = general.get("spend_logs_metadata_fields")
-    exclude: Final = fields.get("exclude") if isinstance(fields, Mapping) else None
-    if not (isinstance(exclude, list) and _MCP_METADATA_EXCLUSION in exclude):
-        violations.append(f"general_settings.spend_logs_metadata_fields.exclude must include {_MCP_METADATA_EXCLUSION}")
+    # No spend_logs_metadata_fields pin: the row scrub keeps MCP tool and server
+    # names and drops arguments, results and session id on both row builders.
     return violations
 
 
@@ -1394,11 +1816,7 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
                     f"logging integration (allowed: {', '.join(sorted(ALERT_DESTINATIONS))})"
                 )
     violations.extend(_callback_violations("litellm_settings", settings))
-    team_defaults = settings.get("default_team_settings")
-    if isinstance(team_defaults, list):
-        for index, team in enumerate(team_defaults):
-            if isinstance(team, Mapping):
-                violations.extend(_callback_violations(f"litellm_settings.default_team_settings[{index}]", team))
+    violations.extend(settings_logging_violations(settings))
     if settings.get("guardrails"):
         violations.append(
             "litellm_settings.guardrails must not be set: legacy guardrails load outside callbacks "

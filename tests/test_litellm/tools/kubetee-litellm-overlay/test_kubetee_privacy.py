@@ -166,6 +166,7 @@ def test_invariants_are_versioned_and_named():
         "spend-log-metadata",
         "message-redaction",
         "callback-export",
+        "logging-integrations",
         "request-debug",
         "alert-text",
         "stdout-floor",
@@ -246,12 +247,14 @@ def test_spend_log_row_has_no_content_whatever_the_settings(prompts_requested_ev
     )
     row = spend_row(logger, response)
 
-    assert_absent([prompt, answer, "203.0.113.7", "privacy-agent/1.0"], row)
+    assert_absent([prompt, answer, "203.0.113.7"], row)
     assert row["messages"] == "{}" and row["response"] == "{}" and row["proxy_server_request"] == "{}"
     assert row["requester_ip_address"] in (None, "")
     assert row["spend"] == 0.25
     assert row["total_tokens"] == 18 and row["prompt_tokens"] == 11 and row["completion_tokens"] == 7
     metadata = json.loads(row["metadata"])
+    # The client's User-Agent header stays, as LiteLLM's request tag does.
+    assert metadata["user_agent"] == "privacy-agent/1.0"
     assert metadata["user_api_key_alias"] == "privacy-test"
     assert metadata["spend_logs_metadata"] == {"purpose": "privacy"}
 
@@ -1134,26 +1137,39 @@ class _FakePrismaClient:
         return obj
 
 
-def test_a_success_queues_one_scrubbed_row_in_the_proxys_rust_spend_log_writer(monkeypatch):
-    """The proxy's spend-log writer still receives every success, through the real writer and logger.
+def _calls_through_the_rust_spend_log_writer(
+    monkeypatch, calls: list[dict | None]
+) -> list[tuple[list[dict], list[dict]]]:
+    """litellm.acompletion calls through the real RustSpendLogWriter and spend logger, in one event loop.
 
-    ``rust_logger()`` builds the writer's callback class inside the factory's module,
-    over ``_SpendLogRustLogger``. The callback filter must keep it: on kubetee.25 it
-    dropped it, so a success wrote no row and moved no key, team or Gamma spend.
+    Each entry is an MCP tool record to set on the call's logging object (the way the
+    MCP endpoints set it), or None. Returns each call's queued rows and post-write calls.
+    One loop for all calls: the writer and LiteLLM's logging worker bind to the loop.
     """
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
     from litellm.proxy.db.native_database import ServiceLoggingEvents
     from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
     from litellm.proxy.hooks.rust_spend_logger import spend_logger
     from litellm.proxy.utils import PrismaClient
     from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeSpendCounters
 
-    prompt, answer = marker("prompt"), marker("answer")
     post_write: list[dict] = []
+    current: dict[str, dict | None] = {"tool": None}
 
     async def record_after_ledger_row(**call: object) -> None:
         post_write.append(call)
 
-    async def run() -> list[dict]:
+    original = LiteLLMLoggingObj.update_environment_variables
+
+    def update_environment_variables(self, *args, **kw):
+        result = original(self, *args, **kw)
+        if current["tool"] is not None:
+            self.model_call_details["mcp_tool_call_metadata"] = current["tool"]
+        return result
+
+    monkeypatch.setattr(LiteLLMLoggingObj, "update_environment_variables", update_environment_variables)
+
+    async def run() -> list[tuple[list[dict], list[dict]]]:
         monkeypatch.setattr(PrismaClient, "spend_log_queue_bytes", 0)
         database = await NativeDatabase.connect(
             ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
@@ -1172,23 +1188,54 @@ def test_a_success_queues_one_scrubbed_row_in_the_proxys_rust_spend_log_writer(m
             proxy_server.proxy_logging_obj.db_spend_update_writer, "record_after_ledger_row", record_after_ledger_row
         )
         monkeypatch.setattr(litellm, "callbacks", [spend_logger(writer, handle)])
+        results: list[tuple[list[dict], list[dict]]] = []
         try:
-            await litellm.acompletion(
-                model="gpt-4o",
-                messages=[{"role": "user", "content": prompt}],
-                mock_response=answer,
-                metadata={"user_api_key": "hashed-key", "user_api_key_team_id": "team-1"},
-            )
-            for _ in range(300):
-                if len(writer) >= 1 and post_write:
-                    break
-                await asyncio.sleep(0.01)
-            return [json.loads(row) for row in writer.dequeue(100)]
+            for tool in calls:
+                current["tool"] = tool
+                post_write.clear()
+                await litellm.acompletion(
+                    model="gpt-4o",
+                    messages=[{"role": "user", "content": marker("prompt")}],
+                    mock_response=marker("answer"),
+                    metadata={"user_api_key": "hashed-key", "user_api_key_team_id": "team-1"},
+                )
+                for _ in range(300):
+                    if len(writer) >= 1 and post_write:
+                        break
+                    await asyncio.sleep(0.01)
+                results.append(([json.loads(row) for row in writer.dequeue(100)], list(post_write)))
+            return results
         finally:
             await uninstall_rust_spend_log_writer(client)
             proxy_server.spend_counter_store.flush_local()
+            await GLOBAL_LOGGING_WORKER.flush()
+            await GLOBAL_LOGGING_WORKER.stop()
 
-    rows = asyncio.run(run())
+    return asyncio.run(run())
+
+
+def test_the_proxys_rust_spend_log_writer_queues_one_scrubbed_row_per_success(monkeypatch):
+    """The proxy's spend-log writer still receives every success, through the real writer and logger.
+
+    ``rust_logger()`` builds the writer's callback class inside the factory's module,
+    over ``_SpendLogRustLogger``. The callback filter must keep it: on kubetee.25 it
+    dropped it, so a success wrote no row and moved no key, team or Gamma spend.
+
+    The second call is an MCP tool call with no spend_logs_metadata_fields exclude
+    (the start-up check no longer pins it): its row names the tool and server and
+    holds no arguments, result or MCP session id, from the scrub alone.
+    """
+    argument, result, session = marker("mcp-argument"), marker("mcp-result"), marker("mcp-session")
+    tool = {
+        "name": "firecrawl_scrape",
+        "namespaced_tool_name": "firecrawl/firecrawl_scrape",
+        "mcp_server_name": "firecrawl",
+        "arguments": {"url": argument},
+        "result": {"content": result},
+        "mcp_session_id": session,
+        "mcp_server_cost_info": {"default_cost_per_query": 0.01},
+    }
+    (rows, post_write), (mcp_rows, _) = _calls_through_the_rust_spend_log_writer(monkeypatch, [None, tool])
 
     assert len(rows) == 1
     row = rows[0]
@@ -1198,11 +1245,125 @@ def test_a_success_queues_one_scrubbed_row_in_the_proxys_rust_spend_log_writer(m
     for column in ("messages", "response", "proxy_server_request"):
         assert json.loads(row[column]) in ({}, None), column
     assert row.get("requester_ip_address") in (None, "")
-    assert_absent([prompt, answer], row)
+    assert "kt-privacy-prompt-" not in json.dumps(row) and "kt-privacy-answer-" not in json.dumps(row)
     # The step after the row moves the key, team and Gamma (team) spend.
     assert len(post_write) == 1
     assert post_write[0]["team_id"] == "team-1"
     assert post_write[0]["billable_cost"] > 0
+
+    assert len(mcp_rows) == 1
+    assert_absent([argument, result, session], mcp_rows[0])
+    stored = json.loads(mcp_rows[0]["metadata"])["mcp_tool_call_metadata"]
+    assert stored["name"] == "firecrawl_scrape"
+    assert stored["namespaced_tool_name"] == "firecrawl/firecrawl_scrape"
+    assert stored["mcp_server_name"] == "firecrawl"
+    assert stored["mcp_server_cost_info"] == {"default_cost_per_query": 0.01}
+    assert not {"arguments", "result", "mcp_session_id"} & stored.keys()
+
+
+# --- dropped and scrubbed callbacks are reported once -------------------------
+
+
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def messages(self) -> list[str]:
+        return [record.getMessage() for record in self.records if record.getMessage().startswith("kubetee_privacy: ")]
+
+
+@pytest.fixture
+def proxy_warnings(monkeypatch):
+    """WARNING records of the "LiteLLM Proxy" logger (LiteLLM's loggers do not propagate to the root)."""
+    monkeypatch.setattr(privacy, "_warned", set())
+    handler = _Records()
+    target = logging.getLogger("LiteLLM Proxy")
+    target.addHandler(handler)
+    try:
+        yield handler
+    finally:
+        target.removeHandler(handler)
+
+
+def test_a_dropped_callback_is_reported_once_by_name_and_module(proxy_warnings, monkeypatch):
+    from litellm.integrations.s3_v2 import S3Logger
+
+    prompt = marker("prompt")
+    logger = logged_call(prompt)
+    s3 = S3Logger.__new__(S3Logger)
+
+    def function_callback(*args):
+        raise AssertionError("never dispatched")
+
+    for _ in range(3):
+        assert logger.get_combined_callback_list([s3, "langfuse", function_callback], []) == []
+    monkeypatch.setattr(litellm, "input_callback", ["langfuse"])
+    assert logger._input_callbacks() == ()
+
+    messages = proxy_warnings.messages()
+    assert len(messages) == 3, messages
+    assert all("is not dispatched" in message for message in messages)
+    assert any("litellm.integrations.s3_v2.S3Logger" in message for message in messages)
+    assert any("named 'langfuse'" in message for message in messages)
+    assert any(
+        f"{__name__}.test_a_dropped_callback_is_reported_once_by_name_and_module.<locals>.function_callback" in message
+        for message in messages
+    )
+    assert all(record.levelno == logging.WARNING for record in proxy_warnings.records)
+    assert_absent([prompt], messages)
+
+
+class MaskingExporter(Exporter):
+    async def async_logging_hook(self, kwargs, result, call_type):
+        raise AssertionError("an exporter's logging_hook is not called")
+
+
+def test_an_exporter_is_reported_once_when_it_receives_a_scrubbed_copy(proxy_warnings):
+    prompt = marker("prompt")
+    logger = logged_call(prompt)
+    exporter = MaskingExporter()
+    for _ in range(3):
+        asyncio.run(exporter.async_log_success_event(logger.model_call_details, None, NOW, NOW))
+        exporter.redact_standard_logging_payload_from_model_call_details(logger.model_call_details)
+    assert asyncio.run(exporter.async_logging_hook({"messages": prompt}, None, "acompletion")) == (
+        {"messages": prompt},
+        None,
+    )
+
+    messages = proxy_warnings.messages()
+    name = f"{MaskingExporter.__module__}.MaskingExporter"
+    assert messages == [
+        f"kubetee_privacy: callback {name} receives a scrubbed copy of each logging event, with no request or response content",
+        f"kubetee_privacy: logging_hook of callback {name} is not called: it would receive the live call details "
+        "and replace them for every later callback",
+    ]
+    assert_absent([prompt], messages)
+
+
+def test_in_process_consumers_are_not_reported(proxy_warnings):
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy.hooks.proxy_track_cost_callback import _ProxyDBLogger
+
+    logger = logged_call(marker("prompt"))
+    prometheus = PrometheusLogger.__new__(PrometheusLogger)
+    db_logger = _ProxyDBLogger()
+    assert logger.get_combined_callback_list([prometheus, db_logger], []) == [prometheus, db_logger]
+    db_logger.redact_standard_logging_payload_from_model_call_details(logger.model_call_details)
+    assert proxy_warnings.messages() == []
+
+
+def test_callback_names_cannot_grow_the_warnings_without_bound(proxy_warnings):
+    logger = logged_call(marker("prompt"))
+    names = [f"name-{index}" for index in range(privacy._WARNED_MAX + 50)]
+    for _ in range(2):
+        assert logger.get_combined_callback_list(names, []) == []
+    messages = proxy_warnings.messages()
+    assert len(messages) == privacy._WARNED_MAX + 1
+    assert messages[-1].startswith(f"kubetee_privacy: more than {privacy._WARNED_MAX} callbacks")
 
 
 # --- request-debug and stdout-floor ------------------------------------------
@@ -1234,7 +1395,6 @@ def test_litellm_loggers_never_emit_below_info(caplog):
 REQUIRED_PINS = {
     "general_settings": {
         "disable_requester_ip_address_logging": True,
-        "spend_logs_metadata_fields": {"exclude": ["mcp_tool_call_metadata"]},
     },
     "litellm_settings": {
         "success_callback": [],
@@ -1303,6 +1463,17 @@ def test_staging_pins_and_unsafe_values():
         unsafe[section][key] = value
         violations = privacy.config_violations(unsafe)
         assert any(key in violation for violation in violations), (key, violations)
+
+
+def test_the_mcp_metadata_exclusion_is_not_required_and_still_allowed():
+    """The row scrub keeps MCP names and drops arguments, results and session id, so the config may drop the
+    exclusion (rows then name the tool and server) or keep it (rows then carry no MCP record)."""
+    assert "spend_logs_metadata_fields" not in GOOD["general_settings"]
+    assert privacy.config_violations(GOOD) == []
+    excluded = copy.deepcopy(GOOD)
+    excluded["general_settings"]["spend_logs_metadata_fields"] = {"exclude": ["mcp_tool_call_metadata"]}
+    assert privacy.config_violations(excluded) == []
+    assert not any("spend_logs_metadata_fields" in invariant.statement for invariant in privacy.INVARIANTS)
 
 
 _PINNED = [(section, key) for section, values in REQUIRED_PINS.items() for key in values]
@@ -1478,4 +1649,250 @@ def test_entrypoint_check_names_the_setting_and_stops_the_start(tmp_path):
         if not ok:
             assert "general_settings.store_prompts_in_spend_logs must be false" in result.stderr
         else:
-            assert "kubetee.gateway.privacy-invariants v1" in result.stdout
+            assert f"kubetee.gateway.privacy-invariants v{privacy.PRIVACY_INVARIANTS_VERSION}" in result.stdout
+
+
+# --- logging integrations on keys, teams and requests -------------------------
+
+_LANGFUSE_ENTRY = {
+    "callback_name": "langfuse",
+    "callback_type": "success",
+    "callback_vars": {"langfuse_public_key": "pk-lf-test", "langfuse_secret_key": "sk-lf-test"},
+}
+
+
+def _refusal(excinfo: pytest.ExceptionInfo) -> str:
+    assert excinfo.value.status_code == 400
+    error = excinfo.value.detail["error"]
+    assert privacy.LOGGING_INTEGRATIONS_REFUSED in error
+    return error
+
+
+def _admin() -> UserAPIKeyAuth:
+    from litellm.proxy._types import LitellmUserRoles
+
+    return UserAPIKeyAuth(api_key="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+
+@pytest.mark.parametrize(
+    "metadata,field",
+    [
+        ({"logging": [_LANGFUSE_ENTRY]}, "metadata.logging"),
+        ({"callback_settings": {"success_callback": ["langfuse"]}}, "metadata.callback_settings"),
+        (json.dumps({"logging": [_LANGFUSE_ENTRY]}), "metadata.logging"),
+    ],
+)
+def test_a_key_write_that_names_a_logging_integration_is_refused(metadata, field):
+    """Every key write (generate, update, bulk update, regenerate, /user/new) runs this check on its metadata."""
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints import key_management_endpoints
+
+    with pytest.raises(HTTPException) as excinfo:
+        key_management_endpoints.raise_on_logging_credential_change(metadata, None, _admin())
+    assert _refusal(excinfo).startswith(field)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [None, {}, {"purpose": "x"}, {"logging": []}, {"logging": None}, {"callback_settings": {"success_callback": []}}],
+)
+def test_a_key_write_without_a_logging_integration_passes(metadata):
+    from litellm.proxy.management_endpoints import key_management_endpoints
+
+    key_management_endpoints.raise_on_logging_credential_change(metadata, None, _admin())
+
+
+def test_a_key_update_that_leaves_stored_logging_untouched_passes():
+    """An existing key that already carries a logging entry can still be updated without metadata."""
+    from litellm.proxy._types import LiteLLM_VerificationToken
+    from litellm.proxy.management_endpoints import key_management_endpoints
+
+    stored = LiteLLM_VerificationToken(token="hashed", metadata={"logging": [_LANGFUSE_ENTRY]})
+    key_management_endpoints.raise_on_logging_credential_change(None, stored, _admin())
+
+
+def test_bulk_user_creation_refuses_a_key_with_a_logging_integration():
+    from litellm.proxy.management_helpers import bulk_user_creation
+
+    rejection = bulk_user_creation.credential_reference_rejection(
+        {"logging": [_LANGFUSE_ENTRY]}, None, is_proxy_admin=True
+    )
+    assert rejection is not None and rejection.status_code == 400
+    assert privacy.LOGGING_INTEGRATIONS_REFUSED in rejection.message
+
+
+@pytest.mark.parametrize("module_name", ["key_management_endpoints", "team_endpoints"])
+def test_the_top_level_logging_field_is_refused(module_name):
+    """``logging`` sent as a request field (moved into metadata by LiteLLM) on key and team writes."""
+    import importlib
+
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import GenerateKeyRequest
+
+    module = importlib.import_module(f"litellm.proxy.management_endpoints.{module_name}")
+    request = GenerateKeyRequest()
+    with pytest.raises(HTTPException) as excinfo:
+        module.set_object_metadata_field(object_data=request, field_name="logging", value=[_LANGFUSE_ENTRY])
+    assert _refusal(excinfo).startswith("logging")
+    module.set_object_metadata_field(object_data=request, field_name="tags", value=[])
+    assert request.metadata["tags"] == []
+
+
+@pytest.mark.parametrize(
+    "metadata,field",
+    [
+        ({"logging": [_LANGFUSE_ENTRY]}, "metadata.logging"),
+        (
+            {"callback_settings": {"success_callback": ["langfuse"], "callback_vars": {"langfuse_public_key": "pk"}}},
+            "metadata.callback_settings",
+        ),
+    ],
+)
+def test_a_team_write_that_names_a_logging_integration_is_refused(metadata, field):
+    """/team/new, /team/update and /team/patch run this check on the request's metadata."""
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    with pytest.raises(HTTPException) as excinfo:
+        team_endpoints.validate_required_customer_headers_metadata(metadata)
+    assert _refusal(excinfo).startswith(field)
+    team_endpoints.validate_required_customer_headers_metadata({"cost_center": "1234", "logging": []})
+
+
+def test_the_team_callback_endpoint_is_refused():
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import AddTeamCallback
+    from litellm.proxy.management_endpoints import team_callback_endpoints
+
+    data = AddTeamCallback(callback_name="langfuse", callback_vars={"langfuse_public_key": "pk"})
+    with pytest.raises(HTTPException) as excinfo:
+        team_callback_endpoints._validate_team_callback(data)
+    _refusal(excinfo)
+
+
+@pytest.mark.parametrize(
+    "changed,expected",
+    [
+        ({"default_team_settings": [{"team_id": "t", "success_callback": ["langfuse"]}]}, "default_team_settings[0]"),
+        ({"default_key_generate_params": {"metadata": {"logging": [_LANGFUSE_ENTRY]}}}, "default_key_generate_params"),
+        ({"default_team_params": {"logging": [_LANGFUSE_ENTRY]}}, "default_team_params.logging"),
+    ],
+)
+def test_settings_stored_in_the_database_cannot_name_a_logging_integration(changed, expected):
+    """/config/update and the settings endpoints check litellm_settings writes here."""
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as excinfo:
+        proxy_server.ProxyConfig.reject_config_owned_writes(
+            proxy_server.proxy_config, section_name="litellm_settings", changed_keys=changed
+        )
+    assert expected in _refusal(excinfo)
+
+
+def test_the_config_cannot_name_a_logging_integration_in_key_or_team_defaults():
+    config = copy.deepcopy(GOOD)
+    config["litellm_settings"]["default_key_generate_params"] = {"metadata": {"logging": [_LANGFUSE_ENTRY]}}
+    config["litellm_settings"]["default_team_settings"] = [{"team_id": "t", "success_callback": ["langfuse"]}]
+    violations = privacy.config_violations(config)
+    assert any("default_key_generate_params.metadata.logging" in v for v in violations), violations
+    assert any("default_team_settings[0].success_callback" in v for v in violations), violations
+
+
+def test_request_logging_fields_are_removed_and_reported_once(proxy_warnings):
+    """Body and client metadata fields that name or configure a logging integration; harmless fields stay."""
+
+    def request() -> dict:
+        return {
+            "model": "gpt-4o",
+            "langfuse_public_key": "pk",
+            "langfuse_secret_key": "sk",
+            "success_callback": ["langfuse"],
+            "temperature": 0.2,
+            "unknown_client_field": "kept",
+            "metadata": {
+                "langsmith_api_key": "ls",
+                "callbacks": ["x"],
+                "trace_name": "t",
+                "turn_off_message_logging": True,
+            },
+        }
+
+    data = request()
+    pre_call_module._strip_client_callback_credentials(data)
+    assert data == {
+        "model": "gpt-4o",
+        "temperature": 0.2,
+        "unknown_client_field": "kept",
+        "metadata": {"trace_name": "t", "turn_off_message_logging": True},
+    }
+    pre_call_module._strip_client_callback_credentials(request())
+    messages = proxy_warnings.messages()
+    assert sorted(messages) == sorted(
+        f"kubetee_privacy: request field {field} is ignored: this gateway does not export request data to logging "
+        "integrations"
+        for field in (
+            "langfuse_public_key",
+            "langfuse_secret_key",
+            "success_callback",
+            "langsmith_api_key",
+            "callbacks",
+        )
+    )
+    assert all(record.levelno == logging.WARNING for record in proxy_warnings.records)
+    assert "sk" not in " ".join(messages).split()
+
+
+def test_every_dynamic_callback_parameter_is_classified():
+    """A new upstream dynamic callback parameter must be put in REQUEST_LOGGING_FIELDS or REQUEST_FIELDS_KEPT."""
+    from litellm.types.utils import StandardCallbackDynamicParams
+
+    names = set(StandardCallbackDynamicParams.__annotations__)
+    assert names - privacy.REQUEST_LOGGING_FIELDS - privacy.REQUEST_FIELDS_KEPT == set()
+    assert not privacy.REQUEST_LOGGING_FIELDS & privacy.REQUEST_FIELDS_KEPT
+    assert privacy.REQUEST_FIELDS_KEPT <= names
+
+
+def test_a_key_or_team_that_already_names_a_logging_integration_still_serves_without_it(proxy_warnings):
+    """Stored key or team logging settings are not loaded into the request; the call proceeds."""
+    key = UserAPIKeyAuth(
+        api_key="hashed",
+        team_id="team-1",
+        metadata={"logging": [_LANGFUSE_ENTRY], "litellm_disabled_callbacks": ["prometheus"]},
+    )
+    team = UserAPIKeyAuth(
+        api_key="hashed",
+        team_id="team-1",
+        team_metadata={
+            "callback_settings": {"success_callback": ["langsmith"], "callback_vars": {"langsmith_api_key": "x"}}
+        },
+    )
+    for user_api_key_dict in (key, key, team):
+        fields = pre_call_module.key_and_team_logging_fields(
+            user_api_key_dict=user_api_key_dict, proxy_config=proxy_server.proxy_config
+        )
+        assert "success_callback" not in fields and "failure_callback" not in fields
+        assert not {"langfuse_public_key", "langfuse_secret_key", "langsmith_api_key"} & fields.keys()
+    assert dict(
+        pre_call_module.key_and_team_logging_fields(user_api_key_dict=key, proxy_config=proxy_server.proxy_config)
+    ) == {"litellm_disabled_callbacks": ["prometheus"]}
+    assert sorted(proxy_warnings.messages()) == [
+        f"kubetee_privacy: logging integration named {name!r}, set on a key or team, is not loaded: this gateway "
+        "does not export request data to logging integrations"
+        for name in ("langfuse", "langsmith")
+    ]
+
+
+def test_the_user_agent_is_kept_and_the_requester_ip_dropped_in_the_exporter_copy():
+    payload = {
+        "requester_ip_address": "203.0.113.7",
+        "metadata": {"user_agent": "client/1.0", "requester_ip_address": "203.0.113.7", "headers": {"x": "y"}},
+    }
+    scrubbed = privacy.scrub_logging_payload(payload)
+    assert scrubbed["requester_ip_address"] is None
+    assert scrubbed["metadata"]["user_agent"] == "client/1.0"
+    assert scrubbed["metadata"]["requester_ip_address"] is None
+    assert "headers" not in scrubbed["metadata"]
