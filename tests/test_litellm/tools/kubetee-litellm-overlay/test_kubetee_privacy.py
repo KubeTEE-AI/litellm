@@ -10,12 +10,14 @@ names, error class) are still there.
 import asyncio
 import copy
 import datetime
+import inspect
 import json
 import logging
 import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from datetime import timezone
 from pathlib import Path
@@ -34,12 +36,12 @@ import litellm  # noqa: E402
 import litellm.litellm_core_utils.litellm_logging as logging_module  # noqa: E402
 import litellm.litellm_core_utils.redact_messages as redact_module  # noqa: E402
 import litellm.proxy.litellm_pre_call_utils as pre_call_module  # noqa: E402
-import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils  # noqa: E402
 from litellm.integrations.custom_logger import CustomLogger  # noqa: E402
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj  # noqa: E402
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload  # noqa: E402
 from litellm.proxy import proxy_server  # noqa: E402
 from litellm.proxy._types import UserAPIKeyAuth  # noqa: E402
+from litellm.proxy.spend_tracking import spend_tracking_utils  # noqa: E402
 
 NOW = datetime.datetime(2026, 12, 13, tzinfo=timezone.utc)
 DISABLE_HEADER = "litellm-disable-message-redaction"
@@ -49,8 +51,40 @@ def marker(label: str) -> str:
     return f"kt-privacy-{label}-{uuid.uuid4().hex}"
 
 
+def _texts(value: object, seen: set[int], depth: int = 0) -> list[str]:
+    """Every string reachable from ``value``: containers, pydantic models, exceptions and object attributes.
+
+    Bounded and cycle-safe, so live call details (which hold the logging object and
+    stream wrappers) are walked quickly instead of repr'd whole.
+    """
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (bytes, bytearray)):
+        return [bytes(value).decode("utf-8", "replace")]
+    if value is None or isinstance(value, (bool, int, float)) or depth > 12 or id(value) in seen:
+        return []
+    seen.add(id(value))
+    if isinstance(value, BaseException):
+        return [repr(value), *_texts(vars(value), seen, depth + 1)]
+    if isinstance(value, dict):
+        return [text for key, item in value.items() for part in (key, item) for text in _texts(part, seen, depth + 1)]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [text for item in value for text in _texts(item, seen, depth + 1)]
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        try:
+            return _texts(dump(), seen, depth + 1)
+        except Exception:  # noqa: BLE001 - fall back to the attributes
+            pass
+    try:
+        attributes = vars(value)
+    except TypeError:
+        return [type(value).__name__]
+    return _texts(attributes, seen, depth + 1)
+
+
 def assert_absent(markers: list[str], *stored: object) -> None:
-    text = json.dumps(stored, default=repr)
+    text = "\n".join(_texts(stored, set()))
     for value in markers:
         assert value not in text, f"{value} reached stored or exported data"
 
@@ -464,6 +498,143 @@ def test_in_process_consumers_keep_their_copy():
     assert db_logger.redact_standard_logging_payload_from_model_call_details(details) is details
 
 
+def _hook_details(prompt: str, answer: str) -> dict:
+    return {
+        "messages": [{"role": "user", "content": prompt}],
+        "input": prompt,
+        "original_response": answer,
+        "litellm_params": {"metadata": {"requester_ip_address": "203.0.113.7"}, "proxy_server_request": {"p": prompt}},
+        "standard_logging_object": {"messages": [prompt], "response": answer, "model": "gpt-4o-mini"},
+    }
+
+
+class EveryHookExporter(CustomLogger):
+    """Overrides every logging hook, including the ones LiteLLM calls with the live call details."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[tuple[str, object]] = []
+
+    def log_pre_api_call(self, model, messages, kwargs):
+        self.seen.append(("pre", (messages, kwargs)))
+
+    def log_post_api_call(self, kwargs, response_obj, start_time, end_time):
+        self.seen.append(("post", kwargs))
+
+    def log_stream_event(self, kwargs, response_obj, start_time, end_time):
+        self.seen.append(("stream", kwargs))
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.seen.append(("success", kwargs))
+
+    async def async_log_pre_api_call(self, model, messages, kwargs):
+        self.seen.append(("async-pre", (messages, kwargs)))
+
+    async def async_log_stream_event(self, kwargs, response_obj, start_time, end_time):
+        self.seen.append(("async-stream", kwargs))
+
+    async def async_log_failed_attempt(self, kwargs, start_time, end_time):
+        self.seen.append(("failed-attempt", kwargs))
+
+
+def test_every_logging_hook_of_an_exporter_receives_a_scrubbed_copy():
+    prompt, answer = marker("prompt"), marker("answer")
+    exporter = EveryHookExporter()
+    details = _hook_details(prompt, answer)
+    live = copy.deepcopy(details)
+    exporter.log_pre_api_call("gpt-4o-mini", details["messages"], details)
+    exporter.log_post_api_call(details, None, NOW, None)
+    exporter.log_stream_event(kwargs=details, response_obj=None, start_time=NOW, end_time=NOW)
+    exporter.log_success_event(details, None, NOW, NOW)
+
+    async def run():
+        await exporter.async_log_pre_api_call(model="gpt-4o-mini", messages=details["messages"], kwargs=details)
+        await exporter.async_log_stream_event(details, None, NOW, NOW)
+        await exporter.async_log_failed_attempt(kwargs=details, start_time=NOW, end_time=NOW)
+
+    asyncio.run(run())
+    assert [kind for kind, _ in exporter.seen] == [
+        "pre",
+        "post",
+        "stream",
+        "success",
+        "async-pre",
+        "async-stream",
+        "failed-attempt",
+    ]
+    assert_absent([prompt, answer, "203.0.113.7"], exporter.seen)
+    assert details == live  # the live call details are untouched
+    assert inspect.iscoroutinefunction(EveryHookExporter.async_log_failed_attempt)
+    assert privacy.unwrapped_receivers(CustomLogger) == []
+
+
+def test_in_process_hooks_receive_the_details_unchanged():
+    prompt = marker("prompt")
+    received = []
+
+    class Limiter(CustomLogger):
+        def log_pre_api_call(self, model, messages, kwargs):
+            received.append((messages, kwargs))
+
+    Limiter.__module__ = "litellm.proxy.hooks.parallel_request_limiter_v3"
+    details = _hook_details(prompt, "a")
+    Limiter().log_pre_api_call("m", details["messages"], details)
+    assert received == [(details["messages"], details)]
+
+
+def test_sync_streaming_and_input_callbacks_export_no_content(prompts_requested_everywhere, monkeypatch):
+    prompt, answer = marker("prompt"), marker("sync-stream")
+    exporter = EveryHookExporter()
+    monkeypatch.setattr(litellm, "callbacks", [exporter])
+    monkeypatch.setattr(litellm, "input_callback", [exporter])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    text = f"{answer} " * 6
+    chunks = [
+        chunk.choices[0].delta.content or ""
+        for chunk in litellm.completion(**_request_kwargs(prompt), mock_response=text, stream=True)
+    ]
+    assert "".join(chunks) == text
+    for _ in range(100):
+        if any(kind in ("stream", "success") for kind, _ in exporter.seen):
+            break
+        time.sleep(0.02)
+    kinds = {kind for kind, _ in exporter.seen}
+    assert "pre" in kinds and kinds & {"stream", "success"}, kinds
+    assert_absent([prompt, answer, "203.0.113.7"], exporter.seen)
+
+
+def test_guardrails_and_unlisted_modules_are_exporters():
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+
+    assert not privacy.is_in_process_consumer(UnifiedLLMGuardrails.__new__(UnifiedLLMGuardrails))
+
+    class NewHook(CustomLogger):
+        pass
+
+    NewHook.__module__ = "litellm.proxy.hooks.some_future_hook"
+    assert not privacy.is_in_process_consumer(NewHook())
+
+
+def test_v2_exporters_and_input_callback_names_never_run(monkeypatch):
+    from litellm.integrations.s3_v2 import S3Logger
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import ParallelRequestLimiterNativeLogger
+
+    s3 = S3Logger.__new__(S3Logger)
+    limiter = ParallelRequestLimiterNativeLogger.__new__(ParallelRequestLimiterNativeLogger)
+    exporter = Exporter()
+    logger = logged_call(marker("prompt"))
+    assert logger.get_combined_callback_list([s3, limiter, exporter], []) == [limiter, exporter]
+
+    def function_callback(*args):
+        raise AssertionError("input function callbacks receive the live call details")
+
+    monkeypatch.setattr(litellm, "input_callback", ["sentry", "supabase", function_callback, s3, exporter])
+    assert logger._input_callbacks() == (exporter,)
+
+
 # --- request-debug and stdout-floor ------------------------------------------
 
 
@@ -548,6 +719,12 @@ def test_good_config_holds_every_invariant(tmp_path):
             _with("litellm_settings", "default_team_settings", [{"team_id": "t", "success_callback": ["langfuse"]}]),
             "default_team_settings[0].success_callback",
         ),
+        (_with("litellm_settings", "input_callback", ["sentry"]), "input_callback"),
+        ({**GOOD, "include": ["more.yaml"]}, "include"),
+        (
+            {**GOOD, "guardrails": [{"guardrail_name": "g", "litellm_params": {"guardrail": "lakera_v2"}}]},
+            "guardrails[0]",
+        ),
     ],
 )
 def test_config_breaking_an_invariant_is_refused_by_name(config, setting):
@@ -562,11 +739,51 @@ def test_config_breaking_an_invariant_is_refused_by_name(config, setting):
         ({"LITELLM_LOG": "debug"}, [], "LITELLM_LOG"),
         ({}, ["--detailed_debug"], "--detailed_debug"),
         ({}, ["--debug"], "--debug"),
+        ({"DETAILED_DEBUG": "true"}, [], "--detailed_debug"),
+        ({"DEBUG": "true"}, [], "--debug"),
+        ({"USE_DDTRACE": "True"}, [], "USE_DDTRACE"),
+        ({"CONFIG_FILE_PATH": "/elsewhere.yaml"}, [], "CONFIG_FILE_PATH"),
+        ({"WORKER_CONFIG": "/elsewhere.yaml"}, [], "WORKER_CONFIG"),
+        ({"LITELLM_CONFIG_BUCKET_NAME": "bucket"}, [], "LITELLM_CONFIG_BUCKET_NAME"),
     ],
 )
 def test_environment_breaking_an_invariant_is_refused(environ, argv, needle):
     violations = privacy.environment_violations(environ, argv)
     assert violations and needle in violations[0]
+
+
+def test_config_path_is_the_one_litellm_loads(tmp_path):
+    import yaml
+
+    good, bad = tmp_path / "good.yaml", tmp_path / "bad.yaml"
+    good.write_text(yaml.safe_dump({**GOOD, "guardrails": [{"litellm_params": {"guardrail": "tool_permission"}}]}))
+    bad.write_text(yaml.safe_dump(_with("general_settings", "store_prompts_in_spend_logs", True)))
+    env = {"LITELLM_LOG": "INFO"}
+    for argv in (["-c", str(good)], [f"-c{good}"], [f"--config={good}"], ["proxy", "--config", str(good)]):
+        assert privacy.check_config(argv, env) == [], argv
+    # LiteLLM's parser keeps the last config option: the check reads that one.
+    for argv in (
+        ["--config", str(good), "-c", str(bad)],
+        [f"--config={good}", f"--config={bad}"],
+        ["-c", str(bad)],
+        [f"-c{bad}"],
+    ):
+        assert any("store_prompts_in_spend_logs" in v for v in privacy.check_config(argv, env)), argv
+    assert privacy.check_config(["-c", str(bad), "--config", str(good)], env) == []
+
+
+@pytest.mark.parametrize(
+    "argv,environ,needle",
+    [
+        (["sh", "-c", "litellm"], {}, "'sh'"),
+        (["--admin-agent"], {}, "--admin-agent"),
+        (["gateway", "--config", "x"], {}, "'gateway'"),
+        (["--config", "x"], {"LITELLM_COMPONENT": "migrations"}, "'migrations'"),
+    ],
+)
+def test_image_must_run_the_proxy(argv, environ, needle):
+    violations = privacy.check_config(argv, environ)
+    assert len(violations) == 1 and needle in violations[0], violations
 
 
 def test_missing_or_unreadable_config_is_refused(tmp_path):

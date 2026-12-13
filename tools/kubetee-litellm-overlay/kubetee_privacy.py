@@ -61,7 +61,9 @@ asserts them on the real modules before LiteLLM starts.
 
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -101,9 +103,11 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     Invariant(
         "callback-export",
         "Every exporting callback, key and team callbacks included, receives no request or response content "
-        "and the spend-log metadata scrub; metrics fields stay. Only in-process consumers (proxy accounting, "
-        "Prometheus labels, measured overlay loggers) keep the unscrubbed copy. Legacy string-named integrations "
-        "and bare function callbacks, which would receive the live call details, never run.",
+        "and the spend-log metadata scrub in every logging event (pre-call, post-call, stream, success, failure "
+        "and failed attempt); metrics fields stay. Only in-process consumers named one by one (proxy accounting, "
+        "limits and routing, Prometheus labels, measured overlay loggers) keep the unscrubbed copy. Legacy "
+        "string-named integrations, bare function callbacks and V2 exporters, which would receive the live call "
+        "details, never run.",
     ),
     Invariant(
         "request-debug",
@@ -115,10 +119,12 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     ),
     Invariant(
         "startup-config",
-        "The gateway does not start unless its measured config sets store_prompts_in_spend_logs: false, "
-        "turn_off_message_logging: true and log_raw_request_response: false, and enables no content exporter "
-        "(callback outside the allowlist, response cache, verbose logging, alerting, end-user or "
-        "request-metadata metric labels).",
+        "The gateway does not start unless it runs the LiteLLM proxy on the one config file LiteLLM will load "
+        "(read with LiteLLM's own command-line parser, no include, no config from the environment or a bucket), "
+        "and that config sets store_prompts_in_spend_logs: false, turn_off_message_logging: true and "
+        "log_raw_request_response: false, and enables no content exporter (callback or guardrail outside the "
+        "allowlist, response cache, verbose or debug logging, tracing, alerting, end-user or request-metadata "
+        "metric labels).",
     ),
 )
 
@@ -490,32 +496,93 @@ def install_logging(module: Any) -> None:
     install_combined_callbacks(module)
 
 
-# Callbacks that keep what they receive inside the gateway process: the proxy's
-# own accounting, limits and spend-log writer (whose rows the row-builder
-# wrappers scrub), LiteLLM's Prometheus metrics (labels only, unchanged), and
-# the measured overlay loggers. Every other callback (an integration a key,
-# team or the database names, or a config callback) exports what it receives.
-_IN_PROCESS_MODULE_PREFIXES: Final = ("litellm.proxy.",)
-_IN_PROCESS_MODULES: Final = frozenset({"litellm.integrations.prometheus"}) | _OVERLAY_CALLBACK_MODULES
+# Callbacks that keep what they receive inside the gateway process, named one
+# module at a time: the proxy's own accounting, limits, routing and spend-log
+# writer (whose rows the row-builder wrappers scrub), LiteLLM's Prometheus
+# metrics (labels only, unchanged), and the measured overlay loggers. Every
+# other callback exports what it receives: an integration a key, team or the
+# database names, a config callback, a guardrail (which may call an outside
+# service), and any module this list does not name yet.
+_IN_PROCESS_MODULES: Final = (
+    frozenset(
+        {
+            "litellm._service_logger",
+            "litellm.integrations.prometheus",
+            "litellm.proxy.hooks.autorouter_baseline_cache",
+            "litellm.proxy.hooks.batch_rate_limiter",
+            "litellm.proxy.hooks.batch_redis_get",
+            "litellm.proxy.hooks.cache_control_check",
+            "litellm.proxy.hooks.dynamic_rate_limiter",
+            "litellm.proxy.hooks.litellm_skills.main",
+            "litellm.proxy.hooks.max_budget_per_session_limiter",
+            "litellm.proxy.hooks.max_iterations_limiter",
+            "litellm.proxy.hooks.mcp_semantic_filter.hook",
+            "litellm.proxy.hooks.message_thread_ownership",
+            "litellm.proxy.hooks.model_max_budget_limiter",
+            "litellm.proxy.hooks.parallel_request_limiter",
+            "litellm.proxy.hooks.parallel_request_limiter_v3",
+            "litellm.proxy.hooks.prompt_cache_prediction",
+            "litellm.proxy.hooks.prompt_injection_detection",
+            "litellm.proxy.hooks.proxy_track_cost_callback",
+            "litellm.proxy.hooks.responses_id_security",
+            "litellm.proxy.hooks.sensitive_data_routing",
+            "litellm.proxy.policy_engine.pipeline_executor",
+            "litellm.proxy.telemetry.attempt_logger",
+            "litellm.router_strategy.adaptive_router.hooks",
+            "litellm.router_strategy.auto_router.auto_router",
+            "litellm.router_strategy.budget_limiter",
+            "litellm.router_strategy.complexity_router.complexity_router",
+            "litellm.router_strategy.least_busy",
+            "litellm.router_strategy.lowest_cost",
+            "litellm.router_strategy.lowest_latency",
+            "litellm.router_strategy.lowest_tpm_rpm",
+            "litellm.router_strategy.lowest_tpm_rpm_v2",
+            "litellm.router_strategy.quality_router.quality_router",
+            "litellm.router_utils.pre_call_checks.continuation_prefill_check",
+            "litellm.router_utils.pre_call_checks.deployment_affinity_check",
+            "litellm.router_utils.pre_call_checks.encrypted_content_affinity_check",
+            "litellm.router_utils.pre_call_checks.model_rate_limit_check",
+            "litellm.router_utils.pre_call_checks.prompt_caching_deployment_check",
+            "litellm.router_utils.pre_call_checks.responses_api_deployment_check",
+            "litellm_enterprise.proxy.hooks.managed_files",
+            "litellm_enterprise.proxy.hooks.managed_vector_stores",
+        }
+    )
+    | _OVERLAY_CALLBACK_MODULES
+)
+
+# V2 callbacks read the call through LiteLLM's field views, past every per-callback
+# copy, so only the in-process ones are dispatched: the proxy's Rust spend-log
+# writer and limiters, and the adapters that run a CustomLogger (whose hooks are
+# wrapped below). V2 exporters (the S3 logger) are dropped.
+_IN_PROCESS_V2_MODULES: Final = frozenset(
+    {
+        "litellm.integrations.custom_logger_v2.legacy",
+        "litellm.proxy.hooks.model_capacity_native",
+        "litellm.proxy.hooks.parallel_request_limiter_v3_native",
+        "litellm.proxy.hooks.rust_spend_logger",
+    }
+)
 
 
 def is_in_process_consumer(callback: object) -> bool:
-    module: Final = type(callback).__module__
-    return module in _IN_PROCESS_MODULES or module.startswith(_IN_PROCESS_MODULE_PREFIXES)
+    return type(callback).__module__ in _IN_PROCESS_MODULES
 
 
 def _is_scrubbable_callback(callback: object) -> bool:
-    """CustomLogger (and V2) instances get their payload through the scrubbed seam; names and bare functions do not."""
+    """Whether LiteLLM may dispatch to ``callback``.
+
+    CustomLogger instances get a scrubbed copy at every hook (the seam and the
+    receiver wrappers). In-process V2 callbacks run. String names, bare
+    functions and V2 exporters, which would read the live call details, do not.
+    """
     if isinstance(callback, str):
         return False
-    custom_logger: Final = sys.modules.get(CUSTOM_LOGGER_MODULE)
-    v2: Final = sys.modules.get(CUSTOM_LOGGER_V2_MODULE)
-    classes: Final = tuple(
-        cls
-        for cls in (getattr(custom_logger, "CustomLogger", None), getattr(v2, "CustomLoggerV2", None))
-        if isinstance(cls, type)
-    )
-    return bool(classes) and isinstance(callback, classes)
+    custom_logger: Final = getattr(sys.modules.get(CUSTOM_LOGGER_MODULE), "CustomLogger", None)
+    if isinstance(custom_logger, type) and isinstance(callback, custom_logger):
+        return True
+    v2: Final = getattr(sys.modules.get(CUSTOM_LOGGER_V2_MODULE), "CustomLoggerV2", None)
+    return isinstance(v2, type) and isinstance(callback, v2) and type(callback).__module__ in _IN_PROCESS_V2_MODULES
 
 
 def install_combined_callbacks(module: Any) -> None:
@@ -540,19 +607,127 @@ def install_combined_callbacks(module: Any) -> None:
 
     module.Logging.get_combined_callback_list = _marked(get_combined_callback_list)
 
-
-def install_custom_logger(module: Any) -> None:
-    original: Final = module.CustomLogger.redact_standard_logging_payload_from_model_call_details
-    if _is_marked(original):
+    original_input: Final = module.Logging._input_callbacks
+    if _is_marked(original_input):
         return
 
-    def redact_standard_logging_payload_from_model_call_details(self: Any, model_call_details: dict) -> dict:
-        redacted = original(self, model_call_details)
-        return redacted if is_in_process_consumer(self) else scrub_callback_kwargs(redacted)
+    def _input_callbacks(self: Any) -> tuple:
+        """The pre-call and post-call list (``input_callback``) gets the same filter."""
+        return tuple(callback for callback in original_input(self) if _is_scrubbable_callback(callback))
 
-    module.CustomLogger.redact_standard_logging_payload_from_model_call_details = _marked(
-        redact_standard_logging_payload_from_model_call_details
-    )
+    module.Logging._input_callbacks = _marked(_input_callbacks)
+
+
+# Every CustomLogger hook LiteLLM hands call details to, with the position of
+# ``kwargs`` and ``messages`` after ``self``. Some dispatch sites pass the live
+# details (pre-call, post-call, sync stream, failed attempt), so the scrub is
+# applied where the hook receives them, whatever path called it.
+_RECEIVER_HOOKS: Final[Mapping[str, tuple[int, int | None]]] = {
+    "log_pre_api_call": (2, 1),
+    "async_log_pre_api_call": (2, 1),
+    "log_post_api_call": (0, None),
+    "log_stream_event": (0, None),
+    "async_log_stream_event": (0, None),
+    "log_success_event": (0, None),
+    "async_log_success_event": (0, None),
+    "log_failure_event": (0, None),
+    "async_log_failure_event": (0, None),
+    "async_log_failed_attempt": (0, None),
+}
+
+
+def _scrubbed_hook_arguments(
+    args: tuple[object, ...], kw: dict[str, object], kwargs_index: int, messages_index: int | None
+) -> tuple[list[object], dict[str, object]]:
+    positional: Final = list(args)
+    for name, index, scrub in (
+        ("kwargs", kwargs_index, lambda value: scrub_callback_kwargs(value) if isinstance(value, Mapping) else value),
+        ("messages", messages_index, lambda value: []),
+    ):
+        if name in kw:
+            kw[name] = scrub(kw[name])
+        elif index is not None and index < len(positional):
+            positional[index] = scrub(positional[index])
+    return positional, kw
+
+
+def _receiver(function: Callable[..., Any], kwargs_index: int, messages_index: int | None) -> Callable[..., Any]:
+    if inspect.iscoroutinefunction(function):
+
+        @functools.wraps(function)
+        async def async_hook(self: Any, *args: Any, **kw: Any) -> Any:
+            if is_in_process_consumer(self):
+                return await function(self, *args, **kw)
+            positional, named = _scrubbed_hook_arguments(args, dict(kw), kwargs_index, messages_index)
+            return await function(self, *positional, **named)
+
+        return _marked(async_hook)
+
+    @functools.wraps(function)
+    def hook(self: Any, *args: Any, **kw: Any) -> Any:
+        if is_in_process_consumer(self):
+            return function(self, *args, **kw)
+        positional, named = _scrubbed_hook_arguments(args, dict(kw), kwargs_index, messages_index)
+        return function(self, *positional, **named)
+
+    return _marked(hook)
+
+
+def _wrap_receivers(cls: type) -> None:
+    for name, (kwargs_index, messages_index) in _RECEIVER_HOOKS.items():
+        function = cls.__dict__.get(name)
+        if inspect.isfunction(function) and not _is_marked(function):
+            setattr(cls, name, _receiver(function, kwargs_index, messages_index))
+
+
+def _subclasses(cls: type) -> list[type]:
+    found: Final[list[type]] = []
+    pending: Final = list(cls.__subclasses__())
+    while pending:
+        subclass = pending.pop()
+        if subclass not in found:
+            found.append(subclass)
+            pending.extend(subclass.__subclasses__())
+    return found
+
+
+def unwrapped_receivers(cls: type) -> list[str]:
+    """``Class.hook`` names of CustomLogger subclasses whose logging hooks are not wrapped."""
+    return [
+        f"{subclass.__module__}.{subclass.__qualname__}.{name}"
+        for subclass in _subclasses(cls)
+        for name in _RECEIVER_HOOKS
+        if inspect.isfunction(subclass.__dict__.get(name)) and not _is_marked(subclass.__dict__[name])
+    ]
+
+
+def install_custom_logger(module: Any) -> None:
+    custom_logger: Final = module.CustomLogger
+    original: Final = custom_logger.redact_standard_logging_payload_from_model_call_details
+    if not _is_marked(original):
+
+        def redact_standard_logging_payload_from_model_call_details(self: Any, model_call_details: dict) -> dict:
+            redacted = original(self, model_call_details)
+            return redacted if is_in_process_consumer(self) else scrub_callback_kwargs(redacted)
+
+        custom_logger.redact_standard_logging_payload_from_model_call_details = _marked(
+            redact_standard_logging_payload_from_model_call_details
+        )
+
+    current: Final = custom_logger.__dict__.get("__init_subclass__")
+    if not (isinstance(current, classmethod) and _is_marked(current.__func__)):
+        previous: Final = current
+
+        def __init_subclass__(cls: type, **kw: Any) -> None:
+            if isinstance(previous, classmethod):
+                previous.__func__(cls, **kw)
+            else:
+                super(custom_logger, cls).__init_subclass__(**kw)
+            _wrap_receivers(cls)
+
+        custom_logger.__init_subclass__ = classmethod(_marked(__init_subclass__))
+    for subclass in _subclasses(custom_logger):
+        _wrap_receivers(subclass)
 
 
 class _InfoFloor(logging.Filter):
@@ -613,11 +788,19 @@ def assert_installed() -> None:
         ("client redaction opt-out", pre_call._key_or_team_allows_client_message_redaction_opt_out),
         ("request debug", request_debug.fget if isinstance(request_debug, property) else None),
         ("combined callback list", logging_module.Logging.get_combined_callback_list),
+        ("input callback list", logging_module.Logging._input_callbacks),
         ("callback payload", custom_logger.CustomLogger.redact_standard_logging_payload_from_model_call_details),
+        (
+            "callback hook wrapper",
+            getattr(custom_logger.CustomLogger.__dict__.get("__init_subclass__"), "__func__", None),
+        ),
     )
     for name, patched in checks:
         if not _is_marked(patched):
             raise RuntimeError(f"kubetee_privacy: {name} patch is not installed in pid {os.getpid()}")
+    unwrapped: Final = unwrapped_receivers(custom_logger.CustomLogger)
+    if unwrapped:
+        raise RuntimeError(f"kubetee_privacy: logging hooks are not wrapped in pid {os.getpid()}: {unwrapped[:5]}")
     for name in LITELLM_LOGGERS:
         if _FLOOR not in logging.getLogger(name).filters:
             raise RuntimeError(f"kubetee_privacy: the INFO floor is not installed on logger {name!r}")
@@ -629,9 +812,14 @@ def assert_installed() -> None:
 
 # Config callbacks the gateway may load: metrics, and measured overlay loggers.
 ALLOWED_CALLBACKS: Final = frozenset({"prometheus"})
-_CALLBACK_KEYS: Final = ("callbacks", "success_callback", "failure_callback", "service_callback")
+# Guardrail types that run inside the gateway; others call an outside service with the request.
+ALLOWED_GUARDRAILS: Final = frozenset({"tool_permission"})
+_CALLBACK_KEYS: Final = ("callbacks", "success_callback", "failure_callback", "service_callback", "input_callback")
 _TRUTHY_STRINGS: Final = frozenset({"1", "true", "yes", "on"})
-_DEBUG_FLAGS: Final = frozenset({"--debug", "--detailed_debug"})
+# Read by LiteLLM before (CONFIG_FILE_PATH wins over --config) or instead of the config file.
+_CONFIG_SOURCE_VARIABLES: Final = ("CONFIG_FILE_PATH", "WORKER_CONFIG", "LITELLM_CONFIG_BUCKET_NAME")
+# docker-entrypoint.sh: a first argument that names a component, or LITELLM_COMPONENT, picks what runs.
+_ENTRYPOINT_COMPONENTS: Final = frozenset({"proxy", "gateway", "backend", "ui", "migrations", "metrics", "collector"})
 
 
 def _is_allowed_callback(value: object) -> bool:
@@ -700,37 +888,94 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
         violations.append(
             "litellm_settings.custom_prometheus_metadata_labels must be empty: metrics would carry request metadata"
         )
+    if "include" in config:
+        violations.append("include must not be set: every setting must be in the one measured config file")
+    guardrails = config.get("guardrails") or []
+    if not isinstance(guardrails, list):
+        violations.append("guardrails must be a list")
+    else:
+        for index, guardrail in enumerate(guardrails):
+            params = guardrail.get("litellm_params") if isinstance(guardrail, Mapping) else None
+            kind = params.get("guardrail") if isinstance(params, Mapping) else None
+            if kind not in ALLOWED_GUARDRAILS:
+                violations.append(
+                    f"guardrails[{index}] type {kind!r} is not allowed (allowed: {', '.join(sorted(ALLOWED_GUARDRAILS))})"
+                )
     return violations
 
 
 def environment_violations(environ: Mapping[str, str], argv: Sequence[str]) -> list[str]:
+    """What the environment and the CLI options (as LiteLLM's own parser reads them) turn on."""
     violations: Final[list[str]] = []
     if _truthy(environ.get("STORE_PROMPTS_IN_SPEND_LOGS", "")):
         violations.append("STORE_PROMPTS_IN_SPEND_LOGS must not be true")
     if environ.get("LITELLM_LOG", "").strip().upper() == "DEBUG":
         violations.append("LITELLM_LOG must not be DEBUG")
-    flags = sorted(_DEBUG_FLAGS & set(argv))
-    if flags:
-        violations.append(f"the gateway must not start with {', '.join(flags)}")
+    if environ.get("USE_DDTRACE", "").strip().lower() == "true":
+        violations.append("USE_DDTRACE must not be true: traces would leave the gateway")
+    violations.extend(
+        f"{name} must not be set: LiteLLM would read a config other than --config"
+        for name in _CONFIG_SOURCE_VARIABLES
+        if name in environ
+    )
+    params: Final = proxy_cli_params(argv, environ)
+    violations.extend(
+        f"the gateway must not start with --{flag} (or its environment variable)"
+        for flag in ("debug", "detailed_debug")
+        if params.get(flag)
+    )
     return violations
 
 
-def _config_path(argv: Sequence[str]) -> str | None:
-    for index, argument in enumerate(argv):
-        if argument == "--config" and index + 1 < len(argv):
-            return argv[index + 1]
-        if argument.startswith("--config="):
-            return argument.partition("=")[2]
-    return None
+def proxy_arguments(argv: Sequence[str], environ: Mapping[str, str]) -> tuple[list[str], str | None]:
+    """The arguments ``docker-entrypoint.sh`` hands to the ``litellm`` CLI, or why it would run something else."""
+    component = environ.get("LITELLM_COMPONENT") or "proxy"
+    arguments: Final = list(argv)
+    first: Final = arguments[0] if arguments else ""
+    if first in _ENTRYPOINT_COMPONENTS:
+        component = first
+        del arguments[0]
+    elif first and not first.startswith("-"):
+        return arguments, f"the image must run the LiteLLM proxy, not {first!r}"
+    elif first == "--admin-agent":
+        return arguments, "the image must run the LiteLLM proxy, not --admin-agent"
+    if component != "proxy":
+        return arguments, f"the image must run the LiteLLM proxy component, not {component!r}"
+    return arguments, None
+
+
+def proxy_cli_params(argv: Sequence[str], environ: Mapping[str, str]) -> Mapping[str, object]:
+    """``argv`` parsed by LiteLLM's own click command, with its option environment variables from ``environ``."""
+    from litellm.proxy.proxy_cli import run_server
+
+    saved: Final = dict(os.environ)
+    try:
+        if environ is not os.environ:
+            os.environ.clear()
+            os.environ.update(environ)
+        context = run_server.make_context("litellm", list(argv), resilient_parsing=True)
+    finally:
+        if environ is not os.environ:
+            os.environ.clear()
+            os.environ.update(saved)
+    return dict(context.params)
 
 
 def check_config(argv: Sequence[str], environ: Mapping[str, str] | None = None) -> list[str]:
-    """Violations for the gateway command line ``argv`` (the CMD args) and its environment."""
+    """Violations for the image arguments ``argv`` (what ``kubetee-entrypoint.sh`` passes on) and the environment.
+
+    The config path is the one LiteLLM will load: the entrypoint's component
+    dispatch is replayed, then the arguments go through LiteLLM's own click
+    parser (``-c``, ``--config``, ``--config=``, ``-cPATH``, last one wins).
+    """
     import yaml
 
     environment: Final = os.environ if environ is None else environ
-    path: Final = _config_path(argv)
-    if path is None:
+    arguments, wrong_command = proxy_arguments(argv, environment)
+    if wrong_command is not None:
+        return [wrong_command]
+    path: Final = proxy_cli_params(arguments, environment).get("config")
+    if not isinstance(path, str) or not path:
         return ["the gateway must start with --config <measured config>"]
     try:
         with open(path, encoding="utf-8") as handle:
@@ -739,7 +984,7 @@ def check_config(argv: Sequence[str], environ: Mapping[str, str] | None = None) 
         return [f"cannot read the config {path}: {type(error).__name__}"]
     if not isinstance(config, Mapping):
         return [f"the config {path} is not a mapping"]
-    return config_violations(config) + environment_violations(environment, argv)
+    return config_violations(config) + environment_violations(environment, arguments)
 
 
 def main(argv: Iterable[str]) -> int:
@@ -758,6 +1003,7 @@ def main(argv: Iterable[str]) -> int:
 
 __all__ = [
     "ALLOWED_CALLBACKS",
+    "ALLOWED_GUARDRAILS",
     "INVARIANTS",
     "PRIVACY_INVARIANTS_ID",
     "PRIVACY_INVARIANTS_VERSION",
@@ -770,12 +1016,15 @@ __all__ = [
     "environment_violations",
     "install_on_import",
     "is_in_process_consumer",
+    "proxy_arguments",
+    "proxy_cli_params",
     "scrub_callback_kwargs",
     "scrub_logging_kwargs",
     "scrub_logging_payload",
     "scrub_metadata",
     "scrub_row_input",
     "scrub_spend_log_payload",
+    "unwrapped_receivers",
 ]
 
 
