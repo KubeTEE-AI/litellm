@@ -40,8 +40,9 @@ fi
 # KUBETEE_GAMMA_AUTH_FACTORY is set (its assert_installed is a no-op otherwise).
 # One proxy import checks both, and that the gate sits inside btauth/1. The same
 # import checks the video create patches (pricing, repeated input_references)
-# and the privacy patches (spend-log rows, redaction, callback payloads).
-/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed()'
+# and the privacy patches (spend-log rows, redaction, callback payloads), and
+# the fallback scope gate on the router driver.
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_fallback_scope; kubetee_fallback_scope.assert_installed()'
 
 # A refusal (no dns-persist-01, wrong certificate, CA unreachable) stops the
 # start: the gateway never serves a key other than the one generated here.

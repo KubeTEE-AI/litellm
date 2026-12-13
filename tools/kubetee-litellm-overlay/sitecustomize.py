@@ -58,6 +58,14 @@ import kubetee_privacy  # noqa: E402
 
 kubetee_privacy.install_on_import()
 
+# Always on: a router fallback into a group served by a public upstream (RedPill,
+# Chutes, sayGM) runs only on an outage (timeout, connection error, 5xx, 429),
+# never on the request's own error (kubetee_fallback_scope). kubetee-entrypoint.sh
+# asserts it.
+import kubetee_fallback_scope  # noqa: E402
+
+kubetee_fallback_scope.install_on_import()
+
 # Opt-in btauth/1 (Gamma V1.3). Only a gateway with KUBETEE_GAMMA_AUTH_FACTORY
 # set loads it, and only once litellm.proxy.proxy_server is imported in this
 # process: the middleware then verifies btauth/1 and injects the hotkey's

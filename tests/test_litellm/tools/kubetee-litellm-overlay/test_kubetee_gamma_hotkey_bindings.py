@@ -481,6 +481,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_metrics_auth",
         "kubetee_videos",
         "kubetee_privacy",
+        "kubetee_fallback_scope",
         "kubetee_skill_download_gate",
     ):
         stub = ModuleType(name)
@@ -496,6 +497,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_metrics_auth",
         "kubetee_videos",
         "kubetee_privacy",
+        "kubetee_fallback_scope",
         "kubetee_skill_download_gate",
     ]
 

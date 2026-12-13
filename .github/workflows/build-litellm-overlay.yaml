@@ -359,7 +359,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py Dockerfile; do
+          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_fallback_scope.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -378,6 +378,7 @@ jobs:
           kubetee_ear.py
           kubetee_eastwest.py
           kubetee_ephemeral.py
+          kubetee_fallback_scope.py
           kubetee_firecrawl_self_hosted.py
           kubetee_gamma_gateway.py
           kubetee_gamma_hotkey_auth.py
@@ -444,6 +445,10 @@ jobs:
           grep -qxF '/app/.venv/bin/python -m kubetee_privacy "$@"' kubetee-entrypoint.sh
           grep -qF 'kubetee_privacy.assert_installed()' kubetee-entrypoint.sh
           grep -q 'PRIVACY_INVARIANTS_VERSION' kubetee_privacy.py
+          # Fallback scope gate on the router driver: copied, installed, asserted.
+          grep -q 'COPY.*kubetee_fallback_scope' Dockerfile
+          grep -q '^kubetee_fallback_scope.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_fallback_scope.assert_installed()' kubetee-entrypoint.sh
           test "$BASE_TAG" = "1.112.2" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
           test "$DEFAULT_BASE_DIGEST" = "sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
@@ -564,6 +569,9 @@ jobs:
           # sitecustomize (imported above) fixes the privacy invariants.
           import kubetee_privacy
           kubetee_privacy.assert_installed()
+          # sitecustomize (imported above) gates fallbacks into public-upstream groups.
+          import kubetee_fallback_scope
+          kubetee_fallback_scope.assert_installed()
           # Opt-in lane: importable, and installable on the real scan module.
           import kubetee_skill_scanner_trust
           kubetee_skill_scanner_trust.install_on_import()
@@ -752,7 +760,7 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_videos, kubetee_privacy; print('verify: import OK')"
+            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_videos, kubetee_privacy, kubetee_fallback_scope; print('verify: import OK')"
           # The SDK .pth is global at interpreter startup and must follow base
           # site-packages. Adapter import remains packaging proof, not factory wiring.
           docker run --rm --entrypoint /app/.venv/bin/python \
@@ -790,7 +798,7 @@ jobs:
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py', 'kubetee_videos.py', 'kubetee_privacy.py'):
+          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py', 'kubetee_videos.py', 'kubetee_privacy.py', 'kubetee_fallback_scope.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
