@@ -68,6 +68,9 @@ DROPPED_HEADERS: Final = frozenset({b"x-litellm-model-api-base", b"x-litellm-mod
 CALL_ID_HEADER: Final = b"x-litellm-call-id"
 ECHO_MAX: Final = 60
 LOG_MAX: Final = 8000
+# Cleaning works on at most this much text (bounded regex work per error); the
+# reason a client needs is at the start, and the log line keeps the original.
+CLEAN_MAX: Final = 16384
 
 # Inference routes, after an optional /v1, /openai/deployments/<name> or
 # /engines/<name> prefix. Admin routes (/model/*, /key/*, /config/*, ...) keep
@@ -95,10 +98,10 @@ _COOLDOWN: Final = re.compile(r"\s*Passed model=[^\n]*?pre-call-checks=\S+,\s*co
 _TRACEBACK_HEAD: Final = re.compile(r"^\s*Traceback \(most recent call last\):\s*$")
 _TRACEBACK_FRAME: Final = re.compile(r"^\s*File \"[^\"]*\", line \d+(?:, in .*)?$")
 _LOG_STAMP: Final = re.compile(r"\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*")
-_SOURCE_PATH: Final = re.compile(
-    r"(?:[A-Za-z]:)?(?:[/\\][\w.\-+@]+)+\.(?:py|pyx|pyi|cc|cpp|cxx|c|h|hh|hpp|cu|cuh|rs|go|js|ts|java|so)"
-    r"(?![\w.-])(?::\d+)*:?\s*"
-)
+# Atomic path token (no backtracking into it), anchored at a token start; the
+# extension is checked in Python, so a long path-like input stays linear.
+_PATH_TOKEN: Final = re.compile(r"(?<![\w.\-+@/\\])(?:[A-Za-z]:)?(?>(?:[/\\][\w.\-+@]+)+)(?::\d+)*:?\s*")
+_SOURCE_EXT: Final = re.compile(r"\.(?:py|pyx|pyi|cc|cpp|cxx|c|h|hh|hpp|cu|cuh|rs|go|js|ts|java|so)(?::\d+)*:?\s*$")
 _INTERNAL_PATH: Final = re.compile(
     r"(?<![\w/])/(?:sgl-workspace|vllm-workspace|workspace|project|app|opt|usr|root|home|tmp|models|mnt|var|srv"
     r"|run|etc|proc|dev|nix)/[^\s'\"`,;)\]]*"
@@ -395,7 +398,7 @@ def clean_message(
     model_group: str | None = None,
 ) -> tuple[str, str | None]:
     """``(client message, param)`` for one error message; param is None unless one field is named."""
-    text = message.replace("\r\n", "\n")
+    text = message[:CLEAN_MAX].replace("\r\n", "\n")
     text = text.split(_ROUTER_OUTCOME, 1)[0]
     text = _ORIGINAL_EXCEPTION.sub("", text)
     text = _RETRIED.sub("", text)
@@ -421,7 +424,7 @@ def clean_message(
     text = _ROUTER_LINES.sub("", text)
     text = _LOG_STAMP.sub("", text)
     text = _scrub_hosts(text)
-    text = _SOURCE_PATH.sub("", text)
+    text = _PATH_TOKEN.sub(lambda m: "" if _SOURCE_EXT.search(m.group(0)) else m.group(0), text)
     text = _INTERNAL_PATH.sub("", text)
     if backend_model:
         bare = backend_model.split("/", 1)[1] if "/" in backend_model else backend_model

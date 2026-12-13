@@ -543,3 +543,24 @@ def test_real_litellm_proxy_import_installs_the_middleware(tmp_path):
     error = report["body"]["error"]
     assert error["request_id"] == report["headers"]["x-litellm-call-id"]
     assert "litellm." not in error["message"]
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "/" + "a." * 200_000,
+        "/a" * 200_000 + "x",
+        "x\n\nFailed validating " + "y" * 300_000,
+        "a-" * 300_000,
+        "{'type': '" * 50_000,
+        "1." * 300_000,
+    ],
+)
+def test_cleaning_stays_bounded_on_hostile_input(hostile):
+    """Client-echoed text reaches the patterns: no input may block the event loop."""
+    import time
+
+    started = time.perf_counter()
+    cleaned, _ = et.clean_message(hostile)
+    assert time.perf_counter() - started < 1.0
+    assert len(cleaned) <= et.CLEAN_MAX
