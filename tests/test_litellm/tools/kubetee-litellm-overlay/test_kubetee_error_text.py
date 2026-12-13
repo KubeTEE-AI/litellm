@@ -219,12 +219,36 @@ def test_budget_and_rate_limit_text_used_by_client_skills_is_kept():
         assert ("Budget has been exceeded" in cleaned) or ("Rate limit reached" in cleaned)
 
 
-def test_operator_log_line_redacts_echoed_input():
+@pytest.mark.parametrize("name", sorted(EXPECTED))
+def test_operator_log_line_carries_no_error_text(name, caplog):
+    """kubetee_privacy: stdout gets no request content, and error text can quote the request."""
+    import hashlib
+    import logging
+
+    case = CASES[name]
+    original = _error(json.loads(case["body"]))["message"]
+    ctx = et._Context("/v1/chat/completions", case["status"], "call-77", case["backend_model"], None, "row-1")
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        et.clean_payload(json.loads(case["body"]), ctx)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("kubetee_error_text ")]
+    cleaned, _ = et.clean_message(original, backend_model=case["backend_model"])
+    if cleaned == original:
+        assert lines == []  # already clean: nothing rewritten, nothing logged
+        return
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert caplog.records[-1].levelno >= logging.INFO
+    assert "request_id=call-77" in line and f"status={case['status']}" in line and "model_id=row-1" in line
+    assert hashlib.sha256(original.encode()).hexdigest()[:16] in line
+    # Nothing a client sent, and no error sentence, reaches the log line.
+    for echoed in ("wizard", "notatype", "99999999", "nope/not-a-model-tee", "'parameters'", "'500'"):
+        assert echoed not in line, (name, echoed, line)
+    assert cleaned not in line
+
+
+def test_log_line_names_the_removed_classes():
     original = _error(json.loads(CASES["invalid_role"]["body"]))["message"]
-    logged = et.redact_for_log(original)
-    assert "'wizard'" not in logged and "<redacted>" in logged
-    assert "http_server.py" in logged  # the operator still sees the internals
-    assert len(et.redact_for_log("y" * 20000)) < et.LOG_MAX + 64
+    assert et.removed_categories(original) == ["exception_chain", "router_narration", "traceback", "validation_dicts"]
 
 
 # --- the ASGI middleware ---------------------------------------------------------

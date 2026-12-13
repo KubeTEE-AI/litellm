@@ -29,9 +29,13 @@ This module rewrites what the client receives, on inference routes only:
   exactly one field. ``provider_specific_fields`` (a copy of the raw provider
   error) is dropped. A client's own echoed value stays, cut to 60 characters.
 - Every error carries ``request_id``: the response's ``x-litellm-call-id``
-  (added when LiteLLM set none). The full original text is logged once on the
-  ``LiteLLM Proxy`` logger under that id, with echoed input values removed, so
-  the operator can find what the client no longer sees.
+  (added when LiteLLM set none). One WARNING line on the ``LiteLLM Proxy``
+  logger records the rewrite under that id: status, route, type, code, row id,
+  backend model string, model group, the classes of detail removed and a
+  SHA-256 prefix and length of the original. It carries no error text: provider
+  and engine text can quote the request, and ``kubetee_privacy`` keeps request
+  content off stdout (its alerts name the class, status and call id the same
+  way). It clears that module's INFO floor.
 - ``x-litellm-model-api-base`` and ``x-litellm-model-name`` are removed from
   every response. ``x-litellm-model-id`` stays: session-affinity verification
   compares it across turns, and the proof headers are not touched.
@@ -50,6 +54,7 @@ imported, and ``kubetee-entrypoint.sh`` refuses to start without it.
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.abc
 import importlib.machinery
 import json
@@ -67,9 +72,8 @@ _LOG: Final = logging.getLogger("LiteLLM Proxy")
 DROPPED_HEADERS: Final = frozenset({b"x-litellm-model-api-base", b"x-litellm-model-name"})
 CALL_ID_HEADER: Final = b"x-litellm-call-id"
 ECHO_MAX: Final = 60
-LOG_MAX: Final = 8000
 # Cleaning works on at most this much text (bounded regex work per error); the
-# reason a client needs is at the start, and the log line keeps the original.
+# reason a client needs is at the start.
 CLEAN_MAX: Final = 16384
 
 # Inference routes, after an optional /v1, /openai/deployments/<name> or
@@ -443,32 +447,45 @@ def clean_message(
     return (text or EMPTY_MESSAGE), param
 
 
-def redact_for_log(message: str) -> str:
-    """The original text for the operator log: echoed ``input`` values removed, length capped."""
-    out: list[str] = []
-    position = 0
-    while True:
-        at = message.find("'input': ", position)
-        if at < 0:
-            out.append(message[position:])
-            break
-        begin = at + len("'input': ")
-        end = _scan_literal(message, begin)
-        out.append(message[position:begin] + "<redacted>")
-        position = end
-    text = "".join(out)
-    if len(text) > LOG_MAX:
-        text = text[:LOG_MAX] + f"... [{len(text) - LOG_MAX} more characters]"
-    return text
+def removed_categories(message: str) -> list[str]:
+    """Which internal-detail classes the original text carried (names only, never the text)."""
+    checks = (
+        ("exception_chain", _CHAIN_PREFIX.match(message.strip()) is not None),
+        ("router_narration", _ROUTER_OUTCOME in message),
+        ("traceback", 'File "' in message or "Traceback (most recent call last)" in message),
+        ("validation_dicts", "{'type': " in message),
+        ("provider_envelope", "Error code:" in message),
+        ("schema_dump", "\nFailed validating " in message),
+        ("cooldown_ids", "cooldown_list=" in message),
+        ("config_error", any(marker in message for marker in _CONFIG_ERRORS)),
+        ("oversized", len(message) > CLEAN_MAX),
+    )
+    return [name for name, hit in checks if hit]
 
 
 # --- body rewriting -----------------------------------------------------------
 
 
-class _Context:
-    __slots__ = ("backend_model", "logged", "model_group", "path", "request_id", "status")
+def _log_token(value: object) -> str:
+    """A short single-token rendering of an operator-side identifier for the log line."""
+    if value is None or value == "":
+        return "-"
+    return re.sub(r"[^\w./:@+-]", "_", str(value))[:120]
 
-    def __init__(self, path: str, status: int, request_id: str, backend_model: str | None, model_group: str | None):
+
+class _Context:
+    __slots__ = ("backend_model", "logged", "model_group", "model_id", "path", "request_id", "status")
+
+    def __init__(
+        self,
+        path: str,
+        status: int,
+        request_id: str,
+        backend_model: str | None,
+        model_group: str | None,
+        model_id: str | None = None,
+    ):
+        self.model_id = model_id
         self.path = path
         self.status = status
         self.request_id = request_id
@@ -487,12 +504,23 @@ def _clean_error_object(error: dict[str, Any], ctx: _Context) -> bool:
             changed = True
             if not ctx.logged:
                 ctx.logged = True
+                # No error text: provider and engine text can quote the request, and
+                # stdout is readable by the host (kubetee_privacy). The line names what
+                # was removed and fingerprints the original for correlation.
                 _LOG.warning(
-                    "kubetee_error_text request_id=%s status=%s path=%s upstream_error=%s",
+                    "kubetee_error_text request_id=%s status=%s path=%s type=%s code=%s model_id=%s "
+                    "backend_model=%s model_group=%s removed=%s original_sha256=%s original_chars=%d",
                     ctx.request_id,
                     ctx.status,
-                    ctx.path,
-                    json.dumps(redact_for_log(message)),
+                    _log_token(ctx.path),
+                    _log_token(error.get("type")),
+                    _log_token(error.get("code")),
+                    _log_token(ctx.model_id),
+                    _log_token(ctx.backend_model),
+                    _log_token(ctx.model_group),
+                    ",".join(removed_categories(message)) or "-",
+                    hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()[:16],
+                    len(message),
                 )
         current_param = error.get("param")
         if param and current_param in (None, "", "None"):
@@ -621,7 +649,9 @@ class ErrorTextMiddleware:
                     if not request_id:
                         request_id = str(uuid.uuid4())
                         headers.append((CALL_ID_HEADER, request_id.encode("latin-1")))
-                    ctx = _Context(path, status, request_id, backend_model, model_group)
+                    ctx = _Context(
+                        path, status, request_id, backend_model, model_group, _header(headers, b"x-litellm-model-id")
+                    )
                 message = {**message, "headers": headers}
                 if mode == "json":
                     held_start = message
