@@ -636,6 +636,34 @@ def test_guardrails_of_other_types_cannot_be_created_at_runtime():
     assert privacy._is_marked(InMemoryGuardrailHandler.initialize_guardrail)
 
 
+def test_legacy_guardrails_and_settings_callbacks_load_only_allowed_names(monkeypatch, caplog):
+    from litellm.proxy.common_utils import callback_utils
+    from litellm.proxy.guardrails import init_guardrails
+
+    overlay = "kubetee_attestation.kubetee_attestation_logger"
+    assert privacy.split_callback_names(["prometheus", "langfuse", overlay, "evil.mod.attr", 3]) == (
+        ["prometheus", overlay],
+        ["langfuse", "evil.mod.attr", 3],
+    )
+    assert privacy.split_callback_names("presidio") == ([], ["presidio"])
+    for module in (callback_utils, init_guardrails, proxy_server):
+        assert privacy._is_marked(module.initialize_callbacks_on_proxy)
+
+    # The legacy guardrail path loads its default-on callbacks through the patched loader: none load.
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(init_guardrails, "all_guardrails", [])
+    monkeypatch.setattr(litellm, "guardrail_name_config_map", {})
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        init_guardrails.initialize_guardrails(
+            guardrails_config=[{"pii": {"callbacks": ["presidio", "lakera_prompt_injection"], "default_on": True}}],
+            premium_user=True,
+            config_file_path="config.yaml",
+            litellm_settings={},
+        )
+    assert litellm.callbacks == []
+    assert any("refusing to load callbacks" in record.getMessage() for record in caplog.records)
+
+
 def test_in_process_hooks_receive_the_details_unchanged():
     prompt = marker("prompt")
     received = []
@@ -825,6 +853,10 @@ def test_good_config_holds_every_invariant(tmp_path):
             "default_team_settings[0].success_callback",
         ),
         (_with("litellm_settings", "input_callback", ["sentry"]), "input_callback"),
+        (
+            _with("litellm_settings", "guardrails", [{"pii": {"callbacks": ["presidio"]}}]),
+            "litellm_settings.guardrails",
+        ),
         ({**GOOD, "include": ["more.yaml"]}, "include"),
         (
             {**GOOD, "guardrails": [{"guardrail_name": "g", "litellm_params": {"guardrail": "lakera_v2"}}]},

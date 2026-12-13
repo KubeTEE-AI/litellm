@@ -122,7 +122,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "guardrail-types",
         "Only guardrails that run inside the gateway (type tool_permission) can be created, whether from the "
         "config, the database or the admin API; a guardrail type that sends the request to an outside service is "
-        "refused.",
+        "refused. The legacy path (litellm_settings.guardrails and litellm_settings.callbacks, from the config or "
+        "the database) loads only prometheus and the measured overlay loggers.",
     ),
     Invariant(
         "startup-config",
@@ -150,6 +151,7 @@ PRE_CALL_MODULE: Final = "litellm.proxy.litellm_pre_call_utils"
 LOGGING_MODULE: Final = "litellm.litellm_core_utils.litellm_logging"
 CUSTOM_LOGGER_MODULE: Final = "litellm.integrations.custom_logger"
 GUARDRAIL_REGISTRY_MODULE: Final = "litellm.proxy.guardrails.guardrail_registry"
+CALLBACK_UTILS_MODULE: Final = "litellm.proxy.common_utils.callback_utils"
 CUSTOM_LOGGER_V2_MODULE: Final = "litellm.integrations.custom_logger_v2.logger"
 LITELLM_LOGGERS: Final = ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router")
 # The measured overlay modules whose loggers the config may name.
@@ -798,6 +800,41 @@ def install_guardrail_registry(module: Any) -> None:
     handler.initialize_guardrail = _marked(functools.wraps(original)(initialize_guardrail))
 
 
+def split_callback_names(value: object) -> tuple[list[object], list[object]]:
+    """``(allowed, refused)`` callback names from a ``callbacks`` value (a list or one name)."""
+    names: Final = list(value) if isinstance(value, (list, tuple)) else [value]
+    return [name for name in names if _is_allowed_callback(name)], [
+        name for name in names if not _is_allowed_callback(name)
+    ]
+
+
+def install_callback_loader(module: Any) -> None:
+    """``initialize_callbacks_on_proxy`` loads only allowed names.
+
+    It loads ``litellm_settings.callbacks`` and the legacy
+    ``litellm_settings.guardrails`` default-on callbacks (presidio, lakera, ...),
+    from the config file and from settings stored in the database. A refused
+    name is logged and not loaded.
+    """
+    original: Final = module.initialize_callbacks_on_proxy
+    if _is_marked(original):
+        return
+
+    def initialize_callbacks_on_proxy(value: Any, *args: Any, **kw: Any) -> Any:
+        allowed, refused = split_callback_names(value)
+        if refused:
+            logging.getLogger("LiteLLM Proxy").error(
+                "kubetee_privacy: refusing to load callbacks %s (allowed: %s and the overlay loggers)",
+                [name if isinstance(name, str) else type(name).__name__ for name in refused],
+                ", ".join(sorted(ALLOWED_CALLBACKS)),
+            )
+        if not allowed:
+            return None
+        return original(allowed, *args, **kw)
+
+    _replace(module, "initialize_callbacks_on_proxy", functools.wraps(original)(initialize_callbacks_on_proxy))
+
+
 class _InfoFloor(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         return record.levelno >= logging.INFO
@@ -822,6 +859,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (LOGGING_MODULE, install_logging),
     (CUSTOM_LOGGER_MODULE, install_custom_logger),
     (GUARDRAIL_REGISTRY_MODULE, install_guardrail_registry),
+    (CALLBACK_UTILS_MODULE, install_callback_loader),
 )
 
 
@@ -845,6 +883,9 @@ def assert_installed() -> None:
     custom_logger: Final = importlib.import_module(CUSTOM_LOGGER_MODULE)
     track_cost: Final = importlib.import_module("litellm.proxy.hooks.proxy_track_cost_callback")
     guardrail_registry: Final = importlib.import_module(GUARDRAIL_REGISTRY_MODULE)
+    callback_utils: Final = importlib.import_module(CALLBACK_UTILS_MODULE)
+    init_guardrails: Final = importlib.import_module("litellm.proxy.guardrails.init_guardrails")
+    proxy_server: Final = importlib.import_module("litellm.proxy.proxy_server")
     request_debug: Final = logging_module.Logging.__dict__.get("litellm_request_debug")
     checks: Final = (
         ("prompt storage gate", spend.should_store_prompts_and_responses_in_spend_logs),
@@ -865,6 +906,9 @@ def assert_installed() -> None:
             getattr(custom_logger.CustomLogger.__dict__.get("__init_subclass__"), "__func__", None),
         ),
         ("guardrail type allowlist", guardrail_registry.InMemoryGuardrailHandler.initialize_guardrail),
+        ("callback loader", callback_utils.initialize_callbacks_on_proxy),
+        ("callback loader (legacy guardrails)", init_guardrails.initialize_callbacks_on_proxy),
+        ("callback loader (proxy config)", proxy_server.initialize_callbacks_on_proxy),
     )
     for name, patched in checks:
         if not _is_marked(patched):
@@ -956,6 +1000,11 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
     if settings.get("custom_prometheus_metadata_labels"):
         violations.append(
             "litellm_settings.custom_prometheus_metadata_labels must be empty: metrics would carry request metadata"
+        )
+    if settings.get("guardrails"):
+        violations.append(
+            "litellm_settings.guardrails must not be set: legacy guardrails load outside callbacks "
+            "(use top-level guardrails with an allowed type)"
         )
     if "include" in config:
         violations.append("include must not be set: every setting must be in the one measured config file")
@@ -1093,6 +1142,7 @@ __all__ = [
     "scrub_metadata",
     "scrub_row_input",
     "scrub_spend_log_payload",
+    "split_callback_names",
     "unwrapped_receivers",
 ]
 
