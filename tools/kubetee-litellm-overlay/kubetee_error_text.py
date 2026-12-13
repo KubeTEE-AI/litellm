@@ -89,12 +89,12 @@ _CHAIN_PREFIX: Final = re.compile(
 )
 _ENVELOPE: Final = re.compile(r"^Error code:\s*\d{3}\s*-\s*", re.S)
 _PROVIDER_FAILED: Final = re.compile(r"^Provider failed for model '[^']*':\s*")
-_RETRIED: Final = re.compile(r"\s*LiteLLM Retried: \d+ times?(?:, LiteLLM Max Retries: \d+)?")
-_ORIGINAL_EXCEPTION: Final = re.compile(r"\s*Original exception: .*$", re.S)
+_RETRIED: Final = re.compile(r"LiteLLM Retried: \d+ times?(?:, LiteLLM Max Retries: \d+)?")
+_ORIGINAL_EXCEPTION: Final = re.compile(r"Original exception: .*$", re.S)
 _ROUTER_LINES: Final = re.compile(
     r"\n?(?:Received Model Group=|Available Model Group Fallbacks=|Error doing the fallback:|model_group=)[^\n]*"
 )
-_COOLDOWN: Final = re.compile(r"\s*Passed model=[^\n]*?pre-call-checks=\S+,\s*cooldown_list=\[[^\]]*\]")
+_COOLDOWN: Final = re.compile(r"Passed model=[^\n]*?pre-call-checks=\S+,\s*cooldown_list=\[[^\]]*\]")
 _TRACEBACK_HEAD: Final = re.compile(r"^\s*Traceback \(most recent call last\):\s*$")
 _TRACEBACK_FRAME: Final = re.compile(r"^\s*File \"[^\"]*\", line \d+(?:, in .*)?$")
 _LOG_STAMP: Final = re.compile(r"\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*")
@@ -125,10 +125,7 @@ _HOSTNAME: Final = re.compile(
 )
 _IPV4: Final = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?![\w.])")
 _LOCALHOST: Final = re.compile(r"(?<![\w.-])localhost(?::\d+)?(?![\w.-])", re.I)
-_SCHEMA_DUMP: Final = re.compile(
-    r"\n+Failed validating .*?(?:\n+On (?P<where>(?:schema|instance)(?:\[[^\n]*\])?):\n\s*(?P<value>[^\n]*))?\s*$",
-    re.S,
-)
+_SCHEMA_WHERE: Final = re.compile(r"\nOn ((?:schema|instance)(?:\[[^\n]*\])?):\n[ \t]*")
 _SENTENCE_GLUE: Final = re.compile(r"(\d)\.([A-Z])")
 _PUBLIC_LITELLM_HOSTS: Final = frozenset({"docs.litellm.ai"})
 _CONFIG_ERRORS: Final = (
@@ -401,7 +398,11 @@ def clean_message(
     text = message
     if len(text) > CLEAN_MAX:
         # Never leave half a host or path at the cut, where the patterns would miss it.
-        text = re.sub(r"\S*\Z", "", text[:CLEAN_MAX]) + " …"
+        cut = text[:CLEAN_MAX]
+        end = len(cut)
+        while end and not cut[end - 1].isspace():
+            end -= 1
+        text = cut[:end] + " …"
     text = text.replace("\r\n", "\n")
     text = text.split(_ROUTER_OUTCOME, 1)[0]
     text = _ORIGINAL_EXCEPTION.sub("", text)
@@ -419,10 +420,10 @@ def clean_message(
     param: str | None = None
     if pydantic is not None:
         text, param = pydantic
-    schema = _SCHEMA_DUMP.search(text)
-    if schema:
-        where = schema.group("where")
-        text = text[: schema.start()] + (f" (at {where})" if where else "")
+    dump = text.find("\nFailed validating ")
+    if dump >= 0:
+        where = _SCHEMA_WHERE.search(text, dump)
+        text = text[:dump].rstrip() + (f" (at {where.group(1)})" if where else "")
     text = _drop_tracebacks(text)
     text = _COOLDOWN.sub("", text)
     text = _ROUTER_LINES.sub("", text)
@@ -433,9 +434,9 @@ def clean_message(
     if backend_model:
         bare = backend_model.split("/", 1)[1] if "/" in backend_model else backend_model
         text = _replace_names(text, (backend_model, bare), model_group or "the model")
-    text = re.sub(r"^\s*(?:POST|GET|PUT|DELETE|PATCH) /\S*\s*$", "", text, flags=re.M)
+    text = re.sub(r"^[ \t]*(?:POST|GET|PUT|DELETE|PATCH) /\S*[ \t]*$", "", text, flags=re.M)
     text = re.sub(r"^(?:Invalid request:\s*)+", "", text.strip())
-    text = re.sub(r"\d+ validation errors?\s*(?:REDACTED|:)\s*", "", text)
+    text = re.sub(r"(?<!\d)\d+ validation errors?[ \t]*(?:REDACTED|:)[ \t\n]*", "", text)
     text = _SENTENCE_GLUE.sub(r"\1. \2", text)
     text = _dedupe(text)
     text = re.sub(r"[ \t]{2,}", " ", text).strip(" :\n")

@@ -554,6 +554,15 @@ def test_real_litellm_proxy_import_installs_the_middleware(tmp_path):
         "a-" * 300_000,
         "{'type': '" * 50_000,
         "1." * 300_000,
+        "z" * 16_000 + " " + "w" * 400_000,
+        "z" * (16_384 - 1) + " ",
+        " " * 16_000 + "x",
+        "\n" * 16_000 + "x",
+        "7" * 16_000,
+        "x\nFailed validating " + " " * 16_000,
+        "Passed model=" * 1_200,
+        "LiteLLM Retried: " + "1" * 16_000,
+        "'loc': " * 2_000,
     ],
 )
 def test_cleaning_stays_bounded_on_hostile_input(hostile):
@@ -562,7 +571,7 @@ def test_cleaning_stays_bounded_on_hostile_input(hostile):
 
     started = time.perf_counter()
     cleaned, _ = et.clean_message(hostile)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < 0.25
     assert len(cleaned) <= et.CLEAN_MAX
 
 
