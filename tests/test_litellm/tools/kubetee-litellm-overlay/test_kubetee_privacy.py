@@ -167,7 +167,7 @@ def test_invariants_are_versioned_and_named():
         "message-redaction",
         "callback-export",
         "request-debug",
-        "alerting-off",
+        "alert-text",
         "stdout-floor",
         "guardrail-types",
         "startup-config",
@@ -777,48 +777,186 @@ def test_legacy_guardrails_and_settings_callbacks_load_only_allowed_names(monkey
     assert any("refusing to load callbacks" in record.getMessage() for record in caplog.records)
 
 
-def test_alerting_cannot_be_turned_on_and_sends_nothing(monkeypatch):
-    """The config or the database (``_apply_alerting_settings``) can set alerting: it stays off and sends nothing."""
-    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+def _alert_recorder(monkeypatch, slack_alerting) -> list[str]:
+    """Record every alert ``slack_alerting`` would send (the message as built), sending nothing."""
+    sent: list[str] = []
+
+    async def send_alert(*args, **kwargs):
+        sent.append(json.dumps([args, kwargs], default=str))
+
+    monkeypatch.setattr(slack_alerting, "send_alert", send_alert)
+    return sent
+
+
+def _alerting_proxy(monkeypatch, alert_types: list[str]):
     from litellm.proxy.utils import ProxyLogging
 
-    prompt = marker("alert-prompt")
     proxy_logging = ProxyLogging(user_api_key_cache=proxy_server.user_api_key_cache)
-    sent: list[object] = []
+    sent = _alert_recorder(monkeypatch, proxy_logging.slack_alerting_instance)
+    return proxy_logging, sent
 
-    async def record(*args, **kwargs):
-        sent.append((args, kwargs))
 
-    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "send_alert", record)
-    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "response_taking_too_long", record)
-    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "failed_tracking_alert", record)
-    error = litellm.InternalServerError(message=f"provider echoed {prompt}", model="m", llm_provider="openai")
+def test_failed_call_alert_names_the_failure_without_the_providers_text(monkeypatch):
+    """A backend error that quotes the request (as SGLang's validation errors do) is alerted without its text."""
+    prompt = marker("alert-provider-error")
+    proxy_logging, sent = _alerting_proxy(monkeypatch, ["llm_exceptions"])
+    error = litellm.InternalServerError(
+        message=f"1 validation error: messages.0.role Input should be 'user' [type=literal_error, input_value='{prompt}']",
+        model="kimi-tee",
+        llm_provider="hosted_vllm",
+    )
+    error.litellm_debug_info = f"\nModel: kimi-tee\nMessages: {prompt}"
 
     async def run():
-        proxy_logging.update_values(
-            alerting=["slack", "webhook", "email"],
-            alert_types=["llm_exceptions", "db_exceptions", "llm_too_slow", "failed_tracking_spend"],
-            alert_to_webhook_url={"llm_exceptions": "https://alerts.invalid/hook"},
-        )
+        proxy_logging.update_values(alerting=["slack", "sentry"], alert_types=["llm_exceptions"])
         await proxy_logging.post_call_failure_hook(
-            request_data={"litellm_call_id": "c", "metadata": {}, "messages": [{"role": "user", "content": prompt}]},
+            request_data={
+                "model": "kimi-tee",
+                "litellm_call_id": "call-123",
+                "metadata": {},
+                "messages": [{"role": prompt, "content": prompt}],
+            },
             original_exception=error,
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
         )
-        await proxy_logging.failure_handler(error, 0.1, "acompletion")
-        await proxy_logging.alerting_handler(message=prompt, level="High", alert_type="llm_exceptions")
-        proxy_logging._init_response_taking_too_long_task(data={"messages": prompt})
         await asyncio.sleep(0.05)
 
     asyncio.run(run())
-    assert sent == []
-    assert proxy_logging.alerting is None and proxy_logging.slack_alerting_instance.alerting is None
-    assert SlackAlerting(alerting=["slack"]).alerting is None
+    assert len(sent) == 1, sent
+    assert prompt not in sent[0]
+    for expected in (
+        "LLM API call failed",
+        "InternalServerError",
+        "status `500`",
+        "model group `kimi-tee`",
+        "call-123",
+    ):
+        assert expected in sent[0], (expected, sent[0])
+    # Sentry, which would export stack frames with their locals, is dropped as a destination.
+    assert proxy_logging.alerting == ["slack"]
 
-    # The config's alerting integrations (a v1 alerting logger per name) are not loaded either.
-    before = list(litellm.callbacks)
-    proxy_server.ProxyConfig()._load_alerting_settings({"alerting": ["pagerduty", "slack"]})
-    assert list(litellm.callbacks) == before
+
+def test_failed_database_call_alert_has_no_error_text_or_traceback(monkeypatch):
+    prompt = marker("alert-db-error")
+    proxy_logging, sent = _alerting_proxy(monkeypatch, ["db_exceptions"])
+
+    async def run():
+        proxy_logging.update_values(alerting=["slack"], alert_types=["db_exceptions"])
+        await proxy_logging.failure_handler(
+            ValueError(f"insert failed for row {{'messages': '{prompt}'}}"),
+            0.1,
+            "update_spend",
+            traceback_str=f"Traceback ...\n  data={prompt}",
+        )
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert len(sent) == 1, sent
+    assert prompt not in sent[0]
+    assert "DB read/write call failed" in sent[0] and "ValueError" in sent[0] and "update_spend" in sent[0]
+
+
+def test_slow_response_alert_never_quotes_the_messages(monkeypatch):
+    """With message logging and exception redaction both off, the slow-response alert still quotes no messages."""
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    prompt = marker("alert-slow-messages")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "redact_messages_in_exceptions", False)
+    slack_alerting = SlackAlerting(alerting=["slack"], alerting_threshold=0.5, alert_types=["llm_too_slow"])
+    sent = _alert_recorder(monkeypatch, slack_alerting)
+    # LiteLLM dispatches the check (a bound method in success_callback) with the live call details.
+    assert privacy._is_scrubbable_callback(slack_alerting.response_taking_too_long_callback)
+    start = datetime.datetime.now()
+    asyncio.run(
+        slack_alerting.response_taking_too_long_callback(
+            kwargs={
+                "model": "openai/kimi-tee",
+                "messages": [{"role": "user", "content": prompt}],
+                "input": prompt,
+                "litellm_params": {"metadata": {"user_api_key_alias": "key-a"}},
+            },
+            completion_response=None,
+            start_time=start,
+            end_time=start + datetime.timedelta(seconds=2),
+        )
+    )
+    assert len(sent) == 1, sent
+    assert prompt not in sent[0]
+    assert "Responses are slow" in sent[0] and "openai/kimi-tee" in sent[0]
+
+
+def test_failed_cost_tracking_alert_names_the_model_only(monkeypatch):
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    prompt = marker("alert-tracking")
+    slack_alerting = SlackAlerting(alerting=["slack"], alert_types=["failed_tracking_spend"])
+    sent = _alert_recorder(monkeypatch, slack_alerting)
+    asyncio.run(
+        slack_alerting.failed_tracking_alert(
+            error_message=f"Error in tracking cost callback - bad response {prompt}\n Traceback: ...",
+            failing_model="kimi-tee",
+        )
+    )
+    assert len(sent) == 1, sent
+    assert prompt not in sent[0]
+    assert "Failed Tracking Cost for model `kimi-tee`" in sent[0]
+
+
+def test_outage_alert_fires_from_the_real_exception_without_its_text(monkeypatch):
+    """The alerting logger gets the real exception (its outage check needs the status code); its alert has no text."""
+    from types import SimpleNamespace
+
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    prompt = marker("alert-outage")
+    slack_alerting = SlackAlerting(
+        alerting=["slack"],
+        alert_types=["outage_alerts"],
+        alerting_args={"minor_outage_alert_threshold": 2, "major_outage_alert_threshold": 3},
+    )
+    assert privacy.is_in_process_consumer(slack_alerting)
+    deployment = SimpleNamespace(
+        litellm_params=SimpleNamespace(
+            model="hosted_vllm/kimi", custom_llm_provider="hosted_vllm", api_base="https://backend.invalid"
+        )
+    )
+    slack_alerting.llm_router = SimpleNamespace(
+        registry=lambda: SimpleNamespace(deployment=lambda deployment_id: deployment)
+    )
+    monkeypatch.setattr(litellm, "get_api_base", lambda model, optional_params: "https://backend.invalid")
+    sent = _alert_recorder(monkeypatch, slack_alerting)
+
+    async def run():
+        for _ in range(2):
+            error = litellm.InternalServerError(
+                message=f"backend echoed {prompt}", model="kimi", llm_provider="hosted_vllm"
+            )
+            await slack_alerting.async_log_failure_event(
+                {
+                    "litellm_params": {"model_info": {"id": "deployment-1"}},
+                    "exception": error,
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+                None,
+                None,
+                None,
+            )
+
+    asyncio.run(run())
+    assert len(sent) == 1, sent
+    assert prompt not in sent[0]
+    assert "Minor Service Outage" in sent[0] and "API Errors: 2" in sent[0]
+
+
+def test_sentry_is_never_initialised(monkeypatch):
+    monkeypatch.setenv("SENTRY_DSN", "https://public@sentry.invalid/1")
+    monkeypatch.setattr(logging_module, "sentry_sdk_instance", None)
+    logging_module.initialize_sentry()
+    proxy_server_initialize = getattr(proxy_server, "initialize_sentry", None)
+    if proxy_server_initialize is not None:
+        proxy_server_initialize()
+    assert logging_module.sentry_sdk_instance is None
 
 
 def _call_details_with_parameters(prompt_markers: dict[str, str]) -> dict:
@@ -984,7 +1122,6 @@ def test_litellm_loggers_never_emit_below_info(caplog):
 # Every pin the startup check requires, as literal values (a key the config sets is config-owned).
 REQUIRED_PINS = {
     "general_settings": {
-        "alerting": [],
         "disable_requester_ip_address_logging": True,
         "spend_logs_metadata_fields": {"exclude": ["mcp_tool_call_metadata"]},
     },
@@ -993,9 +1130,7 @@ REQUIRED_PINS = {
         "failure_callback": [],
         "cache": False,
         "set_verbose": False,
-        "json_logs": False,
         "json_logs_include_request": False,
-        "enable_end_user_cost_tracking_prometheus_only": False,
         "custom_prometheus_metadata_labels": [],
     },
 }
@@ -1045,9 +1180,7 @@ def test_staging_pins_and_unsafe_values():
     missing = [v.split(" must ")[0] for v in privacy.config_violations(config)]
     assert missing == [
         "litellm_settings.json_logs_include_request",
-        "litellm_settings.enable_end_user_cost_tracking_prometheus_only",
         "litellm_settings.custom_prometheus_metadata_labels",
-        "general_settings.alerting",
     ]
     for section, key, value in (
         ("litellm_settings", "cache", True),
@@ -1085,6 +1218,22 @@ def _with(section: str, key: str, value):
     return config
 
 
+@pytest.mark.parametrize(
+    "section,key,value",
+    [
+        ("general_settings", "alerting", ["slack", "email"]),
+        ("general_settings", "alerting", ...),
+        ("litellm_settings", "json_logs", True),
+        ("litellm_settings", "json_logs", ...),
+        ("litellm_settings", "enable_end_user_cost_tracking_prometheus_only", True),
+        ("litellm_settings", "enable_end_user_cost_tracking_prometheus_only", ...),
+    ],
+)
+def test_features_that_carry_no_content_are_not_refused(section, key, value):
+    """Alerting (its alerts carry no request text), JSON log format and end-user metrics stay available."""
+    assert privacy.config_violations(_with(section, key, value)) == []
+
+
 def test_good_config_holds_every_invariant(tmp_path):
     path = tmp_path / "config.yaml"
     import yaml
@@ -1104,14 +1253,12 @@ def test_good_config_holds_every_invariant(tmp_path):
         (_with("litellm_settings", "log_raw_request_response", True), "log_raw_request_response"),
         (_with("litellm_settings", "log_raw_request_response", ...), "log_raw_request_response"),
         (_with("general_settings", "spend_logs_prompt_storage", "db"), "spend_logs_prompt_storage"),
-        (_with("general_settings", "alerting", ["slack"]), "alerting"),
         (_with("litellm_settings", "success_callback", ["langfuse"]), "success_callback"),
         (_with("litellm_settings", "failure_callback", ["s3"]), "failure_callback"),
         (_with("litellm_settings", "callbacks", ["prometheus", "otel"]), "callbacks"),
         (_with("litellm_settings", "callbacks", ["evil_module.handler"]), "callbacks"),
         (_with("litellm_settings", "cache", True), "cache"),
         (_with("litellm_settings", "set_verbose", True), "set_verbose"),
-        (_with("litellm_settings", "enable_end_user_cost_tracking_prometheus_only", True), "end_user"),
         (_with("litellm_settings", "custom_prometheus_metadata_labels", ["metadata.x"]), "custom_prometheus"),
         (
             _with("litellm_settings", "default_team_settings", [{"team_id": "t", "success_callback": ["langfuse"]}]),

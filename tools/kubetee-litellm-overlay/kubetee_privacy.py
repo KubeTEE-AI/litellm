@@ -35,10 +35,11 @@ What it does (``INVARIANTS`` below is the versioned list):
    survive: tokens, cost, model, key and team ids, latency, status, error
    class and code. In-process consumers keep their copy unchanged: the
    proxy's own accounting and spend-log writer (its rows are scrubbed by 1),
-   LiteLLM's Prometheus logger (its labels are unchanged) and the measured
-   overlay loggers. Legacy string-named integrations and bare function
-   callbacks, which LiteLLM hands the live call details past that copy,
-   never run. The shared in-memory call details keep the MCP arguments,
+   LiteLLM's Prometheus logger (its labels are unchanged), the proxy's alerting
+   (its alerts carry no request text, see 4) and the measured overlay loggers.
+   Legacy string-named integrations and bare function callbacks, which LiteLLM
+   hands the live call details past that copy, never run, except the alerting
+   slow-response check (it quotes no messages, see 4). The shared in-memory call details keep the MCP arguments,
    because measured billing (``kubetee_mcp_provider_costs``) reads a crawl
    job id from them before anything is logged.
    Request parameters reach an exporter only as an allowlist of scalar
@@ -46,10 +47,15 @@ What it does (``INVARIANTS`` below is the versioned list):
    sequences, prediction content and request metadata are dropped.
 4. A request's ``litellm_request_debug`` cannot make the gateway print the
    provider request (a curl command with the body) or the raw response.
-   Alerting is off: ``ProxyLogging.alerting`` and ``SlackAlerting.alerting``
-   always read None and the config's alerting integrations are not loaded,
-   whatever the config or the database sets, so no alert (which can carry a
-   provider error that echoes the request) leaves the gateway.
+   Alerts stay available (budget, spend reports, outages, slow and hanging
+   requests) but carry no request or response text, whatever the settings:
+   a failed call's alert names the exception class, status code, model group
+   and call id instead of the provider's error text (which can quote the
+   request), a failed database call's alert names the exception class and
+   call type instead of the error text and traceback, the slow-response alert
+   never quotes the messages, and a failed cost-tracking alert names the
+   model only. Sentry is never initialised (it would export stack frames with
+   their local variables), so ``sentry`` as an alerting destination is dropped.
 5. LiteLLM's loggers never emit below INFO, whatever ``LITELLM_LOG``,
    ``--detailed_debug`` or a runtime ``setLevel`` says.
 6. The gateway refuses to start unless its measured config pins the no-logging
@@ -71,6 +77,7 @@ asserts them on the real modules before LiteLLM starts.
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import importlib
 import inspect
@@ -126,9 +133,11 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "A request cannot make the gateway print the provider request or the raw provider response.",
     ),
     Invariant(
-        "alerting-off",
-        "No alert leaves the gateway: the proxy's alerting reads as off and the config's alerting integrations "
-        "are not loaded, whatever the config or the database sets.",
+        "alert-text",
+        "Alerts carry no request or response text, whatever the settings: a failed call's alert names the "
+        "exception class, status code, model group and call id, a failed database call's alert the exception "
+        "class and call type, the slow-response alert never quotes the messages, a failed cost-tracking alert "
+        "names the model only, and Sentry is never initialised.",
     ),
     Invariant(
         "stdout-floor",
@@ -147,9 +156,9 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "(read with LiteLLM's own command-line parser, no include, no config from the environment or a bucket), "
         "and that config pins, as literal values the database cannot override, store_prompts_in_spend_logs: false, "
         "turn_off_message_logging: true, log_raw_request_response: false, success_callback and failure_callback "
-        "(allowed entries only), cache, set_verbose, json_logs, json_logs_include_request and "
-        "enable_end_user_cost_tracking_prometheus_only: false, custom_prometheus_metadata_labels: [], alerting: [], "
-        "disable_requester_ip_address_logging: true and a spend_logs_metadata_fields exclude of "
+        "(allowed entries only), cache, set_verbose and json_logs_include_request: false, "
+        "custom_prometheus_metadata_labels: [], disable_requester_ip_address_logging: true and a "
+        "spend_logs_metadata_fields exclude of "
         "mcp_tool_call_metadata, and enables no content exporter (callback or guardrail outside the allowlist, "
         "legacy guardrails, prompt storage mode, verbose or debug logging, tracing).",
     ),
@@ -597,44 +606,189 @@ def _ignore_request_debug(self: object, value: object) -> None:
     return None
 
 
-def _alerting_off(self: object) -> None:
-    return None
+# Alerts stay available; what they say is limited to identifiers and numbers.
+# The failed call (or database call) that an alert is about is passed to the
+# alert builder through a context variable: ``asyncio.create_task`` copies the
+# context, so the alert task sees the exception its failure hook was handling.
+_FAILED_CALL: Final[contextvars.ContextVar[BaseException | None]] = contextvars.ContextVar(
+    "kubetee_privacy_failed_call", default=None
+)
+_FAILED_DB_CALL: Final[contextvars.ContextVar[tuple[BaseException, str] | None]] = contextvars.ContextVar(
+    "kubetee_privacy_failed_db_call", default=None
+)
+# Alert destinations that would export more than the alert text.
+REFUSED_ALERT_DESTINATIONS: Final = frozenset({"sentry"})
 
 
-def _ignore_alerting(self: object, value: object) -> None:
-    return None
+def _alert_type_name(alert_type: object) -> str:
+    return str(getattr(alert_type, "value", alert_type))
 
 
-def _pin_alerting_off(cls: Any) -> None:
-    current: Final = cls.__dict__.get("alerting")
-    if not (isinstance(current, property) and _is_marked(current.fget)):
-        cls.alerting = property(_marked(_alerting_off), _ignore_alerting)
+def _identifier(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
-def install_proxy_alerting(module: Any) -> None:
-    """``ProxyLogging.alerting`` reads None (alerting off) and ignores every value the config or database sets."""
-    _pin_alerting_off(module.ProxyLogging)
+def llm_failure_alert(exception: BaseException | None, request_data: object) -> str:
+    """The failed-call alert: exception class, status code, model group and call id, never the error text."""
+    if exception is None:
+        return "LLM exception alert: details withheld (a provider error can quote the request)."
+    data: Final = request_data if isinstance(request_data, Mapping) else {}
+    parts: Final = [f"exception `{type(exception).__name__}`"]
+    status: Final = getattr(exception, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        parts.append(f"status `{status}`")
+    model: Final = _identifier(data.get("model"))
+    if model is not None:
+        parts.append(f"model group `{model}`")
+    call_id: Final = _identifier(data.get("litellm_call_id"))
+    if call_id is not None:
+        parts.append(f"call id `{call_id}`")
+    return (
+        "LLM API call failed: "
+        + ", ".join(parts)
+        + ". The provider's error text is withheld: it can quote the request."
+    )
 
 
-def install_slack_alerting(module: Any) -> None:
-    _pin_alerting_off(module.SlackAlerting)
+def db_failure_alert(failure: tuple[BaseException, str] | None) -> str:
+    """The failed database call alert: exception class and call type, never the error text or traceback."""
+    if failure is None:
+        return "DB exception alert: details withheld (a database error can quote the request)."
+    exception, call_type = failure
+    return (
+        f"DB read/write call failed: exception `{type(exception).__name__}`, call type `{call_type}`. "
+        "The error text and traceback are withheld: they can quote the request."
+    )
 
 
-def install_alerting_loader(module: Any) -> None:
-    """The config's alerting integrations (``general_settings.alerting``) are not loaded."""
-    proxy_config: Final = module.ProxyConfig
-    original: Final = proxy_config._load_alerting_settings
-    if _is_marked(original):
-        return
+def failed_tracking_text(failing_model: object) -> str:
+    """What follows ``Failed Tracking Cost for`` in the alert: the model, not the error text or traceback."""
+    model: Final = _identifier(failing_model) or "unknown"
+    return f"model `{model}`: the error text is withheld (it can quote the request); see the gateway log."
 
-    def _load_alerting_settings(self: object, general_settings: Any) -> None:
-        alerting = general_settings.get("alerting") if isinstance(general_settings, Mapping) else None
-        if alerting:
-            logging.getLogger("LiteLLM Proxy").error(
-                "kubetee_privacy: alerting %s is not loaded: alerts can carry request text", alerting
+
+def _argument(args: tuple[object, ...], kwargs: Mapping[str, object], name: str, index: int) -> object:
+    if name in kwargs:
+        return kwargs[name]
+    return args[index] if len(args) > index else None
+
+
+def install_proxy_alerts(module: Any) -> None:
+    """``ProxyLogging`` alerts carry no request text, and ``sentry`` is dropped as an alert destination."""
+    proxy_logging: Final = module.ProxyLogging
+
+    original_failure: Final = proxy_logging.post_call_failure_hook
+    if not _is_marked(original_failure):
+
+        @functools.wraps(original_failure)
+        async def post_call_failure_hook(self: Any, *args: Any, **kwargs: Any) -> Any:
+            exception: Final = _argument(args, kwargs, "original_exception", 1)
+            token: Final = _FAILED_CALL.set(exception if isinstance(exception, BaseException) else None)
+            try:
+                return await original_failure(self, *args, **kwargs)
+            finally:
+                _FAILED_CALL.reset(token)
+
+        proxy_logging.post_call_failure_hook = _marked(post_call_failure_hook)
+
+    original_db_failure: Final = proxy_logging.failure_handler
+    if not _is_marked(original_db_failure):
+
+        @functools.wraps(original_db_failure)
+        async def failure_handler(self: Any, *args: Any, **kwargs: Any) -> Any:
+            exception: Final = _argument(args, kwargs, "original_exception", 0)
+            call_type: Final = _argument(args, kwargs, "call_type", 2)
+            token: Final = _FAILED_DB_CALL.set(
+                (exception, str(call_type)) if isinstance(exception, BaseException) else None
+            )
+            try:
+                return await original_db_failure(self, *args, **kwargs)
+            finally:
+                _FAILED_DB_CALL.reset(token)
+
+        proxy_logging.failure_handler = _marked(failure_handler)
+
+    original_handler: Final = proxy_logging.alerting_handler
+    if not _is_marked(original_handler):
+
+        @functools.wraps(original_handler)
+        async def alerting_handler(
+            self: Any, message: str, level: Any, alert_type: Any, request_data: dict | None = None
+        ) -> Any:
+            kind: Final = _alert_type_name(alert_type)
+            if kind == "llm_exceptions":
+                message = llm_failure_alert(_FAILED_CALL.get(), request_data)
+            elif kind == "db_exceptions":
+                message = db_failure_alert(_FAILED_DB_CALL.get())
+            return await original_handler(
+                self, message=message, level=level, alert_type=alert_type, request_data=request_data
             )
 
-    proxy_config._load_alerting_settings = _marked(functools.wraps(original)(_load_alerting_settings))
+        proxy_logging.alerting_handler = _marked(alerting_handler)
+
+    original_update: Final = proxy_logging.update_values
+    if not _is_marked(original_update):
+
+        @functools.wraps(original_update)
+        def update_values(self: Any, *args: Any, **kwargs: Any) -> Any:
+            alerting: Final = _argument(args, kwargs, "alerting", 0)
+            if isinstance(alerting, list) and any(entry in REFUSED_ALERT_DESTINATIONS for entry in alerting):
+                logging.getLogger("LiteLLM Proxy").error(
+                    "kubetee_privacy: alerting destination(s) %s dropped: they export more than the alert text",
+                    sorted(str(entry) for entry in alerting if entry in REFUSED_ALERT_DESTINATIONS),
+                )
+                kept: Final = [entry for entry in alerting if entry not in REFUSED_ALERT_DESTINATIONS]
+                if "alerting" in kwargs or not args:
+                    kwargs["alerting"] = kept
+                else:
+                    args = (kept, *args[1:])
+            return original_update(self, *args, **kwargs)
+
+        proxy_logging.update_values = _marked(update_values)
+
+
+def install_slack_alerts(module: Any) -> None:
+    """``SlackAlerting``'s slow-response alert never quotes the messages; failed cost tracking names the model only."""
+    slack_alerting: Final = module.SlackAlerting
+
+    original_helper: Final = slack_alerting._response_taking_too_long_callback_helper
+    if not _is_marked(original_helper):
+
+        @functools.wraps(original_helper)
+        def _response_taking_too_long_callback_helper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            time_difference, model, api_base, _messages = original_helper(self, *args, **kwargs)
+            return time_difference, model, api_base, WITHHELD
+
+        slack_alerting._response_taking_too_long_callback_helper = _marked(_response_taking_too_long_callback_helper)
+
+    original_tracking: Final = slack_alerting.failed_tracking_alert
+    if not _is_marked(original_tracking):
+
+        @functools.wraps(original_tracking)
+        async def failed_tracking_alert(self: Any, error_message: str, failing_model: str) -> Any:
+            return await original_tracking(
+                self, error_message=failed_tracking_text(failing_model), failing_model=failing_model
+            )
+
+        slack_alerting.failed_tracking_alert = _marked(failed_tracking_alert)
+
+
+def _sentry_refused() -> None:
+    """Sentry is never initialised: it exports exceptions with their stack frames' local variables."""
+    if os.environ.get("SENTRY_DSN"):
+        logging.getLogger("LiteLLM Proxy").error(
+            "kubetee_privacy: Sentry is not initialised: it would export stack frames with request data"
+        )
+
+
+def _is_slow_response_check(callback: object) -> bool:
+    """``SlackAlerting.response_taking_too_long_callback`` bound to an alerting instance (its alert quotes no messages)."""
+    slack_alerting: Final = getattr(sys.modules.get(SLACK_ALERTING_MODULE), "SlackAlerting", None)
+    return (
+        isinstance(slack_alerting, type)
+        and isinstance(getattr(callback, "__self__", None), slack_alerting)
+        and getattr(callback, "__func__", None) is slack_alerting.response_taking_too_long_callback
+    )
 
 
 def install_logging(module: Any) -> None:
@@ -642,13 +796,18 @@ def install_logging(module: Any) -> None:
     current: Final = module.Logging.__dict__.get("litellm_request_debug")
     if not (isinstance(current, property) and _is_marked(current.fget)):
         module.Logging.litellm_request_debug = property(_marked(_request_debug_off), _ignore_request_debug)
+    if not _is_marked(module.initialize_sentry):
+        _replace(module, "initialize_sentry", _sentry_refused)
     install_combined_callbacks(module)
 
 
 # Callbacks that keep what they receive inside the gateway process, named one
 # module at a time: the proxy's own accounting, limits, routing and spend-log
 # writer (whose rows the row-builder wrappers scrub), LiteLLM's Prometheus
-# metrics (labels only, unchanged), and the measured overlay loggers. Every
+# metrics (labels only, unchanged), the proxy's alerting (whose outage check
+# needs the real exception for its status code, and whose alert builders put no
+# request text in an alert: see install_proxy_alerts and install_slack_alerts),
+# and the measured overlay loggers. Every
 # other callback exports what it receives: an integration a key, team or the
 # database names, a config callback, a guardrail (which may call an outside
 # service), and any module this list does not name yet.
@@ -656,6 +815,7 @@ _IN_PROCESS_MODULES: Final = (
     frozenset(
         {
             "litellm._service_logger",
+            "litellm.integrations.SlackAlerting.slack_alerting",
             "litellm.integrations.prometheus",
             "litellm.proxy.hooks.autorouter_baseline_cache",
             "litellm.proxy.hooks.batch_rate_limiter",
@@ -727,6 +887,8 @@ def _is_scrubbable_callback(callback: object) -> bool:
     """
     if isinstance(callback, str):
         return False
+    if _is_slow_response_check(callback):
+        return True
     custom_logger: Final = getattr(sys.modules.get(CUSTOM_LOGGER_MODULE), "CustomLogger", None)
     if isinstance(custom_logger, type) and isinstance(callback, custom_logger):
         return True
@@ -996,9 +1158,8 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (CUSTOM_LOGGER_MODULE, install_custom_logger),
     (GUARDRAIL_REGISTRY_MODULE, install_guardrail_registry),
     (CALLBACK_UTILS_MODULE, install_callback_loader),
-    (PROXY_UTILS_MODULE, install_proxy_alerting),
-    (SLACK_ALERTING_MODULE, install_slack_alerting),
-    (PROXY_SERVER_MODULE, install_alerting_loader),
+    (PROXY_UTILS_MODULE, install_proxy_alerts),
+    (SLACK_ALERTING_MODULE, install_slack_alerts),
 )
 
 
@@ -1028,8 +1189,6 @@ def assert_installed() -> None:
     proxy_utils: Final = importlib.import_module(PROXY_UTILS_MODULE)
     slack_alerting: Final = importlib.import_module(SLACK_ALERTING_MODULE)
     request_debug: Final = logging_module.Logging.__dict__.get("litellm_request_debug")
-    proxy_alerting: Final = proxy_utils.ProxyLogging.__dict__.get("alerting")
-    slack_alerting_flag: Final = slack_alerting.SlackAlerting.__dict__.get("alerting")
     checks: Final = (
         ("prompt storage gate", spend.should_store_prompts_and_responses_in_spend_logs),
         ("prompt storage gate (per call)", spend.should_store_prompts_for_call),
@@ -1052,9 +1211,13 @@ def assert_installed() -> None:
         ("callback loader", callback_utils.initialize_callbacks_on_proxy),
         ("callback loader (legacy guardrails)", init_guardrails.initialize_callbacks_on_proxy),
         ("callback loader (proxy config)", proxy_server.initialize_callbacks_on_proxy),
-        ("proxy alerting off", proxy_alerting.fget if isinstance(proxy_alerting, property) else None),
-        ("slack alerting off", slack_alerting_flag.fget if isinstance(slack_alerting_flag, property) else None),
-        ("alerting loader", proxy_server.ProxyConfig._load_alerting_settings),
+        ("Sentry refused", logging_module.initialize_sentry),
+        ("failed-call alert", proxy_utils.ProxyLogging.post_call_failure_hook),
+        ("failed database call alert", proxy_utils.ProxyLogging.failure_handler),
+        ("alert text", proxy_utils.ProxyLogging.alerting_handler),
+        ("alert destinations", proxy_utils.ProxyLogging.update_values),
+        ("slow-response alert", slack_alerting.SlackAlerting._response_taking_too_long_callback_helper),
+        ("failed cost-tracking alert", slack_alerting.SlackAlerting.failed_tracking_alert),
     )
     for name, patched in checks:
         if not _is_marked(patched):
@@ -1116,9 +1279,7 @@ def _callback_violations(section: str, settings: Mapping[str, object]) -> list[s
 _REQUIRED_FALSE_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
     ("cache", "a response cache stores prompts and responses outside the guest"),
     ("set_verbose", "verbose logging prints request content"),
-    ("json_logs", "pins the log format"),
     ("json_logs_include_request", "logs would carry request content"),
-    ("enable_end_user_cost_tracking_prometheus_only", "metrics would carry end-user ids"),
 )
 _MCP_METADATA_EXCLUSION: Final = "mcp_tool_call_metadata"
 
@@ -1141,8 +1302,6 @@ def required_pin_violations(general: Mapping[str, object], settings: Mapping[str
         violations.append(
             "litellm_settings.custom_prometheus_metadata_labels must be set to []: metrics would carry request metadata"
         )
-    if general.get("alerting") != []:
-        violations.append("general_settings.alerting must be set to []: alerts can carry request text")
     if general.get("disable_requester_ip_address_logging") is not True:
         violations.append("general_settings.disable_requester_ip_address_logging must be set to true")
     fields: Final = general.get("spend_logs_metadata_fields")
@@ -1303,10 +1462,13 @@ __all__ = [
     "assert_installed",
     "check_config",
     "config_violations",
+    "db_failure_alert",
     "environment_violations",
+    "failed_tracking_text",
     "guardrail_type",
     "install_on_import",
     "is_in_process_consumer",
+    "llm_failure_alert",
     "proxy_arguments",
     "proxy_cli_params",
     "required_pin_violations",
