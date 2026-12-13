@@ -593,6 +593,86 @@ async def test_a_json_body_is_checked_the_same_way(installed, gateway, change, r
     await _refused_unbilled(gateway, response, reason)
 
 
+# --- one output per create, whatever key or place asks for more ----------------
+
+OUTPUT_KEYS = ("num_outputs_per_prompt", "num_outputs", "n", "num_videos", "video_count", "batch_size")
+
+
+async def _post_json(body: dict) -> httpx.Response:
+    transport = httpx.ASGITransport(app=proxy_server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+        return await client.post("/v1/videos", json=body, headers={"Authorization": f"Bearer {MASTER_KEY}"})
+
+
+async def test_the_production_probe_with_a_string_extra_params_count_is_refused_unbilled(installed, gateway):
+    # kubetee.23 answered this exact body with 200 and charged one clip.
+    response = await _post_json(
+        {
+            "model": "minimaxai/minimax-h3-tee",
+            "prompt": "a cat on a couch",
+            "aspect_ratio": "16:9",
+            "seconds": "4",
+            "extra_params": '{"num_outputs_per_prompt": 3}',
+        }
+    )
+
+    await _refused_unbilled(gateway, response, "extra_params.num_outputs_per_prompt must be 1")
+
+
+@pytest.mark.parametrize("key", OUTPUT_KEYS)
+@pytest.mark.parametrize(
+    ("place", "wrap"),
+    [
+        ("", lambda key, value: {key: value}),
+        ("extra_params.", lambda key, value: {"extra_params": {key: value}}),
+        ("extra_params.", lambda key, value: {"extra_params": json.dumps({key: value})}),
+        ("extra_params.target.", lambda key, value: {"extra_params": {"target": {key: value}}}),
+        ("extra_params.target.", lambda key, value: {"extra_params": json.dumps({"target": {key: value}})}),
+    ],
+)
+@pytest.mark.parametrize("value", [3, "3", 10, 0, 2.0, True, None, "two"])
+def test_an_output_count_other_than_1_is_refused_everywhere(key, place, wrap, value):
+    params = {**T2V, **wrap(key, value)}
+    if place == "" and value is None:
+        # LiteLLM drops a None top-level parameter before it reaches the request.
+        assert videos.refusal(params) is None
+        return
+    assert f"{place}{key} must be 1: each create makes and bills one video" in (videos.refusal(params) or "")
+
+
+@pytest.mark.parametrize("key", OUTPUT_KEYS)
+@pytest.mark.parametrize("value", [1, "1", 1.0])
+def test_an_output_count_of_1_is_sent(key, value):
+    assert videos.refusal({**T2V, key: value}) is None
+    assert videos.refusal({**T2V, "extra_params": {key: value}}) is None
+    assert videos.refusal({**T2V, "extra_params": json.dumps({"target": {key: value}})}) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"num_outputs_per_prompt": "3"},
+        {"extra_params": json.dumps({"num_outputs_per_prompt": 3})},
+        {"extra_params": json.dumps({"n": 2})},
+        {"extra_params": json.dumps({"target": {"num_videos": 4}})},
+    ],
+)
+async def test_a_multipart_output_count_is_refused_unbilled(installed, gateway, change):
+    await _refused_unbilled(gateway, await _create({**FORM, **change}), "must be 1: each create makes and bills one video")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"n": 3},
+        {"extra_body": {"num_videos": 3}},
+        {"extra_body": {"extra_params": {"batch_size": 3}}},
+    ],
+)
+async def test_a_json_body_output_count_is_refused_unbilled(installed, gateway, body):
+    await _refused_unbilled(gateway, await _post_json({**FORM, **body}), "must be 1: each create makes and bills one video")
+
+
 async def test_an_agreeing_duration_is_sent_and_billed_for_seconds(installed, gateway):
     response = await _create({**FORM, "seconds": "6", "extra_params": json.dumps({"task": "t2va", "duration": 6.0})})
 
