@@ -1972,15 +1972,22 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
 # deployment id, then its api_base), never from the requested model name: a
 # fallback can serve a KubeTEE-hosted model name from a RedPill row. Public
 # upstreams are the ones redpill_tee governs (RedPill, Chutes, sayGM). A row is
-# KubeTEE-hosted only on positive evidence: the origin=kubetee tag, or an
-# api_base on KubeTEE's own inference domain. Anything else is "unknown", and
-# unknown is treated as an outside provider: never labelled as KubeTEE.
+# KubeTEE-hosted only when the request went to KubeTEE's own inference domain
+# (the east-west mTLS hosts) and the row names no other origin. A tag is row
+# metadata, not where the request went: origin=kubetee alone is not enough.
+# Anything else is "unknown", and unknown is treated as an outside provider:
+# never labelled as KubeTEE.
 # ---------------------------------------------------------------------------
 PROVIDER_HEADER: Final = "X-KubeTEE-Provider"
 PROVIDER_KUBETEE: Final = "kubetee"
 PROVIDER_UNKNOWN: Final = "unknown"
 _KUBETEE_ORIGIN_TAG: Final = "origin=kubetee"
 _KUBETEE_INFERENCE_SUFFIX: Final = ".inference.kubetee.ai"
+
+
+def _on_kubetee_inference_domain(host: Any) -> bool:
+    """True for a host under KubeTEE's own inference domain."""
+    return isinstance(host, str) and host.lower().endswith(_KUBETEE_INFERENCE_SUFFIX)
 
 
 def _served_row(model_id: Any) -> dict[str, Any] | None:
@@ -2011,8 +2018,9 @@ def _row_tags(params: dict[str, Any], info: dict[str, Any]) -> set[str]:
 def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
     """The served row's identity: provider, row name, id and api_base.
 
-    None when the response names no deployment (an error, a route that is not
-    a model call): there is no served backend to describe.
+    None when the response names no deployment (a route that is not a model
+    call): there is no served backend to describe. Called only for a response;
+    on the error path the hook passes no response and there is no backend.
     """
     info = litellm_call_info or {}
     model_info = info.get("model_info") if isinstance(info.get("model_info"), dict) else {}
@@ -2025,7 +2033,9 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
         params = dict(row.get("litellm_params") or {})
         row_info = dict(row.get("model_info") or {})
         name = row.get("model_name")
-    api_base = params.get("api_base") or info.get("api_base")
+    # The api_base the response reports (where the request went) first, as the
+    # evidence endpoint always was; the row's own value only when it is absent.
+    api_base = info.get("api_base") or params.get("api_base")
     if not model_id and not api_base:
         return None
 
@@ -2042,10 +2052,9 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
         provider = upstream.origin
     else:
         host = _backend_host(api_base) if api_base else None
-        on_kubetee_domain = bool(host) and str(host).endswith(_KUBETEE_INFERENCE_SUFFIX)
         tags = _row_tags(params, row_info)
         foreign_origin = any(t.startswith("origin=") and t != _KUBETEE_ORIGIN_TAG for t in tags)
-        if not foreign_origin and (_KUBETEE_ORIGIN_TAG in tags or on_kubetee_domain):
+        if not foreign_origin and _on_kubetee_inference_domain(host):
             provider = PROVIDER_KUBETEE
     return {
         "provider": provider,
@@ -2084,6 +2093,9 @@ async def _backend_identity_headers(
     A warm cache hit (or a fresh mint) emits the relayed quote evidence. A
     cold/expired fetch failure falls back to the boot-time boundary label and
     says so — never a silent downgrade from a quote to a label.
+
+    Called only for a response a deployment served; the hook handles the error
+    path (no response) without it.
     """
     headers: dict[str, str] = {}
     info = litellm_call_info or {}
@@ -2355,6 +2367,303 @@ def _mount_once():
                 pass
 
 
+# ---------------------------------------------------------------------------
+# A verification stream never switches provider mid-stream.
+#
+# The response headers (X-KubeTEE-Provider, the backend labels and the signed
+# proof statement) are computed once, when the router hands the stream to the
+# proxy. A stream that fails after that and is recovered by a fallback would go
+# on serving content from another row under headers that describe the first.
+# For a request that asked for verification (X-KubeTEE-Proof or
+# X-KubeTEE-Nonce) the gateway refuses, before the call is made, every hop of
+# that mid-stream recovery walk that switches provider: from a KubeTEE-served
+# stream to any row that is not KubeTEE, or between two known, different
+# providers. The same deployment is never refused, and neither is a hop between
+# two KubeTEE pods (known gap, decision 2026-12-14: the proof then still names
+# the first pod). The prompt never reaches the other provider; the refusal is
+# not retried, and when no hop is left the stream ends with an error naming
+# the reason under the stable code VERIFIED_STREAM_ERROR_CODE.
+# Requests without either header keep the fallback unchanged, and so does a
+# fallback taken before the stream was handed over (its headers describe the
+# row that served).
+#
+# Generic: decided from served_backend's provider classification of the two
+# rows, for every model group and every fallback list, with no model names.
+# StreamAttempt.fallback (and .retry, a same-group retry) are the entries the
+# chat, /v1/messages and Responses stream wrappers use to recover a stream they
+# already returned.
+# ---------------------------------------------------------------------------
+import contextvars  # noqa: E402
+
+_STREAM_PATCH_MARK: Final = "_kubetee_verified_stream"
+logger = logging.getLogger("kubetee.attestation")
+
+# The stable code a client matches to recognise this error (OpenAI frames carry
+# it in provider_specific_fields and the message; Anthropic bodies in the message).
+VERIFIED_STREAM_ERROR_CODE: Final = "kubetee_verified_stream_not_continued"
+
+
+class _StreamOrigin:
+    """The stream being recovered: who served it, and the hops refused so far."""
+
+    __slots__ = ("provider", "deployment_id", "strict", "refused")
+
+    def __init__(self, provider: str, deployment_id: str | None, strict: bool = False) -> None:
+        self.provider = provider
+        self.deployment_id = deployment_id
+        # A verification request whose own row could not be classified: only
+        # the same deployment may continue it (fail closed).
+        self.strict = strict
+        self.refused: list[str] = []
+
+
+_VERIFIED_STREAM: Final[contextvars.ContextVar[_StreamOrigin | None]] = contextvars.ContextVar(
+    "kubetee_verified_stream", default=None
+)
+
+
+class VerifiedStreamProviderSwitchRefused(Exception):
+    """One hop of a mid-stream recovery, refused before the call.
+
+    412: a 4xx the router never retries (only 408, 409 and 429 are), and the
+    hop check's refusal path cools nothing down for it. The walk moves on to
+    its next candidate, which is checked the same way.
+    """
+
+    status_code = 412
+
+    def __init__(self, served: str, target: str) -> None:
+        self.served = served
+        self.target = target
+        super().__init__(f"verification stream served by '{served}' is not continued on '{target}'")
+
+
+def verified_stream_not_continued(served: str, refused: list[str]) -> Exception:
+    """The error the client gets: a 503 naming why, with a stable code."""
+    import litellm
+
+    targets = ", ".join(sorted(set(refused))) or "another provider"
+    error = litellm.ServiceUnavailableError(
+        message=(
+            f"[{VERIFIED_STREAM_ERROR_CODE}] The stream failed after it started and was not continued on "
+            f"another provider ({targets}) because verification was requested (X-KubeTEE-Proof or "
+            f"X-KubeTEE-Nonce); the response headers describe provider '{served}'. Retry the request."
+        ),
+        llm_provider="kubetee",
+        model="",
+    )
+    error.provider_specific_fields = {"kubetee_error_code": VERIFIED_STREAM_ERROR_CODE}
+    return error
+
+
+def _router_request_headers(request: Any) -> dict:
+    if not isinstance(request, dict):
+        request = dict(request)
+    headers = _pre_call_request_headers(request)
+    if headers:
+        return headers
+    for key in ("litellm_metadata", "metadata"):
+        holder = request.get(key)
+        server = holder.get("proxy_server_request") if isinstance(holder, dict) else None
+        nested = server.get("headers") if isinstance(server, dict) else None
+        if isinstance(nested, dict) and nested:
+            return nested
+    return {}
+
+
+def _is_verification_request(request: Any) -> bool:
+    """Whether the response hook attaches verification for this request.
+
+    Mirrors async_post_call_response_headers_hook: a malformed X-KubeTEE-Nonce
+    gets only an error header (no backend labels, no proof), so it is not a
+    verification request; a valid nonce or a non-empty X-KubeTEE-Proof is.
+    """
+    headers = _router_request_headers(request)
+    if not headers:
+        return False
+    nonce = _request_header(headers, _NONCE_HEADER)
+    if nonce is not None:
+        return _validate_nonce(nonce) is not None
+    return (_request_header(headers, _PROOF_HEADER) or "").strip() != ""
+
+
+def _deployment_provider(model_id: Any, api_base: Any = None) -> str:
+    backend = served_backend({"model_id": model_id, "api_base": api_base, "model_info": {}})
+    return str(backend["provider"]) if backend is not None else PROVIDER_UNKNOWN
+
+
+def _verified_stream_origin(attempt: Any) -> _StreamOrigin | None:
+    """The stream `attempt` serves, when its request asked for verification.
+
+    Fails open (None: no guard) when reading the request fails, so a bug here
+    never breaks a stream without the headers; fails closed (strict) when a
+    verification request's own row cannot be classified.
+    """
+    try:
+        sources = (getattr(attempt, "request", None), getattr(attempt, "kwargs", None))
+        verification = any(s is not None and _is_verification_request(s) for s in sources)
+    except Exception:  # noqa: BLE001  # fail open: never break a normal stream
+        logger.exception("kubetee: verified-stream check failed; stream recovery left unchanged")
+        return None
+    if not verification:
+        return None
+    deployment_id = getattr(attempt, "deployment_id", None)
+    deployment_id = deployment_id if isinstance(deployment_id, str) else None
+    try:
+        return _StreamOrigin(_deployment_provider(deployment_id), deployment_id)
+    except Exception:  # noqa: BLE001  # fail closed for a verification request
+        logger.exception("kubetee: verification stream row unclassified; only the same row may continue it")
+        return _StreamOrigin(PROVIDER_UNKNOWN, deployment_id, strict=True)
+
+
+def _switch_refused(origin: _StreamOrigin, target_id: Any, target: str) -> bool:
+    if origin.deployment_id is not None and target_id == origin.deployment_id:
+        return False  # the same deployment is never a switch
+    if origin.strict:
+        return True
+    if origin.provider == PROVIDER_KUBETEE:
+        return target != PROVIDER_KUBETEE
+    return PROVIDER_UNKNOWN not in (origin.provider, target) and target != origin.provider
+
+
+def refuse_provider_switch(deployment: Any) -> None:
+    """Raise when a mid-stream recovery of a verification stream picks another provider.
+
+    Refused: from a KubeTEE-served stream to any row that is not KubeTEE
+    (unknown included), and between two known, different providers. Never
+    refused: the same deployment, and anything outside such a recovery.
+    """
+    origin = _VERIFIED_STREAM.get()
+    if origin is None:
+        return
+    deployment = deployment if isinstance(deployment, dict) else {}
+    params = deployment.get("litellm_params") or {}
+    info = deployment.get("model_info") or {}
+    target_id = info.get("id") if isinstance(info, dict) else None
+    try:
+        target = _deployment_provider(target_id, params.get("api_base") if isinstance(params, dict) else None)
+    except Exception:  # noqa: BLE001  # an unclassifiable target is unknown
+        target = PROVIDER_UNKNOWN
+    if _switch_refused(origin, target_id, target):
+        logger.warning(
+            "kubetee: verification stream served by %s not continued on %s (mid-stream recovery hop refused)",
+            origin.provider,
+            target,
+        )
+        origin.refused.append(target)
+        raise VerifiedStreamProviderSwitchRefused(origin.provider, target)
+
+
+def install_verified_stream_guard(streaming_module: Any) -> bool:
+    """Wrap StreamAttempt's recovery entries so their walk knows it recovers a verification stream."""
+    attempt_cls = getattr(streaming_module, "StreamAttempt", None)
+    if attempt_cls is None:
+        return False
+    original = attempt_cls.fallback
+    if getattr(original, _STREAM_PATCH_MARK, False):
+        return True
+    original_sync = attempt_cls.fallback_sync
+    original_retry = getattr(attempt_cls, "retry", None)
+
+    def _surfaced(origin: _StreamOrigin, error: BaseException) -> BaseException:
+        return verified_stream_not_continued(origin.provider, origin.refused) if origin.refused else error
+
+    async def fallback(self: Any, trigger: BaseException, request: Any = None) -> object:
+        origin = _verified_stream_origin(self)
+        if origin is None:
+            return await original(self, trigger, request)
+        token = _VERIFIED_STREAM.set(origin)
+        try:
+            return await original(self, trigger, request)
+        except Exception as error:
+            surfaced = _surfaced(origin, error)
+            if surfaced is error:
+                raise
+            raise surfaced from error
+        finally:
+            _VERIFIED_STREAM.reset(token)
+
+    def fallback_sync(self: Any, trigger: BaseException) -> object:
+        origin = _verified_stream_origin(self)
+        if origin is None:
+            return original_sync(self, trigger)
+        token = _VERIFIED_STREAM.set(origin)
+        try:
+            return original_sync(self, trigger)
+        except Exception as error:
+            surfaced = _surfaced(origin, error)
+            if surfaced is error:
+                raise
+            raise surfaced from error
+        finally:
+            _VERIFIED_STREAM.reset(token)
+
+    async def retry(self: Any, trigger: BaseException) -> object:
+        # A same-group retry picks another row of the same group. Groups are
+        # single-origin today; guarded anyway so a mixed group cannot switch.
+        # It answers a failure rather than raising; the fallback after it
+        # surfaces the refusal.
+        origin = _verified_stream_origin(self)
+        if origin is None:
+            return await original_retry(self, trigger)
+        token = _VERIFIED_STREAM.set(origin)
+        try:
+            return await original_retry(self, trigger)
+        finally:
+            _VERIFIED_STREAM.reset(token)
+
+    patches = [("fallback", fallback, original), ("fallback_sync", fallback_sync, original_sync)]
+    if original_retry is not None:
+        patches.append(("retry", retry, original_retry))
+    for name, patched, base in patches:
+        setattr(patched, _STREAM_PATCH_MARK, True)
+        setattr(patched, "__wrapped__", base)
+        setattr(attempt_cls, name, patched)
+    return True
+
+
+def install_stream_provider_refresh(processing_cls: Any) -> bool:
+    """Keep X-KubeTEE-Provider right when upstream rebuilds a stream's headers.
+
+    The proxy computes the callback headers once, then rebuilds the stream's
+    headers from the deployment that served once the first chunk is buffered
+    (``_stream_response_headers`` called by ``refresh_stream_headers``) and
+    reuses the old callback headers. A fallback taken in between (seen on
+    ``/v1/messages``, whose preamble is held) left X-KubeTEE-Provider naming the
+    first attempt. Only the provider header is recomputed here; a verification
+    stream never reaches this case with another provider (see above).
+    """
+    original = getattr(processing_cls, "_stream_response_headers", None)
+    if original is None:
+        return False
+    if getattr(original, _STREAM_PATCH_MARK, False):
+        return True
+
+    def _stream_response_headers(self: Any, *args: Any, **kwargs: Any) -> Any:
+        built = original(self, *args, **kwargs)
+        callback_headers = kwargs.get("callback_headers") or {}
+        hidden = kwargs.get("hidden_params") or {}
+        try:
+            if PROVIDER_HEADER not in callback_headers or not hasattr(hidden, "get"):
+                return built
+            served = provider_headers(
+                served_backend({"model_id": hidden.get("model_id"), "api_base": hidden.get("api_base"), "model_info": {}})
+            )
+            if not served or served.get(PROVIDER_HEADER) == callback_headers.get(PROVIDER_HEADER):
+                return built
+            from types import MappingProxyType
+
+            return MappingProxyType({**built, **served})
+        except Exception:  # noqa: BLE001  # never fail a stream over its provider header
+            logger.exception("kubetee: provider header refresh failed")
+            return built
+
+    setattr(_stream_response_headers, _STREAM_PATCH_MARK, True)
+    setattr(_stream_response_headers, "__wrapped__", original)
+    processing_cls._stream_response_headers = _stream_response_headers
+    return True
+
+
 class KubeTEEAttestationLogger(CustomLogger):
     """CustomLogger that mounts /v1/attestation and injects inline evidence.
 
@@ -2416,6 +2725,15 @@ class KubeTEEAttestationLogger(CustomLogger):
             headers=kubetee_proof.rate_limit_headers(_FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after),
         )
 
+    async def async_pre_call_check(self, deployment: dict, parent_otel_span: Any = None) -> dict | None:
+        """Router hop check: a verification stream is not continued on another provider."""
+        refuse_provider_switch(deployment)
+        return None
+
+    def pre_call_check(self, deployment: dict) -> dict | None:
+        refuse_provider_switch(deployment)
+        return None
+
     async def async_post_call_response_headers_hook(
         self,
         data: dict,
@@ -2435,7 +2753,12 @@ class KubeTEEAttestationLogger(CustomLogger):
         headers = request_headers or {}
         # Every response a deployment served names its provider, with or
         # without a proof request (kubetee for KubeTEE hardware).
-        served = provider_headers(served_backend(litellm_call_info))
+        # The error path calls this hook with response=None. Its routing
+        # metadata still names the first attempted row (data.metadata keeps the
+        # row tried first even when its fallback also failed), so an error is
+        # never described as served by any backend.
+        was_served = response is not None
+        served = provider_headers(served_backend(litellm_call_info)) if was_served else {}
         nonce = _request_header(headers, _NONCE_HEADER)
         raw_nonce = _validate_nonce(nonce)
         if nonce is not None and raw_nonce is None:
@@ -2475,9 +2798,13 @@ class KubeTEEAttestationLogger(CustomLogger):
         # cached epoch otherwise).
         backend_headers: dict[str, str] = {}
         if raw_nonce is not None or wants_proof:
-            backend_headers = await _backend_identity_headers(
-                data, litellm_call_info, nonce=raw_nonce
-            )
+            if was_served:
+                backend_headers = await _backend_identity_headers(
+                    data, litellm_call_info, nonce=raw_nonce
+                )
+            else:
+                # No deployment served: no backend to name, attest or contact.
+                backend_headers = {"X-KubeTEE-Backend-Attested": "not available (no served backend)"}
             out.update(backend_headers)
 
         if wants_proof:
@@ -2495,3 +2822,19 @@ class KubeTEEAttestationLogger(CustomLogger):
 # Resolved by get_instance_fn("kubetee_attestation.kubetee_attestation_logger").
 # Singleton instance (instantiated once; __init__ mounts the route).
 kubetee_attestation_logger = KubeTEEAttestationLogger()
+
+try:
+    from litellm.router_rust.invoke import streaming as _router_streaming
+
+    if not install_verified_stream_guard(_router_streaming):
+        logger.error("kubetee: verified-stream guard not installed (no StreamAttempt)")
+except Exception:  # noqa: BLE001  # no Rust router in this process: nothing to guard
+    logger.exception("kubetee: verified-stream guard not installed")
+
+try:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing as _Processing
+
+    if not install_stream_provider_refresh(_Processing):
+        logger.error("kubetee: stream provider refresh not installed (no _stream_response_headers)")
+except Exception:  # noqa: BLE001  # no proxy in this process: nothing to refresh
+    logger.exception("kubetee: stream provider refresh not installed")
