@@ -128,6 +128,9 @@ def setup(monkeypatch):
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(litellm, "num_retries", 0)
+    # The local backend stands in for a host on KubeTEE's inference domain.
+    on_domain = att._on_kubetee_inference_domain
+    monkeypatch.setattr(att, "_on_kubetee_inference_domain", lambda host: host == "127.0.0.1" or on_domain(host))
 
     fetched: list[str] = []
 
@@ -253,8 +256,11 @@ async def test_a_response_no_deployment_served_gets_no_provider():
 @pytest.mark.parametrize(
     ("params", "info", "api_base", "provider"),
     [
-        ({"tags": ["origin=kubetee", "tee"]}, {}, "http://10.0.0.1/v1", "kubetee"),
+        # The tag alone is row metadata, not where the request went.
+        ({"tags": ["origin=kubetee", "tee"]}, {}, "http://10.0.0.1/v1", "unknown"),
+        ({"tags": ["origin=kubetee", "tee"]}, {}, "https://kimi.eu-lu-luxembourg-133.inference.kubetee.ai/v1", "kubetee"),
         ({}, {}, "https://glm.na-us-dallas-132.inference.kubetee.ai:443/v1", "kubetee"),
+        ({}, {}, "https://GLM.Na-Us-Dallas-132.Inference.KubeTEE.ai/v1", "kubetee"),
         ({"tags": ["origin=kubetee"]}, {}, "https://tee.redpill.ai/v1", "redpill"),
         ({"tags": ["origin=other"]}, {}, "https://x.inference.kubetee.ai/v1", "unknown"),
         ({}, {}, "https://inference.kubetee.ai.evil.example/v1", "unknown"),
@@ -265,3 +271,81 @@ async def test_provider_decision_from_the_row(monkeypatch, params, info, api_bas
     monkeypatch.setattr(att, "_served_row", lambda _id: {"model_name": "m", "litellm_params": {**params, "api_base": api_base}, "model_info": info})
     backend = att.served_backend({"model_id": "row", "api_base": None, "model_info": {}})
     assert backend["provider"] == provider
+
+
+async def test_endpoint_is_where_the_request_went_before_the_rows_own_value(monkeypatch):
+    row = {"model_name": "m", "litellm_params": {"api_base": "https://row.inference.kubetee.ai/v1"}, "model_info": {}}
+    monkeypatch.setattr(att, "_served_row", lambda _id: row)
+    reported = att.served_backend({"model_id": "row", "api_base": "https://served.inference.kubetee.ai/v1", "model_info": {}})
+    assert reported["api_base"] == "https://served.inference.kubetee.ai/v1"
+    fallback_to_row = att.served_backend({"model_id": "row", "api_base": None, "model_info": {}})
+    assert fallback_to_row["api_base"] == "https://row.inference.kubetee.ai/v1"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("ask", [None, PROOF, NONCE_HDR])
+async def test_an_error_after_every_fallback_failed_names_no_backend(monkeypatch, stream, ask):
+    """The proxy's error path: the KubeTEE row and its RedPill fallback both fail.
+
+    The request metadata still names the KubeTEE row (the one tried first); the
+    hook gets response=None. No provider, no backend, and the KubeTEE pod is not
+    asked for evidence.
+    """
+    backend = Backend()
+    backend.status = 503
+    router = Router(
+        model_list=[
+            kubetee_row(backend),
+            upstream_row(RP, "redpill-row", "https://tee.redpill.ai/v1", ["origin=redpill", "tee"],
+                         reply="litellm.RateLimitError"),
+        ],
+        fallbacks=[{KT: [RP]}], num_retries=0, allowed_fails=1000, cooldown_time=0,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    monkeypatch.setattr(att, "_on_kubetee_inference_domain", lambda host: host == "127.0.0.1")
+    fetched: list[str] = []
+
+    async def record(api_base, nonce=None):
+        fetched.append(str(api_base))
+        return None
+
+    async def payload(nonce):
+        return {"stub": True}
+
+    async def no_observe(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(att, "_backend_evidence", record)
+    monkeypatch.setattr(att, "_observe_backend_evidence", no_observe)
+    monkeypatch.setattr(att, "get_attestation_payload", payload)
+    monkeypatch.setattr(att, "_attestation_headers", lambda *a, **k: {"X-KubeTEE-Attestation-Spec": "gateway-stub"})
+    data = {"model": KT, "messages": [{"role": "user", "content": "hello"}], "max_tokens": 8, "stream": stream,
+            "metadata": {}}
+    try:
+        with pytest.raises(Exception):
+            response = await router.acompletion(**data)
+            if stream:
+                [chunk async for chunk in response]
+        # The routing metadata the proxy reads on its error path names the KubeTEE row.
+        assert (data["metadata"].get("model_info") or {}).get("id") == "kubetee-row"
+        call_info = ProxyLogging._build_litellm_call_info(data=data, response=None)
+        headers = await att.kubetee_attestation_logger.async_post_call_response_headers_hook(
+            data=data, user_api_key_dict=None, response=None,
+            request_headers=ask or {}, litellm_call_info=call_info,
+        ) or {}
+    finally:
+        backend.close()
+    assert "X-KubeTEE-Provider" not in headers
+    assert "X-KubeTEE-Backend" not in headers
+    assert "X-KubeTEE-Backend-Endpoint" not in headers
+    assert fetched == [], "a failed request never asks the first attempted pod for evidence"
+    if ask:
+        assert headers["X-KubeTEE-Backend-Attested"] == "not available (no served backend)"
+        assert BOOT_LABEL not in headers.values()
+    if ask is NONCE_HDR:
+        assert headers["X-KubeTEE-Attestation-Spec"] == "gateway-stub"  # the gateway's own evidence stays
+    if ask is PROOF:
+        statement = json.loads(headers["X-KubeTEE-Proof-Statement"])
+        assert statement["backend_endpoint"] == ""
+        assert statement["backend_evidence_digest"] == ""
