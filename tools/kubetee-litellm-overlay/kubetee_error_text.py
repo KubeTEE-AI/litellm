@@ -25,8 +25,8 @@ passthrough and the MCP gateway):
   ``{"type": "error", "error": {...}}``, FastAPI ``{"detail": ...}`` and
   ``{"detail": {"error": ...}}``), ``data:`` error frames in event streams, a
   Responses object with ``status: failed``, and MCP JSON-RPC errors (a failed
-  tool result is the tool's own report: only in-cluster hosts are removed from
-  it): ``message`` keeps the field and the reason ("messages[0].role:
+  tool result is the tool's own report: only in-cluster hosts and system-root
+  paths are removed from it): ``message`` keeps the field and the reason ("messages[0].role:
   'role' must be one of … (got 'wizard')", "max_completion_tokens is too large:
   99999999. This model supports at most 1048576 completion tokens.") and loses
   the items above. The HTTP status and ``type`` are never changed, so client
@@ -69,9 +69,11 @@ full text.
 Event streams are not buffered: a frame passes as soon as its line is
 complete, and only lines that carry an error object are parsed. A successful
 JSON body on a route that can report a failure in a 200 (Responses, MCP) is
-buffered only up to 1 MiB and parsed only if it contains a failure marker;
-a larger one passes through untouched. If cleaning a 200 body fails, the
-original body is sent: the client's SDK keeps its schema.
+buffered up to 1 MiB and parsed only if it contains a failure marker. A
+larger one passes through untouched unless its first 1 MiB shows a real
+failure (``"status": "failed"``, an ``"error"`` object, ``"isError": true``):
+then it is buffered up to 8 MiB and cleaned. If cleaning a 200 body fails,
+its shape stays and only its error text becomes the generic message.
 
 It stays the outermost user middleware even when another is added later with
 ``add_middleware`` (the opt-in btauth/1 middleware is): the order is fixed when
@@ -115,6 +117,11 @@ CLEAN_MAX: Final = 16384
 # up to this size; a larger one passes through untouched. An error body larger
 # than this is replaced by a generic error.
 BUFFER_MAX: Final = 1 << 20
+# A successful body whose first BUFFER_MAX bytes show a real failure (a failed
+# Responses object, a JSON-RPC error object, a failed tool result) is buffered
+# up to this size and cleaned; beyond it, it passes and the WARNING line says so.
+FAILED_BUFFER_MAX: Final = 8 << 20
+_REAL_FAILURE: Final = re.compile(rb'"status"\s*:\s*"failed"|"error"\s*:\s*\{|"isError"\s*:\s*true')
 
 # Client routes: inference after an optional /v1, /openai/deployments/<name> or
 # /engines/<name> prefix, search tools, batches, files, vector stores, the
@@ -751,9 +758,10 @@ def _clean_jsonrpc(payload: dict[str, Any], ctx: _Context) -> bool:
     if isinstance(result, dict) and result.get("isError") is True:
         for item in result.get("content") or []:
             if isinstance(item, dict) and isinstance(item.get("text"), str):
-                # The tool's own report (a program's traceback, its paths) is the
-                # tool's content, not gateway internals: only in-cluster hosts go.
-                cleaned = _scrub_hosts(item["text"])
+                # The tool's own report (a program's traceback, the user's paths)
+                # is the tool's content: only in-cluster hosts and system-root
+                # paths go; tracebacks, /home and /tmp paths and the length stay.
+                cleaned = _INTERNAL_PATH.sub("", _scrub_hosts(item["text"]))
                 if cleaned != item["text"]:
                     _log_rewrite(item["text"], {"type": "mcp_tool_error"}, ctx)
                     item["text"] = cleaned
@@ -850,8 +858,26 @@ def clean_json_body(body: bytes, ctx: _Context, *, success: bool = False) -> byt
     except Exception as exc:  # noqa: BLE001 - the client gets a safe body with the original status
         _failure_log(ctx, exc)
         if success:
-            return body  # a 200 object keeps its schema; replacing it would break the client's SDK
+            return _generic_in_place(payload, body)
         return _generic_bytes(payload, ctx)
+
+
+def _generic_in_place(payload: object, original: bytes) -> bytes:
+    """A 200 object whose cleaning failed: same shape, only its error text replaced."""
+    try:
+        if not isinstance(payload, dict):
+            return original
+        error = payload.get("error")
+        if isinstance(error, dict):
+            error["message"] = FAILED_MESSAGE
+        result = payload.get("result")
+        if isinstance(result, dict) and result.get("isError") is True:
+            for item in result.get("content") or []:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    item["text"] = FAILED_MESSAGE
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except Exception:  # noqa: BLE001 - nothing safer is left to send
+        return original
 
 
 def _generic_bytes(original: object, ctx: _Context) -> bytes:
@@ -934,6 +960,7 @@ class ErrorTextMiddleware:
         held_start: dict[str, Any] | None = None
         buffered: list[bytes] = []
         size = 0
+        failure_seen: bool | None = None
         pending = b""
 
         async def release_raw() -> None:
@@ -947,7 +974,7 @@ class ErrorTextMiddleware:
             buffered.clear()
 
         async def wrapped(message: dict[str, Any]) -> None:
-            nonlocal mode, ctx, held_start, pending, success, overflow, size
+            nonlocal mode, ctx, held_start, pending, success, overflow, size, failure_seen
             kind = message.get("type")
             if kind == "http.response.start":
                 headers = [(bytes(k), bytes(v)) for k, v in message.get("headers") or []]
@@ -993,8 +1020,14 @@ class ErrorTextMiddleware:
             more = bool(message.get("more_body", False))
             if mode == "json":
                 size += len(body)
-                if size > BUFFER_MAX:
+                if success and size > BUFFER_MAX and failure_seen is None:
+                    # Decided once, on the first 1 MiB: does this 200 report a failure?
+                    failure_seen = _REAL_FAILURE.search((b"".join(buffered) + body)[:BUFFER_MAX]) is not None
+                limit = FAILED_BUFFER_MAX if failure_seen else BUFFER_MAX
+                if size > limit:
                     if success:
+                        if limit == FAILED_BUFFER_MAX:
+                            _failure_log(ctx, OverflowError("failed 200 body larger than FAILED_BUFFER_MAX"))
                         # A large successful body is not an error report: pass it through.
                         buffered.append(body)
                         await release_raw()

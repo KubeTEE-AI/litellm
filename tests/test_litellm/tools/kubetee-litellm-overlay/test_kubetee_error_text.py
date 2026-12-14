@@ -1269,20 +1269,42 @@ def test_a_successful_body_without_a_failure_marker_is_not_parsed(monkeypatch):
     assert response.content == body
 
 
-def test_a_cleaner_failure_on_a_failed_200_object_keeps_the_object(monkeypatch):
+def test_a_cleaner_failure_on_a_failed_200_object_keeps_the_shape_not_the_text(monkeypatch):
     monkeypatch.setattr(et, "clean_message", _boom)
     failed = {
         "id": "resp_1",
         "object": "response",
         "status": "failed",
-        "error": {"code": "server_error", "message": "x"},
+        "error": {"code": "server_error", "message": LEAK},
     }
 
     async def responses(request: Request):
         return JSONResponse(failed)
 
     response = asyncio.run(_post(_app([Route("/v1/responses", responses, methods=["POST"])]), "/v1/responses"))
-    assert response.status_code == 200 and response.json() == failed
+    assert response.status_code == 200
+    assert response.json() == {**failed, "error": {"code": "server_error", "message": et.FAILED_MESSAGE}}
+
+
+def test_a_large_failed_200_body_is_still_cleaned():
+    failed = {
+        "id": "resp_1",
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "server_error", "message": LEAK},
+        "output_text": "x" * (et.BUFFER_MAX + 10),
+    }
+    raw = json.dumps(failed).encode()
+    chunks = [raw[i : i + 65536] for i in range(0, len(raw), 65536)]
+
+    async def app(scope, receive, send):
+        await send(_json_start(200))
+        for index, chunk in enumerate(chunks):
+            await send({"type": "http.response.body", "body": chunk, "more_body": index < len(chunks) - 1})
+
+    sent = asyncio.run(_asgi(et.ErrorTextMiddleware(app), path="/v1/responses"))
+    body = json.loads(b"".join(m.get("body", b"") for m in sent[1:]))
+    assert body["status"] == "failed" and "firecrawl.svc" not in body["error"]["message"]
 
 
 def test_an_oversized_error_body_becomes_a_generic_error():
@@ -1379,6 +1401,13 @@ def test_a_failed_tool_result_keeps_the_tools_own_report():
     text = payload["result"]["content"][0]["text"]
     assert "Traceback" in text and '/home/alice/src/main.py", line 3' in text and "ZeroDivisionError" in text
     assert "svc" not in text
+    served = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {"isError": True, "content": [{"type": "text", "text": "failed in /app/firecrawl/scrape.js"}]},
+    }
+    et.clean_payload(served, _ctx(200))
+    assert "/app/" not in served["result"]["content"][0]["text"]  # a system-root path of our tool server goes
 
 
 @pytest.mark.parametrize("host", ["llm.kubetee.ai", "staging-llm.kubetee.ai", "kbs.kubetee.ai", "docs.kubetee.ai"])
