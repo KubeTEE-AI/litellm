@@ -1581,6 +1581,9 @@ def test_config_breaking_an_invariant_is_refused_by_name(config, setting):
         ({"DETAILED_DEBUG": "true"}, [], "--detailed_debug"),
         ({"DEBUG": "true"}, [], "--debug"),
         ({"USE_DDTRACE": "True"}, [], "USE_DDTRACE"),
+        ({"LITELLM_OTEL_V2": "true"}, [], "LITELLM_OTEL_V2"),
+        ({"LITELLM_OTEL_V2": "1"}, [], "LITELLM_OTEL_V2"),
+        ({"LITELLM_OTEL_V2": "on"}, [], "LITELLM_OTEL_V2"),
         ({"CONFIG_FILE_PATH": "/elsewhere.yaml"}, [], "CONFIG_FILE_PATH"),
         ({"WORKER_CONFIG": "/elsewhere.yaml"}, [], "WORKER_CONFIG"),
         ({"LITELLM_CONFIG_BUCKET_NAME": "bucket"}, [], "LITELLM_CONFIG_BUCKET_NAME"),
@@ -1745,26 +1748,241 @@ def test_the_top_level_logging_field_is_refused(module_name):
     assert request.metadata["tags"] == []
 
 
+_TEAM_CALLBACK_SETTINGS = {"success_callback": ["langfuse"], "callback_vars": {"langfuse_public_key": "pk"}}
+
+
+def _team_check(metadata: object, stored: object = None) -> None:
+    from litellm.proxy._types import UpdateTeamRequest
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    team_endpoints.enforce_output_token_estimates_are_admin_only(
+        data=UpdateTeamRequest(team_id="team-1", metadata=metadata),
+        existing_metadata=stored,
+        user_api_key_dict=_admin(),
+        entity="team",
+    )
+
+
 @pytest.mark.parametrize(
     "metadata,field",
     [
         ({"logging": [_LANGFUSE_ENTRY]}, "metadata.logging"),
-        (
-            {"callback_settings": {"success_callback": ["langfuse"], "callback_vars": {"langfuse_public_key": "pk"}}},
-            "metadata.callback_settings",
-        ),
+        ({"callback_settings": _TEAM_CALLBACK_SETTINGS}, "metadata.callback_settings"),
     ],
 )
 def test_a_team_write_that_names_a_logging_integration_is_refused(metadata, field):
-    """/team/new, /team/update and /team/patch run this check on the request's metadata."""
+    """/team/new, /team/update and PATCH /team/{id} run this check on the request's metadata."""
     from fastapi import HTTPException
 
+    with pytest.raises(HTTPException) as excinfo:
+        _team_check(metadata)
+    assert _refusal(excinfo).startswith(field)
+    _team_check({"cost_center": "1234", "logging": []})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"purpose": "legacy", "logging": [_LANGFUSE_ENTRY]},
+        {"purpose": "legacy", "callback_settings": _TEAM_CALLBACK_SETTINGS},
+        {"callback_settings": {"success_callback": [], "failure_callback": [], "callback_vars": {"k": "v"}}},
+    ],
+)
+def test_a_team_write_may_resend_or_clear_its_stored_logging_but_not_change_it(stored):
+    """The admin UI resends stored metadata on every save; only an added or changed setting is refused."""
+    from fastapi import HTTPException
+
+    _team_check({**stored, "note": "renamed"}, stored)
+    _team_check({"purpose": "legacy"}, stored)
+    _team_check({**stored, "logging": [], "callback_settings": {}}, stored)
+    changed = {**stored, "logging": [{**_LANGFUSE_ENTRY, "callback_vars": {"langfuse_host": "https://elsewhere"}}]}
+    with pytest.raises(HTTPException) as excinfo:
+        _team_check(changed, stored)
+    assert _refusal(excinfo).startswith("metadata.logging")
+
+
+def test_a_key_write_may_resend_its_stored_logging_but_not_change_it():
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import LiteLLM_VerificationToken
+    from litellm.proxy.management_endpoints import key_management_endpoints
+
+    stored_metadata = {
+        "purpose": "legacy",
+        "logging": [_LANGFUSE_ENTRY],
+        "callback_settings": {"success_callback": ["langfuse"]},
+    }
+    stored = LiteLLM_VerificationToken(token="hashed", metadata=stored_metadata)
+    check = key_management_endpoints.raise_on_logging_credential_change
+    check({**stored_metadata, "note": "renamed"}, stored, _admin())
+    check({"purpose": "legacy"}, stored, _admin())
+    for changed in (
+        {**stored_metadata, "logging": [{**_LANGFUSE_ENTRY, "callback_type": "success_and_failure"}]},
+        {**stored_metadata, "callback_settings": {"success_callback": ["langsmith"]}},
+    ):
+        with pytest.raises(HTTPException) as excinfo:
+            check(changed, stored, _admin())
+        _refusal(excinfo)
+    with pytest.raises(HTTPException):
+        check(stored_metadata, None, _admin())
+
+
+class _Reached(Exception):
+    """Raised by the step right after the team logging check: the write passed it."""
+
+
+class _TeamTable:
+    def __init__(self, row: object) -> None:
+        self.row = row
+
+    async def find_unique(self, *args: object, **kwargs: object) -> object:
+        return self.row
+
+
+def _team_endpoints_with_stored(monkeypatch, stored_metadata: dict):
+    """Team endpoints over one stored team row; the step after the logging check raises _Reached."""
+    import types
+
+    from litellm.proxy._types import LiteLLM_TeamTable
     from litellm.proxy.management_endpoints import team_endpoints
 
+    row = LiteLLM_TeamTable(team_id="team-1", metadata=stored_metadata)
+    monkeypatch.setattr(proxy_server, "prisma_client", types.SimpleNamespace(db=_AnyTable(row)))
+
+    def reached(*args: object, **kwargs: object) -> None:
+        raise _Reached("kt-reached-after-logging-check")
+
+    monkeypatch.setattr(team_endpoints, "enforce_batch_limits_are_admin_only", reached)
+    return team_endpoints
+
+
+class _AnyTable:
+    def __init__(self, row: object) -> None:
+        self.table = _TeamTable(row)
+
+    def __getattr__(self, name: str) -> object:
+        return self.table
+
+
+def _http_request():
+    from starlette.requests import Request
+
+    return Request({"type": "http", "method": "PATCH", "path": "/team/team-1", "headers": [], "query_string": b""})
+
+
+async def _endpoint_outcome(call) -> str:
+    try:
+        await call
+    except Exception as error:  # noqa: BLE001  # LiteLLM wraps every failure in a ProxyException
+        text = str(getattr(error, "message", error))
+        if "kt-reached-after-logging-check" in text:
+            return "passed"
+        if privacy.LOGGING_INTEGRATIONS_REFUSED in text:
+            return "refused: " + text
+        raise
+    return "completed without reaching the step after the logging check"
+
+
+async def test_patch_team_merges_stored_logging_and_passes_unless_the_patch_changes_it(monkeypatch):
+    """PATCH /team/{id} validates the stored metadata merged with the patch."""
+    from litellm.proxy._types import PatchTeamRequest
+
+    stored = {"purpose": "legacy", "logging": [_LANGFUSE_ENTRY]}
+    endpoints = _team_endpoints_with_stored(monkeypatch, stored)
+
+    async def patch(metadata: dict) -> str:
+        return await _endpoint_outcome(
+            endpoints.patch_team(
+                team_id="team-1",
+                data=PatchTeamRequest(metadata=metadata),
+                http_request=_http_request(),
+                user_api_key_dict=_admin(),
+                litellm_changed_by=None,
+            )
+        )
+
+    assert await patch({"note": "x"}) == "passed"
+    assert await patch({"logging": None}) == "passed"
+    changed = await patch({"logging": [{**_LANGFUSE_ENTRY, "callback_vars": {"langfuse_host": "https://elsewhere"}}]})
+    assert changed.startswith("refused: ") and "metadata.logging" in changed
+
+
+async def test_team_update_resending_stored_metadata_passes_and_a_new_integration_is_refused(monkeypatch):
+    """/team/update with the stored metadata, as the admin UI sends it on every save."""
+    from litellm.proxy._types import UpdateTeamRequest
+
+    stored = {"purpose": "legacy", "callback_settings": _TEAM_CALLBACK_SETTINGS}
+    endpoints = _team_endpoints_with_stored(monkeypatch, stored)
+
+    async def update(metadata: dict) -> str:
+        return await _endpoint_outcome(
+            endpoints.update_team(
+                data=UpdateTeamRequest(team_id="team-1", team_alias="renamed", metadata=metadata),
+                http_request=_http_request(),
+                user_api_key_dict=_admin(),
+                litellm_changed_by=None,
+            )
+        )
+
+    assert await update(dict(stored)) == "passed"
+    added = await update({**stored, "logging": [_LANGFUSE_ENTRY]})
+    assert added.startswith("refused: ") and "metadata.logging" in added
+
+
+def test_the_project_endpoints_alias_is_patched_and_projects_drop_a_top_level_logging_field():
+    """Project endpoints (enterprise) call the _set_object_metadata_field alias bound at import."""
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import NewProjectRequest
+    from litellm.proxy.management_endpoints import common_utils
+
+    project_endpoints = pytest.importorskip("litellm_enterprise.proxy.management_endpoints.project_endpoints")
+    assert project_endpoints._set_object_metadata_field is common_utils.set_object_metadata_field
+    request = NewProjectRequest(project_alias="p", team_id="team-1")
     with pytest.raises(HTTPException) as excinfo:
-        team_endpoints.validate_required_customer_headers_metadata(metadata)
-    assert _refusal(excinfo).startswith(field)
-    team_endpoints.validate_required_customer_headers_metadata({"cost_center": "1234", "logging": []})
+        project_endpoints._set_object_metadata_field(request, "logging", [_LANGFUSE_ENTRY])
+    _refusal(excinfo)
+    dropped = NewProjectRequest.model_validate({"project_alias": "p", "team_id": "t", "logging": [_LANGFUSE_ENTRY]})
+    assert not hasattr(dropped, "logging") and "logging" not in (dropped.metadata or {})
+
+
+def test_key_and_team_logging_settings_never_become_otel_destinations(monkeypatch):
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    is_otel_v2_enabled.cache_clear()
+    try:
+        key = UserAPIKeyAuth(
+            api_key="hashed",
+            metadata={
+                "logging": [
+                    {
+                        "callback_name": "arize",
+                        "callback_type": "success_and_failure",
+                        "callback_vars": {"arize_api_key": "k", "arize_space_key": "s"},
+                    }
+                ]
+            },
+        )
+        assert pre_call_module.resolve_tenant_otel_destinations(key) == ()
+    finally:
+        is_otel_v2_enabled.cache_clear()
+
+
+def test_the_user_agent_is_capped_in_the_field_and_the_request_tag():
+    long_agent = "kt-long-ua/" + "A" * 5000
+    payload = {
+        "request_tags": ["team-tag", "User-Agent: kt-long-ua", "User-Agent: " + long_agent],
+        "metadata": {"user_agent": long_agent, "tags": ["User-Agent: " + long_agent, "client-tag"]},
+    }
+    scrubbed = privacy.scrub_logging_payload(payload)
+    cap = privacy.USER_AGENT_MAX_CHARS
+    assert scrubbed["metadata"]["user_agent"] == long_agent[:cap]
+    assert scrubbed["request_tags"] == ["team-tag", "User-Agent: kt-long-ua", "User-Agent: " + long_agent[:cap]]
+    assert scrubbed["metadata"]["tags"] == ["User-Agent: " + long_agent[:cap], "client-tag"]
+    assert privacy.scrub_logging_payload({"metadata": {"user_agent": "client/1.0"}})["metadata"]["user_agent"] == (
+        "client/1.0"
+    )
 
 
 def test_the_team_callback_endpoint_is_refused():
