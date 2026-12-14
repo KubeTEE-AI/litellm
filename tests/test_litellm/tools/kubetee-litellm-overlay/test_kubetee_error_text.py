@@ -291,7 +291,12 @@ def test_status_type_and_code_are_unchanged(name):
     body = response.json()
     assert response.status_code == case["status"]
     assert _error(body).get("type") == _error(original).get("type")
-    assert _error(body).get("code") == _error(original).get("code")
+    original_code = _error(original).get("code")
+    token = et.provider_code(_error(original).get("message", ""), case["status"])
+    if token and et._status_echo(original_code, case["status"]):
+        assert _error(body).get("code") == token  # the provider's code replaces the HTTP status echo
+    else:
+        assert _error(body).get("code") == original_code
     if "type" in original:
         assert body["type"] == original["type"]  # Anthropic shape stays Anthropic
     assert "provider_specific_fields" not in _error(body)
@@ -625,3 +630,476 @@ def test_a_host_cut_by_the_length_cap_is_not_left_half_visible():
         message = "x " * ((et.CLEAN_MAX - shift) // 2) + host + " tail"
         cleaned, _ = et.clean_message(message)
         assert "cluster-a" not in cleaned and "backend-1" not in cleaned, shift
+
+
+# --- review findings (2026-12-14) ----------------------------------------------------
+
+
+def _ctx(status: int = 400) -> et._Context:
+    return et._Context("/v1/chat/completions", status, "call-1", None, None)
+
+
+def test_a_malformed_literal_never_raises():
+    message = "tool name {'type': 'a', 'loc': {[1]: 2}, 'msg': 'b'} is invalid"
+    text, param = et.clean_message(message)  # raised TypeError before
+    assert text == "b" and param is None  # the item's reason; its malformed loc names no field
+
+
+def _boom(*args, **kwargs):
+    raise TypeError("cleaner bug")
+
+
+def test_a_cleaning_failure_keeps_the_status_and_sends_a_generic_error(monkeypatch):
+    monkeypatch.setattr(et, "clean_message", _boom)
+    app = _app([_fixture_route("/v1/chat/completions", "invalid_role", LEAKY_HEADERS)])
+    response = asyncio.run(_post(app, "/v1/chat/completions", json={}))
+    original = _error(json.loads(CASES["invalid_role"]["body"]))
+    error = response.json()["error"]
+    assert response.status_code == CASES["invalid_role"]["status"]
+    assert error["message"] == et.FAILED_MESSAGE
+    assert error["type"] == original["type"] and error["code"] == original["code"]
+    assert error["request_id"] == response.headers["x-litellm-call-id"]
+    assert int(response.headers["content-length"]) == len(response.content)
+
+
+def test_a_cleaning_failure_mid_stream_sends_a_safe_frame_and_the_stream_goes_on(monkeypatch):
+    monkeypatch.setattr(et, "clean_message", _boom)
+
+    async def stream(request: Request):
+        async def frames():
+            yield NORMAL_FRAMES[0]
+            yield _stream_error_frame()
+            yield b"data: [DONE]\n\n"
+
+        return StreamingResponse(frames(), media_type="text/event-stream")
+
+    app = _app([Route("/v1/chat/completions", stream, methods=["POST"])])
+    text = asyncio.run(_post(app, "/v1/chat/completions", json={})).text
+    assert text.startswith(NORMAL_FRAMES[0].decode())
+    assert et.FAILED_MESSAGE in text and "wizard" not in text
+    assert text.rstrip().endswith("data: [DONE]")
+
+
+def test_a_guardrail_refusal_keeps_the_rule_that_refused():
+    payload = {
+        "error": {
+            "message": "Violated guardrail policy",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "400",
+            "provider_specific_fields": {
+                "error": "Violated guardrail policy",
+                "detection_message": "Tool 'shell' denied by rule 'deny-shell'",
+                "guardrail_name": "tool-permission-guardrail",
+                "guardrail_mode": "pre_call",
+                "raw": "http://kimi.kimi.svc.cluster.local:30000",
+            },
+        }
+    }
+    assert et.clean_payload(payload, _ctx())
+    error = payload["error"]
+    assert error["message"] == "Violated guardrail policy: Tool 'shell' denied by rule 'deny-shell'"
+    assert error["provider_specific_fields"] == {
+        "detection_message": "Tool 'shell' denied by rule 'deny-shell'",
+        "guardrail_name": "tool-permission-guardrail",
+        "guardrail_mode": "pre_call",
+    }
+
+
+def test_the_provider_code_token_replaces_the_status_echo():
+    message = (
+        "Error code: 400 - {'error': {'message': 'Too many tokens.', 'type': 'invalid_request_error', "
+        "'code': 'context_length_exceeded'}}"
+    )
+    payload = {"error": {"message": message, "type": "invalid_request_error", "param": None, "code": "400"}}
+    et.clean_payload(payload, _ctx())
+    assert payload["error"]["code"] == "context_length_exceeded"
+    assert payload["error"]["message"] == "Too many tokens."
+    named = {"error": {"message": message, "type": "invalid_request_error", "code": "custom_code"}}
+    et.clean_payload(named, _ctx())
+    assert named["error"]["code"] == "custom_code"  # a real code is never overwritten
+
+
+def test_backend_headers_are_dropped_counts_stay():
+    async def ok(request: Request):
+        return JSONResponse(
+            {"ok": True},
+            headers={
+                "llm_provider-server": "sglang",
+                "llm_provider-x-request-id": "pod-7",
+                "x-litellm-fallback-errors": '[{"message": "kimi.svc down"}]',
+                "x-litellm-attempted-fallbacks": "1",
+                "x-litellm-attempted-retries": "0",
+            },
+        )
+
+    response = asyncio.run(_post(_app([Route("/v1/chat/completions", ok, methods=["POST"])]), "/v1/chat/completions"))
+    assert not [name for name in response.headers if name.startswith("llm_provider-")]
+    assert "x-litellm-fallback-errors" not in response.headers
+    assert response.headers["x-litellm-attempted-fallbacks"] == "1"
+    assert response.headers["x-litellm-attempted-retries"] == "0"
+
+
+LEAK = "Error: httpx.ConnectError: All connection attempts failed for http://firecrawl-api.firecrawl.svc:3002/v1/scrape"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/search/firecrawl-search",
+        "/v1/batches",
+        "/batches/b1",
+        "/v1/files/f1",
+        "/v1/vector_stores/vs1/search",
+        "/anthropic/v1/messages",
+        "/mcp-rest/tools/call",
+    ],
+)
+def test_client_routes_beyond_inference_are_cleaned(path):
+    async def fail(request: Request):
+        return JSONResponse({"error": {"message": LEAK, "type": "api_error", "code": "500"}}, 500)
+
+    response = asyncio.run(_post(_app([Route(path, fail, methods=["POST"])]), path))
+    assert "firecrawl.svc" not in response.text and "the model backend" in response.text
+
+
+def test_admin_mcp_routes_keep_their_text():
+    assert not et.is_inference_path("/v1/mcp/server")
+    assert et.is_inference_path("/mcp/") and et.is_inference_path("/firecrawl/mcp")
+
+
+def test_mcp_jsonrpc_errors_and_failed_tool_results_are_cleaned_in_200_bodies():
+    rpc_error = {"jsonrpc": "2.0", "id": 3, "error": {"code": -32603, "message": LEAK}}
+    tool_error = {"jsonrpc": "2.0", "id": 4, "result": {"isError": True, "content": [{"type": "text", "text": LEAK}]}}
+    ok = {"jsonrpc": "2.0", "id": 5, "result": {"content": [{"type": "text", "text": "see http://x.svc:1"}]}}
+    bodies = iter([rpc_error, tool_error, ok])
+
+    async def rpc(request: Request):
+        return JSONResponse(next(bodies))
+
+    app = _app([Route("/mcp/", rpc, methods=["POST"])])
+    first = asyncio.run(_post(app, "/mcp/")).json()
+    assert first["error"] == {"code": -32603, "message": first["error"]["message"]}  # JSON-RPC members only
+    assert "firecrawl.svc" not in first["error"]["message"]
+    second = asyncio.run(_post(app, "/mcp/")).json()
+    assert "firecrawl.svc" not in second["result"]["content"][0]["text"]
+    assert asyncio.run(_post(app, "/mcp/")).json() == ok  # a successful tool result is not touched
+
+
+def test_detail_error_and_failed_responses_object_are_cleaned():
+    detail = {"detail": {"error": {"message": LEAK, "type": "api_error"}}}
+    assert et.clean_payload(detail, _ctx(500))
+    assert "firecrawl.svc" not in detail["detail"]["error"]["message"]
+
+    failed = {
+        "id": "resp_1",
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "server_error", "message": LEAK},
+    }
+
+    async def responses(request: Request):
+        return JSONResponse(failed)
+
+    body = asyncio.run(_post(_app([Route("/v1/responses", responses, methods=["POST"])]), "/v1/responses")).json()
+    assert body["status"] == "failed" and body["error"]["code"] == "server_error"
+    assert "firecrawl.svc" not in body["error"]["message"] and body["error"]["request_id"]
+
+
+def test_a_string_error_keeps_its_shape():
+    payload = {"error": "litellm.BadRequestError: OpenAIException - bad input at http://10.0.0.7:8000"}
+    assert et.clean_payload(payload, _ctx())
+    assert payload == {"error": "bad input at the model backend"}
+
+
+@pytest.mark.parametrize(
+    "message, kept",
+    [
+        ("Pick a model_group=fast before retrying.", "model_group=fast before retrying"),
+        ("Requires transformers 4.51.3.1 or later.", "4.51.3.1"),
+        ("Could not read /home/user/notes.txt as an image.", "/home/user/notes.txt"),
+        ("Original exception: ValueError: temperature must be at most 2", "temperature must be at most 2"),
+    ],
+)
+def test_client_text_is_not_over_removed(message, kept):
+    assert kept in et.clean_message(message)[0]
+
+
+def test_a_short_backend_name_does_not_rewrite_common_words():
+    text, _ = et.clean_message("The default value is invalid.", backend_model="openai/default", model_group="g")
+    assert text == "The default value is invalid."
+
+
+def test_private_and_ported_addresses_are_hosts():
+    text, _ = et.clean_message("failed at 10.42.3.7 and 8.8.8.8:443 and 100.64.1.2")
+    assert "10.42" not in text and "8.8.8.8" not in text and "100.64" not in text
+
+
+def test_underscore_provider_prefix_and_context_window_narration_are_removed():
+    message = (
+        "Hosted_vllmException - This model's maximum context length is 8192 tokens.\n"
+        "model=g-ctx. context_window_fallbacks=None. fallbacks=[{'g-fb': ['g-ok']}].\n\n"
+        "Set 'context_window_fallback' - https://docs.litellm.ai/docs/routing#fallbacks"
+    )
+    assert et.clean_message(message)[0] == "This model's maximum context length is 8192 tokens."
+
+
+def test_installed_middleware_stays_outermost_when_another_is_added_later():
+    from fastapi import FastAPI
+
+    class Later:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            await self.app(scope, receive, send)
+
+    app = FastAPI()
+
+    @app.post("/v1/chat/completions")
+    async def fail():
+        return JSONResponse({"error": {"message": LEAK, "type": "api_error", "code": "500"}}, 500)
+
+    et.install(app)
+    app.add_middleware(Later)  # btauth/1 is added like this, at the front
+    assert app.user_middleware[0].cls is Later
+    response = asyncio.run(_post(app, "/v1/chat/completions"))
+    assert app.user_middleware[0].cls is et.ErrorTextMiddleware
+    assert "firecrawl.svc" not in response.text
+    et.assert_installed(app)
+
+
+# --- the real proxy against a local backend -------------------------------------------
+
+_REAL_BACKEND_PROBE = textwrap.dedent(
+    r"""
+    import asyncio, json, os, socket, threading, time
+    import httpx, uvicorn
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse
+    from starlette.routing import Route
+
+    VLLM_400 = {"object": "error", "type": "BadRequestError", "param": None, "code": 400,
+                "message": "[{'type': 'literal_error', 'loc': ('body', 'messages', 0, 'role'), "
+                           "'msg': \"Input should be 'user'\", 'input': 'wizard'}]"}
+    CTX = {"error": {"message": "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.",
+                     "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
+    RL = {"error": {"message": "Rate limit reached on backend-pod-7 at http://10.42.3.7:30000",
+                    "type": "rate_limit_error", "code": "rate_limit_exceeded"}}
+    DOWN = ("upstream connect error at http://kimi-0.kimi.svc.cluster.local:30000/v1\nTraceback (most recent call last):\n"
+            "  File \"/sgl-workspace/sglang/python/sglang/srt/x.py\", line 9, in f\n    boom()\nRuntimeError: boom")
+    OK = {"id": "c2", "object": "chat.completion", "created": 1, "model": "m",
+          "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+          "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+
+    async def chat(request):
+        kind = request.path_params["kind"]
+        if kind == "bad":
+            return JSONResponse(VLLM_400, status_code=400)
+        if kind == "ctx":
+            return JSONResponse(CTX, status_code=400)
+        if kind == "rl":
+            return JSONResponse(RL, status_code=429)
+        if kind == "down":
+            return PlainTextResponse(DOWN, status_code=500)
+        if kind == "stream":
+            async def frames():
+                yield (b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":'
+                       b'[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n')
+                yield (b'data: {"error":{"message":"Error code: 500 - {\'detail\': \'engine died at '
+                       b'/sgl-workspace/sglang/srt/x.py:9 on kimi-0.kimi.svc.cluster.local\'}","type":"InternalServerError","code":500}}\n\n')
+            return StreamingResponse(frames(), media_type="text/event-stream")
+        return JSONResponse(OK)
+
+    backend = Starlette(routes=[Route("/{kind}/v1/chat/completions", chat, methods=["POST"])])
+    sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+    server = uvicorn.Server(uvicorn.Config(backend, host="127.0.0.1", port=port, log_level="warning"))
+    threading.Thread(target=server.run, daemon=True).start()
+    while not server.started:
+        time.sleep(0.05)
+
+    import litellm
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    import kubetee_error_text
+    kubetee_error_text.assert_installed()
+
+    MASTER = "sk-unit-error-text"
+    def row(group, kind):
+        return {"model_name": group, "model_info": {"id": f"row-{kind}"},
+                "litellm_params": {"model": "hosted_vllm/org/backend-model-x",
+                                   "api_base": f"http://127.0.0.1:{port}/{kind}/v1", "api_key": "x"}}
+    proxy_server.llm_router = Router(
+        model_list=[row("g-bad", "bad"), row("g-ctx", "ctx"), row("g-rl", "rl"), row("g-down", "down"),
+                    row("g-stream", "stream"), row("g-ok", "ok"), row("g-fb", "down")],
+        fallbacks=[{"g-fb": ["g-ok"]}], num_retries=0)
+    proxy_server.master_key = MASTER
+    litellm.callbacks = [ToolPermissionGuardrail(
+        rules=[{"id": "deny-shell", "tool_name": "^shell$", "decision": "deny"}], default_action="allow",
+        guardrail_name="tool-permission-guardrail", event_hook=GuardrailEventHooks.pre_call, default_on=True)]
+
+    async def main():
+        report = {}
+        transport = httpx.ASGITransport(app=proxy_server.app, raise_app_exceptions=False)
+        headers = {"Authorization": f"Bearer {MASTER}"}
+        hi = [{"role": "user", "content": "hi"}]
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway", timeout=120) as client:
+            async def call(name, body):
+                r = await client.post("/v1/chat/completions", json=body, headers=headers)
+                report[name] = {"status": r.status_code, "headers": dict(r.headers), "text": r.text}
+            for group in ("g-bad", "g-ctx", "g-rl", "g-down"):
+                await call(group, {"model": group, "messages": hi})
+            await call("fallback", {"model": "g-fb", "messages": hi, "include_fallback_errors": True})
+            await call("guardrail", {"model": "g-ok", "messages": hi, "tools": [
+                {"type": "function", "function": {"name": "shell", "parameters": {"type": "object", "properties": {}}}}]})
+            async with client.stream("POST", "/v1/chat/completions", headers=headers,
+                                     json={"model": "g-stream", "stream": True, "messages": hi}) as r:
+                text = (await r.aread()).decode()
+                report["stream"] = {"status": r.status_code, "headers": dict(r.headers), "text": text}
+        report["first_middleware"] = proxy_server.app.user_middleware[0].cls.__name__
+        report["middleware"] = [m.cls.__name__ for m in proxy_server.app.user_middleware]
+        return report
+
+    print("ERRTEXT " + json.dumps(asyncio.run(main())))
+    """
+)
+
+_LEAKS = (
+    "litellm.",
+    "Hosted_vllm",
+    "svc.cluster.local",
+    "10.42.",
+    "127.0.0.1",
+    "sgl-workspace",
+    "Traceback",
+    "backend-model-x",
+    "context_window_fallbacks",
+    "fallbacks=",
+    "LiteLLM:",
+)
+# "REDACTED" may appear: kubetee_privacy's own marker for a host it already removed.
+
+
+def _run_real_proxy(tmp_path, extra_env: dict[str, str] | None = None) -> dict:
+    (tmp_path / "entrypoint_test_factory.py").write_text(
+        textwrap.dedent(
+            """
+            import httpx
+
+            async def _verify(method, target, headers, body):
+                raise RuntimeError("not used")
+
+            def build():
+                return {
+                    "verify_identity": _verify,
+                    "key_for_hotkey": lambda hotkey: "sk-unused",
+                    "receiver_hotkey": "5EKtGWqskt8qBqdAZ78pSWRCYRuYmDc5XbwJPDqH1EpiSTEE",
+                    "netuid": 90,
+                    "reconciler_url": "https://reconciler.gamma.svc:8443",
+                    "reconciler_client": lambda: httpx.AsyncClient(),
+                    "public_base_url": "https://llm.kubetee.ai",
+                }
+            """
+        )
+    )
+    env = {k: v for k, v in os.environ.items() if k != "KUBETEE_GAMMA_AUTH_FACTORY"}
+    env.update(extra_env or {})
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), str(OVERLAY), os.environ.get("PYTHONPATH", "")])
+    env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", _REAL_BACKEND_PROBE],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    line = next(line for line in result.stdout.splitlines() if line.startswith("ERRTEXT "))
+    return json.loads(line.removeprefix("ERRTEXT "))
+
+
+@pytest.fixture(scope="module")
+def real_proxy(tmp_path_factory):
+    return _run_real_proxy(tmp_path_factory.mktemp("real-proxy"))
+
+
+def _no_leaks(case: dict) -> None:
+    for pattern in _LEAKS:
+        assert pattern not in case["text"], pattern
+    assert not [name for name in case["headers"] if name.startswith("llm_provider-")]
+    assert "x-litellm-model-api-base" not in case["headers"]
+    assert "x-litellm-model-name" not in case["headers"]
+
+
+def test_real_proxy_backend_validation_error(real_proxy):
+    case = real_proxy["g-bad"]
+    error = json.loads(case["text"])["error"]
+    assert case["status"] == 400 and error["code"] == "400" and error["type"] == "invalid_request_error"
+    assert error["message"] == "messages[0].role: Input should be 'user' (got 'wizard')"
+    assert error["param"] == "messages[0].role"
+    assert error["request_id"] == case["headers"]["x-litellm-call-id"]
+    _no_leaks(case)
+
+
+def test_real_proxy_backend_crash(real_proxy):
+    case = real_proxy["g-down"]
+    error = json.loads(case["text"])["error"]
+    assert case["status"] == 500 and error["type"] == "internal_server_error"
+    assert error["message"].startswith("upstream connect error at the model backend")
+    _no_leaks(case)
+
+
+def test_real_proxy_context_length_error_keeps_the_code(real_proxy):
+    case = real_proxy["g-ctx"]
+    error = json.loads(case["text"])["error"]
+    assert case["status"] == 400 and error["code"] == "context_length_exceeded"
+    assert error["message"].startswith("This model's maximum context length is 8192 tokens.")
+    _no_leaks(case)
+
+
+def test_real_proxy_rate_limit(real_proxy):
+    case = real_proxy["g-rl"]
+    error = json.loads(case["text"])["error"]
+    assert case["status"] == 429 and error["type"] == "throttling_error"
+    assert error["message"] == "Rate limit reached on backend-pod-7 at the model backend"
+    _no_leaks(case)
+
+
+def test_real_proxy_guardrail_refusal_names_the_rule(real_proxy):
+    case = real_proxy["guardrail"]
+    error = json.loads(case["text"])["error"]
+    assert case["status"] == 400
+    assert error["message"] == "Violated guardrail policy: Tool 'shell' denied by rule 'deny-shell'"
+    assert error["provider_specific_fields"]["detection_message"] == "Tool 'shell' denied by rule 'deny-shell'"
+    _no_leaks(case)
+
+
+def test_real_proxy_fallback_success_drops_the_failed_hop_text(real_proxy):
+    case = real_proxy["fallback"]
+    assert case["status"] == 200 and json.loads(case["text"])["choices"][0]["message"]["content"] == "ok"
+    assert "x-litellm-fallback-errors" not in case["headers"]
+    assert case["headers"]["x-litellm-attempted-fallbacks"] == "1"
+    _no_leaks(case)
+
+
+def test_real_proxy_streaming_error_frame(real_proxy):
+    case = real_proxy["stream"]
+    frames = [line[6:] for line in case["text"].splitlines() if line.startswith("data: {")]
+    error = json.loads(frames[-1])["error"]
+    assert json.loads(frames[0])["choices"][0]["delta"]["content"] == "hi"
+    assert error["request_id"] == case["headers"]["x-litellm-call-id"]
+    assert "engine died" in error["message"]
+    assert case["text"].rstrip().endswith("data: [DONE]")
+    _no_leaks(case)
+
+
+def test_real_proxy_with_btauth_keeps_the_error_middleware_outermost(tmp_path):
+    report = _run_real_proxy(tmp_path, {"KUBETEE_GAMMA_AUTH_FACTORY": "entrypoint_test_factory:build"})
+    assert "GammaHotkeyMiddleware" in report["middleware"]
+    assert report["first_middleware"] == "ErrorTextMiddleware"
+    _no_leaks(report["g-bad"])

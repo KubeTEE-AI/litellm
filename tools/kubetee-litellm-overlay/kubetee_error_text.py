@@ -17,18 +17,28 @@ its router appends its own narration. Measured on the KubeTEE gateway
 - and, as response headers, the backend's URL (``x-litellm-model-api-base``) and
   the backend's model string (``x-litellm-model-name``).
 
-This module rewrites what the client receives, on inference routes only:
+This module rewrites what the client receives, on client routes only
+(inference, search tools, batches, files, vector stores, the Anthropic
+passthrough and the MCP gateway):
 
-- JSON error bodies (``{"error": {...}}``, Anthropic's ``{"type": "error",
-  "error": {...}}``, FastAPI ``{"detail": ...}``) and ``data:`` error frames in
-  event streams: ``message`` keeps the field and the reason ("messages[0].role:
+- JSON error bodies (``{"error": {...}}``, ``{"error": "..."}``, Anthropic's
+  ``{"type": "error", "error": {...}}``, FastAPI ``{"detail": ...}`` and
+  ``{"detail": {"error": ...}}``), ``data:`` error frames in event streams, a
+  Responses object with ``status: failed``, and MCP JSON-RPC errors and failed
+  tool results: ``message`` keeps the field and the reason ("messages[0].role:
   'role' must be one of … (got 'wizard')", "max_completion_tokens is too large:
   99999999. This model supports at most 1048576 completion tokens.") and loses
-  the items above. ``type`` and ``code`` and the HTTP status are never changed,
-  so client retry logic keeps working. ``param`` is filled when the reason names
-  exactly one field. ``provider_specific_fields`` (a copy of the raw provider
-  error) is dropped. A client's own echoed value stays, cut to 60 characters.
-- Every error carries ``request_id``: the response's ``x-litellm-call-id``
+  the items above. The HTTP status and ``type`` are never changed, so client
+  retry logic keeps working. ``code`` is changed only when it merely echoes the
+  HTTP status and the provider gave its own token (``context_length_exceeded``,
+  also inferred from a 400 context-length message). ``param`` is filled when the
+  reason names exactly one field. ``provider_specific_fields`` (a copy of the
+  raw provider error) keeps only a guardrail's ``detection_message``,
+  ``guardrail_name`` and ``guardrail_mode``; the detection message is also added
+  to ``message``. A client's own echoed value stays, cut to 60 characters; its
+  own paths and version strings stay. The shape stays: a string error stays a
+  string, a JSON-RPC error keeps only its members.
+- Every error object carries ``request_id``: the response's ``x-litellm-call-id``
   (added when LiteLLM set none). One WARNING line on the ``LiteLLM Proxy``
   logger records the rewrite under that id: status, route, type, code, row id,
   backend model string, model group, the classes of detail removed and a
@@ -36,9 +46,15 @@ This module rewrites what the client receives, on inference routes only:
   and engine text can quote the request, and ``kubetee_privacy`` keeps request
   content off stdout (its alerts name the class, status and call id the same
   way). It clears that module's INFO floor.
-- ``x-litellm-model-api-base`` and ``x-litellm-model-name`` are removed from
-  every response. ``x-litellm-model-id`` stays: session-affinity verification
-  compares it across turns, and the proof headers are not touched.
+- If cleaning itself fails, the client gets the original status, type and code
+  with a generic message (a 4xx never becomes a 500, a stream is not cut), and
+  the WARNING line names the exception class.
+- ``x-litellm-model-api-base``, ``x-litellm-model-name``,
+  ``x-litellm-fallback-errors`` (the raw text of failed fallback hops, on a
+  successful response) and every ``llm_provider-*`` header (the backend's own
+  response headers) are removed from every response. ``x-litellm-model-id``
+  stays: session-affinity verification compares it across turns. The retry and
+  fallback counts and the proof headers are not touched.
 
 Admin and management routes are not rewritten: an operator's write refusal
 (for example the RedPill row guard naming the required ``api_base``) keeps its
@@ -46,6 +62,10 @@ full text.
 
 Event streams are not buffered: a frame passes as soon as its line is
 complete, and only lines that carry an error object are parsed.
+
+It stays the outermost user middleware even when another is added later with
+``add_middleware`` (the opt-in btauth/1 middleware is): the order is fixed when
+the stack is built on the first request.
 
 Always on: ``sitecustomize`` installs it once ``litellm.proxy.proxy_server`` is
 imported, and ``kubetee-entrypoint.sh`` refuses to start without it.
@@ -57,6 +77,7 @@ import ast
 import hashlib
 import importlib.abc
 import importlib.machinery
+import ipaddress
 import json
 import logging
 import re
@@ -69,34 +90,49 @@ PROXY_MODULE: Final = "litellm.proxy.proxy_server"
 _STATE_FLAG: Final = "kubetee_error_text_installed"
 _LOG: Final = logging.getLogger("LiteLLM Proxy")
 
-DROPPED_HEADERS: Final = frozenset({b"x-litellm-model-api-base", b"x-litellm-model-name"})
+# The backend's URL and model string, and the raw error text of failed fallback
+# hops (sent on a successful response). ``llm_provider-*`` (the backend's own
+# response headers: server, date, its request id) is dropped by prefix. The
+# retry and fallback counts (``x-litellm-attempted-*``) stay: numbers only.
+DROPPED_HEADERS: Final = frozenset({b"x-litellm-model-api-base", b"x-litellm-model-name", b"x-litellm-fallback-errors"})
+DROPPED_HEADER_PREFIXES: Final = (b"llm_provider-",)
 CALL_ID_HEADER: Final = b"x-litellm-call-id"
 ECHO_MAX: Final = 60
 # Cleaning works on at most this much text (bounded regex work per error); the
 # reason a client needs is at the start.
 CLEAN_MAX: Final = 16384
 
-# Inference routes, after an optional /v1, /openai/deployments/<name> or
-# /engines/<name> prefix. Admin routes (/model/*, /key/*, /config/*, ...) keep
-# their full error text.
+# Client routes: inference after an optional /v1, /openai/deployments/<name> or
+# /engines/<name> prefix, search tools, batches, files, vector stores, the
+# Anthropic passthrough and the MCP gateway. Admin routes (/model/*, /key/*,
+# /config/*, /v1/mcp/server ...) keep their full error text.
 _INFERENCE: Final = re.compile(
-    r"^(?:/v1)?(?:/openai/deployments/[^/]+|/engines/[^/]+)?"
+    r"^(?:(?:/v1)?(?:/openai/deployments/[^/]+|/engines/[^/]+)?"
     r"/(?:chat/completions|completions|embeddings|responses|messages|images|videos|audio|rerank|moderations"
-    r"|models/[^/]+$|realtime)(?:/|$)"
+    r"|models/[^/]+$|realtime|search|batches|files|vector_stores)(?:/|$)"
+    r"|/anthropic/|/mcp(?:-rest)?(?:/|$)|/[^/]+/mcp/?$)"
 )
+# Routes whose successful (200) JSON bodies can carry an error: a Responses
+# object with ``status: failed``, and MCP JSON-RPC errors and failed tool results.
+_ERRORS_IN_200: Final = re.compile(r"^(?:/v1)?/responses(?:/|$)|^/mcp(?:-rest)?(?:/|$)|^/[^/]+/mcp/?$")
 
 # --- message cleaning -------------------------------------------------------
 
 _ROUTER_OUTCOME: Final = "\n\nLiteLLM: model group '"
 _CHAIN_PREFIX: Final = re.compile(
-    r"^(?:litellm\.[A-Za-z]+:\s*|[A-Z][A-Za-z]*(?:Error|Exception):\s+|[A-Z][A-Za-z]*(?:Error|Exception)\s+-\s+)"
+    r"^(?:litellm\.[A-Za-z]+:\s*|[A-Z]\w*(?:Error|Exception):\s+|[A-Z]\w*(?:Error|Exception)\s+-\s+)"
 )
 _ENVELOPE: Final = re.compile(r"^Error code:\s*\d{3}\s*-\s*", re.S)
 _PROVIDER_FAILED: Final = re.compile(r"^Provider failed for model '[^']*':\s*")
 _RETRIED: Final = re.compile(r"LiteLLM Retried: \d+ times?(?:, LiteLLM Max Retries: \d+)?")
-_ORIGINAL_EXCEPTION: Final = re.compile(r"Original exception: .*$", re.S)
+# The marker and the exception class after it go; the reason after them stays.
+_ORIGINAL_EXCEPTION: Final = re.compile(r"Original exception:\s*(?:[\w.]+(?:Error|Exception):\s*)?")
+# Router narration lines, only at the start of a line (a client sentence that
+# mentions ``model_group=`` mid-line is kept).
 _ROUTER_LINES: Final = re.compile(
-    r"\n?(?:Received Model Group=|Available Model Group Fallbacks=|Error doing the fallback:|model_group=)[^\n]*"
+    r"^[ \t]*(?:Received Model Group=|Available Model Group Fallbacks=|Error doing the fallback:|model_group="
+    r"|model=[^\n]*?context_window_fallbacks=|Set 'context_window_fallback')[^\n]*",
+    re.M,
 )
 _COOLDOWN: Final = re.compile(r"Passed model=[^\n]*?pre-call-checks=\S+,\s*cooldown_list=\[[^\]]*\]")
 _TRACEBACK_HEAD: Final = re.compile(r"^\s*Traceback \(most recent call last\):\s*$")
@@ -106,9 +142,11 @@ _LOG_STAMP: Final = re.compile(r"\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*")
 # extension is checked in Python, so a long path-like input stays linear.
 _PATH_TOKEN: Final = re.compile(r"(?<![\w.\-+@/\\])(?:[A-Za-z]:|(?>[\w.\-+@]+))?(?>(?:[/\\][\w.\-+@]+)+)(?::\d+)*:?\s*")
 _SOURCE_EXT: Final = re.compile(r"\.(?:py|pyx|pyi|cc|cpp|cxx|c|h|hh|hpp|cu|cuh|rs|go|js|ts|java|so)(?::\d+)*:?\s*$")
+# Serving-engine and image layout roots only: a client's own path
+# (``/home/user/notes.txt``, ``/tmp/data.csv``) is part of its reason and stays.
 _INTERNAL_PATH: Final = re.compile(
-    r"(?<![\w/])/(?:sgl-workspace|vllm-workspace|workspace|project|app|opt|usr|root|home|tmp|models|mnt|var|srv"
-    r"|run|etc|proc|dev|nix)/[^\s'\"`,;)\]]*"
+    r"(?<![\w/])/(?:sgl-workspace|vllm-workspace|workspace|project/cpp|models|mnt/models|root/\.cache"
+    r"|usr/(?:local/)?lib|opt/(?:conda|nvidia|venv|kata)|app/\.venv|var/run/secrets|proc)/[^\s'\"`,;)\]]*"
 )
 _HOST_SUFFIXES: Final = (
     ".kubetee.ai",
@@ -127,7 +165,8 @@ _HOSTNAME: Final = re.compile(
     r"|internal|redpill\.ai|chutes\.ai)(?::\d+)?(?![\w.-])",
     re.I,
 )
-_IPV4: Final = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?![\w.])")
+_IPV4: Final = re.compile(r"(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})(:\d{1,5})?(?![\w.])")
+_SHARED_NET: Final = ipaddress.ip_network("100.64.0.0/10")
 _LOCALHOST: Final = re.compile(r"(?<![\w.-])localhost(?::\d+)?(?![\w.-])", re.I)
 _SCHEMA_WHERE: Final = re.compile(r"\nOn ((?:schema|instance)(?:\[[^\n]*\])?):\n[ \t]*")
 _SENTENCE_GLUE: Final = re.compile(r"(\d)\.([A-Z])")
@@ -142,6 +181,15 @@ CONFIG_ERROR_MESSAGE: Final = (
     "Quote the request_id when contacting support."
 )
 EMPTY_MESSAGE: Final = "The model backend rejected the request."
+FAILED_MESSAGE: Final = "The request failed. Quote the request_id when contacting support."
+# ``provider_specific_fields`` keys a client needs: which guardrail refused and why.
+KEPT_PROVIDER_FIELDS: Final = ("detection_message", "guardrail_name", "guardrail_mode")
+_CODE_TOKEN: Final = re.compile(r"""["']code["']\s*:\s*["']([A-Za-z][\w.-]{2,63})["']""")
+_CONTEXT_LENGTH: Final = re.compile(
+    r"maximum context length|context length exceeded|context_length_exceeded|exceeds? the context window"
+    r"|prompt is too long",
+    re.I,
+)
 
 
 def _scan_literal(text: str, start: int) -> int:
@@ -194,7 +242,7 @@ def _field(item: str, name: str, after: int = 0) -> tuple[str | None, int]:
 def _loc_path(raw: str) -> str | None:
     try:
         loc = ast.literal_eval(raw)
-    except (ValueError, SyntaxError):
+    except Exception:  # noqa: BLE001 - any malformed literal (TypeError on {[1]: 2}) means no path
         return None
     parts: Iterable[object]
     if isinstance(loc, str):
@@ -242,7 +290,7 @@ def _pydantic_reason(text: str) -> tuple[str, str | None] | None:
             continue
         try:
             msg = ast.literal_eval(msg_raw)
-        except (ValueError, SyntaxError):
+        except Exception:  # noqa: BLE001 - a malformed literal is skipped, never raised
             continue
         if not isinstance(msg, str):
             continue
@@ -296,7 +344,7 @@ def _decode(text: str) -> object | None:
     for parse in (json.loads, ast.literal_eval):
         try:
             return parse(text)
-        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+        except Exception:  # noqa: BLE001 - undecodable text is not an envelope
             continue
     return None
 
@@ -337,7 +385,8 @@ def _hidden_host(host: str) -> bool:
     host = host.lower().split(":", 1)[0].rstrip(".")
     if host in _PUBLIC_LITELLM_HOSTS:
         return False
-    if host == "localhost" or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
+    # ``redacted``: kubetee_privacy has already replaced the host in this text.
+    if host in ("localhost", "redacted") or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
         return True
     return any(host == suffix.lstrip(".") or host.endswith(suffix) for suffix in _HOST_SUFFIXES)
 
@@ -348,9 +397,26 @@ def _scrub_hosts(text: str) -> str:
         host = re.sub(r"^[a-z]+://(?:[^@/]*@)?", "", value, flags=re.I).split("/", 1)[0]
         return "the model backend" if _hidden_host(host) else value
 
+    def ipv4(match: re.Match[str]) -> str:
+        # A private, loopback, link-local or shared address, or any address with
+        # a port, is a host. A bare public-looking dotted quad may be a version
+        # string ("4.51.3.1") and stays.
+        try:
+            address = ipaddress.ip_address(match.group(1))
+        except ValueError:
+            return match.group(0)
+        internal = (
+            address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_unspecified
+            or address in _SHARED_NET
+        )
+        return "the model backend" if internal or match.group(2) else match.group(0)
+
     text = _URL.sub(url, text)
     text = _HOSTNAME.sub("the model backend", text)
-    text = _IPV4.sub("the model backend", text)
+    text = _IPV4.sub(ipv4, text)
     return _LOCALHOST.sub("the model backend", text)
 
 
@@ -386,8 +452,13 @@ def _dedupe(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
+def _model_like(name: str) -> bool:
+    """A backend model id, not a plain word: a bare name like "default" stays in the text."""
+    return len(name) >= 4 and re.search(r"[\d._/-]", name) is not None
+
+
 def _replace_names(text: str, names: Iterable[str], replacement: str) -> str:
-    for name in sorted({n for n in names if n and len(n) >= 3}, key=len, reverse=True):
+    for name in sorted({n for n in names if n and _model_like(n)}, key=len, reverse=True):
         text = re.sub(rf"(?<![\w./-]){re.escape(name)}(?![\w./-])", replacement, text)
     return text
 
@@ -409,7 +480,7 @@ def clean_message(
         text = cut[:end] + " …"
     text = text.replace("\r\n", "\n")
     text = text.split(_ROUTER_OUTCOME, 1)[0]
-    text = _ORIGINAL_EXCEPTION.sub("", text)
+    text = _ORIGINAL_EXCEPTION.sub("\n", text)
     text = _RETRIED.sub("", text)
     text = _strip_chain(text.strip())
     if any(marker in text for marker in _CONFIG_ERRORS):
@@ -494,34 +565,77 @@ class _Context:
         self.logged = False
 
 
-def _clean_error_object(error: dict[str, Any], ctx: _Context) -> bool:
+def _log_rewrite(message: str, error: dict[str, Any], ctx: _Context) -> None:
+    if ctx.logged:
+        return
+    ctx.logged = True
+    # No error text: provider and engine text can quote the request, and
+    # stdout is readable by the host (kubetee_privacy). The line names what
+    # was removed and fingerprints the original for correlation.
+    _LOG.warning(
+        "kubetee_error_text request_id=%s status=%s path=%s type=%s code=%s model_id=%s "
+        "backend_model=%s model_group=%s removed=%s original_sha256=%s original_chars=%d",
+        ctx.request_id,
+        ctx.status,
+        _log_token(ctx.path),
+        _log_token(error.get("type")),
+        _log_token(error.get("code")),
+        _log_token(ctx.model_id),
+        _log_token(ctx.backend_model),
+        _log_token(ctx.model_group),
+        ",".join(removed_categories(message)) or "-",
+        hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()[:16],
+        len(message),
+    )
+
+
+def provider_code(message: str, status: int) -> str | None:
+    """The provider's own error code token in ``message`` (``context_length_exceeded``), or None.
+
+    LiteLLM sets ``code`` to the HTTP status, so the provider's token survives
+    only in the text this module rewrites.
+    """
+    match = _CODE_TOKEN.search(message[:CLEAN_MAX])
+    if match and not match.group(1).isdigit():
+        return match.group(1)
+    if status == 400 and _CONTEXT_LENGTH.search(message[:CLEAN_MAX]):
+        return "context_length_exceeded"
+    return None
+
+
+def _status_echo(code: object, status: int) -> bool:
+    return code is None or code == "" or str(code) == str(status) or (isinstance(code, str) and code.isdigit())
+
+
+def _kept_provider_fields(fields: object, ctx: _Context) -> dict[str, str] | None:
+    if not isinstance(fields, dict):
+        return None
+    kept: dict[str, str] = {}
+    for key in KEPT_PROVIDER_FIELDS:
+        value = fields.get(key)
+        if isinstance(value, str) and value.strip():
+            kept[key] = clean_message(value, backend_model=ctx.backend_model, model_group=ctx.model_group)[0]
+    return kept or None
+
+
+def _clean_error_object(error: dict[str, Any], ctx: _Context, *, add_request_id: bool = True) -> bool:
     message = error.get("message")
     changed = False
+    kept = _kept_provider_fields(error.get("provider_specific_fields"), ctx)
     if isinstance(message, str):
         cleaned, param = clean_message(message, backend_model=ctx.backend_model, model_group=ctx.model_group)
+        detection = kept.get("detection_message") if kept else None
+        if detection and detection not in cleaned:
+            # A guardrail refusal: the client learns which tool or rule refused.
+            cleaned = f"{cleaned.rstrip('.')}: {detection}"
         if cleaned != message:
             error["message"] = cleaned
             changed = True
-            if not ctx.logged:
-                ctx.logged = True
-                # No error text: provider and engine text can quote the request, and
-                # stdout is readable by the host (kubetee_privacy). The line names what
-                # was removed and fingerprints the original for correlation.
-                _LOG.warning(
-                    "kubetee_error_text request_id=%s status=%s path=%s type=%s code=%s model_id=%s "
-                    "backend_model=%s model_group=%s removed=%s original_sha256=%s original_chars=%d",
-                    ctx.request_id,
-                    ctx.status,
-                    _log_token(ctx.path),
-                    _log_token(error.get("type")),
-                    _log_token(error.get("code")),
-                    _log_token(ctx.model_id),
-                    _log_token(ctx.backend_model),
-                    _log_token(ctx.model_group),
-                    ",".join(removed_categories(message)) or "-",
-                    hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()[:16],
-                    len(message),
-                )
+            _log_rewrite(message, error, ctx)
+        token = provider_code(message, ctx.status)
+        if add_request_id and token and _status_echo(error.get("code"), ctx.status):
+            error["code"] = token
+            changed = True
         current_param = error.get("param")
         if param and current_param in (None, "", "None"):
             error["param"] = param
@@ -530,11 +644,42 @@ def _clean_error_object(error: dict[str, Any], ctx: _Context) -> bool:
             error["param"] = current_param[len("body.") :]
             changed = True
     if "provider_specific_fields" in error:
-        del error["provider_specific_fields"]
-        changed = True
-    if error.get("request_id") != ctx.request_id:
+        if kept:
+            if error["provider_specific_fields"] != kept:
+                error["provider_specific_fields"] = kept
+                changed = True
+        else:
+            del error["provider_specific_fields"]
+            changed = True
+    if add_request_id and error.get("request_id") != ctx.request_id:
         error["request_id"] = ctx.request_id
         changed = True
+    return changed
+
+
+def _clean_text(value: str, ctx: _Context) -> str:
+    return clean_message(value, backend_model=ctx.backend_model, model_group=ctx.model_group)[0]
+
+
+def _clean_jsonrpc(payload: dict[str, Any], ctx: _Context) -> bool:
+    """A JSON-RPC (MCP) message: the error message and a failed tool result's text.
+
+    The JSON-RPC error object keeps exactly its members (``code`` is a JSON-RPC
+    integer); the request id is in the ``x-litellm-call-id`` header.
+    """
+    changed = False
+    error = payload.get("error")
+    if isinstance(error, dict):
+        changed |= _clean_error_object(error, ctx, add_request_id=False)
+    result = payload.get("result")
+    if isinstance(result, dict) and result.get("isError") is True:
+        for item in result.get("content") or []:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                cleaned = _clean_text(item["text"], ctx)
+                if cleaned != item["text"]:
+                    _log_rewrite(item["text"], {"type": "mcp_tool_error"}, ctx)
+                    item["text"] = cleaned
+                    changed = True
     return changed
 
 
@@ -542,14 +687,19 @@ def clean_payload(payload: object, ctx: _Context) -> bool:
     """Clean an error payload in place; True when something changed."""
     if not isinstance(payload, dict):
         return False
+    if "jsonrpc" in payload:
+        return _clean_jsonrpc(payload, ctx)
     changed = False
     error = payload.get("error")
     if isinstance(error, dict):
         changed |= _clean_error_object(error, ctx)
     elif isinstance(error, str) and payload.get("type") != "error":
-        cleaned, _ = clean_message(error, backend_model=ctx.backend_model, model_group=ctx.model_group)
-        payload["error"] = {"message": cleaned, "request_id": ctx.request_id}
-        changed = True
+        # Keep the shape: a string stays a string (the id is in x-litellm-call-id).
+        cleaned = _clean_text(error, ctx)
+        if cleaned != error:
+            _log_rewrite(error, {}, ctx)
+            payload["error"] = cleaned
+            changed = True
     response = payload.get("response")
     if isinstance(response, dict) and isinstance(response.get("error"), dict):
         changed |= _clean_error_object(response["error"], ctx)
@@ -557,40 +707,97 @@ def clean_payload(payload: object, ctx: _Context) -> bool:
         changed |= _clean_error_object(payload, ctx)
     detail = payload.get("detail")
     if isinstance(detail, str):
-        cleaned, _ = clean_message(detail, backend_model=ctx.backend_model, model_group=ctx.model_group)
+        cleaned = _clean_text(detail, ctx)
         if cleaned != detail:
+            _log_rewrite(detail, {}, ctx)
             payload["detail"] = cleaned
             changed = True
-    elif isinstance(detail, dict) and isinstance(detail.get("message"), str):
-        changed |= _clean_error_object(detail, ctx)
+    elif isinstance(detail, dict):
+        if isinstance(detail.get("message"), str):
+            changed |= _clean_error_object(detail, ctx)
+        elif "error" in detail:
+            changed |= clean_payload(detail, ctx)  # {"detail": {"error": ...}}
     return changed
 
 
-def clean_json_body(body: bytes, ctx: _Context) -> bytes:
+def _clean_success_payload(payload: object, ctx: _Context) -> bool:
+    """A 200 body that reports a failure: a failed Responses object, or JSON-RPC."""
+    if not isinstance(payload, dict):
+        return False
+    if "jsonrpc" in payload:
+        return _clean_jsonrpc(payload, ctx)
+    if payload.get("status") == "failed" and isinstance(payload.get("error"), dict):
+        return _clean_error_object(payload["error"], ctx)
+    return False
+
+
+def _failure_log(ctx: _Context, exc: BaseException) -> None:
+    _LOG.warning(
+        "kubetee_error_text cleaning failed request_id=%s status=%s path=%s exception=%s; sent a generic error",
+        ctx.request_id,
+        ctx.status,
+        _log_token(ctx.path),
+        type(exc).__name__,
+    )
+
+
+def _generic_error(original: object, ctx: _Context) -> dict[str, Any]:
+    """The error object sent when cleaning failed: no original text, the original type and code."""
+    error: dict[str, Any] = {"message": FAILED_MESSAGE, "type": None, "param": None, "code": str(ctx.status)}
+    source = original.get("error") if isinstance(original, dict) else None
+    if isinstance(source, dict):
+        for key in ("type", "code"):
+            value = source.get(key)
+            if isinstance(value, (str, int)) or value is None:
+                error[key] = value
+    error["request_id"] = ctx.request_id
+    return {"error": error}
+
+
+def clean_json_body(body: bytes, ctx: _Context, *, success: bool = False) -> bytes:
     try:
         payload = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return body
-    if not clean_payload(payload, ctx):
-        return body
-    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    try:
+        changed = _clean_success_payload(payload, ctx) if success else clean_payload(payload, ctx)
+        if not changed:
+            return body
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except Exception as exc:  # noqa: BLE001 - the client gets a safe body with the original status
+        _failure_log(ctx, exc)
+        if success:
+            return body if b'"error"' not in body and b'"isError"' not in body else _generic_bytes(payload, ctx)
+        return _generic_bytes(payload, ctx)
+
+
+def _generic_bytes(original: object, ctx: _Context) -> bytes:
+    if isinstance(original, dict) and "jsonrpc" in original:
+        generic: dict[str, Any] = {"jsonrpc": original.get("jsonrpc"), "id": original.get("id")}
+        generic["error"] = {"code": -32603, "message": FAILED_MESSAGE}
+        return json.dumps(generic).encode("utf-8")
+    return json.dumps(_generic_error(original, ctx), ensure_ascii=False).encode("utf-8")
 
 
 def clean_sse_lines(block: bytes, ctx: _Context) -> bytes:
     """Rewrite complete SSE lines whose ``data:`` payload is an error object."""
-    if b'"error"' not in block:
+    if b'"error"' not in block and b'"isError"' not in block:
         return block
     lines = block.split(b"\n")
     for index, line in enumerate(lines):
-        if not line.startswith(b"data:") or b'"error"' not in line:
+        if not line.startswith(b"data:") or (b'"error"' not in line and b'"isError"' not in line):
             continue
         raw = line[5:].strip()
         try:
             payload = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             continue
-        if clean_payload(payload, ctx):
-            lines[index] = b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            if clean_payload(payload, ctx):
+                lines[index] = b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except Exception as exc:  # noqa: BLE001 - a safe frame instead of an aborted stream
+            _failure_log(ctx, exc)
+            lines[index] = b"data: " + _generic_bytes(payload, ctx)
     return b"\n".join(lines)
 
 
@@ -608,8 +815,13 @@ def _header(headers: list[tuple[bytes, bytes]], name: bytes) -> str | None:
     return None
 
 
+def _dropped(name: bytes) -> bool:
+    lowered = name.lower()
+    return lowered in DROPPED_HEADERS or lowered.startswith(DROPPED_HEADER_PREFIXES)
+
+
 class ErrorTextMiddleware:
-    """Clean client-facing error text on inference routes; drop backend-identifying headers everywhere."""
+    """Clean client-facing error text on client routes; drop backend-identifying headers everywhere."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -622,28 +834,31 @@ class ErrorTextMiddleware:
             return
         path = scope.get("path") or ""
         rewrite = is_inference_path(path)
+        errors_in_200 = rewrite and bool(_ERRORS_IN_200.match(path))
         mode: str | None = None
+        success = False
         ctx: _Context | None = None
         held_start: dict[str, Any] | None = None
         buffered: list[bytes] = []
         pending = b""
 
         async def wrapped(message: dict[str, Any]) -> None:
-            nonlocal mode, ctx, held_start, pending
+            nonlocal mode, ctx, held_start, pending, success
             kind = message.get("type")
             if kind == "http.response.start":
                 headers = [(bytes(k), bytes(v)) for k, v in message.get("headers") or []]
                 backend_model = _header(headers, b"x-litellm-model-name")
                 model_group = _header(headers, b"x-litellm-model-group")
-                headers = [(k, v) for k, v in headers if k.lower() not in DROPPED_HEADERS]
+                headers = [(k, v) for k, v in headers if not _dropped(k)]
                 status = int(message.get("status", 200))
                 content_type = (_header(headers, b"content-type") or "").lower()
                 encoded = (_header(headers, b"content-encoding") or "identity").lower() != "identity"
                 if rewrite and not encoded:
                     if "text/event-stream" in content_type:
                         mode = "sse"
-                    elif status >= 400 and "json" in content_type:
+                    elif "json" in content_type and (status >= 400 or errors_in_200):
                         mode = "json"
+                        success = status < 400
                 if mode is not None:
                     request_id = _header(headers, CALL_ID_HEADER)
                     if not request_id:
@@ -667,7 +882,7 @@ class ErrorTextMiddleware:
                 buffered.append(body)
                 if more:
                     return
-                cleaned = clean_json_body(b"".join(buffered), ctx)
+                cleaned = clean_json_body(b"".join(buffered), ctx, success=success)
                 assert held_start is not None
                 headers = [(k, v) for k, v in held_start["headers"] if k.lower() != b"content-length"]
                 headers.append((b"content-length", str(len(cleaned)).encode("latin-1")))
@@ -690,28 +905,53 @@ class ErrorTextMiddleware:
 
 # --- installation -----------------------------------------------------------------
 
+_BUILD_MARK: Final = "__kubetee_error_text__"
+
+
+def _put_first(app: Any) -> None:
+    from starlette.middleware import Middleware
+
+    app.user_middleware[:] = [m for m in app.user_middleware if m.cls is not ErrorTextMiddleware]
+    app.user_middleware.insert(0, Middleware(ErrorTextMiddleware))
+
 
 def install(app: Any) -> None:
-    """Add the middleware as ``app``'s outermost user middleware."""
+    """Make the middleware ``app``'s outermost user middleware, also against later ``add_middleware``.
+
+    A middleware added after this one (the opt-in btauth/1 middleware is added
+    with ``add_middleware``, which inserts at the front) would otherwise end up
+    outside it. The stack is built on the first request, so the move happens
+    there.
+    """
     if getattr(app.state, _STATE_FLAG, False):
         return
     if getattr(app, "middleware_stack", None) is not None:
         raise RuntimeError("Cannot add the error text middleware after the application has started")
-    from starlette.middleware import Middleware
+    build = app.build_middleware_stack
 
-    app.user_middleware.insert(0, Middleware(ErrorTextMiddleware))
+    def build_middleware_stack() -> Any:
+        _put_first(app)
+        return build()
+
+    setattr(build_middleware_stack, _BUILD_MARK, True)
+    app.build_middleware_stack = build_middleware_stack
+    _put_first(app)
     setattr(app.state, _STATE_FLAG, True)
 
 
 def assert_installed(app: Any | None = None) -> None:
-    """Fail unless the middleware is on the proxy application."""
+    """Fail unless the middleware is on the proxy application and will be built outermost."""
     if app is None:
         module = sys.modules.get(PROXY_MODULE)
         if module is None:
             raise RuntimeError("the error text middleware is checked after the proxy is imported")
         app = module.app
     classes = [middleware.cls for middleware in app.user_middleware]
-    if getattr(app.state, _STATE_FLAG, False) is not True or ErrorTextMiddleware not in classes:
+    if (
+        getattr(app.state, _STATE_FLAG, False) is not True
+        or ErrorTextMiddleware not in classes
+        or getattr(app.build_middleware_stack, _BUILD_MARK, False) is not True
+    ):
         raise RuntimeError("the error text middleware is not installed on this application")
 
 
