@@ -142,11 +142,11 @@ _LOG_STAMP: Final = re.compile(r"\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*")
 # extension is checked in Python, so a long path-like input stays linear.
 _PATH_TOKEN: Final = re.compile(r"(?<![\w.\-+@/\\])(?:[A-Za-z]:|(?>[\w.\-+@]+))?(?>(?:[/\\][\w.\-+@]+)+)(?::\d+)*:?\s*")
 _SOURCE_EXT: Final = re.compile(r"\.(?:py|pyx|pyi|cc|cpp|cxx|c|h|hh|hpp|cu|cuh|rs|go|js|ts|java|so)(?::\d+)*:?\s*$")
-# Serving-engine and image layout roots only: a client's own path
+# System and image roots. /home and /tmp are left out: a client's own file
 # (``/home/user/notes.txt``, ``/tmp/data.csv``) is part of its reason and stays.
 _INTERNAL_PATH: Final = re.compile(
-    r"(?<![\w/])/(?:sgl-workspace|vllm-workspace|workspace|project/cpp|models|mnt/models|root/\.cache"
-    r"|usr/(?:local/)?lib|opt/(?:conda|nvidia|venv|kata)|app/\.venv|var/run/secrets|proc)/[^\s'\"`,;)\]]*"
+    r"(?<![\w/])/(?:sgl-workspace|vllm-workspace|workspace|project|app|opt|usr|root|models|mnt|var|srv"
+    r"|run|etc|proc|dev|nix)/[^\s'\"`,;)\]]*"
 )
 _HOST_SUFFIXES: Final = (
     ".kubetee.ai",

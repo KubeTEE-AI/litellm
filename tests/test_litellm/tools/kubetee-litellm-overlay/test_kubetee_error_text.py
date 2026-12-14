@@ -825,6 +825,11 @@ def test_client_text_is_not_over_removed(message, kept):
     assert kept in et.clean_message(message)[0]
 
 
+@pytest.mark.parametrize("path", ["/etc/kubetee/key.pem", "/var/run/secrets/token", "/opt/kata/x", "/root/.cache/m"])
+def test_system_paths_are_still_removed(path):
+    assert path not in et.clean_message(f"cannot open {path}: denied")[0]
+
+
 def test_a_short_backend_name_does_not_rewrite_common_words():
     text, _ = et.clean_message("The default value is invalid.", backend_model="openai/default", model_group="g")
     assert text == "The default value is invalid."
