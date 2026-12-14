@@ -842,18 +842,23 @@ def _within(field: str, requested: object, stored: object) -> bool:
     """``requested`` keeps, reorders or removes stored settings and adds or changes none.
 
     ``logging`` entries are compared whole, so an entry cannot lose a callback variable (that
-    could move it to another host). In ``callback_settings``, each list may lose items and every
-    other value must stay as stored or be cleared.
+    could move it to another host). In ``callback_settings``, each list may lose items; every other
+    value (``callback_vars``) must stay as stored, and may be cleared only together with every list.
     """
     if field == "logging" or not (isinstance(requested, Mapping) and isinstance(stored, Mapping)):
         if _sequence(requested):
             return _items_kept(requested, stored)
         return _canonical(requested) == _canonical(stored)
-    for key, value in requested.items():
-        if not _configured(value):
-            continue
-        kept = stored.get(key)
-        if not (_items_kept(value, kept) if _sequence(value) else _canonical(value) == _canonical(kept)):
+    lists_kept: Final = any(_sequence(value) and _configured(value) for value in requested.values())
+    for key in requested.keys() | stored.keys():
+        value, kept = requested.get(key), stored.get(key)
+        if _sequence(value) or _sequence(kept):
+            if _configured(value) and not _items_kept(value if _sequence(value) else [value], kept):
+                return False
+        elif not _configured(value):
+            if _configured(kept) and lists_kept:
+                return False
+        elif _canonical(value) != _canonical(kept):
             return False
     return True
 

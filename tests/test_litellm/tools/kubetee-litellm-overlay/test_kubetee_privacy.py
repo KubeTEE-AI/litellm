@@ -2148,10 +2148,17 @@ def test_callback_settings_lists_may_lose_items_and_other_values_must_stay():
     stored = {"callback_settings": {"success_callback": ["langfuse", "langsmith"], "callback_vars": {"k": "v"}}}
     _team_check({"callback_settings": {"success_callback": ["langsmith"], "callback_vars": {"k": "v"}}}, stored)
     _team_check({"callback_settings": {"success_callback": [], "callback_vars": {}}}, stored)
+    _team_check(
+        {"callback_settings": {"success_callback": ["langfuse"]}},
+        {"callback_settings": {"success_callback": ["langfuse"], "callback_vars": {}}},
+    )
     for changed in (
         {"success_callback": ["langfuse", "datadog"], "callback_vars": {"k": "v"}},
         {"success_callback": ["langfuse"], "callback_vars": {"k": "elsewhere"}},
         {"success_callback": ["langfuse"], "failure_callback": ["langfuse"], "callback_vars": {"k": "v"}},
+        {"success_callback": ["langfuse"], "callback_vars": {}},
+        {"success_callback": ["langfuse"]},
+        {"success_callback": ["langfuse"], "callback_vars": None},
     ):
         with pytest.raises(HTTPException):
             _team_check({"callback_settings": changed}, stored)
