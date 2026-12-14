@@ -72,6 +72,11 @@ What it does (``INVARIANTS`` below is the versioned list):
    their local variables), so ``sentry`` as an alerting destination is dropped.
 5. LiteLLM's loggers never emit below INFO, whatever ``LITELLM_LOG``,
    ``--detailed_debug`` or a runtime ``setLevel`` says.
+   Once the gateway serves requests, stdout and stderr carry no exception
+   text (a provider's error text quotes the request): every log record, with
+   or without a traceback, and every exception Python, asyncio or Uvicorn
+   prints on its own shows the exception class, status, provider, model group
+   and call id instead, and a traceback keeps only its frames and class names.
 6. The gateway refuses to start unless its measured config pins the no-logging
    settings and enables no content exporter (``check_config``, run by
    kubetee-entrypoint.sh before LiteLLM starts). A key the config file sets is
@@ -91,6 +96,7 @@ asserts them on the real modules before LiteLLM starts.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import copy
 import functools
@@ -99,14 +105,19 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import threading
+import time
+import traceback
+import weakref
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
-PRIVACY_INVARIANTS_VERSION: Final = 3
+PRIVACY_INVARIANTS_VERSION: Final = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +183,19 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     Invariant(
         "stdout-floor",
         "LiteLLM's loggers never emit records below INFO.",
+    ),
+    Invariant(
+        "stdout-exception-text",
+        "Once the gateway serves requests (ASGI startup complete, or the first request), stdout and stderr carry "
+        "no exception text: a provider's error text can quote the request. This holds for every log record of the "
+        "process at any level (a record factory, and a filter on LiteLLM's loggers and handler), with or without "
+        "exc_info, for a multi-line message, and for an exception that nothing caught (sys.excepthook, "
+        "threading.excepthook, sys.unraisablehook, asyncio's and Uvicorn's reports) or that is printed with "
+        "traceback.print_exc. A failure line shows fixed fields instead: the exception class, HTTP status and "
+        "provider, the call's model group and litellm_call_id. A traceback keeps its frames (file, line, function) "
+        "and class names. On a failure line of LiteLLM's own code every argument is gated: a number stays, a string "
+        "stays only if it is a configured model group, deployment model, deployment id, provider, a litellm function "
+        "name or a UUID. Before the gateway serves, records are unchanged, so a failed start keeps its error text.",
     ),
     Invariant(
         "guardrail-types",
@@ -668,6 +692,8 @@ def install_pre_call(module: Any) -> None:
 
     @functools.wraps(strip_credentials)
     def _strip_client_callback_credentials(data: dict[str, object]) -> None:
+        mark_serving()
+        _CALL.set(data)
         for _, container in (("body", data), *containers(data)):
             for field in REQUEST_LOGGING_FIELDS & container.keys():
                 del container[field]
@@ -953,6 +979,7 @@ def install_proxy_server(module: Any) -> None:
     """One installer per module: ``after_import`` keeps the first callback registered for a module."""
     install_alerting_loader(module)
     install_config_write_refusal(module)
+    install_serving_signal(module)
 
 
 def install_config_write_refusal(module: Any) -> None:
@@ -1706,6 +1733,752 @@ def install_callback_loader(module: Any) -> None:
     _replace(module, "initialize_callbacks_on_proxy", functools.wraps(original)(initialize_callbacks_on_proxy))
 
 
+# ---------------------------------------------------------------------------
+# stdout and stderr: no exception text once the gateway serves requests.
+#
+# The guest's stdout and stderr are readable by the host and are collected
+# outside the guest. When a call fails, the provider's error text quotes the
+# request (the rejected role, the rejected schema, a validation dump with the
+# input value), and LiteLLM writes that text several times: the router's
+# attempt and fallback lines, the proxy's failure line, and the traceback.
+#
+# The scrub runs on every log record of the process (a record factory), again
+# as a filter on LiteLLM's loggers and handler, and on the three ways Python
+# prints an exception without logging (sys.excepthook, threading.excepthook,
+# sys.unraisablehook, traceback.print_exception). What it writes instead of an
+# exception's text is fixed fields: the exception class, HTTP status and
+# provider, and the call's model group and litellm_call_id, each only when it is
+# a name the gateway configured or generated itself. A traceback keeps its
+# frames (file, line, function) and class names and loses the messages and the
+# source lines.
+#
+# Two kinds of record:
+# - LiteLLM's own (logger name LiteLLM* or litellm*, not written by an overlay
+#   module). Its log calls pass their values as %-arguments, so the template is
+#   upstream source text and the arguments are the data. A record that is about
+#   a failure (it carries an exception, is at ERROR or above, has a template
+#   that names a failure, or an argument that reads as exception text) keeps
+#   its template and has every argument gated: numbers stay, a string stays
+#   only if it is a configured model group, deployment model, deployment id,
+#   provider, a litellm function name or a UUID, everything else is withheld.
+# - every other record (uvicorn, asyncio, httpx, the measured overlay
+#   modules). It keeps its own text; exception arguments, and arguments that
+#   repeat the text of an exception the scrub has seen, are withheld.
+#
+# Until the gateway serves (ASGI startup complete, or the first request), no
+# record is changed: nothing can quote a request that has not arrived, and a
+# failed start keeps its full error text.
+# ---------------------------------------------------------------------------
+
+LOG_WITHHELD: Final = "[withheld]"
+LOG_TEXT_WITHHELD: Final = "log text withheld"
+LITELLM_LOGGING_MODULE: Final = "litellm._logging"
+# What the scrub already did to a record, kept beside it: an attribute would be printed by a JSON formatter.
+_STAMPS: Final[weakref.WeakKeyDictionary[logging.LogRecord, int]] = weakref.WeakKeyDictionary()
+_STAMP_CLEAN: Final = 1
+_STAMP_FLAGGED: Final = 2
+_STAMP_DONE: Final = 3
+_OVERLAY_DIR: Final = os.path.dirname(os.path.abspath(__file__))
+_OVERLAY_FILES: Final = frozenset({"redpill_tee.py", "sitecustomize.py"})
+_STANDARD_RECORD_KEYS: Final = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
+    "message",
+    "asctime",
+}
+_SERVING: Final = threading.Event()
+# The request the current task is serving (the proxy's own request dict), for the model group and call id.
+_CALL: Final[contextvars.ContextVar[Mapping[str, object] | None]] = contextvars.ContextVar(
+    "kubetee_privacy_call", default=None
+)
+_CALL_ID: Final = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+# A template that names a failure: its arguments are gated on a LiteLLM record.
+_FAILURE_WORDS: Final = re.compile(
+    r"exception|error|fail|traceback|invalid|refus|reject|denied|unable|cannot|could not|timed out|timeout",
+    re.IGNORECASE,
+)
+# Text that reads as an exception: a traceback, a word ending in Error or Exception, a provider status line.
+_FAILURE_SHAPE: Final = re.compile(r"Traceback \(most recent call last\)|(?:Error|Exception)\b|Error code: \d{3}")
+_LEADING_CLASS: Final = re.compile(
+    r"(?:\b(litellm|openai|httpx)\.(?:exceptions\.)?)?\b([A-Z][A-Za-z]{0,80}(?:Error|Exception)|Timeout)\b"
+)
+_STATUS_LINE: Final = re.compile(r"Error code: (\d{3})\b")
+_SHAPE_SCAN_MAX: Final = 4096
+_MAX_FRAMES: Final = 40
+_MAX_CHAIN: Final = 16
+# The status LiteLLM's exception classes set themselves, for a line that carries only the class name.
+_LITELLM_STATUS: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "BadRequestError": 400,
+        "ContextWindowExceededError": 400,
+        "ContentPolicyViolationError": 400,
+        "UnsupportedParamsError": 400,
+        "AuthenticationError": 401,
+        "PaymentRequiredError": 402,
+        "PermissionDeniedError": 403,
+        "NotFoundError": 404,
+        "Timeout": 408,
+        "UnprocessableEntityError": 422,
+        "RateLimitError": 429,
+        "InternalServerError": 500,
+        "APIConnectionError": 500,
+        "BadGatewayError": 502,
+        "ServiceUnavailableError": 503,
+    }
+)
+
+
+def mark_serving() -> None:
+    """From here on stdout and stderr carry no exception text (the ASGI startup hook and the first request call it)."""
+    _SERVING.set()
+
+
+def is_serving() -> bool:
+    return _SERVING.is_set()
+
+
+def _safe_str(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001 - an object's own __str__; its text is not needed
+        return ""
+
+
+def _class_name(exception_type: type) -> str:
+    module: Final = getattr(exception_type, "__module__", "")
+    name: Final = getattr(exception_type, "__qualname__", "Exception")
+    return name if module in ("builtins", "__main__", "") else f"{module}.{name}"
+
+
+def _group_members(exception: BaseException) -> tuple[BaseException, ...]:
+    """The exceptions an exception group holds; nothing for any other exception."""
+    members: Final = getattr(exception, "exceptions", None)
+    if not isinstance(members, (tuple, list)):
+        return ()
+    return tuple(member for member in members if isinstance(member, BaseException))
+
+
+def _exception_chain(exception: BaseException) -> list[BaseException]:
+    """The exception, its causes and contexts, the exception LiteLLM mapped it from and a group's members."""
+    seen: Final[dict[int, BaseException]] = {}
+    queue: Final = [exception]
+    while queue and len(seen) < _MAX_CHAIN:
+        current = queue.pop(0)
+        if id(current) in seen:
+            continue
+        seen[id(current)] = current
+        members = _group_members(current)
+        for linked in (current.__cause__, current.__context__, getattr(current, "original_exception", None), *members):
+            if isinstance(linked, BaseException):
+                queue.append(linked)
+    return list(seen.values())
+
+
+def _exception_texts(exception: BaseException) -> Iterator[str]:
+    """What an exception can print: its text, LiteLLM's message, its arguments and the provider's error body."""
+    yield _safe_str(exception)
+    for value in (getattr(exception, "message", None), *(getattr(exception, "args", None) or ())):
+        if isinstance(value, str):
+            yield value
+    body: Final = getattr(exception, "body", None)
+    if isinstance(body, str | Mapping | list):
+        yield _safe_str(body)
+    try:
+        text: Final = getattr(getattr(exception, "response", None), "text", None)
+    except Exception:  # noqa: BLE001 - an unread streamed response
+        return
+    if isinstance(text, str):
+        yield text
+
+
+_SEEN_WINDOW: Final = 24
+_SEEN_MIN: Final = 8
+_SEEN_TEXT_MAX: Final = 4096
+_SEEN_SCAN_MAX: Final = 16384
+_SEEN_PIECES_MAX: Final = 16384
+_SEEN_SHORT_MAX: Final = 256
+_SEEN_SECONDS: Final = 120.0
+
+
+class _SeenExceptionText:
+    """Pieces of the text of exceptions the scrub saw in the last two minutes, in guest memory only.
+
+    A log line can repeat an exception's text after the exception itself is gone (a deferred
+    router line, a callback). Each text is cut into 24-character pieces; a later string that
+    holds one of them repeats at least 24, and any shared run of 47 or more characters is found
+    wherever it sits. Texts shorter than a piece are matched whole.
+    """
+
+    __slots__ = ("_lock", "_pieces", "_short", "_until")
+
+    def __init__(self) -> None:
+        self._lock: Final = threading.Lock()
+        self._pieces: Final[dict[str, None]] = {}
+        self._short: Final[dict[str, None]] = {}
+        self._until = 0.0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._pieces.clear()
+            self._short.clear()
+            self._until = 0.0
+
+    def add(self, text: str) -> None:
+        cut: Final = text[:_SEEN_TEXT_MAX].strip()
+        if len(cut) < _SEEN_MIN:
+            return
+        with self._lock:
+            now: Final = time.monotonic()
+            if now > self._until or len(self._pieces) > _SEEN_PIECES_MAX or len(self._short) > _SEEN_SHORT_MAX:
+                self._pieces.clear()
+                self._short.clear()
+            self._until = now + _SEEN_SECONDS
+            if len(cut) < _SEEN_WINDOW:
+                self._short[cut] = None
+                return
+            for start in range(0, len(cut) - _SEEN_WINDOW + 1, _SEEN_WINDOW):
+                self._pieces[cut[start : start + _SEEN_WINDOW]] = None
+
+    def add_exception(self, exception: BaseException) -> None:
+        for linked in _exception_chain(exception):
+            for text in _exception_texts(linked):
+                self.add(text)
+
+    def hit(self, text: str) -> bool:
+        if not self._pieces and not self._short:
+            return False
+        if time.monotonic() > self._until:
+            self.clear()
+            return False
+        scan: Final = text[:_SEEN_SCAN_MAX]
+        pieces: Final = self._pieces
+        if pieces and any(
+            scan[start : start + _SEEN_WINDOW] in pieces for start in range(len(scan) - _SEEN_WINDOW + 1)
+        ):
+            return True
+        return any(short in scan for short in tuple(self._short))
+
+
+_SEEN: Final = _SeenExceptionText()
+_KNOWN_SECONDS: Final = 15.0
+
+
+class _KnownNames:
+    """Names the gateway configured itself: model groups, deployment models and ids, providers.
+
+    A string a client can choose is never printed next to a withheld text unless it equals one
+    of these, so what a line shows is a choice among configured names, not the client's text.
+    Read from the proxy's router at most every 15 seconds; empty when there is no router.
+    """
+
+    __slots__ = ("_groups", "_names", "_until")
+
+    def __init__(self) -> None:
+        self._groups: frozenset[str] = frozenset()
+        self._names: frozenset[str] = frozenset()
+        self._until = 0.0
+
+    def reset(self) -> None:
+        self._until = 0.0
+
+    def _refresh(self) -> None:
+        if time.monotonic() < self._until:
+            return
+        self._until = time.monotonic() + _KNOWN_SECONDS
+        groups: Final[set[str]] = set()
+        names: Final[set[str]] = set()
+        # No names on an error: every string argument is then withheld.
+        with contextlib.suppress(Exception):
+            router: Final = getattr(sys.modules.get(PROXY_SERVER_MODULE), "llm_router", None)
+            if router is not None:
+                registry = getattr(router, "registry", None)
+                view = registry() if callable(registry) else None
+                listed = view.names() if view is not None else router.get_model_names()
+                groups.update(name for name in listed if isinstance(name, str))
+                for deployment in (view.deployments() if view is not None else router.get_model_list()) or ():
+                    if not isinstance(deployment, Mapping):
+                        continue
+                    params = deployment.get("litellm_params")
+                    info = deployment.get("model_info")
+                    for value in (
+                        deployment.get("model_name"),
+                        params.get("model") if isinstance(params, Mapping) else None,
+                        info.get("id") if isinstance(info, Mapping) else None,
+                    ):
+                        if isinstance(value, str):
+                            names.add(value)
+            for provider in getattr(sys.modules.get("litellm"), "provider_list", None) or ():
+                names.add(_safe_str(getattr(provider, "value", provider)))
+        self._groups = frozenset(groups)
+        self._names = frozenset(names | groups)
+
+    def model_group(self, value: object) -> bool:
+        self._refresh()
+        return isinstance(value, str) and value in self._groups
+
+    def name(self, value: str) -> bool:
+        self._refresh()
+        if value in self._names or _CALL_ID.fullmatch(value) is not None:
+            return True
+        # A litellm function name, as the router's attempt line names the endpoint.
+        function: Final = value[len("litellm.") :] if value.startswith("litellm.") else ""
+        if not function.isidentifier():
+            return False
+        try:
+            return callable(getattr(sys.modules.get("litellm"), function, None))
+        except Exception:  # noqa: BLE001 - a lazy attribute that fails to import
+            return False
+
+
+_KNOWN: Final = _KnownNames()
+
+
+def _status_of(exception: BaseException) -> int | None:
+    status: Final = getattr(exception, "status_code", None)
+    if isinstance(status, bool):
+        return None
+    if isinstance(status, int) and 100 <= status <= 599:
+        return status
+    if isinstance(status, str) and len(status) == 3 and status.isdigit():
+        return int(status)
+    return None
+
+
+def _class_in_text(text: str) -> tuple[str, int | None] | None:
+    """The first exception class a text names, if it is a real class of LiteLLM, openai, httpx or Python."""
+    match: Final = _LEADING_CLASS.search(text[:512])
+    if match is None:
+        return None
+    package, name = match.groups()
+    for owner in (package,) if package else ("litellm", "openai", "httpx", "builtins"):
+        module = sys.modules.get("litellm.exceptions" if owner == "litellm" else owner)
+        candidate = vars(module).get(name) if module is not None else None
+        if isinstance(candidate, type) and issubclass(candidate, BaseException):
+            status = _LITELLM_STATUS.get(name) if owner == "litellm" else None
+            return (name if owner == "builtins" else f"{owner}.{name}"), status
+    return None
+
+
+def _call_fields() -> list[str]:
+    data: Final = _CALL.get()
+    if not isinstance(data, Mapping):
+        return []
+    fields: Final[list[str]] = []
+    model: Final = data.get("model")
+    if _KNOWN.model_group(model):
+        fields.append(f"model_group={model}")
+    call_id: Final = data.get("litellm_call_id")
+    if isinstance(call_id, str) and _CALL_ID.fullmatch(call_id) is not None:
+        fields.append(f"litellm_call_id={call_id}")
+    return fields
+
+
+def failure_fields(exception: BaseException | None = None, text: str | None = None) -> str:
+    """The fixed fields a log line shows for a failure: class, status, provider, model group and call id."""
+    fields: Final[list[str]] = []
+    status: int | None = None
+    if exception is not None:
+        fields.append(f"class={_class_name(type(exception))}")
+        chain: Final = _exception_chain(exception)
+        status = next((found for found in map(_status_of, chain) if found is not None), None)
+        if status is not None:
+            fields.append(f"status={status}")
+        for linked in chain:
+            provider = getattr(linked, "llm_provider", None)
+            if isinstance(provider, str) and provider and _KNOWN.name(provider):
+                fields.append(f"provider={provider}")
+                break
+    elif text is not None:
+        named: Final = _class_in_text(text)
+        status_line: Final = _STATUS_LINE.search(text[:512])
+        if named is not None:
+            fields.append(f"class={named[0]}")
+            status = named[1]
+        if status_line is not None:
+            status = int(status_line.group(1))
+        if status is not None:
+            fields.append(f"status={status}")
+    return " ".join((*fields, *_call_fields()))
+
+
+def format_exception_frames(exception: BaseException) -> str:
+    """A traceback with its frames and class names and no exception text, source line or note."""
+    lines: Final[list[str]] = []
+    seen: Final[set[int]] = set()
+
+    def walk(current: BaseException, depth: int) -> None:
+        seen.add(id(current))
+        cause: Final = current.__cause__
+        context: Final = None if current.__suppress_context__ else current.__context__
+        if depth < _MAX_CHAIN and cause is not None and id(cause) not in seen:
+            walk(cause, depth + 1)
+            lines.append("The above exception was the direct cause of the following exception:")
+        elif depth < _MAX_CHAIN and context is not None and id(context) not in seen:
+            walk(context, depth + 1)
+            lines.append("During handling of the above exception, another exception occurred:")
+        lines.append("Traceback (most recent call last):")
+        frames: Final = traceback.StackSummary.extract(
+            traceback.walk_tb(current.__traceback__), limit=-_MAX_FRAMES, lookup_lines=False
+        )
+        lines.extend(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}' for frame in frames)
+        status: Final = _status_of(current)
+        members: Final = _group_members(current)
+        lines.append(
+            f"{_class_name(type(current))}: {LOG_WITHHELD}"
+            + (f" status={status}" if status is not None else "")
+            + (f" members={','.join(_class_name(type(member)) for member in members[:8])}" if members else "")
+        )
+
+    walk(exception, 0)
+    return "\n".join(lines)
+
+
+def _is_litellm_record(record: logging.LogRecord) -> bool:
+    """A record LiteLLM's own code wrote: its template is upstream source text, its arguments are data."""
+    if not record.name.startswith(("LiteLLM", "litellm")):
+        return False
+    directory, base = os.path.split(record.pathname)
+    return not (directory == _OVERLAY_DIR and (base.startswith("kubetee_") or base in _OVERLAY_FILES))
+
+
+_TEMPLATE_VERDICTS: Final[dict[str, bool]] = {}
+_TEMPLATE_VERDICTS_MAX: Final = 4096
+
+
+def _names_failure(template: str) -> bool:
+    verdict = _TEMPLATE_VERDICTS.get(template)
+    if verdict is None:
+        if len(_TEMPLATE_VERDICTS) >= _TEMPLATE_VERDICTS_MAX:
+            _TEMPLATE_VERDICTS.clear()
+        verdict = _FAILURE_WORDS.search(template[:_SHAPE_SCAN_MAX]) is not None
+        _TEMPLATE_VERDICTS[template] = verdict
+    return verdict
+
+
+def _reads_as_exception_text(text: str, strict: bool) -> bool:
+    return _SEEN.hit(text) or (strict and _FAILURE_SHAPE.search(text[:_SHAPE_SCAN_MAX]) is not None)
+
+
+def _gated(value: object) -> object:
+    """An argument of a LiteLLM failure line: numbers and configured names stay, everything else is withheld."""
+    if value is None or isinstance(value, bool | int | float):
+        return value
+    if isinstance(value, str) and _KNOWN.name(value):
+        return value
+    return LOG_WITHHELD
+
+
+def _rendered(template: str, arguments: object) -> str:
+    try:
+        return template % arguments
+    except Exception:  # noqa: BLE001 - a %d given a withheld value: the template is dropped with it
+        return LOG_TEXT_WITHHELD
+
+
+def _own_texts(exceptions: Iterable[BaseException]) -> tuple[str, ...]:
+    """The texts of the exceptions a record carries or is logged while handling, matched exactly."""
+    return tuple(
+        dict.fromkeys(
+            text.strip()
+            for exception in exceptions
+            for linked in _exception_chain(exception)
+            for text in _exception_texts(linked)
+            if len(text.strip()) >= 3
+        )
+    )
+
+
+def _scrub_record(record: logging.LogRecord) -> bool:
+    """Scrub the message, arguments and traceback of one record in place; True when it is a failure line."""
+    exc_info: Final = record.exc_info
+    raised: Final = (
+        exc_info[1]
+        if isinstance(exc_info, tuple) and len(exc_info) > 1 and isinstance(exc_info[1], BaseException)
+        else None
+    )
+    arguments: Final = record.args
+    values: Final[tuple[object, ...]] = (
+        tuple(arguments.values())
+        if isinstance(arguments, Mapping)
+        else arguments
+        if isinstance(arguments, tuple)
+        else ()
+    )
+    message_exception: Final = record.msg if isinstance(record.msg, BaseException) else None
+    passed: Final = [value for value in values if isinstance(value, BaseException)]
+    handled: Final = sys.exc_info()[1]
+    carried: Final = [exception for exception in (raised, message_exception, handled, *passed) if exception is not None]
+    for exception in carried:
+        _SEEN.add_exception(exception)
+    own: Final = _own_texts(carried)
+    primary: Final = raised or message_exception or (passed[0] if passed else None)
+    strict: Final = _is_litellm_record(record)
+    quoted: Final[list[bool]] = []
+
+    def repeats(text: str) -> bool:
+        if any(piece in text for piece in own):
+            quoted.append(True)
+            return True
+        return _reads_as_exception_text(text, strict)
+
+    withheld = False
+    if exc_info:
+        record.exc_text = format_exception_frames(raised) if raised is not None else None
+        record.exc_info = None
+        withheld = raised is not None
+    elif record.exc_text:
+        record.exc_text = None
+        withheld = True
+
+    if message_exception is not None:
+        record.msg = LOG_WITHHELD
+        record.args = None
+        withheld = True
+    elif not isinstance(record.msg, str):
+        record.msg = _safe_str(record.msg)
+    if record.name == "asyncio":
+        # asyncio's report of an unhandled exception appends repr(task) and repr(future), which quote it.
+        record.msg = record.msg.partition("\n")[0]
+    template: Final = record.msg
+    parsed_from: str | None = None
+    flagged = primary is not None
+
+    if message_exception is not None:
+        pass
+    elif not values:
+        if repeats(template):
+            parsed_from = template
+            record.msg = LOG_TEXT_WITHHELD
+            record.args = None
+            withheld = flagged = True
+    else:
+        reads: Final = [isinstance(value, str) and repeats(value) for value in values]
+        parsed_from = next((value for value, read in zip(values, reads) if read and isinstance(value, str)), None)
+        if strict and (flagged or any(reads) or record.levelno >= logging.ERROR or _names_failure(template)):
+            flagged = True
+            gated: Final = [_gated(value) for value in values]
+            if any(after is not before for after, before in zip(gated, values)):
+                record.msg = _rendered(
+                    template, dict(zip(arguments, gated)) if isinstance(arguments, Mapping) else tuple(gated)
+                )
+                record.args = None
+                withheld = True
+        elif passed or any(reads):
+            flagged = True
+            kept: Final = [
+                LOG_WITHHELD if read or isinstance(value, BaseException) else value
+                for value, read in zip(values, reads)
+            ]
+            record.args = dict(zip(arguments, kept)) if isinstance(arguments, Mapping) else tuple(kept)
+            withheld = True
+
+    if withheld:
+        # A line that quotes the exception being handled is about that exception.
+        fields: Final = failure_fields(primary or (handled if quoted else None), parsed_from)
+        if fields:
+            suffix: Final = f" [kubetee_privacy: {fields}]"
+            record.msg = record.msg + (suffix.replace("%", "%%") if record.args else suffix)
+    return flagged
+
+
+def _scrub_extras(record: logging.LogRecord, flagged: bool) -> None:
+    """The record's extra fields (a JSON formatter prints them; LiteLLM's plain one prints ``rust_fields``)."""
+    strict: Final = _is_litellm_record(record)
+
+    def kept(value: object) -> object:
+        if isinstance(value, BaseException):
+            return LOG_WITHHELD
+        if isinstance(value, str):
+            return LOG_WITHHELD if _reads_as_exception_text(value, strict) else value
+        return value
+
+    choose: Final = _gated if strict and flagged else kept
+    for key, value in list(record.__dict__.items()):
+        if key in _STANDARD_RECORD_KEYS:
+            continue
+        if isinstance(value, Mapping):
+            record.__dict__[key] = {name: choose(item) for name, item in value.items()}
+        elif isinstance(value, str | BaseException):
+            record.__dict__[key] = choose(value)
+
+
+def scrub_log_record(record: logging.LogRecord, *, extras: bool = False) -> None:
+    """Remove exception text from a log record in place, once; a record the scrub cannot read is withheld whole."""
+    if not _SERVING.is_set():
+        return
+    try:
+        stamp = _STAMPS.get(record)
+        if stamp is None:
+            stamp = _STAMP_FLAGGED if _scrub_record(record) else _STAMP_CLEAN
+        if extras and stamp != _STAMP_DONE:
+            _scrub_extras(record, stamp == _STAMP_FLAGGED)
+            stamp = _STAMP_DONE
+    except Exception as error:  # noqa: BLE001 - fail closed: never print what could not be scrubbed
+        record.msg = f"log record withheld: kubetee_privacy could not scrub it ({type(error).__name__})"
+        record.args = None
+        record.exc_info = None
+        record.exc_text = None
+        stamp = _STAMP_DONE
+    with contextlib.suppress(Exception):  # a record class that cannot be referenced weakly is scrubbed again
+        _STAMPS[record] = stamp
+
+
+class _ExceptionTextScrub(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        scrub_log_record(record, extras=True)
+        return True
+
+
+_SCRUB: Final = _ExceptionTextScrub()
+
+
+def _write_exception(exception: BaseException | None, stream: Any, lead: str = "") -> None:
+    """Print an exception's frames and class names. Never raises: Python would then print the original itself."""
+    try:
+        if exception is not None:
+            _SEEN.add_exception(exception)
+        text = format_exception_frames(exception) if exception is not None else "NoneType: None"
+    except Exception:  # noqa: BLE001 - fail closed: the class name only
+        text = f"{type(exception).__name__}: {LOG_WITHHELD}"
+    with contextlib.suppress(Exception):  # a closed stream at exit
+        (stream if stream is not None else sys.stderr).write(f"{lead}{text}\n")
+
+
+def install_exception_hooks(*, force: bool = False) -> None:
+    """Uncaught exceptions (main thread, other threads, finalizers) and traceback.print_exception print no text."""
+    previous_hook: Final = sys.excepthook
+    if force or not _is_marked(previous_hook):
+        original_hook: Final = sys.__excepthook__ if _is_marked(previous_hook) else previous_hook
+
+        def excepthook(exception_type: Any, exception: Any, trace: Any) -> None:
+            if not _SERVING.is_set():
+                original_hook(exception_type, exception, trace)
+                return
+            _write_exception(exception if isinstance(exception, BaseException) else None, sys.stderr)
+
+        sys.excepthook = _marked(excepthook)
+
+    previous_thread_hook: Final = threading.excepthook
+    if not _is_marked(previous_thread_hook):
+
+        def thread_excepthook(arguments: Any) -> None:
+            if not _SERVING.is_set():
+                previous_thread_hook(arguments)
+                return
+            if arguments.exc_type is SystemExit:
+                return
+            thread: Final = getattr(arguments, "thread", None)
+            _write_exception(
+                arguments.exc_value, sys.stderr, f"Exception in thread {getattr(thread, 'ident', None)}:\n"
+            )
+
+        threading.excepthook = _marked(thread_excepthook)
+
+    previous_unraisable: Final = sys.unraisablehook
+    if not _is_marked(previous_unraisable):
+
+        def unraisablehook(unraisable: Any) -> None:
+            if not _SERVING.is_set():
+                previous_unraisable(unraisable)
+                return
+            owner: Final = type(unraisable.object).__name__ if unraisable.object is not None else "None"
+            _write_exception(unraisable.exc_value, sys.stderr, f"Exception ignored in an object of type {owner}:\n")
+
+        sys.unraisablehook = _marked(unraisablehook)
+
+    original_print: Final = traceback.print_exception
+    if not _is_marked(original_print):
+        unset: Final = object()
+
+        @functools.wraps(original_print)
+        def print_exception(
+            exc: Any,
+            /,
+            value: Any = unset,
+            tb: Any = unset,
+            limit: Any = None,
+            file: Any = None,
+            chain: bool = True,
+            **kw: Any,
+        ) -> None:
+            if not _SERVING.is_set():
+                positional: Final = (exc,) if value is unset else (exc, value) if tb is unset else (exc, value, tb)
+                original_print(*positional, limit=limit, file=file, chain=chain, **kw)
+                return
+            exception: Final = (
+                value if isinstance(value, BaseException) else exc if isinstance(exc, BaseException) else None
+            )
+            _write_exception(exception, file)
+
+        # traceback.print_exc and print_last call it by its module name, and so does logging.Formatter.
+        traceback.print_exception = _marked(print_exception)
+
+
+def install_log_scrub() -> None:
+    """The record factory (every logger of the process), the filter on LiteLLM's loggers and the exception hooks."""
+    factory: Final = logging.getLogRecordFactory()
+    if not _is_marked(factory):
+
+        def record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+            record: Final = factory(*args, **kwargs)
+            # A LiteLLM record below INFO is dropped by the floor; the logger's filter scrubs it if it is not.
+            if record.levelno >= logging.INFO or record.name not in LITELLM_LOGGERS:
+                scrub_log_record(record)
+            return record
+
+        logging.setLogRecordFactory(_marked(record_factory))
+    for name in (*LITELLM_LOGGERS, "LiteLLM Proxy.stdout"):
+        logger = logging.getLogger(name)
+        if _SCRUB not in logger.filters:
+            logger.addFilter(_SCRUB)
+    for handler in (*logging.getLogger().handlers, logging.lastResort):
+        if handler is not None and _SCRUB not in handler.filters:
+            handler.addFilter(_SCRUB)
+    # A handler that fails to format a record prints the record's message and arguments to stderr.
+    logging.raiseExceptions = False
+    install_exception_hooks()
+
+
+def install_litellm_logging(module: Any) -> None:
+    """LiteLLM's handler gets the filter; its JSON mode's own exception printers (which log ``str(exception)``) do not run."""
+    handler: Final = getattr(module, "handler", None)
+    if isinstance(handler, logging.Handler) and _SCRUB not in handler.filters:
+        handler.addFilter(_SCRUB)
+    install_log_scrub()
+    original: Final = getattr(module, "_setup_json_exception_handlers", None)
+    if callable(original) and not _is_marked(original):
+
+        def _setup_json_exception_handlers(formatter: object) -> None:
+            install_exception_hooks(force=True)
+
+        _replace(module, "_setup_json_exception_handlers", _setup_json_exception_handlers)
+    if getattr(module, "json_logs", False) is True:
+        # The import already ran the original: take the hooks back and drop its event-loop handler.
+        install_exception_hooks(force=True)
+        with contextlib.suppress(Exception):  # no loop yet: nothing was set
+            import asyncio
+
+            asyncio.get_event_loop_policy().get_event_loop().set_exception_handler(None)
+
+
+def install_serving_signal(module: Any) -> None:
+    """The proxy app marks the process as serving when its ASGI startup completes."""
+    router: Final = getattr(getattr(module, "app", None), "router", None)
+    original: Final = getattr(router, "lifespan_context", None)
+    if original is None:
+        # No startup hook to wrap: scrub from the import on.
+        mark_serving()
+        return
+    if _is_marked(original):
+        return
+
+    @contextlib.asynccontextmanager
+    async def lifespan_context(app: Any) -> Any:
+        async with original(app) as state:
+            mark_serving()
+            yield state
+
+    router.lifespan_context = _marked(lifespan_context)
+
+
 class _InfoFloor(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         return record.levelno >= logging.INFO
@@ -1739,6 +2512,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (AUTH_UTILS_MODULE, install_team_logging_refusal),
     (KEY_ENDPOINTS_MODULE, install_key_stored_metadata),
     (TEAM_CALLBACK_MODULE, install_team_callback_refusal),
+    (LITELLM_LOGGING_MODULE, install_litellm_logging),
 )
 
 
@@ -1746,6 +2520,7 @@ def install_on_import() -> None:
     from kubetee_import_hooks import after_import
 
     install_stdout_floor()
+    install_log_scrub()
     for module_name, install in _INSTALLERS:
         after_import(module_name, install)
 
@@ -1828,6 +2603,27 @@ def assert_installed() -> None:
     for name in LITELLM_LOGGERS:
         if _FLOOR not in logging.getLogger(name).filters:
             raise RuntimeError(f"kubetee_privacy: the INFO floor is not installed on logger {name!r}")
+        if _SCRUB not in logging.getLogger(name).filters:
+            raise RuntimeError(f"kubetee_privacy: the exception-text scrub is not installed on logger {name!r}")
+    litellm_logging: Final = importlib.import_module(LITELLM_LOGGING_MODULE)
+    scrub_checks: Final = (
+        ("log record factory", logging.getLogRecordFactory()),
+        ("sys.excepthook", sys.excepthook),
+        ("threading.excepthook", threading.excepthook),
+        ("sys.unraisablehook", sys.unraisablehook),
+        ("traceback.print_exception", traceback.print_exception),
+        ("LiteLLM JSON exception handlers", litellm_logging._setup_json_exception_handlers),
+        ("serving signal (ASGI startup)", proxy_server.app.router.lifespan_context),
+    )
+    for name, patched in scrub_checks:
+        if not _is_marked(patched):
+            raise RuntimeError(
+                f"kubetee_privacy: the exception-text scrub ({name}) is not installed in pid {os.getpid()}"
+            )
+    if _SCRUB not in litellm_logging.handler.filters:
+        raise RuntimeError("kubetee_privacy: the exception-text scrub is not installed on LiteLLM's log handler")
+    if logging.raiseExceptions:
+        raise RuntimeError("kubetee_privacy: logging.raiseExceptions is on (a formatting error would print the record)")
 
 
 # ---------------------------------------------------------------------------
@@ -2078,14 +2874,19 @@ __all__ = [
     "db_failure_alert",
     "environment_violations",
     "failed_tracking_text",
+    "failure_fields",
+    "format_exception_frames",
     "guardrail_type",
     "install_on_import",
     "is_in_process_consumer",
+    "is_serving",
     "llm_failure_alert",
+    "mark_serving",
     "proxy_arguments",
     "proxy_cli_params",
     "required_pin_violations",
     "scrub_callback_kwargs",
+    "scrub_log_record",
     "scrub_logging_kwargs",
     "scrub_logging_payload",
     "scrub_metadata",
