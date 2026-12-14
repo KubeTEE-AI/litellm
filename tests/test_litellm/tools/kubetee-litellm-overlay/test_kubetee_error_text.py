@@ -907,6 +907,15 @@ _REAL_BACKEND_PROBE = textwrap.dedent(
             return JSONResponse(RL, status_code=429)
         if kind == "down":
             return PlainTextResponse(DOWN, status_code=500)
+        if kind == "okstream":
+            async def normal():
+                for piece in ("Hel", "lo", " \\\"error\\\" word"):
+                    yield ('data: {"id":"c3","object":"chat.completion.chunk","created":1,"model":"m","choices":'
+                           '[{"index":0,"delta":{"content":"' + piece + '"},"finish_reason":null}]}\n\n').encode()
+                yield (b'data: {"id":"c3","object":"chat.completion.chunk","created":1,"model":"m","choices":'
+                       b'[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n')
+                yield b"data: [DONE]\n\n"
+            return StreamingResponse(normal(), media_type="text/event-stream")
         if kind == "stream":
             async def frames():
                 yield (b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":'
@@ -916,7 +925,21 @@ _REAL_BACKEND_PROBE = textwrap.dedent(
             return StreamingResponse(frames(), media_type="text/event-stream")
         return JSONResponse(OK)
 
-    backend = Starlette(routes=[Route("/{kind}/v1/chat/completions", chat, methods=["POST"])])
+    RESPONSE = {"id": "resp_backend_1", "object": "response", "created_at": 1, "status": "completed", "model": "m",
+                "output": [{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+
+    async def responses(request):
+        if request.path_params["kind"] == "down":
+            return PlainTextResponse(DOWN, status_code=500)
+        return JSONResponse(RESPONSE)
+
+    backend = Starlette(routes=[
+        Route("/{kind}/v1/chat/completions", chat, methods=["POST"]),
+        Route("/{kind}/v1/responses", responses, methods=["POST"]),
+        Route("/{kind}/v1/responses/{rid:path}", responses, methods=["GET"]),
+    ])
     sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
     server = uvicorn.Server(uvicorn.Config(backend, host="127.0.0.1", port=port, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
@@ -938,12 +961,34 @@ _REAL_BACKEND_PROBE = textwrap.dedent(
                                    "api_base": f"http://127.0.0.1:{port}/{kind}/v1", "api_key": "x"}}
     proxy_server.llm_router = Router(
         model_list=[row("g-bad", "bad"), row("g-ctx", "ctx"), row("g-rl", "rl"), row("g-down", "down"),
-                    row("g-stream", "stream"), row("g-ok", "ok"), row("g-fb", "down")],
+                    row("g-stream", "stream"), row("g-ok", "ok"), row("g-fb", "down"), row("g-okstream", "okstream")],
         fallbacks=[{"g-fb": ["g-ok"]}], num_retries=0)
     proxy_server.master_key = MASTER
     litellm.callbacks = [ToolPermissionGuardrail(
         rules=[{"id": "deny-shell", "tool_name": "^shell$", "decision": "deny"}], default_action="allow",
         guardrail_name="tool-permission-guardrail", event_hook=GuardrailEventHooks.pre_call, default_on=True)]
+
+    seen = {}
+
+    def record_inner():
+        # Tee what reaches the error middleware from inside, to compare with what the client gets.
+        node = proxy_server.app.middleware_stack
+        while node is not None and type(node).__name__ != "ErrorTextMiddleware":
+            node = getattr(node, "app", None)
+        inner = node.app
+
+        async def recorder(scope, receive, send):
+            chunks = []
+
+            async def tee(message):
+                if message["type"] == "http.response.body":
+                    chunks.append(message.get("body", b""))
+                await send(message)
+
+            await inner(scope, receive, tee)
+            seen[scope.get("kubetee_case", scope["path"])] = b"".join(chunks).decode("utf-8", "replace")
+
+        node.app = recorder
 
     async def main():
         report = {}
@@ -963,6 +1008,27 @@ _REAL_BACKEND_PROBE = textwrap.dedent(
                                      json={"model": "g-stream", "stream": True, "messages": hi}) as r:
                 text = (await r.aread()).decode()
                 report["stream"] = {"status": r.status_code, "headers": dict(r.headers), "text": text}
+            record_inner()
+            async with client.stream("POST", "/v1/chat/completions", headers=headers,
+                                     json={"model": "g-okstream", "stream": True, "messages": hi}) as r:
+                text = (await r.aread()).decode()
+                report["normal_stream"] = {"status": r.status_code, "headers": dict(r.headers), "text": text,
+                                           "inner": seen.get("/v1/chat/completions")}
+            r = await client.post("/v1/responses", json={"model": "g-ok", "input": "hi"}, headers=headers)
+            report["responses"] = {"status": r.status_code, "headers": dict(r.headers), "text": r.text,
+                                   "inner": seen.get("/v1/responses")}
+            r = await client.get("/v1/responses/" + (r.json().get("id") or "none"), headers=headers)
+            report["responses_get"] = {"status": r.status_code, "headers": dict(r.headers), "text": r.text,
+                                       "inner": seen.get(r.request.url.path)}
+            r = await client.post("/v1/responses", json={"model": "g-down", "input": "hi"}, headers=headers)
+            report["responses_error"] = {"status": r.status_code, "headers": dict(r.headers), "text": r.text,
+                                         "inner": seen.get("/v1/responses")}
+            r = await client.post("/mcp/", headers={**headers, "accept": "application/json, text/event-stream"},
+                                  json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                                      "protocolVersion": "2025-06-18", "capabilities": {},
+                                      "clientInfo": {"name": "t", "version": "1"}}})
+            report["mcp"] = {"status": r.status_code, "headers": dict(r.headers), "text": r.text,
+                             "inner": seen.get("/mcp/")}
         report["first_middleware"] = proxy_server.app.user_middleware[0].cls.__name__
         report["middleware"] = [m.cls.__name__ for m in proxy_server.app.user_middleware]
         return report
@@ -1108,3 +1174,227 @@ def test_real_proxy_with_btauth_keeps_the_error_middleware_outermost(tmp_path):
     assert "GammaHotkeyMiddleware" in report["middleware"]
     assert report["first_middleware"] == "ErrorTextMiddleware"
     _no_leaks(report["g-bad"])
+
+
+def test_real_proxy_normal_stream_is_byte_for_byte_unchanged(real_proxy):
+    case = real_proxy["normal_stream"]
+    assert case["status"] == 200 and "Hello" in "".join(
+        json.loads(line[6:])["choices"][0]["delta"].get("content", "")
+        for line in case["text"].splitlines()
+        if line.startswith("data: {")
+    )
+    assert case["text"] == case["inner"]
+
+
+def test_real_proxy_responses_success_is_byte_for_byte_unchanged(real_proxy):
+    for name in ("responses", "responses_get"):
+        case = real_proxy[name]
+        assert case["text"] == case["inner"], name
+    assert real_proxy["responses"]["status"] == 200
+
+
+def test_real_proxy_responses_error_is_cleaned(real_proxy):
+    case = real_proxy["responses_error"]
+    assert case["status"] == 500
+    error = json.loads(case["text"])["error"]
+    assert error["message"].startswith("upstream connect error at the model backend")
+    _no_leaks(case)
+
+
+def test_real_proxy_mcp_call(real_proxy):
+    """The MCP gateway on the real proxy: the test key has no MCP servers, so the
+    gateway's own 403 ``{"detail": {"error": "..."}}`` comes back with its
+    actionable text intact (no MCP tool server runs in this test)."""
+    case = real_proxy["mcp"]
+    assert case["status"] == 403
+    assert json.loads(case["text"])["detail"]["error"].startswith("The key has no MCP servers granted")
+    assert case["text"] == case["inner"]  # nothing internal in it, so nothing was rewritten
+    _no_leaks(case)
+
+
+# --- second review (2026-12-14) ----------------------------------------------------------
+
+
+async def _asgi(app, scope_extra: dict | None = None, method: str = "POST", path: str = "/v1/chat/completions"):
+    """Run an ASGI app directly and return the messages it sent, in order."""
+    scope = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    scope.update(scope_extra or {})
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    await app(scope, receive, send)
+    return sent
+
+
+def _json_start(status: int, extra: list | None = None) -> dict:
+    return {
+        "type": "http.response.start",
+        "status": status,
+        "headers": [(b"content-type", b"application/json")] + (extra or []),
+    }
+
+
+def test_a_large_successful_responses_body_passes_through_untouched():
+    big = json.dumps(
+        {"id": "resp_1", "object": "response", "status": "completed", "output_text": "x" * (et.BUFFER_MAX + 10)}
+    )
+    chunks = [big[i : i + 65536].encode() for i in range(0, len(big), 65536)]
+
+    async def app(scope, receive, send):
+        await send(_json_start(200, [(b"content-length", str(len(big)).encode())]))
+        for index, chunk in enumerate(chunks):
+            await send({"type": "http.response.body", "body": chunk, "more_body": index < len(chunks) - 1})
+
+    sent = asyncio.run(_asgi(et.ErrorTextMiddleware(app), path="/v1/responses"))
+    assert sent[0]["type"] == "http.response.start"
+    assert b"".join(m.get("body", b"") for m in sent[1:]) == big.encode()
+    assert dict(sent[0]["headers"])[b"content-length"] == str(len(big)).encode()
+
+
+def test_a_successful_body_without_a_failure_marker_is_not_parsed(monkeypatch):
+    monkeypatch.setattr(et.json, "loads", _boom)
+    body = b'{"id": "resp_1", "object": "response", "status": "completed"}'
+
+    async def responses(request: Request):
+        from starlette.responses import Response
+
+        return Response(body, media_type="application/json")
+
+    response = asyncio.run(_post(_app([Route("/v1/responses", responses, methods=["POST"])]), "/v1/responses"))
+    assert response.content == body
+
+
+def test_a_cleaner_failure_on_a_failed_200_object_keeps_the_object(monkeypatch):
+    monkeypatch.setattr(et, "clean_message", _boom)
+    failed = {
+        "id": "resp_1",
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "server_error", "message": "x"},
+    }
+
+    async def responses(request: Request):
+        return JSONResponse(failed)
+
+    response = asyncio.run(_post(_app([Route("/v1/responses", responses, methods=["POST"])]), "/v1/responses"))
+    assert response.status_code == 200 and response.json() == failed
+
+
+def test_an_oversized_error_body_becomes_a_generic_error():
+    async def app(scope, receive, send):
+        await send(_json_start(500))
+        for _ in range(20):
+            await send({"type": "http.response.body", "body": b"x" * 65536 + b"svc.cluster.local", "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    sent = asyncio.run(_asgi(et.ErrorTextMiddleware(app)))
+    body = b"".join(m.get("body", b"") for m in sent[1:])
+    assert sent[0]["status"] == 500 and json.loads(body)["error"]["message"] == et.FAILED_MESSAGE
+
+
+def test_a_non_body_message_is_never_sent_before_the_start():
+    async def app(scope, receive, send):
+        await send(_json_start(400))
+        await send({"type": "http.response.body", "body": b'{"error": {"mess', "more_body": True})
+        await send({"type": "http.response.trailers", "headers": [], "more_trailers": False})
+
+    sent = asyncio.run(_asgi(et.ErrorTextMiddleware(app)))
+    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body", "http.response.trailers"]
+
+
+def test_a_stream_loses_its_content_length():
+    async def app(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream"), (b"content-length", b"10")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"data: {}\n\n", "more_body": False})
+
+    sent = asyncio.run(_asgi(et.ErrorTextMiddleware(app)))
+    assert b"content-length" not in dict(sent[0]["headers"])
+
+
+@pytest.mark.parametrize(
+    "extra", [{"root_path": "/gw", "path": "/gw/v1/chat/completions"}, {"path": "//v1//chat/completions"}]
+)
+def test_route_matching_uses_the_routed_path(extra):
+    async def app(scope, receive, send):
+        await send(_json_start(500))
+        await send(
+            {
+                "type": "http.response.body",
+                "body": json.dumps({"error": {"message": LEAK}}).encode(),
+                "more_body": False,
+            }
+        )
+
+    sent = asyncio.run(_asgi(et.ErrorTextMiddleware(app), extra))
+    assert b"firecrawl.svc" not in sent[1]["body"]
+
+
+@pytest.mark.parametrize(
+    "message, status",
+    [
+        (
+            "[{'type': 'string_too_long', 'loc': ('body', 'stop'), 'msg': 'too long', 'input': 'prompt is too long'}]",
+            400,
+        ),
+        ("The value 'maximum context length' is not a valid stop sequence (got 'maximum context length')", 400),
+        (
+            "Error code: 429 - {'error': {'message': \"echo {'code': 'context_length_exceeded'}\", 'type': 'rate_limit'}}",
+            429,
+        ),
+        ("Error code: 429 - {'error': {'message': 'slow down', 'code': 'context_length_exceeded'}}", 429),
+        ("This model's maximum context length is 8192 tokens.", 429),
+    ],
+)
+def test_the_code_is_not_inferred_from_echoes_or_wrong_statuses(message, status):
+    payload = {"error": {"message": message, "type": "x", "param": None, "code": str(status)}}
+    et.clean_payload(payload, _ctx(status))
+    assert payload["error"]["code"] == str(status)
+
+
+def test_the_envelope_code_member_is_read():
+    message = "Error code: 429 - {'error': {'message': 'slow down', 'code': 'rate_limit_exceeded'}}"
+    payload = {"error": {"message": message, "type": "throttling_error", "param": None, "code": "429"}}
+    et.clean_payload(payload, _ctx(429))
+    assert payload["error"]["code"] == "rate_limit_exceeded"
+
+
+def test_a_failed_tool_result_keeps_the_tools_own_report():
+    report = (
+        'Traceback (most recent call last):\n  File "/home/alice/src/main.py", line 3, in <module>\n'
+        "    main()\nZeroDivisionError: division by zero\nfetched from http://sglang-kimi.nim.svc:30000/v1"
+    )
+    payload = {"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"type": "text", "text": report}]}}
+    et.clean_payload(payload, _ctx(200))
+    text = payload["result"]["content"][0]["text"]
+    assert "Traceback" in text and '/home/alice/src/main.py", line 3' in text and "ZeroDivisionError" in text
+    assert "svc" not in text
+
+
+@pytest.mark.parametrize("host", ["llm.kubetee.ai", "staging-llm.kubetee.ai", "kbs.kubetee.ai", "docs.kubetee.ai"])
+def test_public_kubetee_hosts_stay(host):
+    assert host in et.clean_message(f"See https://{host}/v1/models and {host} for details.")[0]
+
+
+def test_backend_serving_hosts_bare_services_and_ipv6_urls_go():
+    text, _ = et.clean_message(
+        "at https://kimi.na-us-dallas-132.inference.kubetee.ai/v1, http://sglang-kimi:30000/v1 and http://[fd00::7]:8000/x"
+    )
+    assert "inference.kubetee" not in text and "sglang-kimi" not in text and "fd00" not in text
+
+
+@pytest.mark.parametrize(
+    "message", ["File not found: /home/alice/src/main.py", "File not found: src/main.py", "Cannot open /tmp/job/run.py"]
+)
+def test_client_source_paths_stay(message):
+    assert et.clean_message(message)[0] == message

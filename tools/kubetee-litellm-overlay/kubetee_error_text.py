@@ -24,19 +24,25 @@ passthrough and the MCP gateway):
 - JSON error bodies (``{"error": {...}}``, ``{"error": "..."}``, Anthropic's
   ``{"type": "error", "error": {...}}``, FastAPI ``{"detail": ...}`` and
   ``{"detail": {"error": ...}}``), ``data:`` error frames in event streams, a
-  Responses object with ``status: failed``, and MCP JSON-RPC errors and failed
-  tool results: ``message`` keeps the field and the reason ("messages[0].role:
+  Responses object with ``status: failed``, and MCP JSON-RPC errors (a failed
+  tool result is the tool's own report: only in-cluster hosts are removed from
+  it): ``message`` keeps the field and the reason ("messages[0].role:
   'role' must be one of … (got 'wizard')", "max_completion_tokens is too large:
   99999999. This model supports at most 1048576 completion tokens.") and loses
   the items above. The HTTP status and ``type`` are never changed, so client
   retry logic keeps working. ``code`` is changed only when it merely echoes the
-  HTTP status and the provider gave its own token (``context_length_exceeded``,
-  also inferred from a 400 context-length message). ``param`` is filled when the
+  HTTP status and the provider's envelope has its own ``code`` member
+  (``rate_limit_exceeded``); a 400 or 413 whose reason (the client's echoed
+  values removed) says the context length was exceeded gets
+  ``context_length_exceeded``. ``param`` is filled when the
   reason names exactly one field. ``provider_specific_fields`` (a copy of the
   raw provider error) keeps only a guardrail's ``detection_message``,
   ``guardrail_name`` and ``guardrail_mode``; the detection message is also added
   to ``message``. A client's own echoed value stays, cut to 60 characters; its
-  own paths and version strings stay. The shape stays: a string error stays a
+  own paths (under /home and /tmp, or relative outside engine packages) and
+  version strings stay, and so do public KubeTEE names (``llm.kubetee.ai``,
+  ``kbs.kubetee.ai``); backend serving names (``*.inference.kubetee.ai``),
+  cluster names, bare service URLs and private addresses go. The shape stays: a string error stays a
   string, a JSON-RPC error keeps only its members.
 - Every error object carries ``request_id``: the response's ``x-litellm-call-id``
   (added when LiteLLM set none). One WARNING line on the ``LiteLLM Proxy``
@@ -61,7 +67,11 @@ Admin and management routes are not rewritten: an operator's write refusal
 full text.
 
 Event streams are not buffered: a frame passes as soon as its line is
-complete, and only lines that carry an error object are parsed.
+complete, and only lines that carry an error object are parsed. A successful
+JSON body on a route that can report a failure in a 200 (Responses, MCP) is
+buffered only up to 1 MiB and parsed only if it contains a failure marker;
+a larger one passes through untouched. If cleaning a 200 body fails, the
+original body is sent: the client's SDK keeps its schema.
 
 It stays the outermost user middleware even when another is added later with
 ``add_middleware`` (the opt-in btauth/1 middleware is): the order is fixed when
@@ -101,6 +111,10 @@ ECHO_MAX: Final = 60
 # Cleaning works on at most this much text (bounded regex work per error); the
 # reason a client needs is at the start.
 CLEAN_MAX: Final = 16384
+# A successful body on a route that can report a failure in a 200 is buffered
+# up to this size; a larger one passes through untouched. An error body larger
+# than this is replaced by a generic error.
+BUFFER_MAX: Final = 1 << 20
 
 # Client routes: inference after an optional /v1, /openai/deployments/<name> or
 # /engines/<name> prefix, search tools, batches, files, vector stores, the
@@ -149,7 +163,9 @@ _INTERNAL_PATH: Final = re.compile(
     r"|run|etc|proc|dev|nix)/[^\s'\"`,;)\]]*"
 )
 _HOST_SUFFIXES: Final = (
-    ".kubetee.ai",
+    # Backend serving endpoints only: public names (llm., staging-llm., kbs.,
+    # docs.) stay readable in a message.
+    ".inference.kubetee.ai",
     ".svc",
     ".svc.cluster.local",
     ".cluster.local",
@@ -161,7 +177,7 @@ _HOST_SUFFIXES: Final = (
 )
 _URL: Final = re.compile(r"\b(?:https?|wss?|grpcs?)://[^\s'\"`<>)\]]+")
 _HOSTNAME: Final = re.compile(
-    r"(?<![\w.@/-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:kubetee\.ai|svc(?:\.cluster\.local)?|cluster\.local"
+    r"(?<![\w.@/-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:inference\.kubetee\.ai|svc(?:\.cluster\.local)?|cluster\.local"
     r"|internal|redpill\.ai|chutes\.ai)(?::\d+)?(?![\w.-])",
     re.I,
 )
@@ -186,8 +202,8 @@ FAILED_MESSAGE: Final = "The request failed. Quote the request_id when contactin
 KEPT_PROVIDER_FIELDS: Final = ("detection_message", "guardrail_name", "guardrail_mode")
 _CODE_TOKEN: Final = re.compile(r"""["']code["']\s*:\s*["']([A-Za-z][\w.-]{2,63})["']""")
 _CONTEXT_LENGTH: Final = re.compile(
-    r"maximum context length|context length exceeded|context_length_exceeded|exceeds? the context window"
-    r"|prompt is too long",
+    r"maximum context length|context length exceeded|exceeds? the (?:model's )?context window"
+    r"|prompt is too long: \d+ tokens",
     re.I,
 )
 
@@ -381,12 +397,39 @@ def _strip_chain(text: str) -> str:
         text = stripped
 
 
+_CLIENT_ROOTS: Final = ("/home/", "/tmp/", "~/")
+# Relative paths inside serving engines and libraries (sglang/srt/..., vllm/...,
+# site-packages): removed even without a line number.
+_ENGINE_PACKAGE: Final = re.compile(
+    r"(?:[\w.-]+[/\\])*?(?:sglang|vllm|vllm_omni|sgl_kernel|litellm|torch|transformers|xgrammar|flashinfer|triton"
+    r"|fastapi|starlette|uvicorn|pydantic|openai|httpx|aiohttp|site-packages|dist-packages|python3?(?:\.\d+)?)[/\\]"
+)
+
+
+def _source_path(match: re.Match[str]) -> str:
+    """Remove an engine source path; a client's own file (/home, /tmp, or relative without a line) stays."""
+    token = match.group(0)
+    if not _SOURCE_EXT.search(token):
+        return token
+    path = token.strip()
+    if path.startswith(_CLIENT_ROOTS):
+        return token
+    absolute = path.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", path) is not None
+    if not absolute and re.search(r":\d+:?$", path) is None and not _ENGINE_PACKAGE.match(path):
+        return token  # src/main.py: a relative file named by the client
+    return ""
+
+
 def _hidden_host(host: str) -> bool:
     host = host.lower().split(":", 1)[0].rstrip(".")
     if host in _PUBLIC_LITELLM_HOSTS:
         return False
     # ``redacted``: kubetee_privacy has already replaced the host in this text.
     if host in ("localhost", "redacted") or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
+        return True
+    if host.startswith("["):  # an IPv6 literal
+        return True
+    if "." not in host:  # a bare in-cluster service name (http://sglang-kimi:30000)
         return True
     return any(host == suffix.lstrip(".") or host.endswith(suffix) for suffix in _HOST_SUFFIXES)
 
@@ -395,6 +438,8 @@ def _scrub_hosts(text: str) -> str:
     def url(match: re.Match[str]) -> str:
         value = match.group(0)
         host = re.sub(r"^[a-z]+://(?:[^@/]*@)?", "", value, flags=re.I).split("/", 1)[0]
+        if host.startswith("["):
+            host = host.split("]", 1)[0] + "]"
         return "the model backend" if _hidden_host(host) else value
 
     def ipv4(match: re.Match[str]) -> str:
@@ -504,7 +549,7 @@ def clean_message(
     text = _ROUTER_LINES.sub("", text)
     text = _LOG_STAMP.sub("", text)
     text = _scrub_hosts(text)
-    text = _PATH_TOKEN.sub(lambda m: "" if _SOURCE_EXT.search(m.group(0)) else m.group(0), text)
+    text = _PATH_TOKEN.sub(_source_path, text)
     text = _INTERNAL_PATH.sub("", text)
     if backend_model:
         bare = backend_model.split("/", 1)[1] if "/" in backend_model else backend_model
@@ -589,17 +634,48 @@ def _log_rewrite(message: str, error: dict[str, Any], ctx: _Context) -> None:
     )
 
 
-def provider_code(message: str, status: int) -> str | None:
-    """The provider's own error code token in ``message`` (``context_length_exceeded``), or None.
+_TOKEN: Final = re.compile(r"[A-Za-z][\w.-]{2,63}")
+# A client's value echoed back: "(got …)", or a quoted string ('…' or "…" that
+# opens and closes at a word boundary, so "model's" is not a quote).
+_ECHO: Final = re.compile(r"""\(got [^)]*\)|(?<!\w)'[^'\n]*'(?!\w)|(?<!\w)"[^"\n]*"(?!\w)""")
+
+
+def _envelope_code(message: str) -> str | None:
+    """The ``code`` member of the provider's own error envelope in ``message``, never text inside it."""
+    text = _strip_chain(message[:CLEAN_MAX].split(_ROUTER_OUTCOME, 1)[0].strip())
+    if _ENVELOPE.match(text):
+        text = _strip_chain(_ENVELOPE.sub("", text, count=1).strip())
+    if not text.startswith("{"):
+        return None
+    decoded = _decode(text)
+    if not isinstance(decoded, dict):
+        return None
+    inner = decoded.get("error")
+    code = inner.get("code") if isinstance(inner, dict) else decoded.get("code")
+    if isinstance(code, str) and _TOKEN.fullmatch(code) and not code.isdigit():
+        return code
+    return None
+
+
+def provider_code(message: str, status: int, cleaned: str | None = None, param: str | None = None) -> str | None:
+    """The provider's own error code for this error (``context_length_exceeded``), or None.
 
     LiteLLM sets ``code`` to the HTTP status, so the provider's token survives
-    only in the text this module rewrites.
+    only in the text this module rewrites. It is read from the provider's
+    envelope (a structured ``code`` member), never from text that may quote the
+    request. A context-length error is also recognised from the cleaned
+    message on a 400 or 413 that is not a request-validation error, with the
+    client's echoed values removed.
     """
-    match = _CODE_TOKEN.search(message[:CLEAN_MAX])
-    if match and not match.group(1).isdigit():
-        return match.group(1)
-    if status == 400 and _CONTEXT_LENGTH.search(message[:CLEAN_MAX]):
-        return "context_length_exceeded"
+    token = _envelope_code(message)
+    if token == "context_length_exceeded" and status not in (400, 413):
+        token = None
+    if token:
+        return token
+    if status in (400, 413) and param is None:
+        reason = _ECHO.sub("", cleaned if cleaned is not None else clean_message(message)[0])
+        if _CONTEXT_LENGTH.search(reason):
+            return "context_length_exceeded"
     return None
 
 
@@ -632,7 +708,7 @@ def _clean_error_object(error: dict[str, Any], ctx: _Context, *, add_request_id:
             error["message"] = cleaned
             changed = True
             _log_rewrite(message, error, ctx)
-        token = provider_code(message, ctx.status)
+        token = provider_code(message, ctx.status, cleaned, param)
         if add_request_id and token and _status_echo(error.get("code"), ctx.status):
             error["code"] = token
             changed = True
@@ -675,7 +751,9 @@ def _clean_jsonrpc(payload: dict[str, Any], ctx: _Context) -> bool:
     if isinstance(result, dict) and result.get("isError") is True:
         for item in result.get("content") or []:
             if isinstance(item, dict) and isinstance(item.get("text"), str):
-                cleaned = _clean_text(item["text"], ctx)
+                # The tool's own report (a program's traceback, its paths) is the
+                # tool's content, not gateway internals: only in-cluster hosts go.
+                cleaned = _scrub_hosts(item["text"])
                 if cleaned != item["text"]:
                     _log_rewrite(item["text"], {"type": "mcp_tool_error"}, ctx)
                     item["text"] = cleaned
@@ -754,7 +832,12 @@ def _generic_error(original: object, ctx: _Context) -> dict[str, Any]:
     return {"error": error}
 
 
+_FAILURE_MARKERS: Final = (b'"failed"', b'"error"', b'"isError"')
+
+
 def clean_json_body(body: bytes, ctx: _Context, *, success: bool = False) -> bytes:
+    if success and not any(marker in body for marker in _FAILURE_MARKERS):
+        return body  # most 200 bodies: not parsed at all
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -767,7 +850,7 @@ def clean_json_body(body: bytes, ctx: _Context, *, success: bool = False) -> byt
     except Exception as exc:  # noqa: BLE001 - the client gets a safe body with the original status
         _failure_log(ctx, exc)
         if success:
-            return body if b'"error"' not in body and b'"isError"' not in body else _generic_bytes(payload, ctx)
+            return body  # a 200 object keeps its schema; replacing it would break the client's SDK
         return _generic_bytes(payload, ctx)
 
 
@@ -820,6 +903,15 @@ def _dropped(name: bytes) -> bool:
     return lowered in DROPPED_HEADERS or lowered.startswith(DROPPED_HEADER_PREFIXES)
 
 
+def _route_path(scope: dict[str, Any]) -> str:
+    """The path the router matches: ``root_path`` removed, repeated slashes collapsed."""
+    path = scope.get("path") or ""
+    root = scope.get("root_path") or ""
+    if root and path.startswith(root):
+        path = path[len(root) :]
+    return re.sub(r"/{2,}", "/", path) or "/"
+
+
 class ErrorTextMiddleware:
     """Clean client-facing error text on client routes; drop backend-identifying headers everywhere."""
 
@@ -832,18 +924,30 @@ class ErrorTextMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        path = scope.get("path") or ""
+        path = _route_path(scope)
         rewrite = is_inference_path(path)
         errors_in_200 = rewrite and bool(_ERRORS_IN_200.match(path))
         mode: str | None = None
         success = False
+        overflow = False
         ctx: _Context | None = None
         held_start: dict[str, Any] | None = None
         buffered: list[bytes] = []
+        size = 0
         pending = b""
 
+        async def release_raw() -> None:
+            """Send the held start and the buffered chunks unchanged, then pass through."""
+            nonlocal mode, held_start
+            assert held_start is not None
+            await send(held_start)
+            held_start, mode = None, None
+            for chunk in buffered:
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            buffered.clear()
+
         async def wrapped(message: dict[str, Any]) -> None:
-            nonlocal mode, ctx, held_start, pending, success
+            nonlocal mode, ctx, held_start, pending, success, overflow, size
             kind = message.get("type")
             if kind == "http.response.start":
                 headers = [(bytes(k), bytes(v)) for k, v in message.get("headers") or []]
@@ -856,6 +960,8 @@ class ErrorTextMiddleware:
                 if rewrite and not encoded:
                     if "text/event-stream" in content_type:
                         mode = "sse"
+                        # Rewritten frames change the length; a stream is sent chunked.
+                        headers = [(k, v) for k, v in headers if k.lower() != b"content-length"]
                     elif "json" in content_type and (status >= 400 or errors_in_200):
                         mode = "json"
                         success = status < 400
@@ -873,16 +979,38 @@ class ErrorTextMiddleware:
                     return
                 await send(message)
                 return
-            if kind != "http.response.body" or mode is None or ctx is None:
+            if kind != "http.response.body":
+                if mode == "json" and held_start is not None:
+                    # Trailers or a path send before the body ended: never reorder
+                    # them ahead of the start; what is held goes out unchanged.
+                    await release_raw()
+                await send(message)
+                return
+            if mode is None or ctx is None:
                 await send(message)
                 return
             body = message.get("body", b"") or b""
             more = bool(message.get("more_body", False))
             if mode == "json":
-                buffered.append(body)
+                size += len(body)
+                if size > BUFFER_MAX:
+                    if success:
+                        # A large successful body is not an error report: pass it through.
+                        buffered.append(body)
+                        await release_raw()
+                        if not more:
+                            await send({"type": "http.response.body", "body": b"", "more_body": False})
+                        return
+                    overflow = True
+                elif not overflow:
+                    buffered.append(body)
                 if more:
                     return
-                cleaned = clean_json_body(b"".join(buffered), ctx, success=success)
+                if overflow:
+                    _failure_log(ctx, OverflowError("error body larger than BUFFER_MAX"))
+                    cleaned = json.dumps(_generic_error(None, ctx)).encode("utf-8")
+                else:
+                    cleaned = clean_json_body(b"".join(buffered), ctx, success=success)
                 assert held_start is not None
                 headers = [(k, v) for k, v in held_start["headers"] if k.lower() != b"content-length"]
                 headers.append((b"content-length", str(len(cleaned)).encode("latin-1")))
