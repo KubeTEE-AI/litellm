@@ -1031,6 +1031,9 @@ _REAL_BACKEND_PROBE = textwrap.dedent(
                              "inner": seen.get("/mcp/")}
         report["first_middleware"] = proxy_server.app.user_middleware[0].cls.__name__
         report["middleware"] = [m.cls.__name__ for m in proxy_server.app.user_middleware]
+        import kubetee_privacy
+
+        report["privacy_serving"] = kubetee_privacy.is_serving()
         return report
 
     print("ERRTEXT " + json.dumps(asyncio.run(main())))
@@ -1091,7 +1094,11 @@ def _run_real_proxy(tmp_path, extra_env: dict[str, str] | None = None) -> dict:
     )
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
     line = next(line for line in result.stdout.splitlines() if line.startswith("ERRTEXT "))
-    return json.loads(line.removeprefix("ERRTEXT "))
+    report = json.loads(line.removeprefix("ERRTEXT "))
+    report["process_output"] = (
+        "\n".join(out for out in result.stdout.splitlines() if not out.startswith("ERRTEXT ")) + "\n" + result.stderr
+    )
+    return report
 
 
 @pytest.fixture(scope="module")
@@ -1427,3 +1434,13 @@ def test_backend_serving_hosts_bare_services_and_ipv6_urls_go():
 )
 def test_client_source_paths_stay(message):
     assert et.clean_message(message)[0] == message
+
+
+def test_real_proxy_runs_with_the_stdout_scrub_of_kubetee_privacy(real_proxy):
+    """kubetee_privacy v4 (stdout-exception-text) is active in the same process: the
+    client bodies above are this module's output, and the process output carries
+    none of the backend's error text (the two act on different outputs)."""
+    assert real_proxy["privacy_serving"] is True
+    output = real_proxy["process_output"]
+    for marker in ("kimi-0.kimi.svc.cluster.local", "sglang/srt/entrypoints", "maximum context length is 8192"):
+        assert marker not in output, marker
