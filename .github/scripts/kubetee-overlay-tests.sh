@@ -114,6 +114,9 @@ spec() {
         # The entrypoint's assertion lines in fresh interpreters, with the sitecustomize hooks.
         test_kubetee_entrypoint_asserts.py)
           NET=off ;;
+        # Imports the real proxy with the sitecustomize hook (error text middleware).
+        test_kubetee_error_text.py)
+          NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;
       esac ;;

@@ -1,0 +1,156 @@
+[
+ {
+  "case": "invalid_role",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/moonshotai/kimi-k3.1-pro",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - 2 validation errors:\\n  {'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}\\n  {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}\\n\\n  File \\\"/sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py\\\", line 1914, in openai_v1_chat_completions\\n    POST /v1/chat/completions [{'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}, {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}]\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - 2 validation errors:\\n  {'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}\\n  {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}\\n\\n  File \\\"/sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py\\\", line 1890, in openai_v1_chat_completions\\n    POST /v1/chat/completions [{'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}, {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}]\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "invalid_response_format",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/moonshotai/kimi-k3.1-pro",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Failed to compile json grammar: [17:21:03] /project/cpp/json_schema_converter.cc:4175: Unsupported type \\\"notatype\\\"\\n\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - Failed to compile json grammar: [17:21:36] /project/cpp/json_schema_converter.cc:4175: Unsupported type \\\"notatype\\\"\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "invalid_tool_schema",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/moonshotai/kimi-k3.1-pro",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Tool 0 function has invalid 'parameters' schema: 12 is not valid under any of the given schemas\\n\\nFailed validating 'anyOf' in metaschema['allOf'][1]['properties']['properties']['additionalProperties']['$dynamicRef']['allOf'][3]['properties']['type']:\\n    {'anyOf': [{'$ref': '#/$defs/simpleTypes'},\\n               {'type': 'array',\\n                'items': {'$ref': '#/$defs/simpleTypes'},\\n                'minItems': 1,\\n                'uniqueItems': True}]}\\n\\nOn schema['properties']['a']['type']:\\n    12\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - Tool 0 function has invalid 'parameters' schema: 12 is not valid under any of the given schemas\\n\\nFailed validating 'anyOf' in metaschema['allOf'][1]['properties']['properties']['additionalProperties']['$dynamicRef']['allOf'][3]['properties']['type']:\\n    {'anyOf': [{'$ref': '#/$defs/simpleTypes'},\\n               {'type': 'array',\\n                'items': {'$ref': '#/$defs/simpleTypes'},\\n                'minItems': 1,\\n                'uniqueItems': True}]}\\n\\nOn schema['properties']['a']['type']:\\n    12\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "max_tokens_too_large",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/moonshotai/kimi-k3.1-pro",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - max_completion_tokens is too large: 99999999.This model supports at most 1048576 completion tokens.\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - max_completion_tokens is too large: 99999999.This model supports at most 1048576 completion tokens.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "unknown_model",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": null,
+  "body": "{\"error\":{\"message\":\"/chat/completions: Invalid model name passed in model=nope/not-a-model-tee. Call `/v1/models` to view available models for your key.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\",\"provider_specific_fields\":{\"error\":\"/chat/completions: Invalid model name passed in model=nope/not-a-model-tee. Call `/v1/models` to view available models for your key.\"}}}"
+ },
+ {
+  "case": "wrong_content_type",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": null,
+  "body": "{\"error\":{\"message\":\"Invalid JSON payload: unexpected character, expected a JSON value: line 1 column 1 (char 0)\",\"type\":\"invalid_request_error\",\"param\":\"request_body\",\"code\":\"400\"}}"
+ },
+ {
+  "case": "bad_json",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": null,
+  "body": "{\"error\":{\"message\":\"Invalid JSON payload: unexpected character, expected a string key: line 1 column 2 (char 1)\",\"type\":\"invalid_request_error\",\"param\":\"request_body\",\"code\":\"400\"}}"
+ },
+ {
+  "case": "stream_invalid_role",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/moonshotai/kimi-k3.1-pro",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - 2 validation errors:\\n  {'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}\\n  {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}\\n\\n  File \\\"/sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py\\\", line 1914, in openai_v1_chat_completions\\n    POST /v1/chat/completions [{'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}, {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}]\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - 2 validation errors:\\n  {'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}\\n  {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}\\n\\n  File \\\"/sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py\\\", line 1890, in openai_v1_chat_completions\\n    POST /v1/chat/completions [{'type': 'value_error', 'loc': ('body', 'messages', 0, 'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]', 'role'), 'msg': \\\"Value error, 'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\", 'input': 'wizard', 'ctx': {'error': ValueError(\\\"'role' must be one of 'system', 'assistant', 'tool', 'function', 'developer', 'latest_reminder', 'root' (case-insensitive).\\\")}}, {'type': 'literal_error', 'loc': ('body', 'messages', 0, 'ChatCompletionMessageUserParam', 'role'), 'msg': \\\"Input should be 'user'\\\", 'input': 'wizard', 'ctx': {'expected': \\\"'user'\\\"}}]\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "stream_max_tokens",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/moonshotai/kimi-k3.1-pro",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - max_completion_tokens is too large: 99999999.This model supports at most 1048576 completion tokens.\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - max_completion_tokens is too large: 99999999.This model supports at most 1048576 completion tokens.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "image_bad_n",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": null,
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - 1 validation error:\\n  {'type': 'less_than_equal', 'loc': 'body.n', 'msg': 'Input should be less than or equal to 10', 'input': '500', 'ctx': {'le': 10}}\\n\\nLiteLLM: model group 'minimaxai/minimax-h3-image-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":\"body.n\",\"code\":\"400\"}}"
+ },
+ {
+  "case": "max_tokens[z-ai/glm-5.3-flash-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/z-ai/glm-5.3-flash",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Provider failed for model 'z-ai/glm-5.3-flash': max_tokens=99999999 cannot be greater than max_model_len=1048576. Please request fewer output tokens. (parameter=max_tokens, value=99999999)\\n\\nLiteLLM: model group 'z-ai/glm-5.3-flash-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "invalid_role[qwen/qwen4-35b-a3b-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/Qwen/Qwen4-35B-A3B-TEE",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Error code: 400 - {'detail': 'Invalid request: Invalid request: {\\\"detail\\\":{\\\"object\\\":\\\"error\\\",\\\"message\\\":\\\"2 validation errorREDACTED  {\\\\'type\\\\': \\\\'value_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Value error, \\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'error\\\\': ValueError(\\\\\\\\\\\"\\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\")}}\\\\\\\\n  {\\\\'type\\\\': \\\\'literal_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'ChatCompletionMessageUserParam\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Input should be \\\\'user\\\\'\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'expected\\\\': \\\\\\\\\\\"\\\\'user\\\\'\\\\\\\\\\\"}}\\\\\\\\n\\\\\\\\n  File \\\\\\\\\\\"/sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py\\\\\\\\\\\", line 1901, in openai_v1_chat_completions\\\\\\\\n    POST /v1/chat/completions [{\\\\'type\\\\': \\\\'value_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Value error, \\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'error\\\\': ValueError(\\\\\\\\\\\"\\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\")}}, {\\\\'type\\\\': \\\\'literal_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'ChatCompletionMessageUserParam\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Input should be \\\\'user\\\\'\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'expected\\\\': \\\\\\\\\\\"\\\\'user\\\\'\\\\\\\\\\\"}}]\\\",\\\"type\\\":\\\"Bad Request\\\",\\\"param\\\":null,\\\"code\\\":400}}'}\\n\\nLiteLLM: model group 'qwen/qwen4-35b-a3b-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "max_tokens[qwen/qwen4-35b-a3b-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/Qwen/Qwen4-35B-A3B-TEE",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Error code: 400 - {'detail': 'Invalid request: Invalid request: {\\\"detail\\\":{\\\"object\\\":\\\"error\\\",\\\"message\\\":\\\"Requested token count exceeds the model\\\\'s maximum context length of 1048576 tokens. You requested a total of 100000026 tokens: 27 tokens from the input messages and 99999999 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit.\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"param\\\":null,\\\"code\\\":400}}'}\\n\\nLiteLLM: model group 'qwen/qwen4-35b-a3b-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "invalid_role[google/gemma-4-31b-turbo-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/google/gemma-4-31B-turbo-TEE",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Error code: 400 - {'detail': 'Invalid request: Invalid request: {\\\"detail\\\":{\\\"object\\\":\\\"error\\\",\\\"message\\\":\\\"2 validation errorREDACTED  {\\\\'type\\\\': \\\\'value_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Value error, \\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'error\\\\': ValueError(\\\\\\\\\\\"\\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\")}}\\\\\\\\n  {\\\\'type\\\\': \\\\'literal_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'ChatCompletionMessageUserParam\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Input should be \\\\'user\\\\'\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'expected\\\\': \\\\\\\\\\\"\\\\'user\\\\'\\\\\\\\\\\"}}\\\\\\\\n\\\\\\\\n  File \\\\\\\\\\\"/sgl-workspace/sglang/python/sglang/srt/entrypoints/http_server.py\\\\\\\\\\\", line 1901, in openai_v1_chat_completions\\\\\\\\n    POST /v1/chat/completions [{\\\\'type\\\\': \\\\'value_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'function-after[validate_assistant_tool_call_names(), ChatCompletionMessageGenericParam]\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Value error, \\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'error\\\\': ValueError(\\\\\\\\\\\"\\\\'role\\\\' must be one of \\\\'system\\\\', \\\\'assistant\\\\', \\\\'tool\\\\', \\\\'function\\\\', \\\\'developer\\\\', \\\\'latest_reminder\\\\', \\\\'root\\\\' (case-insensitive).\\\\\\\\\\\")}}, {\\\\'type\\\\': \\\\'literal_error\\\\', \\\\'loc\\\\': (\\\\'body\\\\', \\\\'messages\\\\', 0, \\\\'ChatCompletionMessageUserParam\\\\', \\\\'role\\\\'), \\\\'msg\\\\': \\\\\\\\\\\"Input should be \\\\'user\\\\'\\\\\\\\\\\", \\\\'input\\\\': \\\\'wizard\\\\', \\\\'ctx\\\\': {\\\\'expected\\\\': \\\\\\\\\\\"\\\\'user\\\\'\\\\\\\\\\\"}}]\\\",\\\"type\\\":\\\"Bad Request\\\",\\\"param\\\":null,\\\"code\\\":400}}'}\\n\\nLiteLLM: model group 'google/gemma-4-31b-turbo-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "max_tokens[google/gemma-4-31b-turbo-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/google/gemma-4-31B-turbo-TEE",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Error code: 400 - {'detail': 'Invalid request: Invalid request: {\\\"detail\\\":{\\\"object\\\":\\\"error\\\",\\\"message\\\":\\\"Requested token count exceeds the model\\\\'s maximum context length of 262144 tokens. You requested a total of 100000020 tokens: 21 tokens from the input messages and 99999999 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit.\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"param\\\":null,\\\"code\\\":400}}'}\\n\\nLiteLLM: model group 'google/gemma-4-31b-turbo-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "invalid_role[decisionmodels/reax-1.4-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "example_provider/backend-x",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: Unmapped LLM provider for this endpoint. You passed model=backend-x, custom_llm_provider=example_provider. Check supported provider and route: https://docs.litellm.ai/docs/providers\\n\\nLiteLLM: model group 'decisionmodels/reax-1.4-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "max_tokens[decisionmodels/reax-1.4-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "example_provider/backend-x",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: Unmapped LLM provider for this endpoint. You passed model=backend-x, custom_llm_provider=example_provider. Check supported provider and route: https://docs.litellm.ai/docs/providers\\n\\nLiteLLM: model group 'decisionmodels/reax-1.4-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "invalid_role[amazon/ergo-1.0-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/Amazon-FMR/Ergo-TEE",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Error code: 400 - {'detail': 'Invalid request: Invalid request: {\\\"detail\\\":{\\\"error\\\":{\\\"message\\\":\\\"Ergo chat does not support role \\\\'wizard\\\\'\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"param\\\":null,\\\"code\\\":400}}}'}\\n\\nLiteLLM: model group 'amazon/ergo-1.0-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "max_tokens[amazon/ergo-1.0-tee]",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/Amazon-FMR/Ergo-TEE",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Error code: 400 - {'detail': 'Invalid request: Invalid request: {\\\"detail\\\":{\\\"error\\\":{\\\"message\\\":\\\"max_tokens=99999999 cannot be greater than max_model_len=1048576. Please request fewer output tokens. (parameter=max_tokens, value=99999999)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"param\\\":\\\"max_tokens\\\",\\\"code\\\":400}}}'}\\n\\nLiteLLM: model group 'amazon/ergo-1.0-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "embeddings_bad_input",
+  "status": 422,
+  "content_type": "application/json",
+  "backend_model": "openai/sentence-transformers/all-minilm-l6-v2",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - Error code: 422 - {'error': {'message': 'The request was rejected as invalid', 'type': 'invalid_request_error', 'code': None, 'param': None}}\\n\\nLiteLLM: model group 'sentence-transformers/all-minilm-l6-v2-tee' failed with the error above and no fallback model group was found for it, so the request was not retried on another model. Fallbacks are configured for: example/group-a, example/group-b. Add a fallbacks entry for that model group (Router fallbacks or proxy router_settings.fallbacks) to retry on another model.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"422\"}}"
+ },
+ {
+  "case": "responses_max_tokens",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": "openai/moonshotai/kimi-k3.1-pro",
+  "body": "{\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - max_completion_tokens is too large: 99999999.This model supports at most 1048576 completion tokens.\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - max_completion_tokens is too large: 99999999.This model supports at most 1048576 completion tokens.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"400\"}}"
+ },
+ {
+  "case": "messages_invalid_role",
+  "status": 400,
+  "content_type": "application/json",
+  "backend_model": null,
+  "body": "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"litellm.BadRequestError: OpenAIException - Messages cannot be empty.\\n\\nLiteLLM: model group 'moonshotai/kimi-k3.1-pro-tee' failed with the error above. Fallback to native-openai/example-fallback-row-tee also failed: litellm.BadRequestError: OpenAIException - cannot shape this request: request has no content a Chat upstream can read\"}}"
+ }
+]

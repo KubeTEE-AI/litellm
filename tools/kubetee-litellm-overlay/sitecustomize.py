@@ -58,6 +58,15 @@ import kubetee_privacy  # noqa: E402
 
 kubetee_privacy.install_on_import()
 
+# Always on: errors returned to clients on inference routes keep the field and
+# the reason but lose backend internals (paths, tracebacks, engine and provider
+# names, internal rows, fallback narration), and every response loses the
+# backend URL and model-string headers (kubetee_error_text). Installed as the
+# outermost middleware once the proxy is imported; kubetee-entrypoint.sh asserts it.
+from kubetee_error_text import install_on_import as _install_error_text  # noqa: E402
+
+_install_error_text()
+
 # Opt-in btauth/1 (Gamma V1.3). Only a gateway with KUBETEE_GAMMA_AUTH_FACTORY
 # set loads it, and only once litellm.proxy.proxy_server is imported in this
 # process: the middleware then verifies btauth/1 and injects the hotkey's
