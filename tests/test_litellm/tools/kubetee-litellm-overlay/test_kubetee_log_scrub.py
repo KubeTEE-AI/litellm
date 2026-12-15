@@ -20,9 +20,11 @@ import io
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import traceback
+import types
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[4]
 OVERLAY = ROOT / "tools" / "kubetee-litellm-overlay"
 sys.path.insert(0, str(OVERLAY))
 
+import kubetee_error_text as error_text  # noqa: E402
 import kubetee_privacy as privacy  # noqa: E402
 
 privacy.install_on_import()
@@ -121,6 +124,8 @@ def router(monkeypatch):
     )
     monkeypatch.setattr(proxy_server, "llm_router", configured)
     privacy._KNOWN.reset()
+    # A request and the app's startup read the names; a log record never does.
+    privacy.refresh_known_names(force=True)
     return configured
 
 
@@ -489,6 +494,333 @@ def test_a_record_that_cannot_be_scrubbed_is_withheld_whole(serving, monkeypatch
     assert "log record withheld" in out.getvalue() and "RuntimeError" in out.getvalue()
 
 
+# --- nothing a log record can wait on -----------------------------------------------------------
+#
+# A record is created wherever Python runs a finalizer: the collector runs between two bytecodes,
+# also inside the scrub and inside a handler's emit. So the scrub holds no lock a record could
+# wait for, and reads nothing that has a lock of its own while a record is written.
+
+
+# Each scenario runs in a process of its own: when the scrub does wait for a lock, the thread that
+# holds it never lets go, and every later log call of that process would wait too.
+_WAITING = r"""
+import asyncio, gc, io, json, logging, os, sys, threading, time, types
+
+sys.path.insert(0, sys.argv[1])
+import kubetee_privacy as privacy
+
+privacy.install_log_scrub()
+privacy.mark_serving()
+scenario = sys.argv[2]
+result = {}
+reported = io.StringIO()
+failing, reports = logging.getLogger("LiteLLM"), logging.getLogger("asyncio")
+apart, shared = logging.getLogger("kubetee.test.apart"), logging.getLogger("kubetee.test.shared")
+for logger in (failing, apart, shared):
+    logger.addHandler(logging.NullHandler())
+for logger in (failing, apart, shared, reports):
+    logger.propagate = False
+reports.addHandler(logging.StreamHandler(reported))
+
+
+def raised(error):
+    try:
+        raise error
+    except BaseException as caught:
+        return caught
+
+
+def unread_task_failure(text):
+    # A finished asyncio task whose exception nobody read, in a cycle: only the collector frees it.
+    # When it is freed, asyncio reports it from the task's finalizer: logger.error(..., exc_info=...).
+    async def fail():
+        raise ValueError(text)
+
+    loop = asyncio.new_event_loop()
+    try:
+        task = loop.create_task(fail())
+        loop.run_until_complete(asyncio.wait([task]))
+    finally:
+        loop.close()
+    cycle = [task]
+    cycle.append(cycle)
+
+
+class LogsWhenFreed:
+    # Garbage in a cycle whose finalizer logs an exception, as the task above does.
+    def __init__(self, text):
+        self.cycle = self
+        self.error = raised(ValueError(text))
+
+    def __del__(self):
+        reports.error("Task exception was never retrieved", exc_info=(ValueError, self.error, self.error.__traceback__))
+
+
+def clock_that_runs(inside, action):
+    # The scrub's clock; its first reading on the thread named `inside` runs `action` first. The scrub
+    # reads the clock in the middle of recording an exception's text, so `action` runs exactly where
+    # the collector could run a finalizer.
+    armed = [True]
+
+    def monotonic():
+        if armed and threading.current_thread().name == inside:
+            armed.clear()
+            action()
+        return time.monotonic()
+
+    return types.SimpleNamespace(monotonic=monotonic, armed=armed)
+
+
+def finish(threads, seconds):
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(seconds)
+    result["finished"] = not any(thread.is_alive() for thread in threads)
+    result["reported"] = reported.getvalue()
+    sys.stdout.write(json.dumps(result) + "\n")
+    sys.stdout.flush()
+    os._exit(0)  # a thread that waits for ever must not hold up the exit
+
+
+if scenario == "finalizer":
+    inner, outer = sys.argv[3], sys.argv[4]
+    gc.collect()
+    gc.disable()
+    unread_task_failure(inner)
+    clock = privacy.time = clock_that_runs("scrub", gc.collect)
+
+    def work():
+        try:
+            raise ValueError(outer)
+        except ValueError:
+            failing.error("call failed")
+        result["collector_ran_inside"] = not clock.armed
+        result["both_texts_kept"] = privacy._SEEN.hit("provider said " + inner) and privacy._SEEN.hit(
+            "provider said " + outer
+        )
+
+    finish([threading.Thread(target=work, name="scrub", daemon=True)], 20)
+
+if scenario == "pressure":
+
+    def work():
+        gc.set_threshold(50)
+        for index in range(2000):
+            LogsWhenFreed(f"provider said: invalid role 'wizard' in messages[0] {index} " * 3)
+            try:
+                raise RuntimeError(f"upstream error text number {index} " * 40)
+            except RuntimeError:
+                failing.error("call failed")
+        gc.set_threshold(700)
+
+    finish([threading.Thread(target=work, name="pressure", daemon=True)], 60)
+
+if scenario == "threads":
+    in_emit, in_scrub = threading.Event(), threading.Event()
+
+    class Emit(logging.Handler):
+        def emit(self, record):  # runs under this handler's lock
+            if threading.current_thread().name != "handler":
+                return
+            in_emit.set()
+            in_scrub.wait(10)
+            apart.error("freed inside emit", exc_info=raised(ValueError(sys.argv[3])))
+
+    def logs_to_the_handler():
+        in_emit.wait(10)
+        in_scrub.set()
+        result["met"] = in_emit.is_set()
+        shared.error("freed inside the scrub")  # needs the handler's lock, which the other thread holds
+
+    shared.addHandler(Emit())
+    privacy.time = clock_that_runs("scrub", logs_to_the_handler)
+    finish(
+        [
+            threading.Thread(target=lambda: shared.warning("a line"), name="handler", daemon=True),
+            threading.Thread(
+                target=lambda: apart.error("call failed", exc_info=raised(ValueError(sys.argv[4]))),
+                name="scrub",
+                daemon=True,
+            ),
+        ],
+        20,
+    )
+"""
+
+
+def _waiting(scenario: str, *texts: str) -> dict[str, object]:
+    done = subprocess.run(  # noqa: S603 - this interpreter, the script above
+        [sys.executable, "-c", _WAITING, str(OVERLAY), scenario, *texts],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_a_finalizer_that_logs_an_exception_inside_the_scrub_does_not_block():
+    """The scrub is recording one exception's text when the collector frees a task that logs another."""
+    inner = f"invalid role {marker('gc')} in messages[0] " * 3
+    outer = f"unsupported schema type {marker('outer')} " * 3
+    result = _waiting("finalizer", inner, outer)
+    assert result["finished"], "the scrub waits for a lock that its own thread holds"
+    assert result["collector_ran_inside"], "the collector did not run inside the scrub: the test proves nothing"
+    assert "Task exception was never retrieved" in result["reported"]
+    assert "ValueError: [withheld]" in result["reported"] and "KTMARK" not in result["reported"]
+    # Neither text was lost: a later line that repeats either one is still withheld.
+    assert result["both_texts_kept"]
+
+
+def test_finalizers_that_log_under_collector_pressure_do_not_block():
+    """The same without choosing the moment: the collector runs every few allocations, 2000 failing calls."""
+    result = _waiting("pressure")
+    assert result["finished"], "the scrub waits for a lock that its own thread holds"
+    assert "KTMARK" not in result["reported"] and "wizard" not in result["reported"]
+
+
+def test_a_thread_inside_the_scrub_and_a_thread_inside_a_handler_do_not_wait_for_each_other():
+    """One thread logs from inside the scrub, another from inside a handler's emit, under the handler's lock.
+
+    With any lock held across the scrub (a re-entrant one too), the first holds it and waits for the
+    handler while the second holds the handler and waits for it.
+    """
+    result = _waiting("threads", f"schema type {marker('emit')} " * 3, f"role {marker('scrub')} " * 3)
+    assert result.get("met"), "the two threads never met: the test proves nothing"
+    assert result["finished"], "each thread waits for a lock the other holds"
+
+
+def test_writing_a_record_never_reads_the_router(serving, monkeypatch):
+    """The router's registry has a lock of its own; a record uses the names read at the last request."""
+
+    class View:
+        def names(self) -> list[str]:
+            return [KT]
+
+        def deployments(self) -> list[dict[str, object]]:
+            return [{"model_name": KT, "litellm_params": {"model": DEPLOYMENT}, "model_info": {"id": "kubetee-row"}}]
+
+    class CountingRouter:
+        reads = 0
+
+        def registry(self) -> View:
+            CountingRouter.reads += 1
+            return View()
+
+    def failing_line() -> str:
+        with lines_of("LiteLLM Router") as out:
+            litellm_logging.verbose_router_logger.info(
+                "%s(model=%s) Exception %s", "litellm.acompletion", DEPLOYMENT, "litellm.NotFoundError: no"
+            )
+        return out.getvalue()
+
+    monkeypatch.setattr(proxy_server, "llm_router", CountingRouter())
+    privacy._KNOWN.reset()
+    assert "litellm.acompletion(model=[withheld])" in failing_line()
+    assert CountingRouter.reads == 0
+    privacy.refresh_known_names()
+    assert CountingRouter.reads == 1
+    assert f"litellm.acompletion(model={DEPLOYMENT})" in failing_line()
+    assert CountingRouter.reads == 1
+
+
+def test_a_router_that_cannot_be_read_keeps_the_last_names(serving, router, monkeypatch):
+    class Broken:
+        def registry(self) -> object:
+            raise RuntimeError("registry busy")
+
+    monkeypatch.setattr(proxy_server, "llm_router", Broken())
+    privacy.refresh_known_names(force=True)
+    assert privacy._KNOWN.name(DEPLOYMENT) and privacy._KNOWN.model_group(KT)
+
+
+def test_a_name_check_does_not_import_a_lazy_litellm_attribute(monkeypatch):
+    """``getattr(litellm, name)`` imports a lazy attribute: not while a record is written."""
+    asked: list[str] = []
+
+    def lazy(name: str) -> object:
+        asked.append(name)
+        return print
+
+    monkeypatch.setattr(litellm, "__getattr__", lazy, raising=False)
+    assert not privacy._KNOWN.name("litellm.kubetee_not_loaded_yet")
+    assert asked == []
+    assert privacy._KNOWN.name("litellm.acompletion")
+
+
+def test_seen_text_survives_a_new_generation_and_expires_after_two_minutes(monkeypatch):
+    seen = privacy._SeenExceptionText()
+    now = [1000.0]
+    monkeypatch.setattr(privacy, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
+    first = f"first text {marker('first')} " * 2
+    seen.add(first)
+    now[0] += 119.0
+    assert seen.hit(first)
+    now[0] += 2.0  # the first generation is two minutes old: the next text starts a new one
+    second = f"second text {marker('second')} " * 2
+    seen.add(second)
+    assert not seen.hit(first), "a text is matched for two minutes"
+    now[0] += 100.0
+    assert seen.hit(second)
+    # A full generation turns too; what it held is kept for one more.
+    for index in range(privacy._SEEN_PIECES_MAX // 2 + 1):
+        seen.add(f"{index:024d}{index:023d}x")  # two pieces nothing else holds
+    assert seen._old_pieces, "the generation did not turn: the test proves nothing"
+    assert seen.hit(second)
+    assert len(seen._pieces) + len(seen._old_pieces) <= 2 * privacy._SEEN_PIECES_MAX + 8
+
+
+# --- with kubetee_error_text: its operator line keeps the gateway's own names ---------------------
+
+
+def test_the_error_text_line_keeps_configured_names_next_to_a_seen_exception(serving, router):
+    """``kubetee_error_text`` logs what it rewrote. Its arguments are the gateway's own identifiers.
+
+    The provider's text names the deployment's model and the model group, so both repeat a piece of
+    an exception the scrub has seen. A configured name is still printed: it is the gateway's name,
+    not the client's text.
+    """
+    value = marker("rewrite")
+    original = f"{DEPLOYMENT} does not accept role '{value}'. Received Model Group={KT}"
+    with lines_of("LiteLLM") as _:
+        litellm_logging.verbose_logger.error("first sight: %s", raised(ValueError(original)))
+        litellm_logging.verbose_logger.error("first sight: %s", raised(ValueError(f"{KT} failed: {value}")))
+    assert privacy._SEEN.hit(DEPLOYMENT) and privacy._SEEN.hit(KT)
+    context = error_text._Context("/v1/chat/completions", 400, CALL_ID, DEPLOYMENT, KT, "kubetee-row")
+    with lines_of("LiteLLM Proxy") as out:
+        error_text._log_rewrite(original, {"type": "invalid_request_error", "code": "400"}, context)
+    line = out.getvalue()
+    assert value not in line
+    for field in (
+        f"request_id={CALL_ID}",
+        "status=400",
+        "model_id=kubetee-row",
+        f"backend_model={DEPLOYMENT}",
+        f"model_group={KT}",
+    ):
+        assert field in line, field
+    assert "[withheld]" not in line
+
+
+def test_the_error_text_line_withholds_a_name_the_gateway_did_not_configure(serving, router):
+    """The same line with a model name that is in no deployment: it repeats seen exception text and goes."""
+    value = marker("rewrite")
+    unknown = "openai/some-model-no-deployment-has"
+    original = f"{unknown} does not accept role '{value}'"
+    with lines_of("LiteLLM") as _:
+        litellm_logging.verbose_logger.error("first sight: %s", raised(ValueError(original)))
+    context = error_text._Context("/v1/chat/completions", 400, CALL_ID, unknown, KT, "kubetee-row")
+    with lines_of("LiteLLM Proxy") as out:
+        error_text._log_rewrite(original, {"type": "invalid_request_error", "code": "400"}, context)
+    line = out.getvalue()
+    assert value not in line and unknown not in line
+    assert "backend_model=[withheld]" in line
+    # The row id is the key to find the deployment by.
+    assert "model_id=kubetee-row" in line and f"model_group={KT}" in line and f"request_id={CALL_ID}" in line
+
+
 # --- installation ----------------------------------------------------------------------------
 
 
@@ -520,13 +852,17 @@ async def test_asgi_startup_marks_the_process_as_serving():
         app = App()
 
     privacy._SERVING.clear()
+    privacy._KNOWN.reset()
     privacy.install_serving_signal(Module)
     try:
         async with Module.app.router.lifespan_context(Module.app) as state:
             assert state == {"ready": True}
             assert privacy.is_serving()
+            # The configured names are read here, once, not when a record is written.
+            assert privacy._KNOWN.name("openai")
     finally:
         privacy._SERVING.clear()
+        privacy._KNOWN.reset()
 
 
 def test_json_mode_cannot_put_back_printers_that_log_the_text(serving, capsys):
