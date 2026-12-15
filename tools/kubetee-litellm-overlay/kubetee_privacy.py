@@ -89,9 +89,10 @@ What it does (``INVARIANTS`` below is the versioned list):
    in the spend-log row (its ``litellm_call_id`` column, and ``request_id``
    when the response has no id of its own), named on log lines and returned in
    the response header. The header function now answers as for a request
-   without the header, and a ``litellm_call_id`` in request data that the
-   gateway did not generate for this request is removed. A client's value is
-   ignored, not refused.
+   without the header, and a ``litellm_call_id`` in request data (the field,
+   and the one under ``litellm_params`` that the row falls back to) that is
+   not this call's own is removed, or replaced by a generated id where a
+   failed call is logged. A client's value is ignored, not refused.
 
 Nothing here touches billing, cost, Prometheus metrics, attestation or the
 response stream: the scrubs run on logging copies after the call, add no
@@ -119,6 +120,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -210,9 +212,10 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     Invariant(
         "call-id-generated",
         "The gateway generates the id of every call (litellm_call_id, a UUID). A value the client sends, in the "
-        "x-litellm-call-id header or as litellm_call_id in the body or query, is ignored, not refused. So a "
-        "spend-log row (its litellm_call_id, and its request_id when the response has no id of its own), a log "
-        "line and the x-litellm-call-id response header never carry a call id of the client's choice.",
+        "x-litellm-call-id header or as litellm_call_id in the body or query (the field, or the one under "
+        "litellm_params), is ignored, not refused. So a spend-log row (its litellm_call_id, and its request_id "
+        "when the response has no id of its own), a log line and the x-litellm-call-id response header never "
+        "carry a call id of the client's choice.",
     ),
     Invariant(
         "guardrail-types",
@@ -1219,9 +1222,9 @@ _GENERATED_CALL_IDS_KEPT: Final = 8
 _CALL_ID_PROBE: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar("kubetee_call_id_probe", default=False)
 
 
-def _client_call_id_ignored(where: str) -> None:
+def _call_id_reported(outcome: str, where: str) -> None:
     if not _CALL_ID_PROBE.get():
-        _warn_once(_CALL_ID_IGNORED, None, name=where)
+        _warn_once(outcome, None, name=where)
 
 
 def generated_call_id(value: object) -> bool:
@@ -1229,17 +1232,62 @@ def generated_call_id(value: object) -> bool:
     return isinstance(value, str) and value in _GENERATED_CALL_IDS.get()
 
 
-def ignore_client_call_id(data: object) -> None:
-    """Remove from request data a call id that the gateway did not generate for this request.
+def _generated(call_id: str) -> str:
+    """Record a call id the gateway just generated for the current request."""
+    _GENERATED_CALL_IDS.set((*_GENERATED_CALL_IDS.get()[1 - _GENERATED_CALL_IDS_KEPT :], call_id))
+    return call_id
+
+
+def _own_call_id(data: Mapping[str, object], value: object) -> bool:
+    """Whether a call id in request data is the gateway's: generated for this request, or the id of its call.
+
+    The second case is the id of the logging object LiteLLM set up for this data. A client cannot
+    send that object (a body is JSON), and LiteLLM sets it up after the points where
+    ``ignore_client_call_id`` runs, so its id is never a client's. It covers a call whose id is no
+    longer among the last ones generated in its context, and an id LiteLLM set itself for a call.
+    """
+    if generated_call_id(value):
+        return True
+    logging_module: Final = sys.modules.get(LOGGING_MODULE)
+    logging_obj: Final = data.get("litellm_logging_obj")
+    return (
+        logging_module is not None
+        and isinstance(logging_obj, logging_module.Logging)
+        and isinstance(value, str)
+        and value == logging_obj.litellm_call_id
+    )
+
+
+def ignore_client_call_id(data: object, *, replace: bool = False) -> None:
+    """Take out of request data a call id that is not the gateway's own for this request.
 
     Request data starts as the client's body (on some routes with the query merged in), so a
-    ``litellm_call_id`` in it is the client's unless a route put the generated one there. LiteLLM
-    gives a call without an id a new UUID, so removing the client's is the same as a body without one.
-    An id that LiteLLM generated elsewhere for the same data is removed too and generated again.
+    ``litellm_call_id`` in it is the client's unless a route put the generated one there.
+
+    Two places hold one: the field itself, and ``litellm_params.litellm_call_id``, which the
+    spend-log row falls back to when the field is missing (a call that failed before it got an id).
+
+    Where request data comes in, the field is removed: LiteLLM gives a call without an id a new
+    UUID, so that is the same as a body without one. Where a failed call is logged (``replace``),
+    LiteLLM gives an id only to some failures, so the field gets a generated id there: the failure
+    stays logged under an id of its own. The one under ``litellm_params`` is removed in both.
+
+    An id that LiteLLM set itself, outside its call id function and before it set up the call,
+    cannot be told from a client's and is treated the same.
     """
-    if isinstance(data, dict) and CALL_ID_FIELD in data and not generated_call_id(data[CALL_ID_FIELD]):
-        del data[CALL_ID_FIELD]
-        _client_call_id_ignored(f"request field {CALL_ID_FIELD}")
+    if not isinstance(data, dict):
+        return
+    params: Final = data.get("litellm_params")
+    for holder, where, replaced in (
+        (data, CALL_ID_FIELD, replace),
+        (params, f"litellm_params.{CALL_ID_FIELD}", False),
+    ):
+        if isinstance(holder, dict) and CALL_ID_FIELD in holder and not _own_call_id(data, holder[CALL_ID_FIELD]):
+            if replaced:
+                holder[CALL_ID_FIELD] = _generated(str(uuid.uuid4()))
+            else:
+                del holder[CALL_ID_FIELD]
+            _call_id_reported(_CALL_ID_NOT_USED, where)
 
 
 def install_call_id(module: Any) -> None:
@@ -1251,9 +1299,9 @@ def install_call_id(module: Any) -> None:
     in all three. That function now answers as it does for a request without the header. A route
     that already holds the id it generated and asks again gets the same id.
 
-    The request body is the other way in: see ``ignore_client_call_id``, applied where the common
-    request processor takes the data, where LiteLLM adds its own fields to it, and where a failed
-    call is logged.
+    The request body is the other way in (the field, and the same field under ``litellm_params``):
+    see ``ignore_client_call_id``, applied where the common request processor takes the data, where
+    LiteLLM adds its own fields to it, and where a failed call is logged.
     """
     if _is_marked(module.resolve_litellm_call_id):
         return
@@ -1264,10 +1312,8 @@ def install_call_id(module: Any) -> None:
         if generated_call_id(client_call_id):
             return client_call_id  # type: ignore[return-value]  # narrowed by generated_call_id
         if client_call_id is not None:
-            _client_call_id_ignored(f"request header {CALL_ID_HEADER}")
-        generated: Final = resolve(None)
-        _GENERATED_CALL_IDS.set((*_GENERATED_CALL_IDS.get()[1 - _GENERATED_CALL_IDS_KEPT :], generated))
-        return generated
+            _call_id_reported(_CALL_ID_IGNORED, f"request header {CALL_ID_HEADER}")
+        return _generated(resolve(None))
 
     _replace(module, "resolve_litellm_call_id", resolve_litellm_call_id)
 
@@ -1303,6 +1349,11 @@ def _call_id_problems(common: Any) -> Sequence[str]:
         ignore_client_call_id(data)
         kept: Final[dict[str, object]] = {CALL_ID_FIELD: first}
         ignore_client_call_id(kept)
+        nested: Final[dict[str, object]] = {"litellm_params": {CALL_ID_FIELD: sent}}
+        ignore_client_call_id(nested)
+        failed: Final[dict[str, object]] = {CALL_ID_FIELD: sent, "litellm_params": {CALL_ID_FIELD: sent}}
+        ignore_client_call_id(failed, replace=True)
+        failed_under: Final = failed.get(CALL_ID_FIELD)
         return [
             problem
             for problem, wrong in (
@@ -1310,6 +1361,12 @@ def _call_id_problems(common: Any) -> Sequence[str]:
                 ("two calls got the same id", first == second),
                 ("an id that was generated is not given back", resolve(first) != first),
                 ("a client's id stays in the request data", CALL_ID_FIELD in data),
+                ("a client's id stays in litellm_params of the request data", nested != {"litellm_params": {}}),
+                (
+                    "a failed call keeps a client's id",
+                    not (isinstance(failed_under, str) and _CALL_ID.fullmatch(failed_under))
+                    or failed != {CALL_ID_FIELD: failed_under, "litellm_params": {}},
+                ),
                 ("the generated id is removed from the request data", kept.get(CALL_ID_FIELD) != first),
             )
             if wrong
@@ -1329,8 +1386,9 @@ def install_proxy_alerts(module: Any) -> None:
         @functools.wraps(original_failure)
         async def post_call_failure_hook(self: Any, *args: Any, **kwargs: Any) -> Any:
             exception: Final = _argument(args, kwargs, "original_exception", 1)
-            # Before LiteLLM gives a call without an id one: a call that failed early still holds the body's.
-            ignore_client_call_id(_argument(args, kwargs, "request_data", 0))
+            # Before LiteLLM logs the failure: a call that failed early still holds the body's id. It gets a
+            # generated one, because LiteLLM gives an id only to some of the failures that have none.
+            ignore_client_call_id(_argument(args, kwargs, "request_data", 0), replace=True)
             token: Final = _FAILED_CALL.set(exception if isinstance(exception, BaseException) else None)
             try:
                 return await original_failure(self, *args, **kwargs)
@@ -1636,6 +1694,7 @@ _MASKING_SKIPPED: Final = "masking-skipped"
 _REQUEST_FIELD_IGNORED: Final = "request-field-ignored"
 _KEY_TEAM_NOT_LOADED: Final = "key-team-not-loaded"
 _CALL_ID_IGNORED: Final = "call-id-ignored"
+_CALL_ID_NOT_USED: Final = "call-id-not-used"
 _WARNINGS: Final[Mapping[str, str]] = {
     _NOT_DISPATCHED: (
         "kubetee_privacy: callback %s is not dispatched: LiteLLM would hand it the live call details "
@@ -1655,6 +1714,10 @@ _WARNINGS: Final[Mapping[str, str]] = {
         "integrations"
     ),
     _CALL_ID_IGNORED: "kubetee_privacy: %s sent by a client is ignored: this gateway generates the id of every call",
+    _CALL_ID_NOT_USED: (
+        "kubetee_privacy: %s in request data is not used: it is not this call's id as the gateway generated it "
+        "(a client sent it, or LiteLLM set it before it set up the call). The gateway generates the id of every call"
+    ),
 }
 # Callback names can come from key and team settings: the set is bounded, so
 # names cannot grow it (or the log) without limit.

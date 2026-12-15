@@ -21,6 +21,7 @@ import re
 import sys
 import threading
 import uuid
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -121,21 +122,25 @@ class Seen:
 
     ``call_ids``: the id of every logging object it set up. ``rows``: the spend-log row of each
     call that succeeded, built by LiteLLM's row function from what the proxy's cost callback got.
-    ``failed``: the call id in the request data that the proxy's failure logging got. ``lines``:
-    the log lines of LiteLLM's loggers.
+    ``failed``: the call id in the request data that the proxy's failure logging got.
+    ``failure_rows``: the spend-log row of each failed call, built by the same row function from
+    what the failure logging hands to the database writer. ``lines``: the log lines of LiteLLM's
+    loggers.
     """
 
     def __init__(self) -> None:
         self.call_ids: list[str] = []
         self.rows: list[dict] = []
         self.failed: list[object] = []
+        self.failure_rows: list[dict] = []
         self.lines: list[str] = []
 
     def stored_ids(self) -> set[object]:
-        return {*self.call_ids, *(row["litellm_call_id"] for row in self.rows), *self.failed}
+        rows = [*self.rows, *self.failure_rows]
+        return {*self.call_ids, *(row["litellm_call_id"] for row in rows), *self.failed}
 
     def text(self) -> str:
-        return "\n".join([*self.lines, json.dumps([self.rows, self.failed], default=str)])
+        return "\n".join([*self.lines, json.dumps([self.rows, self.failure_rows, self.failed], default=str)])
 
 
 @pytest.fixture
@@ -195,6 +200,23 @@ def gateway(monkeypatch):
         return await failed(self, request_data, *args, **kwargs)
 
     monkeypatch.setattr(db_logger, "async_post_call_failure_hook", records_failure)
+
+    # The row of a failed call: built by the same row function from what the failure logging would write.
+    write_failure_rows = db_logger._write_failure_spend_rows
+
+    async def records_failure_rows(self, **kwargs):
+        seen.failure_rows.extend(
+            spend_tracking_utils.get_logging_payload(
+                kwargs=dict(row_kwargs),
+                response_obj=kwargs["original_exception"],
+                start_time=kwargs["start_time"],
+                end_time=datetime.now(),
+            )
+            for _, row_kwargs in kwargs["spend_rows"]
+        )
+        return await write_failure_rows(self, **kwargs)
+
+    monkeypatch.setattr(db_logger, "_write_failure_spend_rows", records_failure_rows)
     if not any(isinstance(callback, db_logger) for callback in litellm.callbacks):
         monkeypatch.setattr(litellm, "callbacks", [*litellm.callbacks, db_logger()])
 
@@ -359,6 +381,62 @@ async def test_a_route_that_hands_the_body_on_as_it_came_generates_the_id_too(ga
     assert not any(value in json.dumps(dict(response.headers)) for value in CLIENT_VALUES)
 
 
+# A marker in every place of a body that could be read as a call id.
+NESTED = {
+    FIELD: "KTM-top",
+    "litellm_params": {FIELD: "KTM-params", "metadata": {FIELD: "KTM-params-metadata"}},
+    "metadata": {FIELD: "KTM-metadata"},
+    "litellm_metadata": {FIELD: "KTM-litellm-metadata"},
+    "proxy_server_request": {"body": {FIELD: "KTM-request-body"}},
+    "standard_logging_object": {"id": "KTM-logged-id", FIELD: "KTM-logged-call-id", "trace_id": "KTM-logged-trace"},
+}
+MARKER = re.compile(r"KTM-[a-z-]+")
+WAYS_TO_FAIL_OR_NOT = {
+    # Refused before LiteLLM sets up a call, and not as a proxy-only error: the body is the row's data.
+    "fine-tuning, refused": ("/v1/fine_tuning/jobs", {"model": GROUP, "training_file": "file-1"}, 500),
+    # Refused by the common processor before its pre-call step: a proxy-only error, logged under a new id.
+    "chat, refused before the pre-call step": ("/v1/chat/completions", {**chat(), "model": 5}, 400),
+    "chat, the backend fails": ("/v1/chat/completions", chat("fail"), 400),
+    "chat, succeeds": ("/v1/chat/completions", chat(), 200),
+}
+
+
+@on_one_loop
+@pytest.mark.parametrize("case", WAYS_TO_FAIL_OR_NOT)
+async def test_no_nested_field_of_the_body_becomes_the_stored_id(gateway, case):
+    """The row falls back to ``litellm_params.litellm_call_id`` when the call has no id: that is the body's.
+
+    The other places are not read as an id by the row function at this pin; the test holds them to it.
+    """
+    path, body, status = WAYS_TO_FAIL_OR_NOT[case]
+    response = await post(path, {**body, **NESTED})
+    assert response.status_code == status, response.text
+    rows = [*gateway.rows, *gateway.failure_rows]
+    assert len(rows) == 1, rows
+    assert MARKER.findall(json.dumps(rows, default=str)) == []
+    assert MARKER.findall(gateway.text()) == []
+    assert MARKER.findall(json.dumps(dict(response.headers))) == []
+    stored = rows[0]["litellm_call_id"]
+    assert UUID.fullmatch(stored), stored
+    if case == "fine-tuning, refused":
+        # LiteLLM set up no call. The failure is logged under an id the gateway generated in place of the body's.
+        assert gateway.call_ids == [] and gateway.failed == [stored]
+    else:
+        assert gateway.stored_ids() == {stored}
+        assert response.headers.get(HEADER) in (stored, None)
+
+
+@on_one_loop
+async def test_an_id_only_under_litellm_params_leaves_the_failure_as_for_a_body_without_one(gateway):
+    """Before, the row of a call refused before LiteLLM set it up took this id: any text, of any length."""
+    body = {"model": GROUP, "training_file": "file-1"}
+    plain = await post("/v1/fine_tuning/jobs", body)
+    sent = await post("/v1/fine_tuning/jobs", {**body, "litellm_params": {FIELD: CLIENT_TEXT}})
+    assert (plain.status_code, sent.status_code) == (500, 500)
+    assert [row["litellm_call_id"] for row in gateway.failure_rows] == [None, None]
+    assert CLIENT_TEXT not in gateway.text()
+
+
 @on_one_loop
 async def test_the_token_counter_answers_and_logs_one_generated_id(gateway):
     """The route resolves the id twice: the second time it holds the generated one and must get it back."""
@@ -430,6 +508,94 @@ def test_request_data_loses_a_call_id_the_gateway_did_not_generate(value):
         return data
 
     assert in_a_request(request) == {"model": GROUP}
+
+
+@pytest.mark.parametrize("value", [CLIENT_TEXT, CLIENT_UUID, 7, None])
+def test_request_data_loses_a_call_id_under_litellm_params(value):
+    def request():
+        data = {"model": GROUP, "litellm_params": {FIELD: value, "api_base": "x"}}
+        privacy.ignore_client_call_id(data)
+        return data
+
+    assert in_a_request(request) == {"model": GROUP, "litellm_params": {"api_base": "x"}}
+
+
+@pytest.mark.parametrize("params", [None, "text", [FIELD], {"metadata": {FIELD: CLIENT_TEXT}}])
+def test_request_data_with_other_litellm_params_is_left_as_it_is(params):
+    data = {"model": GROUP, "litellm_params": params}
+    in_a_request(lambda: privacy.ignore_client_call_id(data))
+    assert data == {"model": GROUP, "litellm_params": params}
+
+
+def set_up_call(call_id: str):
+    """The logging object LiteLLM sets up for a call, as the proxy does."""
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        litellm_call_id=call_id,
+        model=GROUP,
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert logging_obj.litellm_call_id == call_id
+    return logging_obj
+
+
+def test_request_data_keeps_the_id_of_the_call_litellm_set_up_for_it():
+    """A call's id stays its own after its context generated many more (sub-requests of one task do)."""
+    resolve = common_request_processing.resolve_litellm_call_id
+
+    def request():
+        own = resolve(None)
+        logging_obj = set_up_call(own)
+        later = [resolve(None) for _ in range(3 * privacy._GENERATED_CALL_IDS_KEPT)]
+        assert not privacy.generated_call_id(own) and privacy.generated_call_id(later[-1])
+        data = {"model": GROUP, FIELD: own, "litellm_params": {FIELD: own}, "litellm_logging_obj": logging_obj}
+        privacy.ignore_client_call_id(data)
+        assert data[FIELD] == own and data["litellm_params"] == {FIELD: own}
+        # Without the call's logging object the id is no longer known as the gateway's, and is removed.
+        bare = {"model": GROUP, FIELD: own}
+        privacy.ignore_client_call_id(bare)
+        assert bare == {"model": GROUP}
+
+    in_a_request(request)
+
+
+def test_only_a_real_logging_object_with_the_same_id_vouches_for_an_id():
+    logging_obj = in_a_request(lambda: set_up_call(str(uuid.uuid4())))
+
+    class LooksLikeOne:
+        litellm_call_id = CLIENT_TEXT
+
+    for vouching, sent in (
+        ({FIELD: CLIENT_TEXT}, CLIENT_TEXT),  # what a JSON body can hold
+        (LooksLikeOne(), CLIENT_TEXT),
+        (logging_obj, CLIENT_TEXT),  # a real one, for another id
+        (None, logging_obj.litellm_call_id),
+    ):
+        data = {FIELD: sent, "litellm_params": {FIELD: sent}, "litellm_logging_obj": vouching}
+        in_a_request(lambda: privacy.ignore_client_call_id(data))  # noqa: B023  # called in the loop
+        assert data == {"litellm_params": {}, "litellm_logging_obj": vouching}
+
+
+def test_a_failed_calls_data_gets_a_generated_id_in_place_of_one_that_is_not_its_own():
+    """Where a failure is logged LiteLLM does not always give an id: the gateway does, so the row keeps one."""
+
+    def request():
+        data = {"model": GROUP, FIELD: CLIENT_TEXT, "litellm_params": {FIELD: CLIENT_UUID}}
+        privacy.ignore_client_call_id(data, replace=True)
+        generated = data[FIELD]
+        assert UUID.fullmatch(generated) and privacy.generated_call_id(generated)
+        assert data == {"model": GROUP, FIELD: generated, "litellm_params": {}}
+        # Asked again (LiteLLM's failure logging runs more than one hook over the same data): unchanged.
+        privacy.ignore_client_call_id(data, replace=True)
+        assert data[FIELD] == generated
+        # Data without an id is left without one.
+        bare = {"model": GROUP}
+        privacy.ignore_client_call_id(bare, replace=True)
+        assert bare == {"model": GROUP}
+
+    in_a_request(request)
 
 
 def test_request_data_keeps_the_id_a_route_generated_for_it():
@@ -504,6 +670,26 @@ def test_the_startup_check_passes_and_names_what_is_wrong(monkeypatch):
         privacy.assert_installed()
 
 
+def test_the_startup_check_fails_when_litellm_params_keeps_a_clients_id(monkeypatch):
+    ignore = privacy.ignore_client_call_id
+
+    def top_level_only(data, **how):
+        params = data.pop("litellm_params", None)
+        ignore(data, **how)
+        if params is not None:
+            data["litellm_params"] = params
+
+    monkeypatch.setattr(privacy, "ignore_client_call_id", top_level_only)
+    problems = privacy._call_id_problems(common_request_processing)
+    assert problems == [
+        "a client's id stays in litellm_params of the request data",
+        "a failed call keeps a client's id",
+    ]
+    # A failure hook that removes the id, as it did before, would leave some failures without one.
+    monkeypatch.setattr(privacy, "ignore_client_call_id", lambda data, **how: ignore(data))
+    assert privacy._call_id_problems(common_request_processing) == ["a failed call keeps a client's id"]
+
+
 def test_the_startup_check_fails_on_an_importer_that_kept_the_original(monkeypatch):
     def original(client_call_id):
         return client_call_id or str(uuid.uuid4())
@@ -521,16 +707,23 @@ def test_the_startup_check_leaves_no_warning_and_no_id_behind(caplog):
     assert privacy._GENERATED_CALL_IDS.get() == ()
 
 
-def test_a_client_id_is_named_once_in_a_warning(caplog):
+def test_an_ignored_id_is_named_once_in_a_warning_that_is_true_of_it(caplog):
     privacy._warned.clear()
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         for _ in range(3):
             in_a_request(lambda: common_request_processing.resolve_litellm_call_id(CLIENT_TEXT))
             in_a_request(lambda: privacy.ignore_client_call_id({FIELD: CLIENT_TEXT}))
+            in_a_request(lambda: privacy.ignore_client_call_id({"litellm_params": {FIELD: CLIENT_TEXT}}))
     messages = [record.getMessage() for record in caplog.records if "generates the id" in record.getMessage()]
-    assert len(messages) == 2
-    assert any(HEADER in message for message in messages) and any(FIELD in message for message in messages)
+    assert len(messages) == 3
     assert CLIENT_TEXT not in "\n".join(messages)
+    # The header is always a client's. A field in request data can also be one LiteLLM set itself.
+    header, field, nested = messages
+    assert header.startswith(f"kubetee_privacy: request header {HEADER} sent by a client is ignored")
+    assert field.startswith(f"kubetee_privacy: {FIELD} in request data is not used")
+    assert nested.startswith(f"kubetee_privacy: litellm_params.{FIELD} in request data is not used")
+    for message in (field, nested):
+        assert "a client sent it, or LiteLLM set it" in message and "sent by a client is ignored" not in message
 
 
 def test_the_module_names_the_header_and_the_field_litellm_uses():
