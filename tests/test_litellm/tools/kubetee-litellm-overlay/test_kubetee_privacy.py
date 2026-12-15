@@ -171,6 +171,7 @@ def test_invariants_are_versioned_and_named():
         "alert-text",
         "stdout-floor",
         "stdout-exception-text",
+        "call-id-generated",
         "guardrail-types",
         "startup-config",
     ]

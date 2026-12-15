@@ -83,6 +83,15 @@ What it does (``INVARIANTS`` below is the versioned list):
    owned by the config and the database cannot change it, so the check
    requires an explicit literal safe value for each setting the database
    could otherwise turn on (a string such as ``os.environ/X`` is refused).
+7. The gateway generates the id of every call. LiteLLM takes ``litellm_call_id``
+   from the client's ``x-litellm-call-id`` header (up to 256 characters) and,
+   on routes that hand the body on as it came, from the body. The id is stored
+   in the spend-log row (its ``litellm_call_id`` column, and ``request_id``
+   when the response has no id of its own), named on log lines and returned in
+   the response header. The header function now answers as for a request
+   without the header, and a ``litellm_call_id`` in request data that the
+   gateway did not generate for this request is removed. A client's value is
+   ignored, not refused.
 
 Nothing here touches billing, cost, Prometheus metrics, attestation or the
 response stream: the scrubs run on logging copies after the call, add no
@@ -199,6 +208,13 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "name or a UUID. Before the gateway serves, records are unchanged, so a failed start keeps its error text.",
     ),
     Invariant(
+        "call-id-generated",
+        "The gateway generates the id of every call (litellm_call_id, a UUID). A value the client sends, in the "
+        "x-litellm-call-id header or as litellm_call_id in the body or query, is ignored, not refused. So a "
+        "spend-log row (its litellm_call_id, and its request_id when the response has no id of its own), a log "
+        "line and the x-litellm-call-id response header never carry a call id of the client's choice.",
+    ),
+    Invariant(
         "guardrail-types",
         "Only guardrails that run inside the gateway (type tool_permission) can be created, whether from the "
         "config, the database or the admin API; a guardrail type that sends the request to an outside service is "
@@ -231,6 +247,7 @@ RUST_ROWS_MODULE: Final = "litellm.proxy.spend_tracking.rust_spend_log_rows"
 LEGACY_ROWS_MODULE: Final = "litellm.proxy.spend_tracking.legacy_spend_log_rows"
 REDACT_MODULE: Final = "litellm.litellm_core_utils.redact_messages"
 PRE_CALL_MODULE: Final = "litellm.proxy.litellm_pre_call_utils"
+COMMON_PROCESSING_MODULE: Final = "litellm.proxy.common_request_processing"
 LOGGING_MODULE: Final = "litellm.litellm_core_utils.litellm_logging"
 CUSTOM_LOGGER_MODULE: Final = "litellm.integrations.custom_logger"
 GUARDRAIL_REGISTRY_MODULE: Final = "litellm.proxy.guardrails.guardrail_registry"
@@ -703,6 +720,15 @@ def install_pre_call(module: Any) -> None:
         strip_credentials(data)
 
     _replace(module, "_strip_client_callback_credentials", _strip_client_callback_credentials)
+
+    add_data: Final = module.add_litellm_data_to_request
+
+    @functools.wraps(add_data)
+    async def add_litellm_data_to_request(*args: Any, **kwargs: Any) -> Any:
+        ignore_client_call_id(_argument(args, kwargs, "data", 0))
+        return await add_data(*args, **kwargs)
+
+    _replace(module, "add_litellm_data_to_request", add_litellm_data_to_request)
 
     logging_fields: Final = module.key_and_team_logging_fields
 
@@ -1180,6 +1206,119 @@ def _argument(args: tuple[object, ...], kwargs: Mapping[str, object], name: str,
     return args[index] if len(args) > index else None
 
 
+CALL_ID_FIELD: Final = "litellm_call_id"
+CALL_ID_HEADER: Final = "x-litellm-call-id"
+# The ids the gateway generated while it handles the current request, newest last. A request runs
+# in its own context, so this starts empty for each one and holds one id, two on a route that asks
+# twice. Bounded, because a task that outlives a request (a worker loop) would grow it without end.
+_GENERATED_CALL_IDS: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar(
+    "kubetee_generated_call_ids", default=()
+)
+_GENERATED_CALL_IDS_KEPT: Final = 8
+# Set while the startup check tries the patches: what it sends is not a client's.
+_CALL_ID_PROBE: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar("kubetee_call_id_probe", default=False)
+
+
+def _client_call_id_ignored(where: str) -> None:
+    if not _CALL_ID_PROBE.get():
+        _warn_once(_CALL_ID_IGNORED, None, name=where)
+
+
+def generated_call_id(value: object) -> bool:
+    """Whether ``value`` is a call id the gateway generated while it handles the current request."""
+    return isinstance(value, str) and value in _GENERATED_CALL_IDS.get()
+
+
+def ignore_client_call_id(data: object) -> None:
+    """Remove from request data a call id that the gateway did not generate for this request.
+
+    Request data starts as the client's body (on some routes with the query merged in), so a
+    ``litellm_call_id`` in it is the client's unless a route put the generated one there. LiteLLM
+    gives a call without an id a new UUID, so removing the client's is the same as a body without one.
+    An id that LiteLLM generated elsewhere for the same data is removed too and generated again.
+    """
+    if isinstance(data, dict) and CALL_ID_FIELD in data and not generated_call_id(data[CALL_ID_FIELD]):
+        del data[CALL_ID_FIELD]
+        _client_call_id_ignored(f"request field {CALL_ID_FIELD}")
+
+
+def install_call_id(module: Any) -> None:
+    """The gateway generates every call id; what a client sends as one is ignored.
+
+    LiteLLM takes the id of a call from the ``x-litellm-call-id`` request header when it is at most
+    256 characters, on every route, through one function. The id is stored in the spend-log row,
+    named on log lines and returned in the response header, so a client could put text of its choice
+    in all three. That function now answers as it does for a request without the header. A route
+    that already holds the id it generated and asks again gets the same id.
+
+    The request body is the other way in: see ``ignore_client_call_id``, applied where the common
+    request processor takes the data, where LiteLLM adds its own fields to it, and where a failed
+    call is logged.
+    """
+    if _is_marked(module.resolve_litellm_call_id):
+        return
+    resolve: Final = module.resolve_litellm_call_id
+
+    @functools.wraps(resolve)
+    def resolve_litellm_call_id(client_call_id: str | None) -> str:
+        if generated_call_id(client_call_id):
+            return client_call_id  # type: ignore[return-value]  # narrowed by generated_call_id
+        if client_call_id is not None:
+            _client_call_id_ignored(f"request header {CALL_ID_HEADER}")
+        generated: Final = resolve(None)
+        _GENERATED_CALL_IDS.set((*_GENERATED_CALL_IDS.get()[1 - _GENERATED_CALL_IDS_KEPT :], generated))
+        return generated
+
+    _replace(module, "resolve_litellm_call_id", resolve_litellm_call_id)
+
+    processing: Final = module.ProxyBaseLLMRequestProcessing
+    init: Final = processing.__init__
+
+    @functools.wraps(init)
+    def takes_request_data(self: Any, *args: Any, **kwargs: Any) -> None:
+        ignore_client_call_id(_argument(args, kwargs, "data", 0))
+        init(self, *args, **kwargs)
+
+    processing.__init__ = _marked(takes_request_data)
+
+
+def _call_id_problems(common: Any) -> Sequence[str]:
+    """What is wrong with the generated call id in this process: empty when nothing is."""
+    resolve: Final = common.resolve_litellm_call_id
+    aliases: Final = [
+        f"{name}.{attribute}"
+        for name, importer in list(sys.modules.items())
+        if importer is not None and name.startswith("litellm.")
+        for attribute in ("resolve_litellm_call_id", "add_litellm_data_to_request")
+        if callable(vars(importer).get(attribute)) and not _is_marked(vars(importer)[attribute])
+    ]
+    if aliases:
+        return [f"not patched: {', '.join(sorted(aliases)[:5])}"]
+
+    def probe() -> Sequence[str]:
+        _CALL_ID_PROBE.set(True)
+        sent: Final = "kubetee-probe"
+        first, second = resolve(sent), resolve(sent)
+        data: Final[dict[str, object]] = {CALL_ID_FIELD: sent}
+        ignore_client_call_id(data)
+        kept: Final[dict[str, object]] = {CALL_ID_FIELD: first}
+        ignore_client_call_id(kept)
+        return [
+            problem
+            for problem, wrong in (
+                ("a generated call id is not a UUID", not all(_CALL_ID.fullmatch(value) for value in (first, second))),
+                ("two calls got the same id", first == second),
+                ("an id that was generated is not given back", resolve(first) != first),
+                ("a client's id stays in the request data", CALL_ID_FIELD in data),
+                ("the generated id is removed from the request data", kept.get(CALL_ID_FIELD) != first),
+            )
+            if wrong
+        ]
+
+    # In a context of its own: the probe's ids are not ids of a request.
+    return contextvars.copy_context().run(probe)
+
+
 def install_proxy_alerts(module: Any) -> None:
     """``ProxyLogging`` alerts carry no request text, and ``sentry`` is dropped as an alert destination."""
     proxy_logging: Final = module.ProxyLogging
@@ -1190,6 +1329,8 @@ def install_proxy_alerts(module: Any) -> None:
         @functools.wraps(original_failure)
         async def post_call_failure_hook(self: Any, *args: Any, **kwargs: Any) -> Any:
             exception: Final = _argument(args, kwargs, "original_exception", 1)
+            # Before LiteLLM gives a call without an id one: a call that failed early still holds the body's.
+            ignore_client_call_id(_argument(args, kwargs, "request_data", 0))
             token: Final = _FAILED_CALL.set(exception if isinstance(exception, BaseException) else None)
             try:
                 return await original_failure(self, *args, **kwargs)
@@ -1494,6 +1635,7 @@ _SCRUBBED: Final = "scrubbed"
 _MASKING_SKIPPED: Final = "masking-skipped"
 _REQUEST_FIELD_IGNORED: Final = "request-field-ignored"
 _KEY_TEAM_NOT_LOADED: Final = "key-team-not-loaded"
+_CALL_ID_IGNORED: Final = "call-id-ignored"
 _WARNINGS: Final[Mapping[str, str]] = {
     _NOT_DISPATCHED: (
         "kubetee_privacy: callback %s is not dispatched: LiteLLM would hand it the live call details "
@@ -1512,6 +1654,7 @@ _WARNINGS: Final[Mapping[str, str]] = {
         "kubetee_privacy: request field %s is ignored: this gateway does not export request data to logging "
         "integrations"
     ),
+    _CALL_ID_IGNORED: "kubetee_privacy: %s sent by a client is ignored: this gateway generates the id of every call",
 }
 # Callback names can come from key and team settings: the set is bounded, so
 # names cannot grow it (or the log) without limit.
@@ -2653,6 +2796,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (LEGACY_ROWS_MODULE, install_legacy_rows),
     (REDACT_MODULE, install_redaction),
     (PRE_CALL_MODULE, install_pre_call),
+    (COMMON_PROCESSING_MODULE, install_call_id),
     (LOGGING_MODULE, install_logging),
     (CUSTOM_LOGGER_MODULE, install_custom_logger),
     (GUARDRAIL_REGISTRY_MODULE, install_guardrail_registry),
@@ -2687,6 +2831,7 @@ def assert_installed() -> None:
     redact: Final = importlib.import_module(REDACT_MODULE)
     logging_module: Final = importlib.import_module(LOGGING_MODULE)
     pre_call: Final = importlib.import_module(PRE_CALL_MODULE)
+    common: Final = importlib.import_module(COMMON_PROCESSING_MODULE)
     custom_logger: Final = importlib.import_module(CUSTOM_LOGGER_MODULE)
     track_cost: Final = importlib.import_module("litellm.proxy.hooks.proxy_track_cost_callback")
     guardrail_registry: Final = importlib.import_module(GUARDRAIL_REGISTRY_MODULE)
@@ -2734,6 +2879,9 @@ def assert_installed() -> None:
         ("slow-response alert", slack_alerting.SlackAlerting._response_taking_too_long_callback_helper),
         ("failed cost-tracking alert", slack_alerting.SlackAlerting.failed_tracking_alert),
         ("request logging fields", pre_call._strip_client_callback_credentials),
+        ("generated call id", common.resolve_litellm_call_id),
+        ("generated call id (request data)", pre_call.add_litellm_data_to_request),
+        ("generated call id (request processor)", common.ProxyBaseLLMRequestProcessing.__init__),
         ("key and team logging settings", pre_call.key_and_team_logging_fields),
         ("key logging refusal", callback_validation.credential_reference_rejection),
         ("key logging refusal (key endpoints)", key_endpoints.credential_reference_rejection),
@@ -2758,6 +2906,9 @@ def assert_installed() -> None:
     ) + team_write_problems(team_endpoints)
     if team_problems:
         raise RuntimeError(f"kubetee_privacy: the team logging refusal would miss team writes: {team_problems}")
+    call_id_problems: Final = _call_id_problems(common)
+    if call_id_problems:
+        raise RuntimeError(f"kubetee_privacy: the call id is not the gateway's own: {call_id_problems}")
     unwrapped: Final = unwrapped_receivers(custom_logger.CustomLogger)
     if unwrapped:
         raise RuntimeError(f"kubetee_privacy: logging hooks are not wrapped in pid {os.getpid()}: {unwrapped[:5]}")
