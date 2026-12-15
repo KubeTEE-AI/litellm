@@ -171,6 +171,7 @@ def test_invariants_are_versioned_and_named():
         "alert-text",
         "stdout-floor",
         "stdout-exception-text",
+        "call-id-generated",
         "guardrail-types",
         "startup-config",
     ]
@@ -814,13 +815,18 @@ def test_failed_call_alert_names_the_failure_without_the_providers_text(monkeypa
         llm_provider="hosted_vllm",
     )
     error.litellm_debug_info = f"\nModel: kimi-tee\nMessages: {prompt}"
+    call_ids = []
 
     async def run():
+        from litellm.proxy.common_request_processing import resolve_litellm_call_id
+
+        # As a route does: the gateway generates the call id (a client's is ignored, see test_kubetee_call_id.py).
+        call_ids.append(resolve_litellm_call_id(None))
         proxy_logging.update_values(alerting=["slack", "sentry"], alert_types=["llm_exceptions"])
         await proxy_logging.post_call_failure_hook(
             request_data={
                 "model": "kimi-tee",
-                "litellm_call_id": "call-123",
+                "litellm_call_id": call_ids[0],
                 "metadata": {},
                 "messages": [{"role": prompt, "content": prompt}],
             },
@@ -837,7 +843,7 @@ def test_failed_call_alert_names_the_failure_without_the_providers_text(monkeypa
         "InternalServerError",
         "status `500`",
         "model group `kimi-tee`",
-        "call-123",
+        call_ids[0],
     ):
         assert expected in sent[0], (expected, sent[0])
     # Sentry, which would export stack frames with their locals, is dropped as a destination.

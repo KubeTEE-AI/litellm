@@ -108,6 +108,9 @@ spec() {
         # Real proxy app and router against local backends that echo the invalid value in their 400.
         test_kubetee_log_scrub.py)
           NET=off ;;
+        # Real proxy app and router against a local backend; reads the pinned LiteLLM source for header reads.
+        test_kubetee_call_id.py)
+          NET=off ;;
         # Reads the installed (pinned) LiteLLM source; imports only kubetee_privacy.
         test_kubetee_privacy_callback_inventory.py)
           NET=off ;;
