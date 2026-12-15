@@ -170,6 +170,7 @@ def test_invariants_are_versioned_and_named():
         "request-debug",
         "alert-text",
         "stdout-floor",
+        "stdout-exception-text",
         "guardrail-types",
         "startup-config",
     ]
