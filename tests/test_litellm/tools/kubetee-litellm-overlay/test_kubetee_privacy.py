@@ -1585,6 +1585,8 @@ def test_config_breaking_an_invariant_is_refused_by_name(config, setting):
         ({"LITELLM_OTEL_V2": "true"}, [], "LITELLM_OTEL_V2"),
         ({"LITELLM_OTEL_V2": "1"}, [], "LITELLM_OTEL_V2"),
         ({"LITELLM_OTEL_V2": "on"}, [], "LITELLM_OTEL_V2"),
+        ({"litellm_otel_v2": "1"}, [], "litellm_otel_v2"),
+        ({"Litellm_Otel_V2": "yes"}, [], "Litellm_Otel_V2"),
         ({"CONFIG_FILE_PATH": "/elsewhere.yaml"}, [], "CONFIG_FILE_PATH"),
         ({"WORKER_CONFIG": "/elsewhere.yaml"}, [], "WORKER_CONFIG"),
         ({"LITELLM_CONFIG_BUCKET_NAME": "bucket"}, [], "LITELLM_CONFIG_BUCKET_NAME"),
@@ -1860,6 +1862,7 @@ def _team_endpoints_with_stored(monkeypatch, stored_metadata: dict):
 class _AnyTable:
     def __init__(self, row: object) -> None:
         self.table = _TeamTable(row)
+        self.table.find_first = self.table.find_unique
 
     def __getattr__(self, name: str) -> object:
         return self.table
@@ -2120,3 +2123,148 @@ def test_the_user_agent_is_kept_and_the_requester_ip_dropped_in_the_exporter_cop
     assert scrubbed["metadata"]["user_agent"] == "client/1.0"
     assert scrubbed["metadata"]["requester_ip_address"] is None
     assert "headers" not in scrubbed["metadata"]
+
+
+_SECOND_ENTRY = {"callback_name": "langsmith", "callback_type": "success", "callback_vars": {"langsmith_project": "p"}}
+
+
+def test_stored_logging_entries_may_be_reordered_or_removed_but_not_edited():
+    from fastapi import HTTPException
+
+    stored = {"purpose": "legacy", "logging": [_LANGFUSE_ENTRY, _SECOND_ENTRY]}
+    _team_check({**stored, "logging": [_SECOND_ENTRY, _LANGFUSE_ENTRY]}, stored)
+    _team_check({**stored, "logging": [_LANGFUSE_ENTRY]}, stored)
+    _team_check({**stored, "logging": [_SECOND_ENTRY]}, stored)
+    fewer_vars = {**_LANGFUSE_ENTRY, "callback_vars": {"langfuse_public_key": "pk-lf-test"}}
+    for edited in ([fewer_vars], [_SECOND_ENTRY, _SECOND_ENTRY | {"callback_type": "failure"}]):
+        with pytest.raises(HTTPException) as excinfo:
+            _team_check({**stored, "logging": edited}, stored)
+        assert _refusal(excinfo).startswith("metadata.logging")
+
+
+def test_callback_settings_lists_may_lose_items_and_other_values_must_stay():
+    from fastapi import HTTPException
+
+    stored = {"callback_settings": {"success_callback": ["langfuse", "langsmith"], "callback_vars": {"k": "v"}}}
+    _team_check({"callback_settings": {"success_callback": ["langsmith"], "callback_vars": {"k": "v"}}}, stored)
+    _team_check({"callback_settings": {"success_callback": [], "callback_vars": {}}}, stored)
+    _team_check(
+        {"callback_settings": {"success_callback": ["langfuse"]}},
+        {"callback_settings": {"success_callback": ["langfuse"], "callback_vars": {}}},
+    )
+    for changed in (
+        {"success_callback": ["langfuse", "datadog"], "callback_vars": {"k": "v"}},
+        {"success_callback": ["langfuse"], "callback_vars": {"k": "elsewhere"}},
+        {"success_callback": ["langfuse"], "failure_callback": ["langfuse"], "callback_vars": {"k": "v"}},
+        {"success_callback": ["langfuse"], "callback_vars": {}},
+        {"success_callback": ["langfuse"]},
+        {"success_callback": ["langfuse"], "callback_vars": None},
+    ):
+        with pytest.raises(HTTPException):
+            _team_check({"callback_settings": changed}, stored)
+
+
+@pytest.mark.parametrize("stored_value,requested_value", [(1, True), (True, 1), (1, 1.0), ("1", 1)])
+def test_stored_values_are_compared_in_json_form(stored_value, requested_value):
+    """Python treats True == 1 == 1.0; the stored JSON does not, so a resend must match it exactly."""
+    from fastapi import HTTPException
+
+    entry = {**_LANGFUSE_ENTRY, "callback_vars": {"langfuse_flush_interval": stored_value}}
+    stored = {"logging": [entry]}
+    _team_check(stored, stored)
+    with pytest.raises(HTTPException):
+        _team_check({"logging": [{**entry, "callback_vars": {"langfuse_flush_interval": requested_value}}]}, stored)
+
+
+@pytest.mark.parametrize(
+    "metadata,field",
+    [
+        ({"logging": [_LANGFUSE_ENTRY]}, "metadata.logging"),
+        ({"callback_settings": {"success_callback": ["langfuse"]}}, "metadata.callback_settings"),
+    ],
+)
+def test_user_metadata_that_names_a_logging_integration_is_refused(metadata, field):
+    """/user/update (and /key/update) validate metadata in prepare_metadata_fields, with the stored metadata."""
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UpdateUserRequest
+    from litellm.proxy.management_endpoints import internal_user_endpoints
+
+    request = UpdateUserRequest(user_id="user-1", metadata=metadata)
+    with pytest.raises(HTTPException) as excinfo:
+        internal_user_endpoints.prepare_metadata_fields(request, {"metadata": metadata}, {"purpose": "x"})
+    assert _refusal(excinfo).startswith(field)
+    internal_user_endpoints.prepare_metadata_fields(request, {"metadata": metadata}, dict(metadata))
+    internal_user_endpoints.prepare_metadata_fields(request, {"metadata": {"purpose": "y"}}, {"purpose": "x"})
+
+
+async def test_user_update_endpoint_refuses_a_logging_integration(monkeypatch):
+    import types
+
+    from litellm.proxy._types import LiteLLM_UserTable, UpdateUserRequest
+    from litellm.proxy.management_endpoints import internal_user_endpoints
+
+    row = LiteLLM_UserTable(user_id="user-1", metadata={"purpose": "legacy"})
+    monkeypatch.setattr(proxy_server, "prisma_client", types.SimpleNamespace(db=_AnyTable(row)))
+
+    def reached(*args: object, **kwargs: object) -> None:
+        raise _Reached("kt-reached-after-logging-check")
+
+    monkeypatch.setattr(internal_user_endpoints, "validate_finite_spend", reached)
+
+    async def update(metadata: dict) -> str:
+        return await _endpoint_outcome(
+            internal_user_endpoints._update_single_user_helper(
+                user_request=UpdateUserRequest(user_id="user-1", metadata=metadata), user_api_key_dict=_admin()
+            )
+        )
+
+    refused = await update({"logging": [_LANGFUSE_ENTRY]})
+    assert refused.startswith("refused: ") and "metadata.logging" in refused
+    assert await update({"purpose": "renamed"}) == "passed"
+
+
+async def test_new_team_endpoint_refuses_a_logging_integration(monkeypatch):
+    from litellm.proxy._types import NewTeamRequest
+
+    endpoints = _team_endpoints_with_stored(monkeypatch, {})
+
+    async def create(metadata: dict) -> str:
+        return await _endpoint_outcome(
+            endpoints.new_team(
+                data=NewTeamRequest(team_alias="t", metadata=metadata),
+                http_request=_http_request(),
+                user_api_key_dict=_admin(),
+            )
+        )
+
+    refused = await create({"logging": [_LANGFUSE_ENTRY]})
+    assert refused.startswith("refused: ") and "metadata.logging" in refused
+    assert await create({"purpose": "x"}) == "passed"
+
+
+def test_a_renamed_team_hook_parameter_or_entity_stops_the_install():
+    from typing import Literal
+
+    def renamed(request: object, existing_metadata: object, user_api_key_dict: object, entity: Literal["key", "team"]):
+        return None
+
+    def no_team(data: object, existing_metadata: object, user_api_key_dict: object, entity: Literal["key"]):
+        return None
+
+    assert privacy.team_hook_problems(renamed) == ["parameter 'data' is missing"]
+    assert privacy.team_hook_problems(no_team) and "team" in privacy.team_hook_problems(no_team)[0]
+    with pytest.raises(RuntimeError, match="team logging refusal"):
+        privacy.install_team_logging_refusal(
+            type("Module", (), {"enforce_output_token_estimates_are_admin_only": renamed})
+        )
+
+
+def test_the_pinned_team_hook_and_team_endpoints_pass_the_install_checks():
+    import inspect
+
+    from litellm.proxy.auth import auth_utils
+    from litellm.proxy.management_endpoints import team_endpoints
+
+    assert privacy.team_hook_problems(inspect.unwrap(auth_utils.enforce_output_token_estimates_are_admin_only)) == []
+    assert privacy.team_write_problems(team_endpoints) == []

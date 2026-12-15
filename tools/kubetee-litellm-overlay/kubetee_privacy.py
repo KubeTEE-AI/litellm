@@ -162,7 +162,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "No key, team or request can turn on a logging integration. An admin write that adds or changes one (key "
         "or team metadata logging or callback_settings, the team callback endpoint, and default_team_settings, "
         "default_key_generate_params or default_team_params stored in the database) is refused with HTTP 400 "
-        "naming the field; a write may resend a key's or team's stored setting unchanged, or clear it. A "
+        "naming the field; a write may resend a key's or team's stored setting unchanged, reorder or remove its "
+        "entries, or clear it. User metadata is refused the same way. A "
         "top-level logging field is dropped by LiteLLM's request models, and refused if one ever accepts it. "
         "Request fields that name or configure one (dynamic callback destinations and credentials, per-call "
         "callback lists) are removed before the call. Keys and teams that already carry such settings keep "
@@ -214,7 +215,7 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "custom_prometheus_metadata_labels: [] and disable_requester_ip_address_logging: true, and enables no "
         "content exporter (callback or guardrail outside the allowlist, default team or key settings that name a "
         "logging integration, legacy guardrails, prompt storage mode, verbose or debug logging, tracing, or "
-        "LITELLM_OTEL_V2, which turns key and team logging settings into trace destinations).",
+        "LITELLM_OTEL_V2 in any letter case, which turns key and team logging settings into trace destinations).",
     ),
 )
 
@@ -822,16 +823,57 @@ def _decrypted(field: str, value: object) -> object:
     return decrypted.get(field) if isinstance(decrypted, Mapping) else value
 
 
+def _canonical(value: object) -> str:
+    """One JSON form per value: ``True`` and ``1``, or ``1`` and ``1.0``, differ as they do once stored."""
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def _sequence(value: object) -> bool:
+    return isinstance(value, list | tuple)
+
+
+def _items_kept(requested: Sequence[object], stored: object) -> bool:
+    """Every configured requested item is one of the stored items, compared whole (order is free)."""
+    kept: Final = {_canonical(item) for item in stored} if _sequence(stored) else set()
+    return all(_canonical(item) in kept for item in requested if _configured(item))
+
+
+def _within(field: str, requested: object, stored: object) -> bool:
+    """``requested`` keeps, reorders or removes stored settings and adds or changes none.
+
+    ``logging`` entries are compared whole, so an entry cannot lose a callback variable (that
+    could move it to another host). In ``callback_settings``, each list may lose items; every other
+    value (``callback_vars``) must stay as stored, and may be cleared only together with every list.
+    """
+    if field == "logging" or not (isinstance(requested, Mapping) and isinstance(stored, Mapping)):
+        if _sequence(requested):
+            return _items_kept(requested, stored)
+        return _canonical(requested) == _canonical(stored)
+    lists_kept: Final = any(_sequence(value) and _configured(value) for value in requested.values())
+    for key in requested.keys() | stored.keys():
+        value, kept = requested.get(key), stored.get(key)
+        if _sequence(value) or _sequence(kept):
+            if _configured(value) and not _items_kept(value if _sequence(value) else [value], kept):
+                return False
+        elif not _configured(value):
+            if _configured(kept) and lists_kept:
+                return False
+        elif _canonical(value) != _canonical(kept):
+            return False
+    return True
+
+
 def _unchanged(field: str, requested: object, stored: object) -> bool:
-    return requested == stored or _decrypted(field, requested) == _decrypted(field, stored)
+    return _within(field, requested, stored) or _within(field, _decrypted(field, requested), _decrypted(field, stored))
 
 
 def logging_settings_error(metadata: object, stored: object = None, *, where: str = "metadata") -> str | None:
-    """The refusal for key or team metadata that adds or changes a logging integration, or None.
+    """The refusal for key, team or user metadata that adds or changes a logging integration, or None.
 
-    ``stored`` is the row's metadata before the write (None for a new key or team). A write may
-    resend a stored setting unchanged, as the admin UI does on every save and ``PATCH /team/{id}``
-    does when it merges the stored metadata, or clear it; it may not add or change one.
+    ``stored`` is the row's metadata before the write (None for a new row). A write may resend a
+    stored setting unchanged, as the admin UI does on every save and ``PATCH /team/{id}`` does when
+    it merges the stored metadata, reorder or remove stored entries, or clear it; it may not add
+    or change one. Values are compared in their JSON form, so ``True`` does not stand for ``1``.
     """
     requested: Final = _metadata_mapping(metadata)
     if requested is None:
@@ -880,6 +922,34 @@ def install_key_logging_refusal(module: Any) -> None:
     _replace(module, "credential_reference_rejection", credential_reference_rejection)
 
 
+def install_key_endpoints(module: Any) -> None:
+    install_key_stored_metadata(module)
+    install_user_logging_refusal(module)
+
+
+def install_user_logging_refusal(module: Any) -> None:
+    """``prepare_metadata_fields`` validates the metadata of /user/update and /key/update with the stored metadata.
+
+    LiteLLM never loads user metadata ``logging``; the write is refused like a key's or team's.
+    """
+    original: Final = module.prepare_metadata_fields
+    if _is_marked(original):
+        return
+
+    @functools.wraps(original)
+    def prepare_metadata_fields(*args: Any, **kwargs: Any) -> Any:
+        requested: Final = _argument(args, kwargs, "non_default_values", 1)
+        error: Final = logging_settings_error(
+            requested.get("metadata") if isinstance(requested, Mapping) else None,
+            _argument(args, kwargs, "existing_metadata", 2),
+        )
+        if error is not None:
+            _refuse(error)
+        return original(*args, **kwargs)
+
+    _replace(module, "prepare_metadata_fields", prepare_metadata_fields)
+
+
 def install_key_stored_metadata(module: Any) -> None:
     """Gives the key logging refusal the stored metadata of the key being updated (for callback_settings)."""
     original: Final = module.raise_on_logging_credential_change
@@ -920,6 +990,29 @@ def install_metadata_field_refusal(module: Any) -> None:
         _replace(module, "_set_object_metadata_field", set_object_metadata_field)
 
 
+_TEAM_HOOK_PARAMETERS: Final = ("data", "existing_metadata", "entity")
+
+
+def team_hook_problems(function: Callable[..., Any]) -> list[str]:
+    """Why the team logging refusal would not see team writes through ``function``: renamed parameters or entity."""
+    parameters: Final = inspect.signature(function).parameters
+    problems: Final = [f"parameter {name!r} is missing" for name in _TEAM_HOOK_PARAMETERS if name not in parameters]
+    entity: Final = parameters.get("entity")
+    if entity is not None and '"team"' not in str(entity.annotation) and "'team'" not in str(entity.annotation):
+        problems.append(f"entity is no longer annotated with 'team': {entity.annotation}")
+    return problems
+
+
+def team_write_problems(team_endpoints: Any) -> list[str]:
+    """Why /team/new or /team/update would not reach the team logging refusal."""
+    problems: Final[list[str]] = []
+    for name in ("new_team", "update_team"):
+        source = inspect.getsource(inspect.unwrap(getattr(team_endpoints, name)))
+        if "enforce_output_token_estimates_are_admin_only(" not in source or 'entity="team"' not in source:
+            problems.append(f"{name} no longer calls enforce_output_token_estimates_are_admin_only with entity='team'")
+    return problems
+
+
 def install_team_logging_refusal(module: Any) -> None:
     """Team metadata on /team/new, /team/update and PATCH /team/{id}, compared with the stored row.
 
@@ -929,6 +1022,9 @@ def install_team_logging_refusal(module: Any) -> None:
     original: Final = module.enforce_output_token_estimates_are_admin_only
     if _is_marked(original):
         return
+    problems: Final = team_hook_problems(original)
+    if problems:
+        raise RuntimeError(f"kubetee_privacy: cannot install the team logging refusal: {'; '.join(problems)}")
     signature: Final = inspect.signature(original)
 
     @functools.wraps(original)
@@ -2510,7 +2606,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (CALLBACK_VALIDATION_MODULE, install_key_logging_refusal),
     (MANAGEMENT_COMMON_MODULE, install_metadata_field_refusal),
     (AUTH_UTILS_MODULE, install_team_logging_refusal),
-    (KEY_ENDPOINTS_MODULE, install_key_stored_metadata),
+    (KEY_ENDPOINTS_MODULE, install_key_endpoints),
     (TEAM_CALLBACK_MODULE, install_team_callback_refusal),
     (LITELLM_LOGGING_MODULE, install_litellm_logging),
 )
@@ -2545,6 +2641,7 @@ def assert_installed() -> None:
     callback_validation: Final = importlib.import_module(CALLBACK_VALIDATION_MODULE)
     management_common: Final = importlib.import_module(MANAGEMENT_COMMON_MODULE)
     auth_utils: Final = importlib.import_module(AUTH_UTILS_MODULE)
+    user_endpoints: Final = importlib.import_module("litellm.proxy.management_endpoints.internal_user_endpoints")
     team_callbacks: Final = importlib.import_module(TEAM_CALLBACK_MODULE)
     key_endpoints: Final = importlib.import_module("litellm.proxy.management_endpoints.key_management_endpoints")
     team_endpoints: Final = importlib.import_module("litellm.proxy.management_endpoints.team_endpoints")
@@ -2588,6 +2685,8 @@ def assert_installed() -> None:
         ("logging field refusal (team endpoints)", team_endpoints.set_object_metadata_field),
         ("logging field refusal (alias)", management_common._set_object_metadata_field),
         ("key stored metadata", key_endpoints.raise_on_logging_credential_change),
+        ("user logging refusal", key_endpoints.prepare_metadata_fields),
+        ("user logging refusal (user endpoints)", user_endpoints.prepare_metadata_fields),
         ("team logging refusal", auth_utils.enforce_output_token_estimates_are_admin_only),
         ("team logging refusal (team endpoints)", team_endpoints.enforce_output_token_estimates_are_admin_only),
         ("tenant OTel destinations", pre_call.resolve_tenant_otel_destinations),
@@ -2597,6 +2696,11 @@ def assert_installed() -> None:
     for name, patched in checks:
         if not _is_marked(patched):
             raise RuntimeError(f"kubetee_privacy: {name} patch is not installed in pid {os.getpid()}")
+    team_problems: Final = team_hook_problems(
+        inspect.unwrap(auth_utils.enforce_output_token_estimates_are_admin_only)
+    ) + team_write_problems(team_endpoints)
+    if team_problems:
+        raise RuntimeError(f"kubetee_privacy: the team logging refusal would miss team writes: {team_problems}")
     unwrapped: Final = unwrapped_receivers(custom_logger.CustomLogger)
     if unwrapped:
         raise RuntimeError(f"kubetee_privacy: logging hooks are not wrapped in pid {os.getpid()}: {unwrapped[:5]}")
@@ -2766,10 +2870,12 @@ def environment_violations(environ: Mapping[str, str], argv: Sequence[str]) -> l
         violations.append("LITELLM_LOG must not be DEBUG")
     if environ.get("USE_DDTRACE", "").strip().lower() == "true":
         violations.append("USE_DDTRACE must not be true: traces would leave the gateway")
-    if environ.get("LITELLM_OTEL_V2", "").strip().lower() not in _FALSE_STRINGS:
-        violations.append(
-            "LITELLM_OTEL_V2 must not be set: key and team logging settings would become trace destinations"
-        )
+    # LiteLLM reads LITELLM_OTEL_V2 through pydantic-settings, which matches the name in any case.
+    violations.extend(
+        f"{name} must not be set: key and team logging settings would become trace destinations"
+        for name, value in environ.items()
+        if name.upper() == "LITELLM_OTEL_V2" and value.strip().lower() not in _FALSE_STRINGS
+    )
     violations.extend(
         f"{name} must not be set: LiteLLM would read a config other than --config"
         for name in _CONFIG_SOURCE_VARIABLES
