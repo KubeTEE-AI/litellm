@@ -571,6 +571,38 @@ def clock_that_runs(inside, action):
     return types.SimpleNamespace(monotonic=monotonic, armed=armed)
 
 
+class HeldTurn:
+    # Stands in for the lock that guards a generation turn. Right after the thread named `inside` has
+    # taken it, so while it is held, `action` runs: where the collector could run a finalizer. Nothing
+    # here depends on what the turn does under the lock, only on the lock being taken at all.
+    def __init__(self, lock, inside, action):
+        self.lock, self.inside, self.action, self.armed = lock, inside, action, [True]
+
+    def acquire(self, blocking=True, timeout=-1):
+        taken = self.lock.acquire(blocking, timeout)
+        if taken and self.armed and threading.current_thread().name == self.inside:
+            self.armed.clear()
+            result["ran_while_held"] = taken
+            self.action()
+        return taken
+
+    def release(self):
+        self.lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *raised_inside):
+        self.release()
+
+
+def due_turn_that_runs(inside, action):
+    seen = privacy._SEEN
+    seen._turn_at = 0.0  # the generation is due: the next text recorded turns it
+    seen._turning = HeldTurn(seen._turning, inside, action)
+
+
 def finish(threads, seconds):
     for thread in threads:
         thread.start()
@@ -646,6 +678,59 @@ if scenario == "threads":
         ],
         20,
     )
+
+if scenario == "turn":
+    inner, outer = sys.argv[3], sys.argv[4]
+    gc.collect()
+    gc.disable()
+    unread_task_failure(inner)
+    due_turn_that_runs("scrub", gc.collect)
+
+    def work():
+        try:
+            raise ValueError(outer)
+        except ValueError:
+            failing.error("call failed")
+        result["both_texts_kept"] = privacy._SEEN.hit("provider said " + inner) and privacy._SEEN.hit(
+            "provider said " + outer
+        )
+
+    finish([threading.Thread(target=work, name="scrub", daemon=True)], 20)
+
+if scenario == "turn-threads":
+    in_emit, in_turn = threading.Event(), threading.Event()
+
+    class Emit(logging.Handler):
+        def emit(self, record):  # runs under this handler's lock
+            if threading.current_thread().name != "handler":
+                return
+            in_emit.set()
+            in_turn.wait(10)
+            # Recording this text finds the turn due and under way in the other thread.
+            apart.error("freed inside emit", exc_info=raised(ValueError(sys.argv[3])))
+
+    def logs_to_the_handler():
+        in_emit.wait(10)
+        in_turn.set()
+        result["met"] = in_emit.is_set()
+        shared.error("freed inside the turn")  # needs the handler's lock, which the other thread holds
+
+    shared.addHandler(Emit())
+    due_turn_that_runs("scrub", logs_to_the_handler)
+
+    def work():
+        apart.error("call failed", exc_info=raised(ValueError(sys.argv[4])))
+        result["both_texts_kept"] = privacy._SEEN.hit("provider said " + sys.argv[3]) and privacy._SEEN.hit(
+            "provider said " + sys.argv[4]
+        )
+
+    finish(
+        [
+            threading.Thread(target=lambda: shared.warning("a line"), name="handler", daemon=True),
+            threading.Thread(target=work, name="scrub", daemon=True),
+        ],
+        20,
+    )
 """
 
 
@@ -690,6 +775,35 @@ def test_a_thread_inside_the_scrub_and_a_thread_inside_a_handler_do_not_wait_for
     result = _waiting("threads", f"schema type {marker('emit')} " * 3, f"role {marker('scrub')} " * 3)
     assert result.get("met"), "the two threads never met: the test proves nothing"
     assert result["finished"], "each thread waits for a lock the other holds"
+
+
+def test_a_finalizer_that_logs_an_exception_during_a_generation_turn_does_not_block():
+    """The one lock left guards a generation turn. A finalizer that logs while it is held must not wait for it.
+
+    The memory of seen text is due for a turn; right after the turn's lock is taken, the collector frees
+    a task that logs an exception, on the same thread. Recording that text finds the turn due too.
+    """
+    inner = f"invalid role {marker('turn')} in messages[0] " * 3
+    outer = f"unsupported schema type {marker('outer')} " * 3
+    result = _waiting("turn", inner, outer)
+    assert result.get("ran_while_held"), "nothing ran while the turn's lock was held: the test proves nothing"
+    assert result["finished"], "a record waits for the turn's lock, which its own thread holds"
+    assert "Task exception was never retrieved" in result["reported"] and "KTMARK" not in result["reported"]
+    # The text recorded during the turn went to the generation that was kept.
+    assert result["both_texts_kept"]
+
+
+def test_a_thread_in_a_generation_turn_and_a_thread_inside_a_handler_do_not_wait_for_each_other():
+    """One thread logs while it holds the turn's lock; another, inside a handler's emit, records a text.
+
+    If recording a text waited for the turn, the first thread would hold the turn and wait for the
+    handler while the second holds the handler and waits for the turn.
+    """
+    result = _waiting("turn-threads", f"schema type {marker('emit')} " * 3, f"role {marker('scrub')} " * 3)
+    assert result.get("ran_while_held"), "nothing ran while the turn's lock was held: the test proves nothing"
+    assert result.get("met"), "the two threads never met: the test proves nothing"
+    assert result["finished"], "each thread waits for a lock the other holds"
+    assert result["both_texts_kept"]
 
 
 def test_writing_a_record_never_reads_the_router(serving, monkeypatch):
