@@ -694,6 +694,7 @@ def install_pre_call(module: Any) -> None:
     @functools.wraps(strip_credentials)
     def _strip_client_callback_credentials(data: dict[str, object]) -> None:
         mark_serving()
+        _KNOWN.refresh()
         _CALL.set(data)
         for _, container in (("body", data), *containers(data)):
             for field in REQUEST_LOGGING_FIELDS & container.keys():
@@ -1992,6 +1993,7 @@ _SEEN_SCAN_MAX: Final = 16384
 _SEEN_PIECES_MAX: Final = 16384
 _SEEN_SHORT_MAX: Final = 256
 _SEEN_SECONDS: Final = 120.0
+_NEVER: Final = float("-inf")
 
 
 class _SeenExceptionText:
@@ -2001,37 +2003,64 @@ class _SeenExceptionText:
     router line, a callback). Each text is cut into 24-character pieces; a later string that
     holds one of them repeats at least 24, and any shared run of 47 or more characters is found
     wherever it sits. Texts shorter than a piece are matched whole.
+
+    It takes no lock that can be waited on. A log record can be created while this code runs,
+    on the same thread: the garbage collector runs between two bytecodes, and a finalizer it
+    calls can log an exception (asyncio reports a task whose exception nobody read that way)
+    or raise one (``sys.unraisablehook``). With a lock held here that record waits for its own
+    thread. A re-entrant lock does not help across threads either: a record is also created
+    inside a handler's ``emit``, under logging's handler lock, so one thread would hold this
+    lock and wait for the handler while another holds the handler and waits for this lock.
+    So every step is a single dict operation, which the interpreter lock makes atomic, and a
+    nested or concurrent call sees a complete state at each of them.
+
+    Two generations bound the memory. A piece carries the time it was last seen and matches
+    for two minutes. A new generation starts when the current one is two minutes old or full;
+    the one before it is kept, so a piece is still found after the turn, and only the
+    generation before that is dropped. The turn itself is guarded by a lock that is only ever
+    tried, never waited on: a second caller skips the turn.
     """
 
-    __slots__ = ("_lock", "_pieces", "_short", "_until")
+    __slots__ = ("_old_pieces", "_old_short", "_pieces", "_short", "_turn_at", "_turning")
 
     def __init__(self) -> None:
-        self._lock: Final = threading.Lock()
-        self._pieces: Final[dict[str, None]] = {}
-        self._short: Final[dict[str, None]] = {}
-        self._until = 0.0
+        self._pieces: dict[str, float] = {}
+        self._short: dict[str, float] = {}
+        self._old_pieces: dict[str, float] = {}
+        self._old_short: dict[str, float] = {}
+        self._turn_at = 0.0
+        self._turning: Final = threading.Lock()
 
     def clear(self) -> None:
-        with self._lock:
-            self._pieces.clear()
-            self._short.clear()
-            self._until = 0.0
+        self._pieces, self._short, self._old_pieces, self._old_short = {}, {}, {}, {}
+
+    def _due(self, now: float) -> bool:
+        return now >= self._turn_at or len(self._pieces) > _SEEN_PIECES_MAX or len(self._short) > _SEEN_SHORT_MAX
+
+    def _turn(self, now: float) -> None:
+        if not self._due(now) or not self._turning.acquire(blocking=False):
+            # Not due, or a turn is under way in another thread or in a frame below this one.
+            return
+        try:
+            if self._due(now):
+                self._old_pieces, self._old_short = self._pieces, self._short
+                self._pieces, self._short = {}, {}
+                self._turn_at = now + _SEEN_SECONDS
+        finally:
+            self._turning.release()
 
     def add(self, text: str) -> None:
         cut: Final = text[:_SEEN_TEXT_MAX].strip()
         if len(cut) < _SEEN_MIN:
             return
-        with self._lock:
-            now: Final = time.monotonic()
-            if now > self._until or len(self._pieces) > _SEEN_PIECES_MAX or len(self._short) > _SEEN_SHORT_MAX:
-                self._pieces.clear()
-                self._short.clear()
-            self._until = now + _SEEN_SECONDS
-            if len(cut) < _SEEN_WINDOW:
-                self._short[cut] = None
-                return
-            for start in range(0, len(cut) - _SEEN_WINDOW + 1, _SEEN_WINDOW):
-                self._pieces[cut[start : start + _SEEN_WINDOW]] = None
+        now: Final = time.monotonic()
+        self._turn(now)
+        if len(cut) < _SEEN_WINDOW:
+            self._short[cut] = now
+            return
+        for start in range(0, len(cut) - _SEEN_WINDOW + 1, _SEEN_WINDOW):
+            # Through the attribute each time: a nested call may have started a new generation.
+            self._pieces[cut[start : start + _SEEN_WINDOW]] = now
 
     def add_exception(self, exception: BaseException) -> None:
         for linked in _exception_chain(exception):
@@ -2039,18 +2068,31 @@ class _SeenExceptionText:
                 self.add(text)
 
     def hit(self, text: str) -> bool:
-        if not self._pieces and not self._short:
+        if not (self._pieces or self._old_pieces or self._short or self._old_short):
             return False
-        if time.monotonic() > self._until:
-            self.clear()
-            return False
+        now: Final = time.monotonic()
+        self._turn(now)
+        since: Final = now - _SEEN_SECONDS
         scan: Final = text[:_SEEN_SCAN_MAX]
-        pieces: Final = self._pieces
-        if pieces and any(
-            scan[start : start + _SEEN_WINDOW] in pieces for start in range(len(scan) - _SEEN_WINDOW + 1)
-        ):
-            return True
-        return any(short in scan for short in tuple(self._short))
+        starts: Final = range(len(scan) - _SEEN_WINDOW + 1)
+        lookups: Final = [pieces.get for pieces in (self._pieces, self._old_pieces) if pieces]
+        if len(lookups) == 1:
+            lookup: Final = lookups[0]
+            if any(lookup(scan[start : start + _SEEN_WINDOW], _NEVER) >= since for start in starts):
+                return True
+        elif lookups:
+            newer, older = lookups
+            if any(
+                newer(piece := scan[start : start + _SEEN_WINDOW], _NEVER) >= since or older(piece, _NEVER) >= since
+                for start in starts
+            ):
+                return True
+        # A copy of each: a nested call may add to the dict while this loop runs.
+        return any(
+            seen >= since and short in scan
+            for shorts in (self._short, self._old_short)
+            for short, seen in tuple(shorts.items())
+        )
 
 
 _SEEN: Final = _SeenExceptionText()
@@ -2062,7 +2104,12 @@ class _KnownNames:
 
     A string a client can choose is never printed next to a withheld text unless it equals one
     of these, so what a line shows is a choice among configured names, not the client's text.
-    Read from the proxy's router at most every 15 seconds; empty when there is no router.
+
+    Read from the proxy's router when a request arrives and when the app's startup completes,
+    at most every 15 seconds, and never while a log record is written: the router's registry
+    has a lock of its own, and a record can be written by a thread that holds logging's handler
+    lock while another thread holds the registry and logs. A record only reads the last
+    snapshot. Empty until the first read and when there is no router: strings are then withheld.
     """
 
     __slots__ = ("_groups", "_names", "_until")
@@ -2073,16 +2120,18 @@ class _KnownNames:
         self._until = 0.0
 
     def reset(self) -> None:
+        self._groups = self._names = frozenset()
         self._until = 0.0
 
-    def _refresh(self) -> None:
-        if time.monotonic() < self._until:
+    def refresh(self, *, force: bool = False) -> None:
+        """Read the configured names again if the last read is older than 15 seconds. Never raises."""
+        now: Final = time.monotonic()
+        if not force and now < self._until:
             return
-        self._until = time.monotonic() + _KNOWN_SECONDS
+        self._until = now + _KNOWN_SECONDS
         groups: Final[set[str]] = set()
         names: Final[set[str]] = set()
-        # No names on an error: every string argument is then withheld.
-        with contextlib.suppress(Exception):
+        try:
             router: Final = getattr(sys.modules.get(PROXY_SERVER_MODULE), "llm_router", None)
             if router is not None:
                 registry = getattr(router, "registry", None)
@@ -2103,28 +2152,31 @@ class _KnownNames:
                             names.add(value)
             for provider in getattr(sys.modules.get("litellm"), "provider_list", None) or ():
                 names.add(_safe_str(getattr(provider, "value", provider)))
+        except Exception:  # noqa: BLE001 - the router could not be read: the last snapshot stays
+            return
+        # One assignment each: a record written meanwhile sees the old snapshot or the new one.
         self._groups = frozenset(groups)
         self._names = frozenset(names | groups)
 
     def model_group(self, value: object) -> bool:
-        self._refresh()
         return isinstance(value, str) and value in self._groups
 
     def name(self, value: str) -> bool:
-        self._refresh()
         if value in self._names or _CALL_ID.fullmatch(value) is not None:
             return True
-        # A litellm function name, as the router's attempt line names the endpoint.
+        # A litellm function name, as the router's attempt line names the endpoint. Read from the
+        # module's own namespace: getattr would import a lazy attribute while a record is written.
         function: Final = value[len("litellm.") :] if value.startswith("litellm.") else ""
-        if not function.isidentifier():
-            return False
-        try:
-            return callable(getattr(sys.modules.get("litellm"), function, None))
-        except Exception:  # noqa: BLE001 - a lazy attribute that fails to import
-            return False
+        module: Final = sys.modules.get("litellm")
+        return function.isidentifier() and module is not None and callable(vars(module).get(function))
 
 
 _KNOWN: Final = _KnownNames()
+
+
+def refresh_known_names(*, force: bool = False) -> None:
+    """Read the configured names from the proxy's router (a request and the app's startup call it)."""
+    _KNOWN.refresh(force=force)
 
 
 def _status_of(exception: BaseException) -> int | None:
@@ -2346,7 +2398,11 @@ def _scrub_record(record: logging.LogRecord) -> bool:
             record.args = None
             withheld = flagged = True
     else:
-        reads: Final = [isinstance(value, str) and repeats(value) for value in values]
+        # On a line LiteLLM did not write, an argument that is a configured name stays: it is one of the
+        # gateway's own names (a deployment's model, a model group), whatever exception text also holds it.
+        reads: Final = [
+            isinstance(value, str) and (strict or not _KNOWN.name(value)) and repeats(value) for value in values
+        ]
         parsed_from = next((value for value, read in zip(values, reads) if read and isinstance(value, str)), None)
         if strict and (flagged or any(reads) or record.levelno >= logging.ERROR or _names_failure(template)):
             flagged = True
@@ -2569,6 +2625,7 @@ def install_serving_signal(module: Any) -> None:
     @contextlib.asynccontextmanager
     async def lifespan_context(app: Any) -> Any:
         async with original(app) as state:
+            _KNOWN.refresh(force=True)
             mark_serving()
             yield state
 
@@ -2990,6 +3047,7 @@ __all__ = [
     "mark_serving",
     "proxy_arguments",
     "proxy_cli_params",
+    "refresh_known_names",
     "required_pin_violations",
     "scrub_callback_kwargs",
     "scrub_log_record",
