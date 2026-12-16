@@ -16,6 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 from types import MappingProxyType
 
 import pytest
@@ -134,12 +135,40 @@ def kubetee_row(name: str, row_id: str, backend: Backend) -> dict:
     }
 
 
+# Once redpill_tee is loaded (kubetee_attestation imports it to name the provider), every router
+# build refuses a public-upstream row that breaks its registration policy, as the gateway does.
+# These rows therefore carry the policy a live row carries: the key as the pod environment
+# pointer, no retries, the upstream tracking label, fail-closed tags, and for RedPill its group.
+_UPSTREAM_KEY_ENV = {"tee.redpill.ai": "REDPILL_API_KEY", "llm.chutes.ai": "CHUTES_API_KEY"}
+
+
+@pytest.fixture(autouse=True)
+def upstream_keys(monkeypatch):
+    for key_env in _UPSTREAM_KEY_ENV.values():
+        monkeypatch.setenv(key_env, "sk-unit-test-upstream")
+
+
+def upstream_policy(api_base: str, tags: list[str]) -> tuple[str, str, dict]:
+    """The upstream model, key and model_info fields of a row that keeps the policy."""
+    host = urlsplit(api_base).hostname or ""
+    key_env = _UPSTREAM_KEY_ENV.get(host)
+    if key_env is None:
+        return "openai/upstream-model", "sk-unit-test-upstream", {}
+    # Chutes labels a TEE model with a "-TEE" suffix, and a row tagged "tee" must name one.
+    model = "openai/upstream-model-TEE" if host == "llm.chutes.ai" and "tee" in tags else "openai/upstream-model"
+    info: dict = {"allow_fail_open": False, "upstream_tracking": "receipt-forwarded-unverified"}
+    if host == "tee.redpill.ai":
+        info["access_groups"] = ["origin-redpill-models"]
+    return model, f"os.environ/{key_env}", info
+
+
 def upstream_row(name: str, row_id: str, api_base: str, tags: list[str]) -> dict:
+    model, api_key, policy = upstream_policy(api_base, tags)
     return {
         "model_name": name,
-        "litellm_params": {"model": "openai/upstream-model", "api_base": api_base, "api_key": "sk-unit-test-upstream",
+        "litellm_params": {"model": model, "api_base": api_base, "api_key": api_key,
                            "tags": tags, "num_retries": 0, "mock_response": RP_REPLY},
-        "model_info": {"id": row_id, "tags": tags},
+        "model_info": {"id": row_id, "tags": tags, **policy},
     }
 
 

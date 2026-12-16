@@ -12,6 +12,9 @@ that matches their own confidential flag.
 from __future__ import annotations
 
 import contextvars
+import dataclasses
+import importlib
+import inspect
 import os
 import ssl
 from collections.abc import Mapping
@@ -309,6 +312,97 @@ def is_row_delete(incoming_params: object, auth_kwargs: Mapping[str, Any]) -> bo
     )
 
 
+def refuse_router_row(litellm_params: Any, model_info: Any) -> None:
+    """The registration policy for a deployment the router is about to serve.
+
+    The router may hold the key as the ``os.environ/<KEY_ENV>`` pointer or, once the proxy or
+    the router resolved it, as that variable's value: both are accepted, nothing else is.
+    """
+    values = dict(effective_params(litellm_params))
+    values["_redpill_credential_source"] = "runtime"
+    validate_redpill_deployment(values, model_info or {})
+
+
+# Where LiteLLM's Rust router core validates each deployment it builds (upstream v1.112.x):
+# ``HostRegistry._build_validate(self, build, index, step)``. Every registration reaches it:
+# ``Router(model_list=...)`` and ``set_model_list`` (``build.path == "create"``, the entry from
+# ``HostRegistry._build_entry``), and ``add_deployment`` and ``apply(ChangeSet(upsert=[...]))``
+# (``build.path == "add"``, ``build.deployment``). The proxy loads its database rows through
+# ``apply`` (``ProxyConfig._add_deployment``), which never calls ``Router.upsert_deployment``.
+# A refusal raised there follows the router's own rule for an invalid deployment: skipped with
+# ``ignore_invalid_deployments`` (as the proxy builds its router), raised otherwise.
+REGISTRY_MODULE: Final = "litellm.router_rust.surface.registry"
+_BUILD_VALIDATE_PARAMETERS: Final = ("self", "build", "index", "step")
+
+
+def _unwrapped(cls: type, name: str) -> object:
+    member = inspect.getattr_static(cls, name, None)
+    return getattr(member, "_redpill_original", member)
+
+
+def registry_seam() -> type:
+    """Upstream's ``HostRegistry``, checked for every member the build-step guard uses.
+
+    Raises ``RuntimeError`` when a base moved or renamed one of them: the guard is never
+    silently left off a path the proxy registers rows through.
+    """
+    try:
+        registry = importlib.import_module(REGISTRY_MODULE)
+        host = registry.HostRegistry
+        build_fields = {field.name for field in dataclasses.fields(registry._Build)}
+        entry_fields = {field.name for field in dataclasses.fields(registry._BuildEntry)}
+    except (ImportError, AttributeError, TypeError) as error:
+        raise RuntimeError(
+            f"redpill_tee: upstream {REGISTRY_MODULE} no longer has HostRegistry, _Build and _BuildEntry: {error}"
+        ) from error
+    step = _unwrapped(host, "_build_validate")
+    if not inspect.isfunction(step) or tuple(inspect.signature(step).parameters) != _BUILD_VALIDATE_PARAMETERS:
+        raise RuntimeError(
+            "redpill_tee: upstream HostRegistry._build_validate(self, build, index, step) is missing or changed"
+        )
+    for name in ("_build_entry", "replace_model_list"):
+        if not inspect.isfunction(_unwrapped(host, name)):
+            raise RuntimeError(f"redpill_tee: upstream HostRegistry.{name} is missing")
+    if not {"path", "deployment"} <= build_fields or not {"litellm_params", "model_info"} <= entry_fields:
+        raise RuntimeError(
+            "redpill_tee: upstream _Build (path, deployment) or _BuildEntry (litellm_params, model_info) changed"
+        )
+    return host
+
+
+def apply_registry_row_guard() -> None:
+    """Refuse a row that breaks the registration policy wherever the router builds deployments."""
+    host = registry_seam()
+    original_step = host._build_validate
+    if not getattr(original_step, "_redpill_guard", False):
+        def guarded_step(self: Any, build: Any, index: int, step: Mapping[str, object]) -> Mapping[str, object]:
+            # Before upstream validates the row, so a refused row registers nothing (pricing included).
+            if build.path == "add":
+                if build.deployment is not None:
+                    refuse_router_row(build.deployment.litellm_params, build.deployment.model_info)
+            else:
+                entry = self._build_entry(build, index)  # the entry upstream already took for this step
+                refuse_router_row(entry.litellm_params, entry.model_info)
+            return original_step(self, build, index, step)
+        guarded_step._redpill_guard = True
+        guarded_step._redpill_original = original_step
+        host._build_validate = guarded_step
+
+    original_replace = host.replace_model_list
+    if not getattr(original_replace, "_redpill_guard", False):
+        def guarded_replace(self: Any, model_list: Any) -> Any:
+            # ``router.model_list = [...]`` swaps the list in without a build; check every entry first.
+            for entry in model_list:
+                if isinstance(entry, Mapping):
+                    refuse_router_row(entry.get("litellm_params"), entry.get("model_info"))
+                else:
+                    refuse_router_row(getattr(entry, "litellm_params", None), getattr(entry, "model_info", None))
+            return original_replace(self, model_list)
+        guarded_replace._redpill_guard = True
+        guarded_replace._redpill_original = original_replace
+        host.replace_model_list = guarded_replace
+
+
 def apply_redpill_tee_trust() -> bool:
     """Activate from the startup hook, before Router creation/import."""
     from litellm.litellm_core_utils import get_litellm_params
@@ -339,16 +433,18 @@ def apply_redpill_tee_trust() -> bool:
 
     import litellm.proxy.proxy_server as proxy
     from litellm.router import Router
+    # The deprecated single-row writes refuse before the router is asked at all. They do not
+    # cover the proxy's database rows, which arrive through Router.apply: the build-step guard
+    # below does, and every other registration path with them.
     for method_name in ("upsert_deployment", "add_deployment"):
         original = getattr(Router, method_name)
         if not getattr(original, "_redpill_guard", False):
             def guarded(self: Any, deployment: Any, _original: Any = original) -> Any:
-                values = dict(effective_params(deployment.litellm_params))
-                values["_redpill_credential_source"] = "runtime"
-                validate_redpill_deployment(values, deployment.model_info or {})
+                refuse_router_row(deployment.litellm_params, deployment.model_info)
                 return _original(self, deployment)
             guarded._redpill_guard = True
             setattr(Router, method_name, guarded)
+    apply_registry_row_guard()
 
     original_get_config = proxy.ProxyConfig.get_config
     if not getattr(original_get_config, "_redpill_guard", False):
@@ -415,6 +511,82 @@ def apply_redpill_tee_trust() -> bool:
         management.update_db_model = checked_update
     apply_redpill_probe_tags()
     return True
+
+
+PROBE_ROW_ID: Final = "kubetee-redpill-guard-probe"
+
+
+def _probe_row() -> dict:
+    """A row aimed at RedPill with its tags and URL but none of the rest of the policy: never served."""
+    return {
+        "model_name": PROBE_ROW_ID,
+        "litellm_params": {"model": f"openai/{PROBE_ROW_ID}", "api_base": REDPILL.api_base, "api_key": PROBE_ROW_ID},
+        "model_info": {"id": PROBE_ROW_ID, "tags": [REDPILL.origin_tag, "tee"]},
+    }
+
+
+def _probe_build_paths() -> None:
+    """The probe row must be refused by a real router, both where it builds and where it upserts."""
+    from litellm.router import Router
+    from litellm.router_api import ChangeSet
+    from litellm.types.router import Deployment
+
+    attempts = {
+        "Router.set_model_list": lambda router: router.set_model_list([_probe_row()]),
+        "Router.apply(ChangeSet(upsert=...))": lambda router: router.apply(ChangeSet(upsert=[Deployment(**_probe_row())])),
+    }
+    for path, register in attempts.items():
+        router = Router(model_list=[])
+        try:
+            try:
+                register(router)
+            except ValueError as error:
+                if REDPILL.error not in str(error):
+                    raise RuntimeError(f"redpill_tee: {path} refused the probe row for another reason: {error}") from error
+            else:
+                raise RuntimeError(f"redpill_tee: {path} accepted a RedPill row that breaks the registration policy")
+            if PROBE_ROW_ID in router.registry().names(kind="ids"):
+                raise RuntimeError(f"redpill_tee: {path} kept a refused RedPill row")
+        finally:
+            retire = getattr(router, "retire", None)
+            if callable(retire):
+                retire()
+
+
+def assert_installed() -> None:
+    """Fail unless every guard is in place, and the router really refuses a row that breaks the policy.
+
+    ``kubetee-entrypoint.sh`` runs this in a fresh interpreter before the gateway starts: a base
+    that moved an upstream symbol, or stopped calling a guarded one, stops the start.
+    """
+    import litellm
+    from litellm.litellm_core_utils import get_litellm_params
+    from litellm.proxy import health_check
+    from litellm.proxy import proxy_server as proxy
+    from litellm.proxy.management_endpoints import model_management_endpoints as management
+    from litellm.router import Router
+
+    host = registry_seam()
+    guards = {
+        "OpenAIChatCompletion._get_openai_client": (OpenAIChatCompletion._get_openai_client, "_redpill_guard"),
+        "get_litellm_params": (get_litellm_params.get_litellm_params, "_redpill_guard"),
+        "Router.upsert_deployment": (Router.upsert_deployment, "_redpill_guard"),
+        "Router.add_deployment": (Router.add_deployment, "_redpill_guard"),
+        "HostRegistry._build_validate": (host._build_validate, "_redpill_guard"),
+        "HostRegistry.replace_model_list": (host.replace_model_list, "_redpill_guard"),
+        "ProxyConfig.get_config": (proxy.ProxyConfig.get_config, "_redpill_guard"),
+        "ModelManagementAuthChecks.can_user_make_model_call": (
+            management.ModelManagementAuthChecks.can_user_make_model_call, "_redpill_guard",
+        ),
+        "add_model_to_db": (management.add_model_to_db, "_redpill_guard"),
+        "update_db_model": (management.update_db_model, "_redpill_guard"),
+        "health_check._run_model_health_check": (health_check._run_model_health_check, "_kubetee_probe_tags"),
+        "litellm.ahealth_check": (litellm.ahealth_check, "_kubetee_probe_tags"),
+    }
+    missing = [name for name, (patched, marker) in guards.items() if not getattr(patched, marker, False)]
+    if missing:
+        raise RuntimeError(f"redpill_tee: guard not installed in pid {os.getpid()}: {', '.join(missing)}")
+    _probe_build_paths()
 
 
 def stamp_charged_usage_cost(response: object) -> None:

@@ -40,9 +40,10 @@ fi
 # KUBETEE_GAMMA_AUTH_FACTORY is set (its assert_installed is a no-op otherwise).
 # One proxy import checks both, and that the gate sits inside btauth/1. The same
 # import checks the video create patches (pricing, repeated input_references)
-# the privacy patches (spend-log rows, redaction, callback payloads) and the
-# client error text middleware.
-/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app)'
+# the privacy patches (spend-log rows, redaction, callback payloads), the
+# client error text middleware, and the public-upstream row guards (RedPill,
+# Chutes, sayGM), with a probe row the router must refuse on its build paths.
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed()'
 
 # A refusal (no dns-persist-01, wrong certificate, CA unreachable) stops the
 # start: the gateway never serves a key other than the one generated here.
