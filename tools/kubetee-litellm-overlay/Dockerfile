@@ -21,20 +21,19 @@
 # The AMD64 build resolves and records the matching child image digest.
 # From 1.112 upstream publishes only ghcr.io/berriai/litellm (litellm-database
 # stopped after 1.110.4); it carries prisma and pgbouncer and runs as 65532.
-ARG BASE_TAG=1.112.2
-ARG BASE_DIGEST=sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f
+ARG BASE_TAG=1.112.7
+ARG BASE_DIGEST=sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478
 FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 
 # The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
 # writes under root-owned /run, so the image stays root instead of 65532.
 USER root
 
-# CVE-2026-107494 and CVE-2026-124709: the base ships openssl-4.0 4.0.4-r0 but
-# still the 4.0.3-r8 libcrypto/libssl. apk verifies with the image's signing keys.
-RUN apk add --no-cache openssl-4.0=4.0.4-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0
-
-# CVE-2026-143941, -143942, -143943 and -143948: the base ships nodejs-26 26.14.0-r0.
-RUN apk add --no-cache nodejs-26=26.15.0-r0
+# CVE-2026-107494, CVE-2026-124709 (OpenSSL) and CVE-2026-143941, -143942,
+# -143943, -143948 (Node.js): from 1.112.7 the base already ships openssl-4.0
+# 4.0.4-r4 with the 4.0.4-r0 libcrypto/libssl and nodejs-26 26.15.0-r1, so the
+# apk backports are gone. Re-adding them would pin older releases than the base
+# has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 
 # The Gamma SDK target holds only closure packages absent from this exact base.
 # Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter

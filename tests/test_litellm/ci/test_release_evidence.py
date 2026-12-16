@@ -408,13 +408,15 @@ class WorkflowInvariantTests(unittest.TestCase):
         # wheel backport is gone; the built-image check keeps CVE-2026-140095 closed.
         self.assertIn('version("semver") == "3.1.3"', self.workflow)
 
-    def test_openssl_security_fix_is_verified_in_the_built_image(self) -> None:
+    def test_openssl_and_nodejs_security_fixes_are_verified_in_the_built_image(self) -> None:
+        # From 1.112.7 the upstream base ships the fixed OpenSSL and Node.js packages, so the
+        # apk backports are gone (re-adding them would pin older releases than the base has);
+        # the built-image check keeps the CVEs closed.
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
-        packages = ("openssl-4.0", "openssl-4.0-libcrypto", "openssl-4.0-libssl")
-        for package in packages:
-            self.assertIn(f"{package}=4.0.4-r0", dockerfile)
-        self.assertIn('apk info -e "$p=4.0.4-r0"', self.workflow)
-        self.assertIn(" ".join(packages), self.workflow)
+        self.assertNotIn("RUN apk add", dockerfile)
+        packages = ("openssl-4.0=4.0.4-r4", "openssl-4.0-libcrypto=4.0.4-r0", "openssl-4.0-libssl=4.0.4-r0")
+        self.assertIn(f"for p in {' '.join(packages)}; do apk info -e \"$p\" || exit 1; done", self.workflow)
+        self.assertIn('apk info -e "nodejs-26=26.15.0-r1"', self.workflow)
 
     def test_hotkey_auth_module_is_in_every_measured_inventory(self) -> None:
         module = "kubetee_gamma_hotkey_auth.py"
