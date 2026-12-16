@@ -36,12 +36,16 @@ import kubetee_privacy as privacy  # noqa: E402
 privacy.install_on_import()
 
 import httpx  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
 
 import litellm  # noqa: E402
 from litellm import Router  # noqa: E402
+from litellm.exceptions import ModifyResponseException  # noqa: E402
+from litellm.litellm_core_utils.litellm_logging import Logging as logging_class  # noqa: E402, N813
 from litellm.proxy import common_request_processing, litellm_pre_call_utils, proxy_server  # noqa: E402
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth  # noqa: E402
 from litellm.proxy.hooks import proxy_track_cost_callback  # noqa: E402
+from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pass_through_module  # noqa: E402
 from litellm.proxy.spend_tracking import spend_tracking_utils  # noqa: E402
 
 on_one_loop = pytest.mark.asyncio(loop_scope="module")
@@ -772,3 +776,181 @@ def test_the_billing_modules_do_not_key_on_the_call_id():
     ):
         source = (OVERLAY / name).read_text(encoding="utf-8")
         assert FIELD not in source and HEADER not in source, name
+
+
+# --- The generic pass-through: its id is made by the route, not by the header function. ---
+
+PASS_PATH = "/kubetee-test-pass"
+
+
+@pytest.fixture
+async def pass_through(gateway, monkeypatch):
+    """A pass-through endpoint to the local backend. ``handed``: what each call gave its success callbacks."""
+    module = pass_through_module
+    await module.initialize_pass_through_endpoints(
+        [
+            {
+                "path": PASS_PATH,
+                "target": f"{proxy_server.llm_router.model_list[0]['litellm_params']['api_base']}/chat/completions",
+                "headers": {"Authorization": "Bearer sk-unit-test-backend"},
+                "auth": True,
+            }
+        ]
+    )
+    gateway.handed = []
+    succeeded = logging_class.async_success_handler
+
+    async def records_what_callbacks_get(self, *args, **kwargs):
+        gateway.handed.append(dict(self.model_call_details))
+        return await succeeded(self, *args, **kwargs)
+
+    monkeypatch.setattr(logging_class, "async_success_handler", records_what_callbacks_get)
+    yield gateway
+    await module.initialize_pass_through_endpoints([])
+
+
+def refuse_before_the_call(monkeypatch, refusal):
+    """A pre-call check of the proxy (a rate limit, a budget, a guardrail) refuses the request.
+
+    It runs where the real ones do: after the route set up its call, before it takes LiteLLM's
+    parameters, the call id among them, out of the body.
+    """
+
+    async def pre_call_hook(*args, **kwargs):
+        raise refusal(kwargs["data"])
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", pre_call_hook)
+
+
+def rate_limited(data):
+    return HTTPException(status_code=429, detail="rate limited")
+
+
+def answered_by_a_guardrail(data):
+    return ModifyResponseException(
+        message="blocked", model=GROUP, request_data=data, guardrail_name="unit-test", log_as_failure=True
+    )
+
+
+def answered_by_a_guardrail_that_copies_the_request(data):
+    """Without the call's logging object: the route's own id is then all that names the call."""
+    return answered_by_a_guardrail({key: value for key, value in data.items() if key != "litellm_logging_obj"})
+
+
+CLIENT_ID_IN_A_PASS_THROUGH = {FIELD: CLIENT_TEXT, "litellm_params": {FIELD: CLIENT_UUID}}
+
+
+@on_one_loop
+async def test_a_pass_through_call_hands_its_callbacks_the_route_id_and_no_id_of_the_client(pass_through):
+    response = await post(PASS_PATH, {**chat(), **CLIENT_ID_IN_A_PASS_THROUGH}, {HEADER: BODY_UUID})
+    assert response.status_code == 200, response.text
+    answered = response.headers[HEADER]
+    assert UUID.fullmatch(answered) and answered not in CLIENT_VALUES
+    (handed,) = pass_through.handed
+    assert handed[FIELD] == answered
+    # Before, the body's id travelled to every callback as litellm_params.litellm_call_id.
+    assert FIELD not in handed["litellm_params"]
+    assert CLIENT_TEXT not in json.dumps(handed["litellm_params"], default=str)
+    assert not any(value in pass_through.text() for value in CLIENT_VALUES)
+    # The row LiteLLM's row function builds from what the callbacks got.
+    row = spend_tracking_utils.get_logging_payload(
+        kwargs=handed, response_obj=response.json(), start_time=datetime.now(), end_time=datetime.now()
+    )
+    assert row["litellm_call_id"] == answered
+    assert not any(value in json.dumps(row, default=str) for value in CLIENT_VALUES)
+
+
+@on_one_loop
+@pytest.mark.parametrize(
+    ("refusal", "status"),
+    [
+        (rate_limited, 429),
+        (answered_by_a_guardrail, 200),
+        (answered_by_a_guardrail_that_copies_the_request, 200),
+    ],
+)
+async def test_a_refused_pass_through_call_is_logged_under_the_id_it_is_answered_with(
+    pass_through, monkeypatch, refusal, status
+):
+    """The body still holds the client's id when a pre-call check refuses: the row gets the route's id."""
+    refuse_before_the_call(monkeypatch, refusal)
+    response = await post(PASS_PATH, {**chat(), **CLIENT_ID_IN_A_PASS_THROUGH}, {HEADER: BODY_UUID})
+    assert response.status_code == status, response.text
+    answered = response.headers[HEADER]
+    assert UUID.fullmatch(answered) and answered not in CLIENT_VALUES
+    assert [row["litellm_call_id"] for row in pass_through.failure_rows] == [answered]
+    assert pass_through.failed == [answered]
+    assert not any(value in pass_through.text() for value in CLIENT_VALUES)
+
+
+@on_one_loop
+async def test_a_refused_pass_through_call_without_a_client_id_is_logged_as_before(pass_through, monkeypatch):
+    """LiteLLM writes that failure row without a call id: unchanged."""
+    refuse_before_the_call(monkeypatch, rate_limited)
+    response = await post(PASS_PATH, chat())
+    assert response.status_code == 429 and UUID.fullmatch(response.headers[HEADER])
+    assert [row["litellm_call_id"] for row in pass_through.failure_rows] == [None]
+
+
+def test_a_failed_calls_data_gets_the_id_of_the_call_litellm_set_up_for_it():
+    """Not a new one: the call has an id, the one its response header answers with."""
+    logging_obj = in_a_request(lambda: set_up_call(str(uuid.uuid4())))
+
+    def request():
+        data = {FIELD: CLIENT_TEXT, "litellm_params": {FIELD: CLIENT_UUID}, "litellm_logging_obj": logging_obj}
+        privacy.ignore_client_call_id(data, replace=True)
+        assert data == {FIELD: logging_obj.litellm_call_id, "litellm_params": {}, "litellm_logging_obj": logging_obj}
+        # Where request data comes in the field is removed all the same: LiteLLM gives the call its id there.
+        arriving = {FIELD: CLIENT_TEXT, "litellm_logging_obj": logging_obj}
+        privacy.ignore_client_call_id(arriving)
+        assert arriving == {"litellm_logging_obj": logging_obj}
+
+    in_a_request(request)
+
+
+def test_the_id_of_a_call_litellm_sets_up_is_the_gateways_own_in_that_request():
+    """A route that makes the id itself (the generic pass-through, an MCP operation) asks no function for it."""
+    made_by_a_route = str(uuid.uuid4())
+
+    def request():
+        assert not privacy.generated_call_id(made_by_a_route)
+        set_up_call(made_by_a_route)
+        assert privacy.generated_call_id(made_by_a_route)
+        # The route's failure data names the call by that id, with or without the logging object.
+        data = {FIELD: made_by_a_route}
+        privacy.ignore_client_call_id(data, replace=True)
+        assert data == {FIELD: made_by_a_route}
+        # Set up twice under one id (a retry): recorded once.
+        set_up_call(made_by_a_route)
+        assert privacy._GENERATED_CALL_IDS.get().count(made_by_a_route) == 1
+
+    in_a_request(request)
+    # Another request cannot use it.
+    assert not in_a_request(lambda: privacy.generated_call_id(made_by_a_route))
+
+
+@pytest.mark.parametrize(
+    ("holder", "name", "check"),
+    [
+        (logging_class, "__init__", "generated call id (call set up)"),
+        (
+            pass_through_module.HttpPassThroughEndpointHelpers,
+            "init_kwargs_for_pass_through_endpoint",
+            "generated call id (pass-through, init_kwargs_for_pass_through_endpoint)",
+        ),
+        (
+            pass_through_module.HttpPassThroughEndpointHelpers,
+            "_init_kwargs_for_pass_through_endpoint",
+            "generated call id (pass-through, _init_kwargs_for_pass_through_endpoint)",
+        ),
+    ],
+)
+def test_the_startup_check_fails_without_the_patch_of_a_call_set_up_or_of_the_pass_through(
+    monkeypatch, holder, name, check
+):
+    patched = getattr(holder, name)
+    assert privacy._is_marked(patched)
+    original = patched.__wrapped__
+    monkeypatch.setattr(holder, name, original if name == "__init__" else staticmethod(original))
+    with pytest.raises(RuntimeError, match=re.escape(check)):
+        privacy.assert_installed()

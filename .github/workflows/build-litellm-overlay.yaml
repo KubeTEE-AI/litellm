@@ -767,7 +767,7 @@ jobs:
           from importlib.metadata import version
           from pathlib import Path
           assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-gamma-sdk')
-          assert version('bittensor') == '11.3.7'
+          assert version('bittensor') == '11.3.12'
           import bittensor
           import fastapi
           import httpx
@@ -788,7 +788,7 @@ jobs:
           assert Path(kubetee_gamma_gateway.__file__).resolve().is_relative_to(base)
           for module in (fastapi, httpx, pydantic):
               assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
-          print('Gamma SDK 11.3.7, adapter and gateway factory import with base dependency precedence verified')
+          print('Gamma SDK 11.3.12, adapter and gateway factory import with base dependency precedence verified')
           "
           # The image's own entrypoint patch assertions with btauth/1 on, as staging
           # and production run them: the Gamma import hook must not hide another

@@ -91,8 +91,11 @@ What it does (``INVARIANTS`` below is the versioned list):
    the response header. The header function now answers as for a request
    without the header, and a ``litellm_call_id`` in request data (the field,
    and the one under ``litellm_params`` that the row falls back to) that is
-   not this call's own is removed, or replaced by a generated id where a
-   failed call is logged. A client's value is ignored, not refused.
+   not this call's own is removed, or replaced by the gateway's id where a
+   failed call is logged (the id of the call LiteLLM set up, else a new one).
+   The generic pass-through, which makes its own id, no longer hands the
+   body's id to its callbacks under ``litellm_params``. A client's value is
+   ignored, not refused.
 
 Nothing here touches billing, cost, Prometheus metrics, attestation or the
 response stream: the scrubs run on logging copies after the call, add no
@@ -1211,9 +1214,10 @@ def _argument(args: tuple[object, ...], kwargs: Mapping[str, object], name: str,
 
 CALL_ID_FIELD: Final = "litellm_call_id"
 CALL_ID_HEADER: Final = "x-litellm-call-id"
-# The ids the gateway generated while it handles the current request, newest last. A request runs
-# in its own context, so this starts empty for each one and holds one id, two on a route that asks
-# twice. Bounded, because a task that outlives a request (a worker loop) would grow it without end.
+# The ids the gateway generated while it handles the current request, newest last: by LiteLLM's
+# call id function, by this module, or as the id of a call LiteLLM set up (its logging object). A
+# request runs in its own context, so this starts empty for each one and usually holds one id.
+# Bounded, because a task that outlives a request (a worker loop) would grow it without end.
 _GENERATED_CALL_IDS: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar(
     "kubetee_generated_call_ids", default=()
 )
@@ -1234,28 +1238,34 @@ def generated_call_id(value: object) -> bool:
 
 def _generated(call_id: str) -> str:
     """Record a call id the gateway just generated for the current request."""
-    _GENERATED_CALL_IDS.set((*_GENERATED_CALL_IDS.get()[1 - _GENERATED_CALL_IDS_KEPT :], call_id))
+    known: Final = _GENERATED_CALL_IDS.get()
+    if call_id not in known:
+        _GENERATED_CALL_IDS.set((*known[1 - _GENERATED_CALL_IDS_KEPT :], call_id))
     return call_id
+
+
+def _id_of_the_call_set_up(data: Mapping[str, object]) -> str | None:
+    """The id of the logging object LiteLLM set up for this request data, if the data carries one.
+
+    A client cannot send that object (a body is JSON), and LiteLLM sets it up with an id of its
+    own: the one the header function gave the route, or one the route made itself (the generic
+    pass-through, an MCP operation). No route gives it a value from the request.
+    """
+    logging_module: Final = sys.modules.get(LOGGING_MODULE)
+    logging_obj: Final = data.get("litellm_logging_obj")
+    if logging_module is None or not isinstance(logging_obj, logging_module.Logging):
+        return None
+    call_id: Final = getattr(logging_obj, "litellm_call_id", None)
+    return call_id if isinstance(call_id, str) and call_id else None
 
 
 def _own_call_id(data: Mapping[str, object], value: object) -> bool:
     """Whether a call id in request data is the gateway's: generated for this request, or the id of its call.
 
-    The second case is the id of the logging object LiteLLM set up for this data. A client cannot
-    send that object (a body is JSON), and LiteLLM sets it up after the points where
-    ``ignore_client_call_id`` runs, so its id is never a client's. It covers a call whose id is no
-    longer among the last ones generated in its context, and an id LiteLLM set itself for a call.
+    The second case covers a call whose id is no longer among the last ones generated in its
+    context (sub-requests of one task generate more).
     """
-    if generated_call_id(value):
-        return True
-    logging_module: Final = sys.modules.get(LOGGING_MODULE)
-    logging_obj: Final = data.get("litellm_logging_obj")
-    return (
-        logging_module is not None
-        and isinstance(logging_obj, logging_module.Logging)
-        and isinstance(value, str)
-        and value == logging_obj.litellm_call_id
-    )
+    return generated_call_id(value) or (isinstance(value, str) and value == _id_of_the_call_set_up(data))
 
 
 def ignore_client_call_id(data: object, *, replace: bool = False) -> None:
@@ -1269,8 +1279,9 @@ def ignore_client_call_id(data: object, *, replace: bool = False) -> None:
 
     Where request data comes in, the field is removed: LiteLLM gives a call without an id a new
     UUID, so that is the same as a body without one. Where a failed call is logged (``replace``),
-    LiteLLM gives an id only to some failures, so the field gets a generated id there: the failure
-    stays logged under an id of its own. The one under ``litellm_params`` is removed in both.
+    LiteLLM gives an id only to some failures, so the field gets the gateway's id there: the id of
+    the call LiteLLM set up for this data (the one the response header answers with), or a new one
+    when it set up none. The one under ``litellm_params`` is removed in both.
 
     An id that LiteLLM set itself, outside its call id function and before it set up the call,
     cannot be told from a client's and is treated the same.
@@ -1284,7 +1295,7 @@ def ignore_client_call_id(data: object, *, replace: bool = False) -> None:
     ):
         if isinstance(holder, dict) and CALL_ID_FIELD in holder and not _own_call_id(data, holder[CALL_ID_FIELD]):
             if replaced:
-                holder[CALL_ID_FIELD] = _generated(str(uuid.uuid4()))
+                holder[CALL_ID_FIELD] = _id_of_the_call_set_up(data) or _generated(str(uuid.uuid4()))
             else:
                 del holder[CALL_ID_FIELD]
             _call_id_reported(_CALL_ID_NOT_USED, where)
@@ -1326,6 +1337,42 @@ def install_call_id(module: Any) -> None:
         init(self, *args, **kwargs)
 
     processing.__init__ = _marked(takes_request_data)
+
+
+PASS_THROUGH_MODULE: Final = "litellm.proxy.pass_through_endpoints.pass_through_endpoints"
+_PASS_THROUGH_KWARGS: Final = ("init_kwargs_for_pass_through_endpoint", "_init_kwargs_for_pass_through_endpoint")
+
+
+def install_pass_through(module: Any) -> None:
+    """A pass-through call hands no call id of the client's to its callbacks.
+
+    The generic pass-through makes its own id and never reads the header. But it moves every
+    LiteLLM parameter of the body, ``litellm_call_id`` among them, under ``litellm_params`` of what
+    its success and failure callbacks receive. The spend-log row reads that one only when the call
+    has no id, which a pass-through call always has, so no row took it. It is removed all the same:
+    it is text of the client's choice, of any length, and the gateway generates the id of every call.
+    """
+    helpers: Final = module.HttpPassThroughEndpointHelpers
+    if _is_marked(vars(helpers)[_PASS_THROUGH_KWARGS[0]].__func__):
+        return
+    build: Final = helpers.init_kwargs_for_pass_through_endpoint
+
+    @functools.wraps(build)
+    def init_kwargs_for_pass_through_endpoint(*args: Any, **kwargs: Any) -> Any:
+        built: Final = build(*args, **kwargs)
+        params: Final = built.get("litellm_params") if isinstance(built, dict) else None
+        if (
+            isinstance(params, dict)
+            and CALL_ID_FIELD in params
+            and (params[CALL_ID_FIELD] is None or params[CALL_ID_FIELD] != built.get(CALL_ID_FIELD))
+        ):
+            del params[CALL_ID_FIELD]
+            _call_id_reported(_CALL_ID_NOT_USED, f"litellm_params.{CALL_ID_FIELD} of a pass-through call")
+        return built
+
+    patched: Final = staticmethod(_marked(init_kwargs_for_pass_through_endpoint))
+    for name in _PASS_THROUGH_KWARGS:
+        setattr(helpers, name, patched)
 
 
 def _call_id_problems(common: Any) -> Sequence[str]:
@@ -1533,6 +1580,22 @@ def install_logging(module: Any) -> None:
         module.Logging.litellm_request_debug = property(_marked(_request_debug_off), _ignore_request_debug)
     if not _is_marked(module.initialize_sentry):
         _replace(module, "initialize_sentry", _sentry_refused)
+    init: Final = module.Logging.__init__
+    if not _is_marked(init):
+
+        @functools.wraps(init)
+        def sets_up_a_call(self: Any, *args: Any, **kwargs: Any) -> None:
+            """The id of a call LiteLLM sets up is the gateway's: see ``generated_call_id``.
+
+            A route that makes the id itself (the generic pass-through, an MCP operation) does not
+            ask the call id function for it, so it is recorded here, where every call gets its id.
+            """
+            init(self, *args, **kwargs)
+            call_id: Final = getattr(self, "litellm_call_id", None)
+            if isinstance(call_id, str) and call_id:
+                _generated(call_id)
+
+        module.Logging.__init__ = _marked(sets_up_a_call)
     install_combined_callbacks(module)
 
 
@@ -2860,6 +2923,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (REDACT_MODULE, install_redaction),
     (PRE_CALL_MODULE, install_pre_call),
     (COMMON_PROCESSING_MODULE, install_call_id),
+    (PASS_THROUGH_MODULE, install_pass_through),
     (LOGGING_MODULE, install_logging),
     (CUSTOM_LOGGER_MODULE, install_custom_logger),
     (GUARDRAIL_REGISTRY_MODULE, install_guardrail_registry),
@@ -2895,6 +2959,7 @@ def assert_installed() -> None:
     logging_module: Final = importlib.import_module(LOGGING_MODULE)
     pre_call: Final = importlib.import_module(PRE_CALL_MODULE)
     common: Final = importlib.import_module(COMMON_PROCESSING_MODULE)
+    pass_through: Final = importlib.import_module(PASS_THROUGH_MODULE).HttpPassThroughEndpointHelpers
     custom_logger: Final = importlib.import_module(CUSTOM_LOGGER_MODULE)
     track_cost: Final = importlib.import_module("litellm.proxy.hooks.proxy_track_cost_callback")
     guardrail_registry: Final = importlib.import_module(GUARDRAIL_REGISTRY_MODULE)
@@ -2945,6 +3010,8 @@ def assert_installed() -> None:
         ("generated call id", common.resolve_litellm_call_id),
         ("generated call id (request data)", pre_call.add_litellm_data_to_request),
         ("generated call id (request processor)", common.ProxyBaseLLMRequestProcessing.__init__),
+        ("generated call id (call set up)", logging_module.Logging.__init__),
+        *((f"generated call id (pass-through, {name})", getattr(pass_through, name)) for name in _PASS_THROUGH_KWARGS),
         ("key and team logging settings", pre_call.key_and_team_logging_fields),
         ("key logging refusal", callback_validation.credential_reference_rejection),
         ("key logging refusal (key endpoints)", key_endpoints.credential_reference_rejection),
