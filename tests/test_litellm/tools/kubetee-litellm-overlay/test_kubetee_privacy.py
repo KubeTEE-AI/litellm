@@ -100,7 +100,8 @@ def prompts_requested_everywhere(monkeypatch):
 
 @pytest.fixture(params=["ledger", "legacy"])
 def row_builder(request, monkeypatch):
-    """Both spend-log row builders: the Rust ledger (default) and the legacy Python one."""
+    """Both spend-log row builders: the Rust ledger (use_spend_logs_ledger: true, as the gateway sets it) and the
+    legacy Python one (unset or false from 1.112.7)."""
     monkeypatch.setattr(spend_tracking_utils, "uses_spend_logs_ledger", lambda: request.param == "ledger")
     return request.param
 
