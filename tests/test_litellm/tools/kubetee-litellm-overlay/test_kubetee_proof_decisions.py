@@ -27,6 +27,7 @@ import sys
 import types
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -483,26 +484,30 @@ def test_streaming_flag_degrades_to_request_bound() -> None:
 # ------------------------------------------------- real types and the real wire
 
 
-def _wire_bytes(response: Any) -> bytes:
-    """The body bytes the proxy endpoint sends: FastAPI + ORJSONResponse."""
+def _route_response_class(path: str) -> Any:
+    """The response class the pinned proxy registers for a decision route (MeteorJSONResponse from 1.112.7)."""
+    endpoints = pytest.importorskip("litellm.proxy.decisions_endpoints.endpoints")
+    return next(route.response_class for route in endpoints.router.routes if getattr(route, "path", None) == path)
+
+
+def _wire_bytes(response: Any, path: str) -> bytes:
+    """The body bytes the proxy endpoint sends: FastAPI + the route's own response class."""
     from fastapi import FastAPI
-    from fastapi.responses import ORJSONResponse
     from fastapi.testclient import TestClient
 
     app = FastAPI()
 
-    @app.post("/v1/systemone", response_class=ORJSONResponse)
+    @app.post(path, response_class=_route_response_class(path))
     async def endpoint():
         return response
 
-    return TestClient(app).post("/v1/systemone").content
+    return TestClient(app).post(path).content
 
 
 @pytest.mark.parametrize("route", ["systemone", "decisions"])
 def test_real_response_types_through_the_real_encoder(route: str) -> None:
     decisions_types = pytest.importorskip("litellm.types.decisions")
     pytest.importorskip("fastapi.testclient")
-    pytest.importorskip("orjson")
     if route == "systemone":
         response = decisions_types.DecisionsResponse.model_validate(_SYSTEMONE_BODY)
         request_body, url = _SYSTEMONE_REQUEST, _SYSTEMONE_URL
@@ -513,7 +518,7 @@ def test_real_response_types_through_the_real_encoder(route: str) -> None:
     h = _hook(_data(request_body, url), response, "1")
     _verify(h, key)
     assert h["X-KubeTEE-Proof-Mode"] == "response-bound"
-    wire = _wire_bytes(response)
+    wire = _wire_bytes(response, urlsplit(url).path)
     assert b"0.9977678310847432" in wire
     assert h["X-KubeTEE-Proof-Response-Digest"] == _client_response_digest(wire)
     # Without a URL, the response type alone selects the route.
