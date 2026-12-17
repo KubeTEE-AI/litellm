@@ -114,6 +114,13 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
+# kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or
+#   enforce). A Chutes TEE row's request is encrypted to the ML-KEM-768 key of one instance and sent through
+#   Chutes' /e2e/invoke; the instance's TDX evidence is checked first (recorded, or enforced). No package is
+#   added: ML-KEM-768, HKDF and ChaCha20-Poly1305 come from the base's own cryptography.
+# kubetee_chutes_measurements.json: Chutes' published measurement list, pinned by SHA-256 in
+#   kubetee_chutes_evidence.py (MEASUREMENTS_SHA256).
+COPY kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_measurements.json /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

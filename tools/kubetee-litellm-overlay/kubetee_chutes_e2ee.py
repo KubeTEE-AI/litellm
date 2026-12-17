@@ -1,0 +1,940 @@
+"""End-to-end encryption to Chutes instances for the gateway's Chutes TEE rows.
+
+One setting, ``KUBETEE_CHUTES_E2EE``, three states:
+
+- ``off`` (default, also when unset): the Chutes client is built exactly as before; this module does nothing.
+- ``record``: a request on a Chutes row tagged ``tee`` is encrypted to the key of one instance and sent through
+  ``POST https://api.chutes.ai/e2e/invoke``. The evidence check of that instance (``kubetee_chutes_evidence``)
+  is counted and logged and does not decide anything.
+- ``enforce``: the same, and a request is only ever encrypted to an instance key whose evidence check passed.
+  With no such instance the request fails.
+
+In ``record`` and ``enforce`` there is no way back to the plain route: a failed step answers the client with a
+provider error (``x-should-retry: false``; the rows carry ``num_retries: 0`` and no fallbacks).
+
+The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/router.py``, chutes
+``entrypoint/run.py``, chutes-e2ee-transport ``crypto.py`` and ``transport.py``):
+
+1. Chute id: the row's upstream model name, looked up in ``GET https://llm.chutes.ai/v1/models`` (``id`` ->
+   ``chute_id``; public; kept ``MODELS_TTL`` seconds).
+2. Discovery: ``GET https://api.chutes.ai/e2e/instances/{chute_id}`` with the row's key answers up to five
+   instances, each with its ML-KEM-768 public key (``e2e_pubkey``, base64 of 1184 bytes) and ten single-use
+   nonces bound to that instance, valid ``nonce_expires_in`` seconds (60). Instances and nonces are kept until
+   they expire; a nonce is taken from the pool when it is chosen and never used twice. Discovery is called
+   again only when no usable nonce is left.
+3. Request: the JSON body as the OpenAI client wrote it, plus ``e2e_response_pk`` (base64 of a fresh ML-KEM-768
+   public key for this request), gzip-compressed, then
+   ``mlkem_ct(1088) || nonce(12) || ChaCha20-Poly1305(key, nonce, gzip)`` with
+   ``key = HKDF-SHA256(shared secret, salt = mlkem_ct[:16], info = "e2e-req-v1", 32 bytes)`` and the shared
+   secret from encapsulating to the instance key. No associated data.
+4. Invoke: ``POST /e2e/invoke`` with ``Authorization``, ``X-Chute-Id``, ``X-Instance-Id``, ``X-E2E-Nonce``,
+   ``X-E2E-Stream: true|false``, ``X-E2E-Path: /v1/chat/completions`` and the blob as
+   ``application/octet-stream``.
+5. Answer, not streamed: one blob of the same layout, encapsulated to the request's response key, with info
+   ``e2e-resp-v1``; inside, the gzip of the engine's JSON answer, ``usage`` included.
+6. Answer, streamed: server-sent events. ``{"e2e_init": base64(mlkem_ct)}`` gives the stream key (info
+   ``e2e-stream-v1``); each ``{"e2e": base64(nonce(12) || ciphertext || tag)}`` decrypts to the engine's own
+   event text. The instance asks the engine for usage on every chunk and a final usage chunk, as the plain
+   route does, so cost accounting reads the same fields as before. The stream is complete only when the
+   encrypted ``data: [DONE]`` has arrived; a stream that ends before it is an error, not an answer. Events the
+   relay sends in the clear (``usage``, ``[DONE]``) are not authenticated and are not forwarded.
+
+ML-KEM-768, HKDF-SHA256 and ChaCha20-Poly1305 all come from ``cryptography`` (the version the base image
+already locks; ML-KEM since 47.0.0, backed by OpenSSL). Nothing here implements a primitive.
+
+Counters: ``kubetee_chutes_e2ee_requests_total{model,state,outcome}``, one count per attempt, with the model
+label capped. Log lines for refusals hold the model, the state, the outcome and a fixed reason. Never a
+prompt, an answer or a key.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import gzip
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import time
+import zlib
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+import httpx
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+import kubetee_chutes_evidence as evidence
+
+try:  # ML-KEM needs cryptography 47 or later; "off" must not depend on it
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
+except ImportError:  # pragma: no cover -- the pinned base has it; assert_installed refuses record/enforce without
+    MLKEM768PrivateKey = MLKEM768PublicKey = None  # type: ignore[assignment,misc]
+
+MODE_ENV: Final = "KUBETEE_CHUTES_E2EE"
+OFF: Final = "off"
+RECORD: Final = "record"
+ENFORCE: Final = "enforce"
+MODES: Final = (OFF, RECORD, ENFORCE)
+
+
+def mode_from_env() -> str:
+    """The state the setting names. Unset or empty is ``off``; any other unknown value refuses the start."""
+    value: Final = os.environ.get(MODE_ENV, "").strip().lower()
+    if value == "":
+        return OFF
+    if value not in MODES:
+        raise ValueError(f"{MODE_ENV} must be one of {', '.join(MODES)}")
+    return value
+
+
+MODE: str = mode_from_env()
+
+PLAIN_HOST: Final = "llm.chutes.ai"
+API_HOST: Final = evidence.API_HOST
+API_ORIGIN: Final = evidence.API_ORIGIN
+INVOKE_URL: Final = f"{API_ORIGIN}/e2e/invoke"
+MODELS_URL: Final = f"https://{PLAIN_HOST}/v1/models"
+COVERED_PATHS: Final = frozenset({"/v1/chat/completions", "/v1/completions"})
+# The transport writes this on the answer it builds; LiteLLM keeps it as "llm_provider-<name>" and
+# response_headers() turns it into the client header.
+STATE_HEADER: Final = "x-kubetee-chutes-e2ee"
+CLIENT_HEADER: Final = "X-KubeTEE-Upstream-E2EE"
+
+KEM_PUBLIC_BYTES: Final = 1184
+KEM_CIPHERTEXT_BYTES: Final = 1088
+AEAD_NONCE_BYTES: Final = 12
+AEAD_TAG_BYTES: Final = 16
+INFO_REQUEST: Final = b"e2e-req-v1"
+INFO_RESPONSE: Final = b"e2e-resp-v1"
+INFO_STREAM: Final = b"e2e-stream-v1"
+
+MODELS_TTL: Final = 300.0  # seconds the model -> chute id list is kept
+MODELS_RETRY: Final = 30.0  # a failed or fruitless refresh of it is not repeated for this long
+MAX_MODELS_BYTES: Final = 8 * 1024 * 1024
+MAX_DISCOVERY_BYTES: Final = 512 * 1024
+NONCE_MARGIN: Final = 5.0  # a nonce is not used in its last seconds
+MAX_NONCE_LIFETIME: Final = 75.0  # the longest Chutes keeps a nonce
+MAX_POOL: Final = 512  # nonces kept per chute
+REDISCOVER_AFTER: Final = 5.0  # a forced second discovery of a request needs the pool to be at least this old
+DISCOVERY_BACKOFF: Final = 5.0  # after a rate-limited discovery, when the answer names no delay
+DISCOVERY_FAILURE_BACKOFF: Final = 1.0
+MAX_BACKOFF: Final = 60.0
+MAX_ATTEMPTS: Final = 3  # instances one request is offered to
+MAX_ANSWER_BYTES: Final = 64 * 1024 * 1024
+MAX_PLAIN_BYTES: Final = 64 * 1024 * 1024
+MAX_EVENT_BYTES: Final = 8 * 1024 * 1024
+ERROR_BODY_BYTES: Final = 64 * 1024
+ERROR_BODY_WAIT: Final = 2.0
+DISCOVERY_TIMEOUT: Final = httpx.Timeout(15.0, connect=10.0)
+NONCE_TOKEN: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
+MODEL_LABEL: Final = re.compile(r"[A-Za-z0-9._:/@+-]{1,128}")
+MAX_MODEL_LABELS: Final = 64
+BYPASS_ENV: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
+
+SERVED: Final = "served"  # over E2EE, to an instance whose evidence check had passed
+SERVED_UNADMITTED: Final = "served_unadmitted"  # record only: over E2EE, the instance's check had not passed
+OUTCOMES: Final = (
+    SERVED,
+    SERVED_UNADMITTED,
+    "not_covered",  # a request the encrypted route does not carry (sync client, another endpoint)
+    "request_not_json",
+    "chute_unresolved",
+    "discovery_failed",
+    "discovery_rate_limited",
+    "no_instances",
+    "no_admitted_instance",
+    "nonce_rejected",
+    "instance_at_capacity",
+    "instance_unavailable",
+    "upstream_account",
+    "upstream_rejected_request",
+    "upstream_rate_limited",
+    "upstream_error",
+    "upstream_unreachable",
+    "encrypt_failed",
+    "decrypt_failed",
+    "stream_truncated",
+    "stream_decrypt_failed",
+    "stream_error",
+    "stream_interrupted",
+    "stream_closed",
+    "transport_error",
+)
+
+_log: Final = logging.getLogger("kubetee.chutes_e2ee")
+_counts: Final[Counter[str]] = Counter()
+_labels: Final[set[str]] = set()
+
+
+class Refused(Exception):
+    """The encrypted route did not serve. ``outcome`` is one of ``OUTCOMES``; ``reason`` is fixed text."""
+
+    def __init__(self, outcome: str, status: int, reason: str) -> None:
+        super().__init__(f"{outcome}: {reason}")
+        self.outcome = outcome
+        self.status = status
+        self.reason = reason
+
+
+class EncryptedStreamFailed(httpx.TransportError):
+    """Raised into the client's stream read: the stream is not a complete authenticated answer."""
+
+    def __init__(self, outcome: str, reason: str) -> None:
+        super().__init__(f"{outcome}: {reason}")
+        self.outcome = outcome
+        self.reason = reason
+
+
+# --- metrics and the log line -------------------------------------------------------------------------------
+
+def _prometheus_counter() -> Any:
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PromCounter
+    except ImportError:
+        return None
+    name = "kubetee_chutes_e2ee_requests"
+    existing = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{name}_total")
+    if existing is not None:
+        return existing
+    return PromCounter(name, "Chutes requests on the encrypted route by outcome, one count per attempt.",
+                       ("model", "state", "outcome"))
+
+
+_prometheus: Final = _prometheus_counter()
+
+
+def record(model: str | None, state: str, outcome: str, reason: str) -> None:
+    """Count the outcome; write one line for anything but a served request."""
+    if outcome not in OUTCOMES:
+        outcome, reason = "transport_error", "unknown outcome"
+    _counts[outcome] += 1
+    label = model if isinstance(model, str) and MODEL_LABEL.fullmatch(model) else "unknown"
+    if label not in _labels:
+        if len(_labels) >= MAX_MODEL_LABELS:
+            label = "other"
+        else:
+            _labels.add(label)
+    if _prometheus is not None:
+        try:
+            _prometheus.labels(model=label, state=state, outcome=outcome).inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+    if outcome not in (SERVED, SERVED_UNADMITTED):
+        _log.warning("chutes e2ee: model=%s state=%s outcome=%s reason=%s", label, state, outcome, reason)
+
+
+def outcome_counts() -> dict[str, int]:
+    return dict(_counts)
+
+
+# --- the wire format ------------------------------------------------------------------------------------------
+
+def _derive(shared_secret: bytes, kem_ciphertext: bytes, info: bytes) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=kem_ciphertext[:16], info=info).derive(shared_secret)
+
+
+def _canonical_b64(text: object, size: int) -> bytes | None:
+    """The bytes of ``text`` when it is the canonical base64 of exactly ``size`` bytes."""
+    if not isinstance(text, str):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return raw if len(raw) == size and base64.b64encode(raw).decode() == text else None
+
+
+def instance_key(e2e_pubkey: str) -> Any:
+    raw: Final = _canonical_b64(e2e_pubkey, KEM_PUBLIC_BYTES)
+    if raw is None or MLKEM768PublicKey is None:
+        raise Refused("encrypt_failed", 502, "the instance key is not an ML-KEM-768 public key")
+    try:
+        return MLKEM768PublicKey.from_public_bytes(raw)
+    except ValueError as error:
+        raise Refused("encrypt_failed", 502, "the instance key is not an ML-KEM-768 public key") from error
+
+
+def new_response_key() -> Any:
+    if MLKEM768PrivateKey is None:
+        raise Refused("encrypt_failed", 502, "ML-KEM-768 is not available")
+    return MLKEM768PrivateKey.generate()
+
+
+def seal_request(payload: Mapping[str, Any], e2e_pubkey: str, response_key: Any) -> bytes:
+    """The request blob for one instance key. ``payload`` is the JSON object the OpenAI client wrote."""
+    if any(isinstance(name, str) and name.startswith("e2e_") for name in payload):
+        raise Refused("encrypt_failed", 502, "the request names a field reserved for the encrypted route")
+    key: Final = instance_key(e2e_pubkey)
+    response_public: Final = base64.b64encode(response_key.public_key().public_bytes_raw()).decode()
+    plain: Final = gzip.compress(json.dumps({**payload, "e2e_response_pk": response_public},
+                                            separators=(",", ":")).encode(), mtime=0)
+    shared, kem_ciphertext = key.encapsulate()
+    nonce: Final = os.urandom(AEAD_NONCE_BYTES)
+    sealed: Final = ChaCha20Poly1305(_derive(shared, kem_ciphertext, INFO_REQUEST)).encrypt(nonce, plain, None)
+    return kem_ciphertext + nonce + sealed
+
+
+def _gunzip(data: bytes) -> bytes:
+    """One gzip member, bounded."""
+    inflater: Final = zlib.decompressobj(wbits=31)
+    plain: Final = inflater.decompress(data, MAX_PLAIN_BYTES)
+    if not inflater.eof or inflater.unconsumed_tail or inflater.unused_data:
+        raise ValueError("not one gzip member within the size limit")
+    return plain
+
+
+def open_response(blob: bytes, response_key: Any) -> bytes:
+    """The engine's JSON answer inside a non-streamed blob. Raises ``Refused``."""
+    if len(blob) < KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES + AEAD_TAG_BYTES:
+        raise Refused("decrypt_failed", 502, "the answer is shorter than an encrypted blob")
+    kem_ciphertext: Final = blob[:KEM_CIPHERTEXT_BYTES]
+    nonce: Final = blob[KEM_CIPHERTEXT_BYTES:KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES]
+    try:
+        key = _derive(response_key.decapsulate(kem_ciphertext), kem_ciphertext, INFO_RESPONSE)
+        return _gunzip(ChaCha20Poly1305(key).decrypt(nonce, blob[KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES:], None))
+    except (InvalidTag, ValueError, zlib.error) as error:
+        raise Refused("decrypt_failed", 502, "the answer does not decrypt under the request's response key") from error
+
+
+def stream_key(init: object, response_key: Any) -> bytes:
+    kem_ciphertext: Final = _canonical_b64(init, KEM_CIPHERTEXT_BYTES)
+    if kem_ciphertext is None:
+        raise EncryptedStreamFailed("stream_decrypt_failed", "e2e_init is not an ML-KEM-768 ciphertext")
+    try:
+        return _derive(response_key.decapsulate(kem_ciphertext), kem_ciphertext, INFO_STREAM)
+    except ValueError as error:
+        raise EncryptedStreamFailed("stream_decrypt_failed", "e2e_init does not decapsulate") from error
+
+
+def open_chunk(chunk: object, key: bytes) -> str:
+    try:
+        raw = base64.b64decode(chunk, validate=True) if isinstance(chunk, str) else b""
+        if len(raw) < AEAD_NONCE_BYTES + AEAD_TAG_BYTES:
+            raise ValueError("short chunk")
+        return ChaCha20Poly1305(key).decrypt(raw[:AEAD_NONCE_BYTES], raw[AEAD_NONCE_BYTES:], None).decode()
+    except (InvalidTag, ValueError, binascii.Error) as error:
+        raise EncryptedStreamFailed("stream_decrypt_failed", "a stream chunk does not decrypt") from error
+
+
+class StreamDecryptor:
+    """Relay events in, the engine's events out. ``done`` once the encrypted ``[DONE]`` was released."""
+
+    def __init__(self, response_key: Any) -> None:
+        self._response_key: Final = response_key
+        self._key: bytes | None = None
+        self._pending = b""
+        self._text = ""  # decrypted text that has not reached its line end yet
+        self.done = False
+
+    def feed(self, data: bytes) -> list[bytes]:
+        self._pending += data
+        out: list[bytes] = []
+        while True:
+            line, newline, rest = self._pending.partition(b"\n")
+            if not newline:
+                break
+            self._pending = rest
+            self._event(line, out)
+        if len(self._pending) > MAX_EVENT_BYTES:
+            raise EncryptedStreamFailed("stream_error", "a relay event is larger than the limit")
+        return out
+
+    def _event(self, line: bytes, out: list[bytes]) -> None:
+        text: Final = line.strip()
+        if not text.startswith(b"data:"):
+            return
+        try:
+            event = json.loads(text[5:])
+        except (ValueError, RecursionError):
+            return  # the relay's own "[DONE]" and anything else that is not an event object
+        if not isinstance(event, dict):
+            return
+        if "e2e_init" in event:
+            if self._key is not None:
+                raise EncryptedStreamFailed("stream_error", "a second e2e_init")
+            self._key = stream_key(event["e2e_init"], self._response_key)
+        elif "e2e" in event:
+            if self._key is None:
+                raise EncryptedStreamFailed("stream_error", "an encrypted chunk before e2e_init")
+            plain: Final = open_chunk(event["e2e"], self._key)
+            if self.done and plain.strip():
+                raise EncryptedStreamFailed("stream_error", "an encrypted chunk after the encrypted [DONE]")
+            # The instance seals the engine's output as it comes, which need not end on a line end: lines are
+            # put together across chunks. Each data line goes out as one event; nothing else is in an
+            # OpenAI-format stream. The end marker counts as soon as it is whole, with or without its line end.
+            lines: Final = (self._text + plain).split("\n")
+            self._text = lines.pop()
+            if self._text.startswith("data:") and self._text[5:].strip() == "[DONE]":
+                lines.append(self._text)
+                self._text = ""
+            if len(self._text) > MAX_EVENT_BYTES:
+                raise EncryptedStreamFailed("stream_error", "a decrypted event is larger than the limit")
+            for inner in lines:
+                if not inner.startswith("data:"):
+                    continue
+                payload = inner[5:].strip()
+                if payload == "[DONE]":
+                    self.done = True
+                out.append(b"data: " + payload.encode() + b"\n\n")
+        elif "e2e_error" in event:
+            raise EncryptedStreamFailed("stream_error", "the instance reported an error on the stream")
+        # A "usage" event in the clear is the relay's billing copy: not authenticated, not forwarded.
+
+
+# --- model -> chute id ----------------------------------------------------------------------------------------
+
+async def fetch_models() -> dict[str, str]:
+    try:
+        status, _, body = await evidence.get(MODELS_URL, limit=MAX_MODELS_BYTES, timeout=DISCOVERY_TIMEOUT)
+    except httpx.HTTPError as error:
+        raise Refused("chute_unresolved", 502, f"the model list could not be fetched ({type(error).__name__})") from error
+    if status != 200:
+        raise Refused("chute_unresolved", 502, f"model list status {status}")
+    try:
+        listed = json.loads(body)["data"]
+        return {item["id"]: item["chute_id"] for item in listed
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+                and isinstance(item.get("chute_id"), str) and evidence.CHUTE_ID.fullmatch(item["chute_id"])}
+    except (ValueError, KeyError, TypeError) as error:
+        raise Refused("chute_unresolved", 502, "the model list does not parse") from error
+
+
+class _LoopLock:
+    """An asyncio lock per running loop (a lock belongs to the loop that first waits on it)."""
+
+    def __init__(self) -> None:
+        self._locks: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+
+    def get(self) -> asyncio.Lock:
+        loop: Final = asyncio.get_running_loop()
+        held: Final = self._locks.get(id(loop))
+        if held is None or held[0] is not loop:
+            self._locks = {key: value for key, value in self._locks.items() if not value[0].is_closed()}
+            self._locks[id(loop)] = (loop, asyncio.Lock())
+        return self._locks[id(loop)][1]
+
+
+class ChuteIds:
+    """The chute id of an upstream model name, from Chutes' public model list."""
+
+    def __init__(self, fetch: Callable[[], Awaitable[dict[str, str]]] = fetch_models,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._fetch: Final = fetch
+        self._clock: Final = clock
+        self._ids: dict[str, str] | None = None
+        self._fetched_at = 0.0
+        self._retry_at = 0.0
+        self._lock: Final = _LoopLock()
+
+    def clear(self) -> None:
+        self._ids = None
+        self._retry_at = 0.0
+
+    async def resolve(self, model: str) -> str:
+        async with self._lock.get():
+            now: Final = self._clock()
+            stale: Final = self._ids is None or now - self._fetched_at >= MODELS_TTL
+            missing: Final = self._ids is not None and model not in self._ids
+            if (stale or missing) and now >= self._retry_at:
+                self._retry_at = now + MODELS_RETRY
+                try:
+                    self._ids, self._fetched_at = await self._fetch(), now
+                except Refused:
+                    if self._ids is None:
+                        raise
+                    # A chute id does not change: the list already held stays in use until the next try.
+            chute_id: Final = (self._ids or {}).get(model)
+        if chute_id is None:
+            raise Refused("chute_unresolved", 502, "the upstream model list does not name this model")
+        return chute_id
+
+
+# --- discovery: instances and their single-use nonces ---------------------------------------------------------
+
+@dataclass(frozen=True)
+class Ticket:
+    """One use of one instance: its id, its key and a nonce Chutes bound to it."""
+    instance_id: str
+    e2e_pubkey: str
+    nonce: str
+    expires_at: float
+
+
+def parse_discovery(body: bytes, now: float) -> list[Ticket]:
+    try:
+        answer = evidence.parse_json(body, "the discovery answer")
+        lifetime = answer["nonce_expires_in"]
+        instances = answer["instances"]
+        if type(lifetime) not in (int, float) or not 0 < lifetime or not isinstance(instances, list):
+            raise ValueError("lifetime or instances")
+        lifetime = min(float(lifetime), MAX_NONCE_LIFETIME)
+        expires_at: Final = now + (lifetime - NONCE_MARGIN if lifetime > 2 * NONCE_MARGIN else lifetime / 2)
+        tickets: list[Ticket] = []
+        seen_ids: set[str] = set()
+        seen_keys: set[str] = set()
+        seen_nonces: set[str] = set()
+        for instance in instances:
+            instance_id, key, nonces = instance["instance_id"], instance["e2e_pubkey"], instance["nonces"]
+            if (not isinstance(instance_id, str) or not evidence.INSTANCE_ID.fullmatch(instance_id)
+                    or instance_id in seen_ids or _canonical_b64(key, KEM_PUBLIC_BYTES) is None or key in seen_keys
+                    or not isinstance(nonces, list)):
+                raise ValueError("instance")
+            seen_ids.add(instance_id)
+            seen_keys.add(key)
+            for nonce in nonces:
+                if not isinstance(nonce, str) or not NONCE_TOKEN.fullmatch(nonce) or nonce in seen_nonces:
+                    raise ValueError("nonce")
+                seen_nonces.add(nonce)
+                tickets.append(Ticket(instance_id, key, nonce, expires_at))
+    except (evidence.Rejected, ValueError, KeyError, TypeError) as error:
+        raise Refused("discovery_failed", 502, "the discovery answer is not well formed") from error
+    if not tickets:
+        raise Refused("no_instances", 503, "discovery named no instance with a nonce")
+    return tickets[:MAX_POOL]
+
+
+def _retry_after(headers: httpx.Headers, default: float) -> float:
+    value: Final = headers.get("retry-after", "")
+    return min(float(value), MAX_BACKOFF) if value.isdigit() else default
+
+
+async def fetch_instances(chute_id: str, api_key: str) -> bytes:
+    """One discovery call. Raises ``Refused``; a rate limit carries the delay in ``retry_after``."""
+    try:
+        status, headers, body = await evidence.get(
+            f"{API_ORIGIN}/e2e/instances/{chute_id}", headers={"Authorization": f"Bearer {api_key}"},
+            limit=MAX_DISCOVERY_BYTES, timeout=DISCOVERY_TIMEOUT)
+    except httpx.HTTPError as error:
+        raise Refused("discovery_failed", 502, f"discovery failed ({type(error).__name__})") from error
+    if status == 200:
+        return body
+    if status == 429:
+        refused = Refused("discovery_rate_limited", 429, "discovery is rate limited")
+        refused.retry_after = _retry_after(headers, DISCOVERY_BACKOFF)  # type: ignore[attr-defined]
+        raise refused
+    if status in (401, 402, 403):
+        raise Refused("upstream_account", status, f"discovery status {status}")
+    if status == 404:
+        raise Refused("no_instances", 503, "the chute has no instance for the encrypted route")
+    raise Refused("discovery_failed", 502, f"discovery status {status}")
+
+
+@dataclass
+class _Pool:
+    tickets: list[Ticket] = field(default_factory=list)
+    filled_at: float = float("-inf")
+    blocked_until: float = 0.0
+    blocked_by: Refused | None = None
+
+
+class Discovery:
+    """Instances and nonces per chute and key, kept until they expire. A nonce leaves the pool when taken."""
+
+    def __init__(self, fetch: Callable[[str, str], Awaitable[bytes]] = fetch_instances,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._fetch: Final = fetch
+        self._clock: Final = clock
+        self._pools: Final[dict[tuple[str, str], _Pool]] = {}
+        self._lock: Final = _LoopLock()
+
+    def clear(self) -> None:
+        self._pools.clear()
+
+    def _pool(self, chute_id: str, api_key: str) -> _Pool:
+        key: Final = (hashlib.sha256(api_key.encode()).hexdigest()[:16], chute_id)
+        if key not in self._pools and len(self._pools) >= evidence.MAX_CHUTES:
+            self._pools.pop(next(iter(self._pools)))
+        return self._pools.setdefault(key, _Pool())
+
+    async def instances(self, chute_id: str, api_key: str, *, again: bool = False) -> dict[str, str]:
+        """Instance id -> key of every instance with a usable nonce; one discovery call when there is none.
+
+        ``again`` asks for one more call although nonces are left (no instance among them was usable).
+        """
+        pool: Final = self._pool(chute_id, api_key)
+        async with self._lock.get():
+            now: Final = self._clock()
+            pool.tickets = [ticket for ticket in pool.tickets if ticket.expires_at > now]
+            if not pool.tickets or (again and now - pool.filled_at >= REDISCOVER_AFTER):
+                if now < pool.blocked_until:
+                    if not pool.tickets and pool.blocked_by is not None:
+                        raise Refused(pool.blocked_by.outcome, pool.blocked_by.status, pool.blocked_by.reason)
+                else:
+                    try:
+                        fresh = parse_discovery(await self._fetch(chute_id, api_key), self._clock())
+                    except Refused as error:
+                        wait = getattr(error, "retry_after", DISCOVERY_FAILURE_BACKOFF)
+                        pool.blocked_until, pool.blocked_by = self._clock() + wait, error
+                        if not pool.tickets:
+                            raise
+                    else:
+                        pool.tickets = (pool.tickets + fresh)[-MAX_POOL:]
+                        pool.filled_at = self._clock()
+            return {ticket.instance_id: ticket.e2e_pubkey for ticket in pool.tickets}
+
+    def take(self, chute_id: str, api_key: str, instance_id: str) -> Ticket | None:
+        """Remove and return one unexpired nonce of this instance. It is never handed out again."""
+        pool: Final = self._pool(chute_id, api_key)
+        now: Final = self._clock()
+        for index, ticket in enumerate(pool.tickets):
+            if ticket.instance_id == instance_id and ticket.expires_at > now:
+                return pool.tickets.pop(index)
+        return None
+
+
+CHUTE_IDS: Final = ChuteIds()
+DISCOVERY: Final = Discovery()
+
+
+def reset() -> None:
+    """Forget every cached list, nonce and evidence answer (tests)."""
+    CHUTE_IDS.clear()
+    DISCOVERY.clear()
+    evidence.ADMISSIONS.clear()
+
+
+# --- the transports -------------------------------------------------------------------------------------------
+
+_MESSAGES: Final = {
+    400: "The upstream provider rejected the request. Its error text is not available on the encrypted route.",
+    401: "The upstream provider did not accept the gateway's credential.",
+    402: "The upstream provider did not accept the gateway's account.",
+    403: "The upstream provider did not accept the gateway's credential.",
+    429: "The upstream provider is at capacity or rate limited. Try again later.",
+}
+_DEFAULT_MESSAGE: Final = "The upstream provider could not serve the request over the encrypted route."
+
+
+def _error_response(request: httpx.Request, state: str, status: int, outcome: str) -> httpx.Response:
+    body: Final = {"error": {"message": _MESSAGES.get(status, _DEFAULT_MESSAGE), "type": "upstream_error",
+                             "code": f"chutes_e2ee_{outcome}"}}
+    return httpx.Response(status, headers={"content-type": "application/json", "x-should-retry": "false",
+                                           STATE_HEADER: state},
+                          content=json.dumps(body).encode(), request=request)
+
+
+def _plain_call(request: httpx.Request) -> bool:
+    """A call to the plain route that would carry content (anything but listing models)."""
+    return request.url.host == PLAIN_HOST and not (request.method == "GET" and request.url.path == "/v1/models")
+
+
+def _covered(request: httpx.Request) -> bool:
+    return request.method == "POST" and request.url.host == PLAIN_HOST and request.url.path in COVERED_PATHS
+
+
+def _request_fields(body: bytes) -> tuple[dict[str, Any], str, bool]:
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError, RecursionError) as error:
+        raise Refused("request_not_json", 502, "the request body is not JSON") from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
+        raise Refused("request_not_json", 502, "the request body is not a JSON object that names a model")
+    return payload, payload["model"], payload.get("stream") is True
+
+
+async def _detail(response: httpx.Response) -> str:
+    """The ``detail`` of a relay error, read with a limit and a deadline. Used to classify, never forwarded."""
+    chunks: list[bytes] = []
+    size = 0
+    try:
+        async with asyncio.timeout(ERROR_BODY_WAIT):
+            async for chunk in response.stream:
+                size += len(chunk)
+                if size > ERROR_BODY_BYTES:
+                    break
+                chunks.append(chunk)
+    except (httpx.HTTPError, TimeoutError):
+        pass
+    finally:
+        await response.aclose()
+    try:
+        detail = json.loads(b"".join(chunks)).get("detail")
+    except (ValueError, AttributeError, RecursionError):
+        return ""
+    return detail if isinstance(detail, str) else ""
+
+
+def _refusal_for(status: int, detail: str) -> tuple[Refused, bool, bool]:
+    """How a relay error ends the attempt: the refusal, whether another instance may be tried, and whether
+    this instance is left out of the next try."""
+    if status == 403 and detail.startswith("Invalid, expired, or already-used nonce"):
+        return Refused("nonce_rejected", 502, "the relay did not accept the nonce"), True, False
+    if status == 429 and detail.startswith("Instance is at maximum capacity"):
+        return Refused("instance_at_capacity", 429, "the instance is at capacity"), True, True
+    if status == 410 or (status == 502 and detail.startswith("Instance requires key exchange")) or (
+            status == 404 and detail.startswith("Instance not found")):
+        return Refused("instance_unavailable", 503, "the instance is no longer available"), True, True
+    if status == 400:
+        return Refused("upstream_rejected_request", 400, "status 400"), False, False
+    if status in (401, 402, 403):
+        return Refused("upstream_account", status, f"status {status}"), False, False
+    if status == 429:
+        return Refused("upstream_rate_limited", 429, "status 429"), False, False
+    return Refused("upstream_error", status if 500 <= status <= 599 else 502, f"status {status}"), False, False
+
+
+class DecryptedStream(httpx.AsyncByteStream):
+    """The byte stream of the answer the transport builds for a streamed request."""
+
+    def __init__(self, upstream: httpx.Response, response_key: Any, on_end: Callable[[str, str], None],
+                 served: str) -> None:
+        self._upstream: Final = upstream
+        self._decryptor: Final = StreamDecryptor(response_key)
+        self._on_end: Final = on_end
+        self._served: Final = served
+        self._ended = False
+
+    def _end(self, outcome: str, reason: str) -> None:
+        if not self._ended:
+            self._ended = True
+            self._on_end(outcome, reason)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for data in self._upstream.stream:
+                for event in self._decryptor.feed(data):
+                    yield event
+                if self._decryptor.done:
+                    # The OpenAI client stops reading at [DONE]: the answer is complete from here.
+                    self._end(self._served, "the encrypted [DONE] arrived")
+            if not self._decryptor.done:
+                raise EncryptedStreamFailed("stream_truncated", "the stream ended before the encrypted [DONE]")
+        except EncryptedStreamFailed as error:
+            self._end(error.outcome, error.reason)
+            raise
+        except httpx.HTTPError as error:
+            self._end("stream_interrupted", type(error).__name__)
+            raise
+
+    async def aclose(self) -> None:
+        self._end("stream_closed", "closed before the encrypted [DONE]")
+        await self._upstream.aclose()
+
+
+class E2EETransport(httpx.AsyncHTTPTransport):
+    """The async transport of a Chutes TEE row's client when the setting is ``record`` or ``enforce``."""
+
+    def __init__(self, *args: Any, api_key: str | None = None, mode: str | None = None,
+                 chute_ids: ChuteIds | None = None, discovery: Discovery | None = None,
+                 admissions: evidence.Admissions | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._api_key: Final = api_key or ""
+        self._mode: Final = MODE if mode is None else mode
+        self._chute_ids: Final = CHUTE_IDS if chute_ids is None else chute_ids
+        self._discovery: Final = DISCOVERY if discovery is None else discovery
+        self._admissions: Final = evidence.ADMISSIONS if admissions is None else admissions
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not _covered(request):
+            if not _plain_call(request):
+                return await super().handle_async_request(request)
+            record(None, self._mode, "not_covered", "an endpoint the encrypted route does not carry")
+            return _error_response(request, self._mode, 502, "not_covered")
+        model: str | None = None
+        try:
+            payload, model, stream = _request_fields(await request.aread())
+            return await self._serve(request, payload, model, stream)
+        except Refused as error:
+            record(model, self._mode, error.outcome, error.reason)
+            return _error_response(request, self._mode, error.status, error.outcome)
+        except httpx.HTTPError as error:
+            # The encrypted route could not be reached. The client sees a connection error, as before.
+            record(model, self._mode, "upstream_unreachable", type(error).__name__)
+            raise
+        except Exception as error:  # noqa: BLE001 -- any other failure is a refusal, never the plain route
+            record(model, self._mode, "transport_error", type(error).__name__)
+            return _error_response(request, self._mode, 502, "transport_error")
+
+    async def _choose(self, chute_id: str, api_key: str, turned_away: set[str]) -> tuple[Ticket, bool]:
+        """A nonce for one instance, and whether that instance key passed its evidence check."""
+        enforce: Final = self._mode == ENFORCE
+        unadmitted = False
+        for again in (False, True):
+            instances = await self._discovery.instances(chute_id, api_key, again=again)
+            candidates = [instance_id for instance_id in instances if instance_id not in turned_away]
+            admitted: list[str] = []
+            for instance_id in candidates:
+                admission = await self._admissions.check(chute_id, instance_id, instances[instance_id], wait=enforce)
+                if admission.ok:
+                    admitted.append(instance_id)
+                else:
+                    unadmitted = True
+            for group, passed in ((admitted, True), ([] if enforce else candidates, False)):
+                while group:
+                    instance_id = group.pop(secrets.randbelow(len(group)))
+                    ticket = self._discovery.take(chute_id, api_key, instance_id)
+                    if ticket is not None:
+                        return ticket, passed
+        if enforce and unadmitted:
+            raise Refused("no_admitted_instance", 503, "no instance passed its evidence check")
+        raise Refused("no_instances", 503, "no instance with a usable nonce is left")
+
+    def _invoke(self, request: httpx.Request, api_key: str, chute_id: str, ticket: Ticket, stream: bool,
+                blob: bytes) -> httpx.Request:
+        headers: Final = {
+            "Authorization": f"Bearer {api_key}",
+            "X-Chute-Id": chute_id,
+            "X-Instance-Id": ticket.instance_id,
+            "X-E2E-Nonce": ticket.nonce,
+            "X-E2E-Stream": "true" if stream else "false",
+            "X-E2E-Path": request.url.path,
+            "Content-Type": "application/octet-stream",
+            "Accept-Encoding": "identity",  # the events are parsed as they arrive
+        }
+        agent: Final = request.headers.get("user-agent")
+        if agent:
+            headers["User-Agent"] = agent
+        return httpx.Request("POST", INVOKE_URL, headers=headers, content=blob, extensions={
+            name: value for name, value in request.extensions.items() if name == "timeout"})
+
+    async def _serve(self, request: httpx.Request, payload: dict[str, Any], model: str, stream: bool) -> httpx.Response:
+        api_key: Final = self._api_key or request.headers.get("authorization", "").removeprefix("Bearer ")
+        chute_id: Final = await self._chute_ids.resolve(model)
+        turned_away: set[str] = set()
+        refusal: Refused | None = None
+        for _ in range(MAX_ATTEMPTS):
+            try:
+                ticket, admitted = await self._choose(chute_id, api_key, turned_away)
+            except Refused as error:
+                if refusal is not None and error.outcome == "no_instances":
+                    raise refusal from None  # every instance turned the request away: say why the last one did
+                raise
+            response_key = new_response_key()
+            blob = seal_request(payload, ticket.e2e_pubkey, response_key)
+            response = await super().handle_async_request(self._invoke(request, api_key, chute_id, ticket, stream, blob))
+            if response.status_code == 200:
+                return await self._answer(request, response, response_key, model, stream,
+                                          SERVED if admitted else SERVED_UNADMITTED)
+            refusal, another, leave_out = _refusal_for(response.status_code, await _detail(response))
+            if not another:
+                raise refusal
+            record(model, self._mode, refusal.outcome, refusal.reason)
+            if leave_out:
+                turned_away.add(ticket.instance_id)
+        assert refusal is not None  # noqa: S101 -- MAX_ATTEMPTS is at least one
+        raise refusal
+
+    async def _answer(self, request: httpx.Request, response: httpx.Response, response_key: Any, model: str,
+                      stream: bool, served: str) -> httpx.Response:
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            await response.aclose()
+            raise Refused("decrypt_failed", 502, "the answer arrived content-encoded")
+        headers: Final = {name: value for name, value in response.headers.items() if name.startswith("x-ratelimit-")}
+        headers[STATE_HEADER] = self._mode
+        if stream:
+            headers["content-type"] = "text/event-stream"
+            return httpx.Response(200, headers=headers, request=request, stream=DecryptedStream(
+                response, response_key, lambda outcome, reason: record(model, self._mode, outcome, reason), served))
+        chunks: list[bytes] = []
+        size = 0
+        try:
+            async for chunk in response.stream:
+                size += len(chunk)
+                if size > MAX_ANSWER_BYTES:
+                    raise Refused("decrypt_failed", 502, "the answer is larger than the limit")
+                chunks.append(chunk)
+        finally:
+            await response.aclose()
+        plain: Final = open_response(b"".join(chunks), response_key)
+        try:
+            if not isinstance(json.loads(plain), dict):
+                raise ValueError("not an object")
+        except (ValueError, RecursionError) as error:
+            raise Refused("decrypt_failed", 502, "the decrypted answer is not a JSON object") from error
+        record(model, self._mode, served, "decrypted")
+        headers["content-type"] = "application/json"
+        return httpx.Response(200, headers=headers, content=plain, request=request)
+
+
+class RefusingSyncTransport(httpx.HTTPTransport):
+    """The sync transport of the same rows. The proxy serves through async clients; a sync call is refused."""
+
+    def __init__(self, *args: Any, mode: str | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._mode: Final = MODE if mode is None else mode
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if _plain_call(request):
+            record(None, self._mode, "not_covered", "sync client: the encrypted route is async only")
+            return _error_response(request, self._mode, 502, "not_covered")
+        return super().handle_request(request)
+
+
+def http_client(*, is_async: bool, tags: set[str], api_key: str | None) -> httpx.AsyncClient | httpx.Client | None:
+    """The HTTP client of a Chutes row, or None where today's client stays: ``off``, or a row without ``tee``."""
+    if MODE == OFF or "tee" not in tags:
+        return None
+    if is_async:
+        return httpx.AsyncClient(transport=E2EETransport(verify=evidence.TLS, api_key=api_key))
+    return httpx.Client(transport=RefusingSyncTransport(verify=evidence.TLS))
+
+
+def response_headers(response: object) -> dict[str, str]:
+    """``X-KubeTEE-Upstream-E2EE: record|enforce`` for a response the encrypted route served; else nothing."""
+    hidden: Final = getattr(response, "_hidden_params", None)
+    upstream: Final = hidden.get("additional_headers") if isinstance(hidden, Mapping) else None
+    state: Final = upstream.get(f"llm_provider-{STATE_HEADER}") if isinstance(upstream, Mapping) else None
+    return {CLIENT_HEADER: state} if state in (RECORD, ENFORCE) else {}
+
+
+def self_test() -> None:
+    """One round trip of the wire format with the installed ``cryptography``; raises when it cannot run."""
+    if MLKEM768PrivateKey is None:
+        raise RuntimeError("kubetee_chutes_e2ee: the installed cryptography has no ML-KEM-768")
+    instance: Final = MLKEM768PrivateKey.generate()
+    response_key: Final = new_response_key()
+    blob: Final = seal_request({"model": "self-test"}, base64.b64encode(
+        instance.public_key().public_bytes_raw()).decode(), response_key)
+    kem_ciphertext: Final = blob[:KEM_CIPHERTEXT_BYTES]
+    key: Final = _derive(instance.decapsulate(kem_ciphertext), kem_ciphertext, INFO_REQUEST)
+    plain: Final = json.loads(_gunzip(ChaCha20Poly1305(key).decrypt(
+        blob[KEM_CIPHERTEXT_BYTES:KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES],
+        blob[KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES:], None)))
+    if plain.get("model") != "self-test" or _canonical_b64(plain.get("e2e_response_pk"), KEM_PUBLIC_BYTES) is None:
+        raise RuntimeError("kubetee_chutes_e2ee: the wire format self-test failed")
+
+
+def assert_installed(build_client: Callable[..., Any]) -> None:
+    """The Chutes client the guard builds matches the setting; ``record`` and ``enforce`` can run."""
+    mode: Final = mode_from_env()
+    params: Final = {"model_info": {"tags": ["origin=chutes", "tee"]}}
+    built: Final = {is_async: build_client(is_async=is_async, api_base=f"https://{PLAIN_HOST}/v1",
+                                           api_key="assert-installed", litellm_params=params,
+                                           model="assert-installed-TEE") for is_async in (True, False)}
+    try:
+        transports = {is_async: client._client._transport for is_async, client in built.items()}
+    finally:
+        asyncio.run(built[True].close())
+        built[False].close()
+    if mode == OFF:
+        if type(transports[True]) is not httpx.AsyncHTTPTransport or type(transports[False]) is not httpx.HTTPTransport:
+            raise RuntimeError(f"kubetee_chutes_e2ee: {MODE_ENV} is off and the Chutes client is not the plain one")
+        return
+    if not isinstance(transports[True], E2EETransport) or not isinstance(transports[False], RefusingSyncTransport):
+        raise RuntimeError(f"kubetee_chutes_e2ee: {MODE_ENV}={mode} and the Chutes client lacks the encrypted transport")
+    if os.environ.get(BYPASS_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+        raise RuntimeError(f"kubetee_chutes_e2ee: {BYPASS_ENV} routes chat around the encrypted transport")
+    self_test()
+    try:
+        evidence.references()
+    except evidence.Rejected as error:
+        raise RuntimeError(f"kubetee_chutes_e2ee: {error.reason}") from error
+    if not evidence.quote_verifier_available():
+        if mode == ENFORCE:
+            raise RuntimeError("kubetee_chutes_e2ee: enforce needs the shared TDX quote module (kubetee_tdx_quote)")
+        _log.warning("chutes e2ee: the shared TDX quote module is not installed; evidence checks record "
+                     "quote_verifier_unavailable")
+        return
+    try:
+        evidence.assert_tcb_policy()
+    except ValueError as error:
+        raise RuntimeError(f"kubetee_chutes_e2ee: {error}") from error

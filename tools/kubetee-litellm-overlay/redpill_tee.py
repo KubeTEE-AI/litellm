@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 
 import certifi
 import httpx
+import kubetee_chutes_e2ee
 import openai
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -157,6 +158,11 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
         http = httpx.AsyncClient(transport=transport)
     else:
         http = httpx.Client(transport=httpx.HTTPTransport(verify=context))
+    if upstream is CHUTES:
+        # KUBETEE_CHUTES_E2EE record/enforce: a TEE row's requests are encrypted to an instance key
+        # (kubetee_chutes_e2ee). Off, the default, keeps the client built above.
+        http = kubetee_chutes_e2ee.http_client(
+            is_async=is_async, tags=deployment_tags(litellm_params), api_key=api_key) or http
     cls = openai.AsyncOpenAI if is_async else openai.OpenAI
     return cls(api_key=api_key or "missing-key", base_url=api_base,
                timeout=timeout, max_retries=max_retries, organization=organization,
@@ -559,6 +565,7 @@ def assert_installed() -> None:
     ``kubetee-entrypoint.sh`` runs this in a fresh interpreter before the gateway starts: a base
     that moved an upstream symbol, or stopped calling a guarded one, stops the start.
     """
+    kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)
     import litellm
     from litellm.litellm_core_utils import get_litellm_params
     from litellm.proxy import health_check
@@ -614,6 +621,13 @@ class RedPillTee(CustomLogger):
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
         stamp_charged_usage_cost(response)
         return response
+
+    async def async_post_call_response_headers_hook(
+        self, data: dict, user_api_key_dict: Any, response: Any,
+        request_headers: dict[str, str] | None = None, litellm_call_info: dict[str, Any] | None = None,
+    ) -> dict[str, str] | None:
+        """``X-KubeTEE-Upstream-E2EE`` on a response the Chutes encrypted route served (record or enforce)."""
+        return kubetee_chutes_e2ee.response_headers(response) or None
 
 
 redpill_tee_logger = RedPillTee()

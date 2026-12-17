@@ -376,6 +376,8 @@ jobs:
           kubetee_backend_mrconfigid.py
           kubetee_binding.py
           kubetee_bootstrap.py
+          kubetee_chutes_e2ee.py
+          kubetee_chutes_evidence.py
           kubetee_code_guard.py
           kubetee_ea.py
           kubetee_ear.py
@@ -452,6 +454,13 @@ jobs:
           grep -q 'COPY.*kubetee_error_text' Dockerfile
           grep -q '^_install_error_text()$' sitecustomize.py
           grep -qF 'kubetee_error_text.assert_installed(_app)' kubetee-entrypoint.sh
+          # Chutes E2EE (KUBETEE_CHUTES_E2EE, off by default): both modules and the measurement list are
+          # copied, the list is the pinned one, and redpill_tee asserts the setting before the gateway starts.
+          grep -q 'COPY.*kubetee_chutes_e2ee.py' Dockerfile
+          grep -q 'COPY.*kubetee_chutes_evidence.py' Dockerfile
+          grep -q 'COPY.*kubetee_chutes_measurements.json' Dockerfile
+          test "$(sha256sum kubetee_chutes_measurements.json | cut -d' ' -f1)" = "$(sed -n 's/^MEASUREMENTS_SHA256: Final = "\(.*\)"$/\1/p' kubetee_chutes_evidence.py)"
+          grep -qF 'kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)' redpill_tee.py
           test "$BASE_TAG" = "1.112.7" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
           test "$DEFAULT_BASE_DIGEST" = "sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
@@ -823,6 +832,11 @@ jobs:
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
           "
+          # Chutes E2EE ships off; the wire format runs on the image's own cryptography and the
+          # measurement list in the image is the pinned one.
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "import kubetee_chutes_e2ee as e2ee, kubetee_chutes_evidence as evidence; assert e2ee.MODE == 'off'; e2ee.self_test(); print('chutes e2ee: off by default, wire self-test OK,', len(evidence.References.load()), 'pinned measurements')"
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'
