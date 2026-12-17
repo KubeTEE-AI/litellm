@@ -85,11 +85,11 @@ RECIPE_REQUEST: Final = "sha256(utf8(jcs({messages,model})))"
 MODE_RESPONSE_BOUND: Final = "response-bound"
 MODE_REQUEST_BOUND: Final = "request-bound"
 
-# A request with neither chat `messages` nor a decision body has no recipe: the
-# chat request recipe over a missing `messages` would sign {messages: null,
-# model}, one digest for every request on the model (images, videos, and any
-# other route). Such a response gets this error and no proof statement or
-# signature; its evidence headers are unchanged.
+# A request on a route that is neither chat nor a decision route has no
+# recipe (`proof_route`): the chat request recipe over a missing `messages`
+# would sign {messages: null, model}, one digest for every request on the
+# model (images, videos, and any other route). Such a response gets this error
+# and no proof statement or signature; its evidence headers are unchanged.
 PROOF_ERROR_NO_RECIPE: Final = "proof unavailable: no proof recipe for this route"
 
 
@@ -98,14 +98,48 @@ def has_chat_messages(data: Any) -> bool:
     return isinstance(data, Mapping) and isinstance(data.get("messages"), list)
 
 
+ROUTE_CHAT: Final = "chat"
+# Request paths whose proof uses the chat recipes: OpenAI chat completions
+# under every prefix the proxy serves (/v1, none, /engines/{model},
+# /openai/deployments/{model}) and Anthropic /v1/messages.
+_CHAT_PATH_SUFFIXES: Final = ("/chat/completions", "/v1/messages")
+
+
+def _request_path(data: Mapping[str, Any] | None) -> str | None:
+    server_request = data.get("proxy_server_request") if data is not None else None
+    url = server_request.get("url") if isinstance(server_request, Mapping) else None
+    if isinstance(url, str) and url:
+        return urlsplit(url).path.rstrip("/")
+    return None
+
+
+def proof_route(data: Any, response: Any = None) -> str | None:
+    """The proof recipe of a request: `chat`, `systemone`, `decisions`, or None (no recipe).
+
+    The request URL decides, so the answer is the same before and after the
+    call whatever the body holds at that moment: upstream's image endpoint adds
+    `messages` for its pre-call hook and removes it afterwards, and a client
+    can add a `messages` field to any body. Without a URL (a hook called
+    directly, not through the proxy) the body shape decides, as before: a
+    decision body, else a chat `messages` list.
+    """
+    request = data if isinstance(data, Mapping) else None
+    decision = decision_route(request, response)
+    if decision is not None:
+        return decision
+    path = _request_path(request)
+    if path is not None:
+        return ROUTE_CHAT if path.endswith(_CHAT_PATH_SUFFIXES) else None
+    return ROUTE_CHAT if has_chat_messages(request) else None
+
+
 def has_proof_recipe(data: Any, response: Any = None) -> bool:
-    """True when X-KubeTEE-Proof can be answered with a signed proof: a decision route or chat messages.
+    """True when X-KubeTEE-Proof can be answered with a signed proof (`proof_route` names a recipe).
 
     The one recipe test: the response hook's proof and the pre-call 429's
     advice both use it, so the advice never promises a proof the route cannot give.
     """
-    request = data if isinstance(data, Mapping) else None
-    return decision_route(request, response) is not None or has_chat_messages(request)
+    return proof_route(data, response) is not None
 
 
 def _b64(b: bytes) -> str:

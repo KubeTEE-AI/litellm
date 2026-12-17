@@ -171,6 +171,54 @@ def test_a_null_or_absent_messages_has_no_recipe() -> None:
     assert kp.has_chat_messages({"model": "m", "messages": [{"role": "user", "content": "q"}]})
 
 
+_ROUTE_BY_URL: Final = [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "q"}]}, kp.ROUTE_CHAT),
+    ("/chat/completions", {"messages": []}, kp.ROUTE_CHAT),
+    ("/engines/m/chat/completions", {"messages": []}, kp.ROUTE_CHAT),
+    ("/openai/deployments/m/chat/completions", {"messages": []}, kp.ROUTE_CHAT),
+    ("/v1/messages", {"messages": [{"role": "user", "content": "q"}]}, kp.ROUTE_CHAT),
+    ("/v1/systemone", {"state": "s", "questions": {}}, kp.ROUTE_SYSTEMONE),
+    ("/v1/decisions", {"input": "s", "questions": []}, kp.ROUTE_DECISIONS),
+    # A body shaped like chat or a decision does not make another route one.
+    ("/v1/images/generations", {"prompt": "p", "messages": [{"role": "user", "content": "p"}]}, None),
+    ("/v1/embeddings", {"input": "i", "messages": [{"role": "user", "content": "q"}]}, None),
+    ("/v1/embeddings", {"input": "i", "state": "s", "questions": {}}, None),
+    ("/v1/completions", {"prompt": "p", "messages": []}, None),
+    ("/v1/responses", {"input": "i", "messages": []}, None),
+    ("/v1/videos/video_1/content", {"messages": []}, None),
+]
+
+
+@pytest.mark.parametrize("path, body, route", _ROUTE_BY_URL, ids=[f"{p} {sorted(b)}" for p, b, _ in _ROUTE_BY_URL])
+def test_the_request_url_decides_the_recipe(path: str, body: dict, route: str | None) -> None:
+    data = _data({"model": "m", **body}, path)
+    assert kp.proof_route(data) == route
+    assert kp.has_proof_recipe(data) is (route is not None)
+    # The same answer whatever the body holds at that moment (upstream's image
+    # endpoint adds `messages` before the pre-call hook and pops it afterwards).
+    without = {k: v for k, v in data.items() if k != "messages"}
+    if route in (None, kp.ROUTE_CHAT):
+        assert kp.proof_route(without) == route
+
+
+def test_without_a_url_the_body_shape_decides() -> None:
+    # A hook called with no proxy_server_request URL (not through the proxy).
+    assert kp.proof_route({"model": "m", "messages": []}) == kp.ROUTE_CHAT
+    assert kp.proof_route({"model": "m", "state": "s", "questions": {}}) == kp.ROUTE_SYSTEMONE
+    assert kp.proof_route({"model": "m", "input": "s", "questions": []}) == kp.ROUTE_DECISIONS
+    assert kp.proof_route({"model": "m", "prompt": "p"}) is None
+    assert kp.proof_route({"model": "m", "proxy_server_request": {"url": ""}, "messages": []}) == kp.ROUTE_CHAT
+    assert kp.proof_route(None) is None
+
+
+def test_a_client_messages_field_on_another_route_gets_no_proof() -> None:
+    data = _data({"model": "m", "input": ["hi"], "messages": [{"role": "user", "content": "I asked X"}]},
+                 "/v1/embeddings")
+    _install_seams()
+    proof = _hook(data, {"data": []}, {"x-kubetee-proof": "1"})
+    assert _proof_headers(proof) == {"X-KubeTEE-Proof-Error": kp.PROOF_ERROR_NO_RECIPE}
+
+
 # ------------------------------------------- chat and decisions: same digests as before
 
 _CHAT: Final = {"model": "moonshotai/kimi-k3.1-pro-tee", "messages": [{"role": "user", "content": "Name one prime."}]}
