@@ -772,10 +772,18 @@ def test_the_billing_modules_do_not_key_on_the_call_id():
         "kubetee_gamma_gateway.py",
         "kubetee_mcp_provider_costs.py",
         "kubetee_proof.py",
-        "kubetee_attestation.py",
     ):
         source = (OVERLAY / name).read_text(encoding="utf-8")
         assert FIELD not in source and HEADER not in source, name
+
+
+def test_attestation_reads_the_call_id_only_for_the_refusal_mark():
+    """The fresh-mint refusal mark is keyed by the gateway-generated call id; nothing else there reads it."""
+    lines = (OVERLAY / "kubetee_attestation.py").read_text(encoding="utf-8").splitlines()
+    code = [n for n, line in enumerate(lines) if (FIELD in line or HEADER in line) and not line.lstrip().startswith("#")]
+    assert len(code) == 1
+    start = max(n for n in range(code[0]) if lines[n].startswith("def "))
+    assert lines[start].startswith("def _refusal_key(")
 
 
 # --- The generic pass-through: its id is made by the route, not by the header function. ---
