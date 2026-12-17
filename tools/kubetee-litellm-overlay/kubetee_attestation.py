@@ -80,6 +80,7 @@ import os
 import re
 import socket
 import time
+from collections import OrderedDict
 from typing import Any, Final
 from urllib.parse import urlencode, urlsplit
 
@@ -114,6 +115,32 @@ _PROOF_HEADER = "x-kubetee-proof"
 _FRESH_MINT_LIMIT: Final[int] = int(os.environ.get("KUBETEE_FRESH_MINT_LIMIT", "1"))
 _FRESH_MINT_WINDOW_S: Final[float] = float(os.environ.get("KUBETEE_FRESH_MINT_WINDOW_S", "60"))
 _fresh_mint_limiter = kubetee_proof.FreshMintLimiter(_FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S)
+
+# Requests the fresh-mint limit refused. The 429 raised by async_pre_call_hook
+# reaches LiteLLM's failure path, which calls the response-header hook with
+# response=None for the same request dict; without this mark that hook minted
+# the gateway's own SNP evidence for the refused nonce. The mark is the
+# refused request's own dict object, kept here by identity until the hook
+# reads it: nothing is written into the request, so no body field or header a
+# client sends can set it, and an entry matches only that live dict (it is
+# held here, so its id cannot be reused by another request). Bounded, oldest
+# first, in case a route's failure path never calls the hook.
+_MINT_REFUSED: Final[OrderedDict[int, dict]] = OrderedDict()
+_MINT_REFUSED_MAX: Final = 4096
+
+
+def _mark_mint_refused(data: dict) -> None:
+    _MINT_REFUSED[id(data)] = data
+    while len(_MINT_REFUSED) > _MINT_REFUSED_MAX:
+        _MINT_REFUSED.popitem(last=False)
+
+
+def _take_mint_refused(data: Any) -> bool:
+    """True once for the dict the fresh-mint limit refused; the mark is removed."""
+    if not isinstance(data, dict) or _MINT_REFUSED.get(id(data)) is not data:
+        return False
+    del _MINT_REFUSED[id(data)]
+    return True
 _TLS_DIR = os.environ.get("KUBETEE_TLS_DIR", "/etc/tls")
 _TLS_KEY_PATH = os.environ.get("KUBETEE_TLS_KEY", os.path.join(_TLS_DIR, "tls.key"))
 _TLS_CERT_PATH = os.environ.get("KUBETEE_TLS_CERT", os.path.join(_TLS_DIR, "tls.crt"))
@@ -2728,6 +2755,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         # The advice names what X-KubeTEE-Proof: 1 returns on THIS route: the
         # same recipe test as the response hook's proof.
         recipe = kubetee_proof.has_proof_recipe(data)
+        _mark_mint_refused(data)
         raise HTTPException(
             status_code=429,
             detail=kubetee_proof.rate_limit_error(
@@ -2764,6 +2792,11 @@ class KubeTEEAttestationLogger(CustomLogger):
         into the HTTP response.
         """
         headers = request_headers or {}
+        if response is None and _take_mint_refused(data):
+            # The fresh-mint 429 (async_pre_call_hook): no gateway mint and no
+            # evidence headers. Its Retry-After and X-KubeTEE-RateLimit-*
+            # headers and body come from the refusal itself.
+            return None
         # Every response a deployment served names its provider, with or
         # without a proof request (kubetee for KubeTEE hardware).
         # The error path calls this hook with response=None. Its routing
