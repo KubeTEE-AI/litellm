@@ -1845,13 +1845,19 @@ async def _proof_headers(
     # streaming path the body is not assembled at header-freeze -> fall back to
     # request-binding and SAY SO (mode: request-bound).
     # Decision routes (/v1/systemone, /v1/decisions) have no messages/choices:
-    # bind their answers and decision request instead (kubetee_proof).
+    # bind their answers and decision request instead (kubetee_proof). Any
+    # other request without chat messages has no recipe and gets
+    # X-KubeTEE-Proof-Error instead of a proof.
     decision = kubetee_proof.decision_proof_inputs(data, response)
     if decision is not None:
         mode = decision.response_mode
         r_input = decision.response_input
         r_digest = decision.response_digest
         req_digest = decision.request_digest
+    elif not kubetee_proof.has_chat_messages(data):
+        # No recipe for this route (image, video, ...): an error, never a
+        # signature over {messages: null, model}.
+        return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
     else:
         is_stream = bool((data or {}).get("stream"))
         content, model = kubetee_proof.extract_response_content(response)

@@ -1,6 +1,6 @@
-"""Video create fixes for the gateway's OpenAI-style ``POST /v1/videos`` lane.
+"""Video fixes for the gateway's OpenAI-style ``/v1/videos`` lane.
 
-Two upstream gaps on the proxy path, both closed here without touching core:
+Upstream gaps on the proxy path, closed here without touching core:
 
 1. Deployment pricing is invisible to the create call. ``litellm.videos.main``
    rebuilds the call's logged ``litellm_params`` from the request parameters
@@ -50,12 +50,28 @@ Two upstream gaps on the proxy path, both closed here without touching core:
    continuation), and text-to-video (no reference of any kind) without
    ``aspect_ratio``.
 
-sitecustomize installs all three patches after their modules execute;
+4. The download drops every response header the gateway set. Upstream's
+   ``video_content`` (``GET /v1/videos/{video_id}/content``) runs the request
+   through the common processing, which puts the ``x-litellm-*`` headers and
+   every callback header (``X-KubeTEE-*`` evidence and proof) on the injected
+   ``fastapi_response``, then returns its own ``Response`` for the MP4 bytes.
+   FastAPI merges the injected response's headers only into a response it
+   builds itself, so all of them were lost. The route's endpoint is wrapped so
+   the returned ``Response`` also carries the injected response's headers,
+   as FastAPI does for every route that does not return its own response; a
+   header the download sets itself (content type, length, disposition) wins.
+   The wrapper replaces ``route.endpoint`` on the module router right after the
+   module executes, before ``proxy_server`` copies the routes with
+   ``include_router``; ``assert_installed`` checks the routes of the real app.
+
+sitecustomize installs the patches after their modules execute (one callback
+per module: patches 2a and 4 share the endpoints module's);
 kubetee-entrypoint.sh asserts them before LiteLLM starts.
 """
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import math
@@ -69,6 +85,10 @@ HANDLER_MODULE: Final = "litellm.llms.custom_httpx.llm_http_handler"
 HOSTED_VLLM_MODULE: Final = "litellm.llms.hosted_vllm.videos.transformation"
 ENDPOINTS_MODULE: Final = "litellm.proxy.video_endpoints.endpoints"
 FIELD: Final = "input_references"
+# Both paths upstream registers for the download (video_endpoints/endpoints.py).
+CONTENT_PATHS: Final = ("/v1/videos/{video_id}/content", "/videos/{video_id}/content")
+# Never copied from the injected response onto the download: they describe its own body.
+_BODY_HEADERS: Final = frozenset({b"content-length", b"content-type", b"content-encoding", b"transfer-encoding"})
 _MARKER: Final = "_kubetee_videos"
 _DEFAULT_CONTENT_TYPE: Final = "application/octet-stream"
 _REFERENCE_FIELDS: Final = (FIELD, "input_reference", "image_reference", "video_reference", "audio_reference")
@@ -235,10 +255,53 @@ def _all_reference_uploads(original: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def install_endpoints(module: Any) -> None:
+    """Patches 2a and 4: the one after-import callback on the endpoints module."""
     current = module.read_request_body
-    if getattr(current, _MARKER, False):
-        return
-    module.read_request_body = _all_reference_uploads(current)
+    if not getattr(current, _MARKER, False):
+        module.read_request_body = _all_reference_uploads(current)
+    install_content_headers(module)
+
+
+# --- 4. the download keeps the headers set on the injected response ----------
+
+
+def with_injected_headers(result: Any, injected: Any) -> Any:
+    """Copy ``injected``'s headers onto the ``Response`` an endpoint returned, keeping its own."""
+    from starlette.responses import Response
+
+    if not isinstance(result, Response) or not isinstance(injected, Response) or result is injected:
+        return result
+    present = {name for name, _ in result.raw_headers} | _BODY_HEADERS
+    result.raw_headers.extend((name, value) for name, value in injected.raw_headers if name not in present)
+    return result
+
+
+def _keeping_response_headers(original: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(original)
+    async def video_content(*args: Any, **kwargs: Any) -> Any:
+        result = await original(*args, **kwargs)
+        return with_injected_headers(result, kwargs.get("fastapi_response"))
+
+    setattr(video_content, _MARKER, True)
+    return video_content
+
+
+def _content_routes(routes: Any) -> list[Any]:
+    return [
+        route
+        for route in routes
+        if getattr(route, "path", None) in CONTENT_PATHS and "GET" in (getattr(route, "methods", None) or ())
+    ]
+
+
+def install_content_headers(module: Any) -> None:
+    """Wrap the download endpoint on the module router, before the proxy includes it."""
+    wrapped: dict[int, Callable[..., Any]] = {}
+    for route in _content_routes(module.router.routes):
+        current = route.endpoint
+        if getattr(current, _MARKER, False):
+            continue
+        route.endpoint = wrapped.setdefault(id(current), _keeping_response_headers(current))
 
 
 # --- 2b. one input_references file part per reference ------------------------
@@ -500,8 +563,21 @@ def install_on_import() -> None:
         after_import(module_name, install)
 
 
+def _assert_content_routes(app: Any) -> None:
+    routes = _content_routes(app.routes)
+    found = sorted(route.path for route in routes)
+    if found != sorted(CONTENT_PATHS):
+        raise RuntimeError(f"kubetee_videos: video download routes are {found}, expected {sorted(CONTENT_PATHS)}")
+    for route in routes:
+        if not getattr(route.endpoint, _MARKER, False) or route.dependant.call is not route.endpoint:
+            raise RuntimeError(
+                f"kubetee_videos: video download response headers patch is not installed on {route.path} "
+                f"in pid {os.getpid()}"
+            )
+
+
 def assert_installed() -> None:
-    """Fail unless all three patches are in place on the real modules."""
+    """Fail unless every patch is in place on the real modules and the proxy's download routes."""
     import importlib
 
     handler = importlib.import_module(HANDLER_MODULE).BaseLLMHTTPHandler.video_generation_handler
@@ -514,6 +590,7 @@ def assert_installed() -> None:
     ):
         if not getattr(patched, _MARKER, False):
             raise RuntimeError(f"kubetee_videos: {name} patch is not installed in pid {os.getpid()}")
+    _assert_content_routes(importlib.import_module("litellm.proxy.proxy_server").app)
 
 
 __all__ = [
@@ -521,10 +598,12 @@ __all__ = [
     "assert_installed",
     "carry_deployment_pricing",
     "deployment_pricing",
+    "install_content_headers",
     "install_endpoints",
     "install_handler",
     "install_hosted_vllm",
     "install_on_import",
     "refusal",
+    "with_injected_headers",
     "with_reference_uploads",
 ]

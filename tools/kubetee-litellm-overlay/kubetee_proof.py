@@ -85,6 +85,18 @@ RECIPE_REQUEST: Final = "sha256(utf8(jcs({messages,model})))"
 MODE_RESPONSE_BOUND: Final = "response-bound"
 MODE_REQUEST_BOUND: Final = "request-bound"
 
+# A request with neither chat `messages` nor a decision body has no recipe: the
+# chat request recipe over a missing `messages` would sign {messages: null,
+# model}, one digest for every request on the model (images, videos, and any
+# other route). Such a response gets this error and no proof statement or
+# signature; its evidence headers are unchanged.
+PROOF_ERROR_NO_RECIPE: Final = "proof unavailable: no proof recipe for this route"
+
+
+def has_chat_messages(data: Any) -> bool:
+    """True when the request carries a chat `messages` list, the chat recipes' input."""
+    return isinstance(data, Mapping) and isinstance(data.get("messages"), list)
+
 
 def _b64(b: bytes) -> str:
     return base64.b64encode(b).decode("ascii")
