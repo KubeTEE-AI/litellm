@@ -181,6 +181,20 @@ TOOL_ANSWER = {"id": "chatcmpl-tool", "object": "chat.completion", "created": 1,
                          "prompt_tokens_details": {"cached_tokens": 4}}}
 
 
+TEXT_ANSWER = {"id": "cmpl-unit", "object": "text_completion", "created": 1, "model": MODEL,
+               "choices": [{"index": 0, "finish_reason": "stop", "text": "SECRET-ANSWER", "logprobs": None}],
+               "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}}
+
+
+def text_chunk(text: str, finish: str | None = None) -> str:
+    return "data: " + json.dumps({"id": "cmpl-stream", "object": "text_completion", "created": 1, "model": MODEL,
+                                  "choices": [{"index": 0, "text": text, "finish_reason": finish, "logprobs": None}]}) + "\n\n"
+
+
+# A text-completion stream, as the engine writes it for /v1/completions.
+TEXT_EVENTS = [text_chunk("SECRET"), text_chunk("-ANSWER", finish="stop"), "data: [DONE]", "\n\n"]
+
+
 def chunk(delta: dict[str, Any] | None, usage: dict[str, int], finish: str | None = None) -> str:
     choices = [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish}]
     return "data: " + json.dumps({"id": "chatcmpl-stream", "object": "chat.completion.chunk", "created": 1,
@@ -223,6 +237,9 @@ class FakeChutes:
         self.blobs: list[bytes] = []
         self.answer: dict[str, Any] = ANSWER
         self.events: list[str] = EVENTS
+        self.text_answer: dict[str, Any] = TEXT_ANSWER  # what the engine answers on /v1/completions
+        self.text_events: list[str] = TEXT_EVENTS
+        self.plain_headers: dict[str, str] = {}  # response headers the plain route adds
         self.nonce_lifetime = 60
         self.discovery_status: tuple[int, dict[str, str]] | None = None
         self.discovery_sample: list[FakeInstance] | None = None
@@ -267,10 +284,12 @@ class FakeChutes:
     async def _plain(self, request: httpx.Request) -> httpx.Response:
         """The plain route: the engine's answer as it is."""
         body = json.loads(await request.aread())
+        text = request.url.path == "/v1/completions"
         if body.get("stream"):
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, request=request,
-                                  stream=Chunks(pieces("".join(self.events).encode())))
-        return self._json(request, self.answer)
+            events = self.text_events if text else self.events
+            return httpx.Response(200, headers={"content-type": "text/event-stream", **self.plain_headers},
+                                  request=request, stream=Chunks(pieces("".join(events).encode())))
+        return self._json(request, self.text_answer if text else self.answer, headers=self.plain_headers)
 
     def _discovery(self, request: httpx.Request) -> httpx.Response:
         self.calls["discovery"] += 1
@@ -307,12 +326,14 @@ class FakeChutes:
         response_pk = payload["e2e_response_pk"]
         stream = bool(payload.get("stream"))
         assert headers["x-e2e-stream"] == ("true" if stream else "false")
+        text = headers["x-e2e-path"] == "/v1/completions"
         if not stream:
-            sealed = self.tamper(FakeInstance.seal(json.dumps(self.answer).encode(), response_pk))
+            answer = self.text_answer if text else self.answer
+            sealed = self.tamper(FakeInstance.seal(json.dumps(answer).encode(), response_pk))
             return httpx.Response(200, headers={"content-type": "application/octet-stream",
                                                 "x-ratelimit-remaining-requests": "41"},
                                   stream=Chunks(pieces(sealed, 1000)), request=request)
-        lines = FakeInstance.stream(self.events, response_pk)
+        lines = FakeInstance.stream(self.text_events if text else self.events, response_pk)
         if self.cut_stream_after is not None:
             lines = lines[:self.cut_stream_after]
         chunks = Chunks(pieces(self.tamper(b"".join(lines))), self.stream_failure)

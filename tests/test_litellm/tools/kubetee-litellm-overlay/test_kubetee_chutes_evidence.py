@@ -77,14 +77,28 @@ def test_a_list_that_is_not_the_pinned_one_admits_nothing(tmp_path, monkeypatch)
     assert raised.value.outcome == "measurements_unavailable"
     with pytest.raises(evidence.Rejected):
         evidence.References.load(tmp_path / "absent.json")
-    # The setting names the digest the gateway accepts: a wrong one refuses the shipped file.
+
+
+def test_the_digest_setting_must_equal_the_built_in_digest_and_never_replaces_it(tmp_path, monkeypatch):
+    changed = tmp_path / "list.json"
+    changed.write_bytes((support.OVERLAY / evidence.MEASUREMENTS_FILE).read_bytes().replace(b"1.5.0", b"1.5.1", 1))
+    # A digest that is not the built-in one refuses the shipped file ...
     monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, "00" * 32)
     with pytest.raises(evidence.Rejected) as raised:
         evidence.references()
-    assert raised.value.outcome == "measurements_unavailable"
-    # ... and the digest of another published list accepts that list.
-    monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, hashlib.sha256(changed.read_bytes()).hexdigest().upper())
-    assert len(evidence.References.load(changed)) == 44
+    assert raised.value.outcome == "measurements_unavailable" and "does not name" in raised.value.reason
+    # ... and the digest of another list does not make that list acceptable.
+    monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, hashlib.sha256(changed.read_bytes()).hexdigest())
+    for path in (changed, None):
+        with pytest.raises(evidence.Rejected) as raised:
+            evidence.References.load(path)
+        assert raised.value.outcome == "measurements_unavailable" and "does not name" in raised.value.reason
+    # Set to the built-in digest, in any case and with spaces around it, it changes nothing.
+    monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, f" {evidence.MEASUREMENTS_SHA256.upper()} ")
+    monkeypatch.setattr(evidence, "_references", None)
+    assert len(evidence.references()) == 44 and evidence.pinned_measurements_sha256() == evidence.MEASUREMENTS_SHA256
+    with pytest.raises(evidence.Rejected):
+        evidence.References.load(changed)
 
 
 @pytest.mark.parametrize("body", [b"not json", b"[]", b'[{"mrtd": "00"}]', b'{"a": 1}'])
@@ -197,7 +211,7 @@ async def test_a_body_that_names_the_quote_twice_is_refused():
         assert await outcome(base) in {"quote_mismatch", "evidence_malformed"}
 
 
-@pytest.mark.parametrize("name", ["quote_invalid", "collateral_unavailable", "tcb_policy", "td_debug"])
+@pytest.mark.parametrize("name", ["quote_invalid", "collateral_unavailable", "tcb_policy", "td_debug", "td_attributes"])
 async def test_a_quote_the_library_rejects_is_refused_with_its_outcome(name):
     assert await outcome(row(), verify=await rejecting(name)) == name
 
@@ -250,14 +264,19 @@ def stand_in_quote_module(monkeypatch, result: Any = None, rejected: tuple[str, 
             super().__init__(reason)
             self.outcome, self.reason = outcome, reason
 
+    class CollateralCache:
+        """Stands for the shared module's cache class; ``COLLATERAL`` is the one its other callers use."""
+
     async def verify(raw_quote: bytes, now: float | None = None, policy: Any = None, collateral: Any = None) -> Any:
         module.calls.append((raw_quote, policy))
+        module.collaterals.append(collateral)
         if rejected:
             raise QuoteRejected(*rejected)
         return result
 
-    module.calls = []
+    module.calls, module.collaterals = [], []
     module.QuoteRejected, module.verify = QuoteRejected, verify
+    module.CollateralCache, module.COLLATERAL = CollateralCache, CollateralCache()
     module.parse_policy = lambda raw: {"parsed": json.loads(raw)}
     module.library = lambda: object()
     monkeypatch.setitem(sys.modules, "kubetee_tdx_quote", module)
@@ -277,10 +296,39 @@ async def test_the_adapter_reads_report_data_and_registers_from_the_shared_modul
     assert module.calls[-1][1] == {"parsed": {"allowed_tcb_statuses": ["UpToDate"]}}
 
 
+VERIFIED = types.SimpleNamespace(report_data=bytes(64), mrtd="aa" * 48, rtmr0="00" * 48, rtmr1="01" * 48,
+                                 rtmr2="02" * 48, rtmr3="03" * 48, tcb_status="UpToDate")
+
+
+async def test_chutes_quotes_are_verified_with_a_collateral_cache_of_their_own(monkeypatch):
+    module = stand_in_quote_module(monkeypatch, VERIFIED)
+    await evidence.shared_quote_verifier(b"one")
+    await evidence.shared_quote_verifier(b"two")
+    first, second = module.collaterals
+    # One cache for every Chutes quote, of the shared module's class, and not the one its other callers use.
+    assert first is second and type(first) is module.CollateralCache and first is not module.COLLATERAL
+    other = stand_in_quote_module(monkeypatch, VERIFIED)  # the shared module, loaded anew: a cache of its class
+    await evidence.shared_quote_verifier(b"three")
+    assert type(other.collaterals[0]) is other.CollateralCache and other.collaterals[0] is not first
+
+
+@pytest.mark.parametrize("name", ["verify", "QuoteRejected", "parse_policy", "library", "CollateralCache"])
+async def test_a_shared_module_without_a_name_this_check_uses_is_unavailable(monkeypatch, name):
+    module = stand_in_quote_module(monkeypatch, VERIFIED)
+    assert evidence.quote_verifier_available() and evidence._SHARED_NAMES == (
+        "verify", "QuoteRejected", "parse_policy", "library", "CollateralCache")
+    delattr(module, name)
+    assert not evidence.quote_verifier_available()
+    if name == "CollateralCache":
+        with pytest.raises(evidence.Rejected) as raised:
+            await evidence.shared_quote_verifier(b"raw quote")
+        assert raised.value.outcome == "quote_verifier_unavailable"
+
+
 @pytest.mark.parametrize(("shared", "expected"), [
     ("quote_invalid", "quote_invalid"), ("collateral_unavailable", "collateral_unavailable"),
     ("collateral_expired", "collateral_unavailable"), ("tcb_policy", "tcb_policy"), ("td_debug", "td_debug"),
-    ("something new", "quote_invalid"),
+    ("td_attributes", "td_attributes"), ("something new", "quote_invalid"),
 ])
 async def test_the_adapter_maps_the_shared_modules_refusals(monkeypatch, shared, expected):
     stand_in_quote_module(monkeypatch, rejected=(shared, "reason from the library"))

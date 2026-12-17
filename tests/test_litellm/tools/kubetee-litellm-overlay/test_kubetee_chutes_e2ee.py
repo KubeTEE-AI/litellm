@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import json
 import logging
+import secrets
 import sys
 import types
 from pathlib import Path
@@ -125,6 +127,18 @@ def test_the_request_blob_has_the_documented_layout_and_carries_the_body_unchang
     e2ee.self_test()
 
 
+def test_a_large_request_is_compressed_at_the_fast_level_and_opens_the_same(monkeypatch):
+    levels: list[int] = []
+    compress = gzip.compress
+    monkeypatch.setattr(e2ee.gzip, "compress", lambda data, compresslevel=9, **more: levels.append(compresslevel)
+                        or compress(data, compresslevel=compresslevel, **more))
+    instance, response_key = FakeInstance("big"), e2ee.new_response_key()
+    large = {"model": MODEL, "messages": [{"role": "user", "content": "x" * e2ee.FAST_GZIP_FROM}]}
+    for body, level in ((BODY, 9), (large, 1)):
+        opened = instance.open(e2ee.seal_request(body, instance.e2e_pubkey, response_key))
+        assert opened.pop("e2e_response_pk") and opened == body and levels.pop() == level
+
+
 @pytest.mark.parametrize("key", ["", "AAAA", base64.b64encode(bytes(1183)).decode(), base64.b64encode(bytes(1184)).decode() + "\n", None])
 def test_an_instance_key_that_is_not_an_ml_kem_768_key_is_refused(key):
     with pytest.raises(e2ee.Refused) as raised:
@@ -167,6 +181,8 @@ def relay_lines(response_key: Any, chunks: list[str] = EVENTS) -> list[bytes]:
     (lambda lines: [lines[0], b'data: {"e2e": "AAAA"}\n\n'], "stream_decrypt_failed"),
     (lambda lines: [lines[0], b'data: {"e2e": 7}\n\n'], "stream_decrypt_failed"),
     (lambda lines: [*lines, lines[1]], "stream_error"),  # content after the encrypted [DONE]
+    (lambda lines: [lines[0], lines[1], lines[1], *lines[2:]], "stream_error"),  # a chunk sent twice
+    (lambda lines: [*lines[:3], lines[1], *lines[3:]], "stream_error"),  # an earlier chunk sent again later
     (lambda lines: [lines[0], b"data: " + b"x" * (e2ee.MAX_EVENT_BYTES + 1)], "stream_error"),
 ])
 def test_a_stream_that_breaks_the_framing_fails(build, outcome):
@@ -186,6 +202,33 @@ def test_a_stream_chunk_from_another_stream_does_not_decrypt():
     with pytest.raises(e2ee.EncryptedStreamFailed) as raised:
         decryptor.feed(next(line for line in other[1:] if b'"e2e"' in line))
     assert raised.value.outcome == "stream_decrypt_failed"
+
+
+def test_a_stream_chunk_sent_twice_is_refused_by_its_nonce():
+    response_key = e2ee.new_response_key()
+    lines = [line for line in relay_lines(response_key) if b'"e2e' in line]  # e2e_init, then the encrypted chunks
+    decryptor = e2ee.StreamDecryptor(response_key)
+    decryptor.feed(lines[0])
+    decryptor.feed(lines[1])
+    with pytest.raises(e2ee.EncryptedStreamFailed) as raised:
+        decryptor.feed(lines[1])
+    assert (raised.value.outcome, raised.value.reason) == ("stream_error", "a stream chunk was sent twice")
+    # open_chunk keeps the nonces it is given, and a stream has a bounded number of chunks.
+    key = e2ee.stream_key(json.loads(lines[0][5:])["e2e_init"], response_key)
+    chunk = json.loads(lines[1][5:])["e2e"]
+    seen: set[bytes] = set()
+    assert e2ee.open_chunk(chunk, key, seen) == e2ee.open_chunk(chunk, key) and len(seen) == 1
+    with pytest.raises(e2ee.EncryptedStreamFailed, match="sent twice"):
+        e2ee.open_chunk(chunk, key, seen)
+    with pytest.raises(e2ee.EncryptedStreamFailed, match="more chunks than the limit"):
+        e2ee.open_chunk(chunk, key, LimitReached())
+
+
+class LimitReached(set):
+    """A nonce set that is already at the stream's chunk limit."""
+
+    def __len__(self) -> int:
+        return e2ee.MAX_STREAM_CHUNKS
 
 
 def test_engine_output_sealed_in_pieces_that_do_not_end_on_a_line_end_is_put_together():
@@ -258,6 +301,97 @@ def test_two_instances_with_one_id_or_one_key_are_refused_and_none_is_no_instanc
         assert (raised.value.outcome, raised.value.status) == ("no_instances", 503)
 
 
+def answer_naming(instance: FakeInstance, tag: str) -> bytes:
+    return json.dumps({"nonce_expires_in": 60, "instances": [{
+        "instance_id": instance.instance_id, "e2e_pubkey": instance.e2e_pubkey,
+        "nonces": [f"{tag}-nonce-{index:02d}-padpadpad" for index in range(10)]}]}).encode()
+
+
+async def test_a_nonce_is_only_used_with_the_key_its_own_discovery_answer_named():
+    """Two discovery answers name one instance id with two keys: a request is sealed to the checked key only."""
+    earlier, checked = FakeInstance("instance-0"), FakeInstance("instance-0")
+    clock = Clock()
+    answers = [answer_naming(earlier, "first"), answer_naming(checked, "second")]
+    calls: list[str] = []
+
+    async def fetch(chute_id: str, _: str) -> bytes:
+        calls.append(chute_id)
+        return answers[min(len(calls), 2) - 1]
+
+    class OnlyTheSecondKey:
+        """Stands for the evidence check: the instance's evidence binds the second key and nothing else."""
+
+        async def check(self, chute_id: str, instance_id: str, e2e_pubkey: str, *, wait: bool) -> Any:
+            passed = e2e_pubkey == checked.e2e_pubkey
+            return evidence.Admission(passed, "admitted" if passed else "report_data_key_mismatch", "")
+
+    discovery = e2ee.Discovery(fetch=fetch, clock=clock)
+    link = transport(e2ee.ENFORCE, discovery=discovery, admissions=OnlyTheSecondKey())
+    with pytest.raises(e2ee.Refused) as raised:
+        await link._choose(CHUTE_ID, API_KEY, set())
+    assert raised.value.outcome == "no_admitted_instance" and len(calls) == 1
+    # A nonce is handed out for the key it was issued with, and for no other.
+    assert discovery.take(CHUTE_ID, API_KEY, "instance-0", checked.e2e_pubkey) is None
+    clock.advance(e2ee.REDISCOVER_AFTER + 1)
+    ticket, admitted = await link._choose(CHUTE_ID, API_KEY, set())
+    assert admitted and len(calls) == 2
+    assert ticket.e2e_pubkey == checked.e2e_pubkey and ticket.nonce.startswith("second-")
+    # What the request is sealed to opens with the checked key, not with the earlier one.
+    blob = e2ee.seal_request(BODY, ticket.e2e_pubkey, e2ee.new_response_key())
+    assert checked.open(blob)["messages"] == BODY["messages"]
+    with pytest.raises(Exception):  # noqa: B017, PT011 -- the AEAD refuses under the other key
+        earlier.open(blob)
+    # The earlier answer's nonces left the pool when the new answer named another key.
+    pool = discovery._pool(CHUTE_ID, API_KEY)
+    assert len(pool.tickets) == 9 and all(item.e2e_pubkey == checked.e2e_pubkey for item in pool.tickets)
+    assert discovery.take(CHUTE_ID, API_KEY, "instance-0", earlier.e2e_pubkey) is None
+
+
+def test_take_matches_the_instance_and_the_key_when_one_pool_holds_two_keys():
+    one, other = FakeInstance("instance-0"), FakeInstance("instance-0")
+    clock = Clock()
+    discovery = e2ee.Discovery(clock=clock)
+    pool = discovery._pool(CHUTE_ID, API_KEY)
+    pool.tickets = [e2ee.Ticket("instance-0", one.e2e_pubkey, "nonce-of-the-first-key", clock() + 50),
+                    e2ee.Ticket("instance-0", other.e2e_pubkey, "nonce-of-the-other-key", clock() + 50)]
+    assert discovery.take(CHUTE_ID, API_KEY, "instance-0", other.e2e_pubkey).nonce == "nonce-of-the-other-key"
+    assert discovery.take(CHUTE_ID, API_KEY, "instance-0", other.e2e_pubkey) is None
+    assert discovery.take(CHUTE_ID, API_KEY, "instance-1", one.e2e_pubkey) is None
+    assert discovery.take(CHUTE_ID, API_KEY, "instance-0", one.e2e_pubkey).nonce == "nonce-of-the-first-key"
+
+
+async def test_a_slow_discovery_holds_neither_another_chute_nor_a_request_that_has_nonces():
+    other_chute = "22222222-2222-5333-8444-555555555555"
+    clock, hold = Clock(), asyncio.Event()
+
+    async def fetch(chute_id: str, _: str) -> bytes:
+        if chute_id == CHUTE_ID:
+            await hold.wait()
+        return discovery_answer()
+
+    discovery = e2ee.Discovery(fetch=fetch, clock=clock)
+    waiting = asyncio.create_task(discovery.instances(CHUTE_ID, API_KEY))
+    await asyncio.sleep(0)
+    # Another chute's discovery is answered while this one waits on Chutes.
+    assert await asyncio.wait_for(discovery.instances(other_chute, API_KEY), 1) and not waiting.done()
+    hold.set()
+    assert await waiting
+    # With nonces left, a request does not wait behind a second discovery call that is under way.
+    hold.clear()
+    clock.advance(e2ee.REDISCOVER_AFTER + 1)
+    forced = asyncio.create_task(discovery.instances(CHUTE_ID, API_KEY, again=True))
+    await asyncio.sleep(0)
+    assert await asyncio.wait_for(discovery.instances(CHUTE_ID, API_KEY), 1) and not forced.done()
+    hold.set()
+    assert await forced
+
+
+async def test_two_requests_without_nonces_share_one_discovery_call(chutes):
+    discovery = e2ee.Discovery()
+    listed = await asyncio.gather(*(discovery.instances(CHUTE_ID, API_KEY) for _ in range(5)))
+    assert chutes.calls["discovery"] == 1 and all(item == listed[0] for item in listed)
+
+
 async def test_instances_and_nonces_are_kept_and_each_nonce_is_used_once(chutes):
     link = transport()
     for _ in range(12):
@@ -301,7 +435,7 @@ async def test_a_request_whose_nonces_are_all_rejected_fails_and_never_uses_the_
     chutes.invoke_any = [(403, BAD_NONCE)] * 10
     response, data = await send(transport())
     assert (response.status_code, error_code(data)) == (502, "chutes_e2ee_nonce_rejected")
-    assert response.headers["x-should-retry"] == "false" and response.headers[e2ee.STATE_HEADER] == "record"
+    assert response.headers["x-should-retry"] == "false" and e2ee.STATE_HEADER not in response.headers
     assert chutes.calls["invoke"] == e2ee.MAX_ATTEMPTS and chutes.calls["plain"] == 0
     assert len({item.headers["x-e2e-nonce"] for item in chutes.requests if item.url.path == "/e2e/invoke"}) == 3
 
@@ -453,7 +587,8 @@ async def test_a_request_goes_encrypted_to_one_instance_and_the_answer_comes_bac
     response, data = await send(transport(), body)
     assert response.status_code == 200 and data == json.dumps(chutes.answer).encode()
     assert response.headers["content-type"] == "application/json"
-    assert response.headers[e2ee.STATE_HEADER] == "record" and response.headers["x-ratelimit-remaining-requests"] == "41"
+    assert e2ee.marker_state(response.headers[e2ee.STATE_HEADER]) == "record"
+    assert response.headers[e2ee.STATE_HEADER] not in e2ee.MODES and response.headers["x-ratelimit-remaining-requests"] == "41"
     (invoke,) = [item for item in chutes.requests if item.url.path == "/e2e/invoke"]
     assert str(invoke.url) == "https://api.chutes.ai/e2e/invoke" and invoke.method == "POST"
     assert invoke.headers["x-e2e-path"] == "/v1/chat/completions" and invoke.headers["x-e2e-stream"] == "false"
@@ -465,6 +600,23 @@ async def test_a_request_goes_encrypted_to_one_instance_and_the_answer_comes_bac
     (opened,) = chutes.opened
     assert opened.pop("e2e_response_pk") and opened == body
     assert chutes.calls["plain"] == 0
+
+
+async def test_a_large_request_is_sealed_off_the_event_loop_and_served(chutes, monkeypatch):
+    sealed_in_thread: list[str] = []
+    to_thread = asyncio.to_thread
+
+    async def spy(function: Any, *args: Any) -> Any:
+        sealed_in_thread.append(function.__name__)
+        return await to_thread(function, *args)
+    monkeypatch.setattr(e2ee.asyncio, "to_thread", spy)
+    await send(transport())
+    assert sealed_in_thread == []
+    large = {**BODY, "messages": [{"role": "user", "content": "y" * e2ee.SEAL_IN_THREAD_FROM}]}
+    response, _ = await send(transport(), large)
+    assert response.status_code == 200 and sealed_in_thread == ["seal_request"]
+    opened = dict(chutes.opened[-1])
+    assert opened.pop("e2e_response_pk") and opened == large
 
 
 async def test_tool_calls_reasoning_and_usage_come_back_unchanged(chutes):
@@ -487,7 +639,7 @@ async def test_a_stream_comes_back_event_for_event_as_the_plain_route_gives_it(c
     body = {**BODY, "stream": True, "stream_options": {"include_usage": True}}
     response, data = await send(transport(), body)
     assert response.status_code == 200 and response.headers["content-type"] == "text/event-stream"
-    assert response.headers[e2ee.STATE_HEADER] == "record"
+    assert e2ee.marker_state(response.headers[e2ee.STATE_HEADER]) == "record"
     assert chutes.requests[-1].headers["x-e2e-stream"] == "true"
     plain = await chutes(request(body))  # what the plain route answers for the same engine output
     assert payloads(data) == payloads(await plain.aread()) and data == "".join(EVENTS).encode()
@@ -538,6 +690,21 @@ async def test_a_changed_stream_chunk_ends_the_stream_with_an_error(chutes):
     assert raised.value.outcome == "stream_decrypt_failed"
     assert len(payloads(seen)) == 2 and b"[DONE]" not in seen  # what was authenticated before it, and no end marker
     assert e2ee.outcome_counts() == {"stream_decrypt_failed": 1} and chutes.streams[0].closed
+
+
+async def test_a_stream_chunk_the_relay_sends_twice_ends_the_stream_with_an_error(chutes):
+    def twice(data: bytes) -> bytes:
+        lines = data.split(b"\n\n")
+        index = next(number for number, line in enumerate(lines) if b'"e2e":' in line)
+        return b"\n\n".join([*lines[:index + 1], lines[index], *lines[index + 1:]])
+    chutes.tamper = twice
+    response = await transport().handle_async_request(request({**BODY, "stream": True}))
+    with pytest.raises(e2ee.EncryptedStreamFailed) as raised:
+        async for _ in response.aiter_raw():
+            pass
+    await response.aclose()
+    assert (raised.value.outcome, raised.value.reason) == ("stream_error", "a stream chunk was sent twice")
+    assert e2ee.outcome_counts() == {"stream_error": 1} and chutes.calls["plain"] == 0
 
 
 @pytest.mark.parametrize("cut", [1, 4, 9])
@@ -606,7 +773,7 @@ def test_the_sync_client_of_such_a_row_refuses_requests(chutes, monkeypatch):
     sync = e2ee.RefusingSyncTransport(mode=e2ee.ENFORCE)
     response = sync.handle_request(request())
     assert (response.status_code, error_code(response.content)) == (502, "chutes_e2ee_not_covered")
-    assert response.headers[e2ee.STATE_HEADER] == "enforce" and seen == []
+    assert e2ee.STATE_HEADER not in response.headers and seen == []
     assert sync.handle_request(request(b"", "/v1/models", method="GET")).status_code == 200 and len(seen) == 1
 
 
@@ -671,7 +838,7 @@ async def test_enforce_waits_for_the_check_and_serves_admitted_instances(chutes)
     link = transport(e2ee.ENFORCE)
     for _ in range(5):
         response, data = await send(link)
-        assert response.status_code == 200 and response.headers[e2ee.STATE_HEADER] == "enforce"
+        assert response.status_code == 200 and e2ee.marker_state(response.headers[e2ee.STATE_HEADER]) == "enforce"
     assert e2ee.outcome_counts() == {"served": 5} and chutes.calls["evidence"] == 1
     # The evidence request came before the first encrypted request.
     order = [item.url.path.rsplit("/", 1)[-1] for item in chutes.requests if item.url.host == "api.chutes.ai"]
@@ -832,6 +999,7 @@ def test_on_puts_the_encrypted_transport_on_chutes_tee_rows_only(monkeypatch, mo
 def stand_in_quote_module(monkeypatch) -> types.ModuleType:
     module = types.ModuleType("kubetee_tdx_quote")
     module.library = lambda: object()
+    module.verify, module.QuoteRejected, module.CollateralCache = None, Exception, object
 
     def parse_policy(raw: str) -> dict[str, Any]:
         value = json.loads(raw)
@@ -844,10 +1012,96 @@ def stand_in_quote_module(monkeypatch) -> types.ModuleType:
     return module
 
 
+def keep_litellm_functions(monkeypatch) -> None:
+    """LiteLLM's functions the guards replace come back as they were when the test ends."""
+    import litellm.utils as utils
+    from litellm.llms.openai.completion import handler as text
+    for owner, name in ((utils, "async_pre_call_deployment_hook"), (text, "build_async_openai_client"),
+                        (text, "build_openai_client")):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+
+
+def guarded_functions() -> tuple[Any, Any, Any]:
+    import litellm.utils as utils
+    from litellm.llms.openai.completion import handler as text
+    return utils.async_pre_call_deployment_hook, text.build_async_openai_client, text.build_openai_client
+
+
+def test_off_installs_no_guard_and_leaves_litellm_as_it_is(monkeypatch):
+    import redpill_tee
+    keep_litellm_functions(monkeypatch)
+    before = guarded_functions()
+    assert not any(getattr(item, e2ee.GUARD_MARK, False) for item in before)
+    monkeypatch.setattr(e2ee, "MODE", "off")
+    assert e2ee.install_guards(lambda **_: pytest.fail("no client is built")) is False
+    redpill_tee.apply_redpill_tee_trust()  # the row guard asks, and off answers with nothing
+    assert guarded_functions() == before
+    # Record installs them once; a second call changes nothing more.
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    assert e2ee.install_guards(redpill_tee.build_public_upstream_client) is True
+    installed = guarded_functions()
+    assert all(getattr(item, e2ee.GUARD_MARK, False) for item in installed)
+    assert e2ee.install_guards(redpill_tee.build_public_upstream_client) is True and guarded_functions() == installed
+
+
+CHUTES_TEE = {"api_base": "https://llm.chutes.ai/v1", "model": f"openai/{MODEL}", "model_info": {"tags": ["origin=chutes", "tee"]}}
+
+
+@pytest.mark.parametrize(("mode", "kwargs", "call_type", "expected"), [
+    ("record", CHUTES_TEE, "aresponses", "aresponses"),
+    ("enforce", CHUTES_TEE, "aembedding", "aembedding"),
+    ("record", CHUTES_TEE, types.SimpleNamespace(value="allm_passthrough_route"), "allm_passthrough_route"),
+    ("record", CHUTES_TEE, "Not A Call Type", "other"),
+    ("record", CHUTES_TEE, None, "other"),
+    # What the encrypted route carries.
+    ("record", CHUTES_TEE, "acompletion", None),
+    ("record", CHUTES_TEE, "atext_completion", None),
+    ("record", CHUTES_TEE, "anthropic_messages", None),
+    # Off, another host, and a Chutes row the setting does not govern.
+    ("off", CHUTES_TEE, "aresponses", None),
+    ("record", {**CHUTES_TEE, "api_base": "https://tee.redpill.ai/v1"}, "aresponses", None),
+    ("record", {**CHUTES_TEE, "api_base": None}, "aresponses", None),
+    ("record", {**CHUTES_TEE, "model_info": {"tags": ["origin=chutes"]}}, "aresponses", None),
+    # The row's tags as the router passes them in the metadata.
+    ("record", {"api_base": "https://llm.chutes.ai/v1", "litellm_metadata": {"model_info": {"tags": ["origin=chutes", "tee"]}}}, "aresponses", "aresponses"),
+    ("record", {"api_base": "https://llm.chutes.ai/v1", "metadata": {"model_info": {"tags": ["origin=chutes"]}}}, "aresponses", None),
+    # Tags that are not known count as a TEE row; the request's own "tags" are not the row's.
+    ("record", {"api_base": "https://llm.chutes.ai/v1"}, "aresponses", "aresponses"),
+    ("record", {"api_base": "https://llm.chutes.ai/v1", "tags": ["not-tee"]}, "aresponses", "aresponses"),
+    ("record", {"api_base": "https://llm.chutes.ai/v1", "model_info": {"tags": "tee"}}, "aresponses", "aresponses"),
+])
+def test_which_calls_to_a_chutes_tee_row_are_refused(monkeypatch, mode, kwargs, call_type, expected):
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    assert e2ee.uncarried_call(kwargs, call_type) == expected
+
+
+def test_the_text_completion_client_is_the_guarded_one_for_chutes_and_litellms_own_elsewhere(monkeypatch):
+    import redpill_tee
+    from litellm.llms.openai.completion import handler as text
+    keep_litellm_functions(monkeypatch)
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    assert e2ee.install_guards(lambda **kwargs: redpill_tee.build_redpill_tee_client(**kwargs))
+    row = {"model_info": {"tags": ["origin=chutes", "tee"]}}
+    carried = text.build_async_openai_client(api_key="k", api_base="https://llm.chutes.ai/v1", timeout=5.0, max_retries=None,
+                                             organization=None, litellm_params=row, static_key_http_client_factory=lambda: None)
+    assert isinstance(carried._client._transport, e2ee.E2EETransport) and carried.max_retries == 2
+    sync = text.build_openai_client(api_key="k", api_base="https://llm.chutes.ai/v1", litellm_params=row)
+    assert isinstance(sync._client._transport, e2ee.RefusingSyncTransport)
+    # A row on Chutes' host that the row guard does not know is refused, not given LiteLLM's own client.
+    with pytest.raises(ValueError, match="Chutes"):
+        text.build_async_openai_client(api_key="k", api_base="https://llm.chutes.ai/v1", litellm_params={})
+    # Another host, and Chutes while the setting is off, get what LiteLLM builds.
+    for mode, base in (("record", "https://api.example.test/v1"), ("off", "https://llm.chutes.ai/v1")):
+        monkeypatch.setattr(e2ee, "MODE", mode)
+        plain = text.build_async_openai_client(api_key="k", api_base=base, litellm_params=row)
+        assert not isinstance(plain._client._transport, e2ee.E2EETransport)
+
+
 def test_the_start_check_matches_the_setting(monkeypatch, caplog):
     import redpill_tee
     build = redpill_tee.build_public_upstream_client
     monkeypatch.delitem(sys.modules, "kubetee_tdx_quote", raising=False)
+    keep_litellm_functions(monkeypatch)
 
     def state(mode: str) -> None:
         monkeypatch.setenv(e2ee.MODE_ENV, mode)
@@ -864,6 +1118,10 @@ def test_the_start_check_matches_the_setting(monkeypatch, caplog):
         e2ee.assert_installed(build)
 
     state("record")
+    # Record without the guards for text completions and the other call types: the gateway does not start.
+    with pytest.raises(RuntimeError, match="guard not installed: async_pre_call_deployment_hook, build_async_openai_client, build_openai_client"):
+        e2ee.assert_installed(build)
+    assert e2ee.install_guards(build)
     with caplog.at_level(logging.WARNING, logger="kubetee.chutes_e2ee"):
         e2ee.assert_installed(build)  # record runs without the quote module and says what it will record
     assert "quote_verifier_unavailable" in caplog.text
@@ -881,7 +1139,7 @@ def test_the_start_check_matches_the_setting(monkeypatch, caplog):
     # A measurement list that is not the pinned one, or the setting that routes chat around the transport.
     monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, "00" * 32)
     monkeypatch.setattr(evidence, "_references", None)
-    with pytest.raises(RuntimeError, match="not the pinned one"):
+    with pytest.raises(RuntimeError, match="does not name the measurement list this image was built with"):
         e2ee.assert_installed(build)
     monkeypatch.delenv(evidence.MEASUREMENTS_SHA256_ENV)
     monkeypatch.setattr(evidence, "_references", None)
@@ -892,16 +1150,33 @@ def test_the_start_check_matches_the_setting(monkeypatch, caplog):
     e2ee.assert_installed(build)  # off does not look at any of it
 
 
-def test_the_response_header_names_the_state_only_for_responses_the_encrypted_route_served():
+def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
     def response(headers: Any) -> Any:
         return types.SimpleNamespace(_hidden_params={"additional_headers": headers})
     name = f"llm_provider-{e2ee.STATE_HEADER}"
-    assert e2ee.response_headers(response({name: "record"})) == {"X-KubeTEE-Upstream-E2EE": "record"}
-    assert e2ee.response_headers(response({name: "enforce"})) == {"X-KubeTEE-Upstream-E2EE": "enforce"}
-    for other in ({}, {name: "off"}, {name: "yes"}, {name: None}, None, {"llm_provider-x-other": "record"}):
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    recorded, enforced = e2ee._mark("record"), e2ee._mark("enforce")
+    assert recorded != enforced and len(recorded) >= 32
+    assert e2ee.response_headers(response({name: recorded})) == {"X-KubeTEE-Upstream-E2EE": "record"}
+    assert e2ee.response_headers(response({name: enforced})) == {"X-KubeTEE-Upstream-E2EE": "enforce"}
+    # What an upstream can put under that name: a state word, a guess, a changed token.
+    for sent in ("record", "enforce", "off", "yes", "", secrets.token_urlsafe(24), recorded + "x", recorded[:-1], None, 7, ["record"]):
+        assert e2ee.response_headers(response({name: sent})) == {}, sent
+    for other in ({}, None, {"llm_provider-x-other": recorded}, {e2ee.STATE_HEADER: recorded}):
         assert e2ee.response_headers(response(other)) == {}
-    for shapeless in (None, object(), types.SimpleNamespace(_hidden_params=None), {"additional_headers": {name: "record"}}):
+    for shapeless in (None, object(), types.SimpleNamespace(_hidden_params=None), {"additional_headers": {name: recorded}}):
         assert e2ee.response_headers(shapeless) == {}
+    # Off: nothing, whatever the response carries.
+    monkeypatch.setattr(e2ee, "MODE", "off")
+    assert e2ee.response_headers(response({name: recorded})) == {}
+    # A token is kept for a bounded time, and a bounded number of them.
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    now = e2ee.time.monotonic()
+    monkeypatch.setattr(e2ee.time, "monotonic", lambda: now + e2ee.MARKER_TTL + 1)
+    assert e2ee.response_headers(response({name: recorded})) == {} and e2ee.marker_state(enforced) is None
+    monkeypatch.setattr(e2ee, "MAX_MARKERS", 4)
+    issued = [e2ee._mark("record") for _ in range(9)]
+    assert len(e2ee._markers) <= 4 and e2ee.marker_state(issued[-1]) == "record" and e2ee.marker_state(issued[0]) is None
 
 
 def test_counters_take_known_outcomes_and_a_bounded_set_of_models(caplog):
@@ -950,6 +1225,10 @@ def router(chutes, monkeypatch):
 
     monkeypatch.setenv("CHUTES_API_KEY", API_KEY)
     redpill_tee.apply_redpill_tee_trust()
+    # The setting is fixed when a gateway starts. These tests switch it per test, so the guards that record and
+    # enforce install are put in place here, and LiteLLM's own functions come back when the test ends.
+    keep_litellm_functions(monkeypatch)
+    assert e2ee.install_guards(lambda **kwargs: redpill_tee.build_redpill_tee_client(**kwargs), mode="record")
     return Router(model_list=[{
         "model_name": "unit-tee",
         "litellm_params": {"model": f"openai/{MODEL}", "api_base": redpill_tee.CHUTES.api_base,
@@ -968,8 +1247,13 @@ async def complete(router, **kwargs: Any) -> Any:
     return await router.acompletion(model="unit-tee", messages=MESSAGES, num_retries=0, **kwargs)
 
 
-def state_of(response: Any) -> Any:
+def marker_of(response: Any) -> Any:
     return (response._hidden_params.get("additional_headers") or {}).get(f"llm_provider-{e2ee.STATE_HEADER}")
+
+
+def state_of(response: Any) -> Any:
+    """The state the transport served this response under, by the token it issued; None for any other response."""
+    return e2ee.marker_state(marker_of(response))
 
 
 async def test_off_sends_the_same_request_to_the_plain_route_as_before(router, chutes, monkeypatch):
@@ -1077,3 +1361,110 @@ async def test_a_router_request_on_a_changed_answer_fails_and_is_not_sent_anywhe
         await complete(router)
     assert getattr(raised.value, "status_code", None) in {500, 502} and "SECRET" not in str(raised.value)
     assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
+
+
+# --- the calls LiteLLM does not send through the chat client --------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["off", "record", "enforce"])
+async def test_an_upstream_that_sends_the_marker_header_itself_gets_no_client_header(router, chutes, monkeypatch, mode):
+    import redpill_tee
+    chutes.plain_headers = {e2ee.STATE_HEADER: "enforce"}
+    monkeypatch.setattr(e2ee, "MODE", "off")
+    response = await complete(router)  # served by the plain route, whose answer names the header itself
+    assert chutes.calls["plain"] == 1 and marker_of(response) == "enforce"
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    hook = redpill_tee.redpill_tee_logger.async_post_call_response_headers_hook
+    assert e2ee.response_headers(response) == {}
+    assert await hook(data={}, user_api_key_dict=None, response=response) is None
+
+
+async def text(router, **kwargs: Any) -> Any:
+    return await router.atext_completion(model="unit-tee", prompt=PROMPT, num_retries=0, **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+async def test_a_router_text_completion_is_carried_over_the_encrypted_route(router, chutes, monkeypatch, mode):
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    response = await text(router, max_tokens=8)
+    assert response.choices[0].text == "SECRET-ANSWER"
+    assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
+    (invoke,) = [item for item in chutes.requests if item.url.path == "/e2e/invoke"]
+    assert invoke.headers["x-e2e-path"] == "/v1/completions" and invoke.headers["x-e2e-stream"] == "false"
+    assert PROMPT.encode() not in invoke.content
+    opened = dict(chutes.opened[-1])
+    assert opened.pop("e2e_response_pk") and opened["model"] == MODEL and opened["max_tokens"] == 8
+    assert PROMPT in json.dumps(opened["prompt"])
+    # Usage and the charge at the row's prices, as for chat.
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (5, 3)
+    assert response._hidden_params["response_cost"] == pytest.approx(5 * 0.000001 + 3 * 0.000002)
+    assert e2ee.outcome_counts() == {"served" if mode == "enforce" else "served_unadmitted": 1}
+    # LiteLLM hands no upstream response header on for a text completion, so the client header is a chat
+    # completion's; the counter above is the record for both.
+
+
+async def test_a_router_text_completion_stream_is_carried_and_gives_the_plain_routes_chunks(router, chutes, monkeypatch):
+    monkeypatch.setattr(e2ee, "MODE", "off")
+    plain = [chunk async for chunk in await text(router, stream=True)]
+    assert chutes.calls["plain"] == 1
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    stream = await text(router, stream=True)
+    chunks = [chunk async for chunk in stream]
+    assert chutes.calls["plain"] == 1 and chutes.calls["invoke"] == 1  # nothing more on the plain route
+    (invoke,) = [item for item in chutes.requests if item.url.path == "/e2e/invoke"]
+    assert invoke.headers["x-e2e-path"] == "/v1/completions" and invoke.headers["x-e2e-stream"] == "true"
+    assert [chunk_view(chunk) for chunk in chunks] == [chunk_view(chunk) for chunk in plain]
+    assert "".join(chunk.choices[0].text or "" for chunk in chunks if chunk.choices) == "SECRET-ANSWER"
+    assert e2ee.outcome_counts() == {"served_unadmitted": 1}
+
+
+async def test_a_router_text_completion_stream_cut_mid_answer_raises(router, chutes, monkeypatch):
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    chutes.cut_stream_after = 2
+    with pytest.raises(Exception) as raised:  # noqa: PT011 -- LiteLLM's own stream error type
+        async for _ in await text(router, stream=True):
+            pass
+    assert not isinstance(raised.value, AssertionError)
+    assert e2ee.outcome_counts().get("stream_truncated") == 1 and chutes.calls["plain"] == 0
+
+
+UNCARRIED = {
+    "responses": lambda router: router.aresponses(model="unit-tee", input=PROMPT, num_retries=0),
+    # LiteLLM sends /v1/messages on an OpenAI-compatible row to the upstream's Responses API by default.
+    "messages": lambda router: router.aanthropic_messages(model="unit-tee", messages=MESSAGES, max_tokens=16, num_retries=0),
+    "embedding": lambda router: router.aembedding(model="unit-tee", input=[PROMPT], num_retries=0),
+    "image": lambda router: router.aimage_generation(model="unit-tee", prompt=PROMPT, num_retries=0),
+}
+
+
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+@pytest.mark.parametrize("call", sorted(UNCARRIED))
+async def test_a_router_call_the_route_does_not_carry_is_refused_before_anything_is_sent(router, chutes, monkeypatch, caplog, mode, call):
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    with caplog.at_level(logging.WARNING, logger="kubetee.chutes_e2ee"), pytest.raises(Exception) as raised:  # noqa: PT011
+        await UNCARRIED[call](router)
+    assert getattr(raised.value, "status_code", None) == 400, repr(raised.value)
+    assert e2ee.UNCARRIED_MESSAGE in str(raised.value) and "SECRET" not in str(raised.value)
+    assert chutes.requests == []  # nothing left the gateway: no plain route, no model list, no discovery
+    assert e2ee.outcome_counts() == {"not_covered": 1}
+    assert f"model={MODEL} state={mode} outcome=not_covered reason=call type a" in caplog.text and "SECRET" not in caplog.text
+
+
+async def test_messages_served_through_chat_completions_is_carried(router, chutes, monkeypatch):
+    import litellm
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    response = await router.aanthropic_messages(model="unit-tee", messages=MESSAGES, max_tokens=16, num_retries=0)
+    assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
+    (invoke,) = [item for item in chutes.requests if item.url.path == "/e2e/invoke"]
+    assert invoke.headers["x-e2e-path"] == "/v1/chat/completions" and PROMPT.encode() not in invoke.content
+    assert "SECRET-ANSWER" in json.dumps(response, default=str)
+    assert e2ee.outcome_counts() == {"served_unadmitted": 1}
+
+
+async def test_off_leaves_the_other_call_types_to_litellm(router, chutes, monkeypatch):
+    monkeypatch.setattr(e2ee, "MODE", "off")
+    stream = await text(router, stream=True)  # the plain route, through LiteLLM's own client, as before
+    assert "".join(chunk.choices[0].text or "" for chunk in [item async for item in stream] if chunk.choices) == "SECRET-ANSWER"
+    (sent,) = chutes.requests
+    assert (sent.method, str(sent.url)) == ("POST", "https://llm.chutes.ai/v1/completions")
+    assert e2ee.outcome_counts() == {}

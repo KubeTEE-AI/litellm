@@ -1,7 +1,13 @@
-"""Evidence check of a Chutes instance, before the gateway encrypts a request to that instance's key.
+"""Evidence check of the key a Chutes instance publishes, before the gateway encrypts a request to it.
 
 Used by ``kubetee_chutes_e2ee`` (``KUBETEE_CHUTES_E2EE``): in the ``record`` state the result is counted and
-logged, in the ``enforce`` state an instance that did not pass is not used.
+logged, in the ``enforce`` state a key that did not pass is not used.
+
+What a pass states: a TDX guest whose launch measurements are on Chutes' published list produced a quote over
+the gateway's nonce and this key, and signed the evidence with a key the same quote binds. What it does not
+state: the signed body names no chute, instance, deployment or model, and the published measurements are per
+image version, not per chute. Which chute, and which code inside the guest, holds the key rests on Chutes'
+own admission of workloads into those guests.
 
 What is checked, per chute, on the answer of ``GET https://api.chutes.ai/chutes/{chute_id}/evidence?nonce=<64 hex>``
 (public for public chutes; fetched without a key, with a fresh nonce of the gateway's own):
@@ -18,8 +24,9 @@ What is checked, per chute, on the answer of ``GET https://api.chutes.ai/chutes/
    ``SubjectPublicKeyInfo``.
 6. MRTD and RTMR0..RTMR3 equal one entry of Chutes' published list, shipped as ``kubetee_chutes_measurements.json``
    (the verbatim answer of ``GET https://api.chutes.ai/servers/tee/measurements``) and pinned by SHA-256
-   (``MEASUREMENTS_SHA256``; ``KUBETEE_CHUTES_MEASUREMENTS_SHA256``, when set, must name the same digest).
-7. REPORTDATA binds the instance key the request is encrypted to: bytes 0..32 equal
+   (``MEASUREMENTS_SHA256``). ``KUBETEE_CHUTES_MEASUREMENTS_SHA256``, when set, must equal that built-in digest:
+   it lets a rollout state the list it expects and never replaces it. The list changes only with a new image.
+7. REPORTDATA binds the key the request is encrypted to: bytes 0..32 equal
    ``SHA-256(UTF-8(nonce hex + e2e_pubkey base64))``, with the key exactly as discovery returned it. This is
    evaluated per instance key, when discovery names the key.
 
@@ -112,6 +119,7 @@ OUTCOMES: Final = (
     "collateral_unavailable",
     "tcb_policy",
     "td_debug",
+    "td_attributes",
     "report_data_cert_mismatch",
     "report_data_key_mismatch",
     "measurement_not_listed",
@@ -235,8 +243,16 @@ class Reference:
 
 
 def pinned_measurements_sha256() -> str:
-    """The digest the shipped list must have: the setting when set, else the digest this module was built with."""
-    return (os.environ.get(MEASUREMENTS_SHA256_ENV) or MEASUREMENTS_SHA256).strip().lower()
+    """The digest the shipped list must have: the one this module was built with.
+
+    ``KUBETEE_CHUTES_MEASUREMENTS_SHA256`` never replaces it. Set, it must name the same digest, or nothing
+    is admitted (and ``record``/``enforce`` do not start).
+    """
+    stated: Final = (os.environ.get(MEASUREMENTS_SHA256_ENV) or "").strip().lower()
+    if stated and not hmac.compare_digest(stated.encode(), MEASUREMENTS_SHA256.encode()):
+        raise Rejected("measurements_unavailable",
+                       f"{MEASUREMENTS_SHA256_ENV} does not name the measurement list this image was built with")
+    return MEASUREMENTS_SHA256
 
 
 class References:
@@ -327,7 +343,23 @@ QuoteVerifier = Callable[[bytes], Awaitable[Quote]]
 _QUOTE_OUTCOMES: Final = {
     "quote_invalid": "quote_invalid", "collateral_unavailable": "collateral_unavailable",
     "collateral_expired": "collateral_unavailable", "tcb_policy": "tcb_policy", "td_debug": "td_debug",
+    "td_attributes": "td_attributes",
 }
+# The names this module uses of the shared quote module, and nothing else of it.
+_SHARED_NAMES: Final = ("verify", "QuoteRejected", "parse_policy", "library", "CollateralCache")
+_collateral: tuple[Any, Any] | None = None  # (the shared module, this module's own collateral cache of its class)
+
+
+def _own_collateral(shared: Any) -> Any:
+    """A collateral cache of the shared module's class that only Chutes quotes use.
+
+    Collateral fetched for Chutes' platforms, its failures and its eviction stay apart from the cache the
+    gateway's own backends are verified with.
+    """
+    global _collateral
+    if _collateral is None or _collateral[0] is not shared:
+        _collateral = (shared, shared.CollateralCache())
+    return _collateral[1]
 
 
 async def shared_quote_verifier(raw_quote: bytes) -> Quote:
@@ -339,11 +371,13 @@ async def shared_quote_verifier(raw_quote: bytes) -> Quote:
     try:
         raw_policy: Final = os.environ.get(TCB_POLICY_ENV)
         policy = shared.parse_policy(raw_policy) if raw_policy else None
-        verified = await shared.verify(raw_quote, policy=policy)
+        verified = await shared.verify(raw_quote, policy=policy, collateral=_own_collateral(shared))
     except shared.QuoteRejected as error:
         raise Rejected(_QUOTE_OUTCOMES.get(error.outcome, "quote_invalid"), _text(error.reason)) from error
     except ImportError as error:
         raise Rejected("quote_verifier_unavailable", "the TDX quote library is not installed") from error
+    except AttributeError as error:
+        raise Rejected("quote_verifier_unavailable", "the shared TDX quote module lacks a name this check uses") from error
     except ValueError as error:  # a TCB policy setting that does not parse
         raise Rejected("tcb_policy", "the TCB policy setting does not parse") from error
     return Quote(report_data=bytes(verified.report_data), mrtd=verified.mrtd,
@@ -352,12 +386,14 @@ async def shared_quote_verifier(raw_quote: bytes) -> Quote:
 
 
 def quote_verifier_available() -> bool:
-    """True when the shared quote module and its library can be imported (they verify nothing here)."""
+    """True when the shared quote module has the names used here and its library imports (nothing is verified)."""
     try:
         import kubetee_tdx_quote as shared
 
+        for name in _SHARED_NAMES:
+            getattr(shared, name)
         shared.library()
-    except Exception:  # noqa: BLE001 -- absent module, absent or broken library
+    except Exception:  # noqa: BLE001 -- absent module, a missing name, absent or broken library
         return False
     return True
 
@@ -379,7 +415,7 @@ def assert_tcb_policy() -> None:
 
 @dataclass(frozen=True)
 class CheckedRow:
-    """A row that passed every check but the instance-key binding, which needs the key discovery names."""
+    """A row that passed every check but the binding of the E2EE key, which needs the key discovery names."""
     key_binding: bytes  # REPORTDATA[0:32]
     not_after: float  # the evidence certificate's notAfter
     version: str  # the matched reference's version

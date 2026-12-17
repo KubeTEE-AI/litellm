@@ -436,6 +436,9 @@ def apply_redpill_tee_trust() -> bool:
             return original_get_client(self, *args, **kwargs)
         guarded_get_client._redpill_guard = True
         OpenAIChatCompletion._get_openai_client = guarded_get_client
+    # KUBETEE_CHUTES_E2EE record/enforce only: text completions on Chutes' host get this client as well, and
+    # call types LiteLLM sends through other clients are refused on a Chutes TEE row. Off installs nothing.
+    kubetee_chutes_e2ee.install_guards(lambda **kwargs: build_redpill_tee_client(**kwargs))
 
     import litellm.proxy.proxy_server as proxy
     from litellm.router import Router

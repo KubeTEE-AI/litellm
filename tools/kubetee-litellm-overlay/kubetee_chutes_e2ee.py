@@ -2,15 +2,26 @@
 
 One setting, ``KUBETEE_CHUTES_E2EE``, three states:
 
-- ``off`` (default, also when unset): the Chutes client is built exactly as before; this module does nothing.
-- ``record``: a request on a Chutes row tagged ``tee`` is encrypted to the key of one instance and sent through
-  ``POST https://api.chutes.ai/e2e/invoke``. The evidence check of that instance (``kubetee_chutes_evidence``)
-  is counted and logged and does not decide anything.
+- ``off`` (default, also when unset): the Chutes client is built exactly as before. The row guard asks
+  ``http_client`` once per Chutes client it builds and ``response_headers`` once per response, and both answer
+  with nothing; no guard of this module is installed and no request is changed. The counters are registered at
+  import and stay at zero.
+- ``record``: a chat or text completion on a Chutes row tagged ``tee`` is encrypted to the key of one instance
+  and sent through ``POST https://api.chutes.ai/e2e/invoke``. The evidence check of that key
+  (``kubetee_chutes_evidence``) is counted and logged and does not decide anything.
 - ``enforce``: the same, and a request is only ever encrypted to an instance key whose evidence check passed.
-  With no such instance the request fails.
+  With no such key the request fails.
 
 In ``record`` and ``enforce`` there is no way back to the plain route: a failed step answers the client with a
 provider error (``x-should-retry: false``; the rows carry ``num_retries: 0`` and no fallbacks).
+
+Which calls are carried (``install_guards``, ``record`` and ``enforce`` only): chat completions and text
+completions, streamed or not, and ``/v1/messages`` where LiteLLM serves it through chat completions
+(``LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES``). LiteLLM builds the text-completion client apart
+from the chat client, so that builder is given the guarded client for Chutes' host. Every other call type on a
+Chutes ``tee`` row (the Responses API, which is also where LiteLLM sends ``/v1/messages`` by default,
+embeddings, images, audio, pass-through and the rest) is refused before the provider handler runs: LiteLLM
+reaches several of them through HTTP clients of its own.
 
 The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/router.py``, chutes
 ``entrypoint/run.py``, chutes-e2ee-transport ``crypto.py`` and ``transport.py``):
@@ -37,7 +48,9 @@ The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/route
    event text. The instance asks the engine for usage on every chunk and a final usage chunk, as the plain
    route does, so cost accounting reads the same fields as before. The stream is complete only when the
    encrypted ``data: [DONE]`` has arrived; a stream that ends before it is an error, not an answer. Events the
-   relay sends in the clear (``usage``, ``[DONE]``) are not authenticated and are not forwarded.
+   relay sends in the clear (``usage``, ``[DONE]``) are not authenticated and are not forwarded. Each chunk is
+   authenticated on its own: a chunk sent twice is refused (its nonce repeats), a chunk the relay drops or
+   moves is not detected, because the protocol carries no sequence number.
 
 ML-KEM-768, HKDF-SHA256 and ChaCha20-Poly1305 all come from ``cryptography`` (the version the base image
 already locks; ML-KEM since 47.0.0, backed by OpenSSL). Nothing here implements a primitive.
@@ -53,6 +66,7 @@ import base64
 import binascii
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -103,10 +117,17 @@ API_ORIGIN: Final = evidence.API_ORIGIN
 INVOKE_URL: Final = f"{API_ORIGIN}/e2e/invoke"
 MODELS_URL: Final = f"https://{PLAIN_HOST}/v1/models"
 COVERED_PATHS: Final = frozenset({"/v1/chat/completions", "/v1/completions"})
-# The transport writes this on the answer it builds; LiteLLM keeps it as "llm_provider-<name>" and
-# response_headers() turns it into the client header.
+# LiteLLM call types whose request reaches the upstream through the guarded OpenAI client. "anthropic_messages"
+# sends nothing itself: it calls chat completions (carried) or the Responses API (refused, a call type of its own).
+CARRIED_CALL_TYPES: Final = frozenset({"completion", "acompletion", "text_completion", "atext_completion",
+                                       "anthropic_messages"})
+# The transport writes a fresh random token under this name on an answer it built and keeps the token with
+# the state; LiteLLM hands the header on as "llm_provider-<name>" and response_headers() looks the token up.
+# The name alone means nothing: a value this process did not issue gives no client header.
 STATE_HEADER: Final = "x-kubetee-chutes-e2ee"
 CLIENT_HEADER: Final = "X-KubeTEE-Upstream-E2EE"
+MARKER_TTL: Final = 900.0  # seconds a token is kept for response_headers()
+MAX_MARKERS: Final = 16_384
 
 KEM_PUBLIC_BYTES: Final = 1184
 KEM_CIPHERTEXT_BYTES: Final = 1088
@@ -131,6 +152,9 @@ MAX_ATTEMPTS: Final = 3  # instances one request is offered to
 MAX_ANSWER_BYTES: Final = 64 * 1024 * 1024
 MAX_PLAIN_BYTES: Final = 64 * 1024 * 1024
 MAX_EVENT_BYTES: Final = 8 * 1024 * 1024
+MAX_STREAM_CHUNKS: Final = 1_000_000  # encrypted chunks of one stream; each chunk's nonce is kept until it ends
+FAST_GZIP_FROM: Final = 64 * 1024  # request JSON of this size or more is compressed at level 1
+SEAL_IN_THREAD_FROM: Final = 256 * 1024  # request bodies of this size or more are sealed off the event loop
 ERROR_BODY_BYTES: Final = 64 * 1024
 ERROR_BODY_WAIT: Final = 2.0
 DISCOVERY_TIMEOUT: Final = httpx.Timeout(15.0, connect=10.0)
@@ -275,8 +299,9 @@ def seal_request(payload: Mapping[str, Any], e2e_pubkey: str, response_key: Any)
         raise Refused("encrypt_failed", 502, "the request names a field reserved for the encrypted route")
     key: Final = instance_key(e2e_pubkey)
     response_public: Final = base64.b64encode(response_key.public_key().public_bytes_raw()).decode()
-    plain: Final = gzip.compress(json.dumps({**payload, "e2e_response_pk": response_public},
-                                            separators=(",", ":")).encode(), mtime=0)
+    body: Final = json.dumps({**payload, "e2e_response_pk": response_public}, separators=(",", ":")).encode()
+    # The default level costs most of a second on a body of tens of megabytes (images); level 1 a fraction.
+    plain: Final = gzip.compress(body, compresslevel=1 if len(body) >= FAST_GZIP_FROM else 9, mtime=0)
     shared, kem_ciphertext = key.encapsulate()
     nonce: Final = os.urandom(AEAD_NONCE_BYTES)
     sealed: Final = ChaCha20Poly1305(_derive(shared, kem_ciphertext, INFO_REQUEST)).encrypt(nonce, plain, None)
@@ -315,14 +340,24 @@ def stream_key(init: object, response_key: Any) -> bytes:
         raise EncryptedStreamFailed("stream_decrypt_failed", "e2e_init does not decapsulate") from error
 
 
-def open_chunk(chunk: object, key: bytes) -> str:
+def open_chunk(chunk: object, key: bytes, seen: set[bytes] | None = None) -> str:
+    """The text of one encrypted stream chunk. ``seen`` holds the nonces of the stream's earlier chunks."""
     try:
         raw = base64.b64decode(chunk, validate=True) if isinstance(chunk, str) else b""
         if len(raw) < AEAD_NONCE_BYTES + AEAD_TAG_BYTES:
             raise ValueError("short chunk")
-        return ChaCha20Poly1305(key).decrypt(raw[:AEAD_NONCE_BYTES], raw[AEAD_NONCE_BYTES:], None).decode()
+        nonce = raw[:AEAD_NONCE_BYTES]
+        plain = ChaCha20Poly1305(key).decrypt(nonce, raw[AEAD_NONCE_BYTES:], None).decode()
     except (InvalidTag, ValueError, binascii.Error) as error:
         raise EncryptedStreamFailed("stream_decrypt_failed", "a stream chunk does not decrypt") from error
+    if seen is not None:
+        # The instance draws a fresh nonce per chunk: the same nonce again is the same chunk sent again.
+        if nonce in seen:
+            raise EncryptedStreamFailed("stream_error", "a stream chunk was sent twice")
+        if len(seen) >= MAX_STREAM_CHUNKS:
+            raise EncryptedStreamFailed("stream_error", "the stream has more chunks than the limit")
+        seen.add(nonce)
+    return plain
 
 
 class StreamDecryptor:
@@ -333,6 +368,7 @@ class StreamDecryptor:
         self._key: bytes | None = None
         self._pending = b""
         self._text = ""  # decrypted text that has not reached its line end yet
+        self._nonces: Final[set[bytes]] = set()
         self.done = False
 
     def feed(self, data: bytes) -> list[bytes]:
@@ -365,7 +401,7 @@ class StreamDecryptor:
         elif "e2e" in event:
             if self._key is None:
                 raise EncryptedStreamFailed("stream_error", "an encrypted chunk before e2e_init")
-            plain: Final = open_chunk(event["e2e"], self._key)
+            plain: Final = open_chunk(event["e2e"], self._key, self._nonces)
             if self.done and plain.strip():
                 raise EncryptedStreamFailed("stream_error", "an encrypted chunk after the encrypted [DONE]")
             # The instance seals the engine's output as it comes, which need not end on a line end: lines are
@@ -440,6 +476,9 @@ class ChuteIds:
         self._retry_at = 0.0
 
     async def resolve(self, model: str) -> str:
+        known: Final = self._ids
+        if known is not None and model in known and self._clock() - self._fetched_at < MODELS_TTL:
+            return known[model]  # the usual case: no lock, no wait behind another model's refresh
         async with self._lock.get():
             now: Final = self._clock()
             stale: Final = self._ids is None or now - self._fetched_at >= MODELS_TTL
@@ -534,6 +573,7 @@ class _Pool:
     filled_at: float = float("-inf")
     blocked_until: float = 0.0
     blocked_by: Refused | None = None
+    lock: _LoopLock = field(default_factory=_LoopLock)  # one discovery call at a time, for this chute and key
 
 
 class Discovery:
@@ -544,7 +584,6 @@ class Discovery:
         self._fetch: Final = fetch
         self._clock: Final = clock
         self._pools: Final[dict[tuple[str, str], _Pool]] = {}
-        self._lock: Final = _LoopLock()
 
     def clear(self) -> None:
         self._pools.clear()
@@ -561,32 +600,53 @@ class Discovery:
         ``again`` asks for one more call although nonces are left (no instance among them was usable).
         """
         pool: Final = self._pool(chute_id, api_key)
-        async with self._lock.get():
+
+        def usable() -> dict[str, str]:
             now: Final = self._clock()
             pool.tickets = [ticket for ticket in pool.tickets if ticket.expires_at > now]
-            if not pool.tickets or (again and now - pool.filled_at >= REDISCOVER_AFTER):
-                if now < pool.blocked_until:
-                    if not pool.tickets and pool.blocked_by is not None:
-                        raise Refused(pool.blocked_by.outcome, pool.blocked_by.status, pool.blocked_by.reason)
-                else:
-                    try:
-                        fresh = parse_discovery(await self._fetch(chute_id, api_key), self._clock())
-                    except Refused as error:
-                        wait = getattr(error, "retry_after", DISCOVERY_FAILURE_BACKOFF)
-                        pool.blocked_until, pool.blocked_by = self._clock() + wait, error
-                        if not pool.tickets:
-                            raise
-                    else:
-                        pool.tickets = (pool.tickets + fresh)[-MAX_POOL:]
-                        pool.filled_at = self._clock()
             return {ticket.instance_id: ticket.e2e_pubkey for ticket in pool.tickets}
 
-    def take(self, chute_id: str, api_key: str, instance_id: str) -> Ticket | None:
-        """Remove and return one unexpired nonce of this instance. It is never handed out again."""
+        def wanted() -> bool:
+            return not pool.tickets or (again and self._clock() - pool.filled_at >= REDISCOVER_AFTER)
+
+        listed = usable()
+        if not wanted():
+            return listed  # nonces are left: no lock, no wait behind a discovery call
+        async with pool.lock.get():  # this chute and key only: another chute's discovery does not wait here
+            listed = usable()
+            if not wanted():
+                return listed  # the call this one waited behind filled the pool
+            if self._clock() < pool.blocked_until:
+                if not pool.tickets and pool.blocked_by is not None:
+                    raise Refused(pool.blocked_by.outcome, pool.blocked_by.status, pool.blocked_by.reason)
+                return listed
+            try:
+                fresh = parse_discovery(await self._fetch(chute_id, api_key), self._clock())
+            except Refused as error:
+                wait = getattr(error, "retry_after", DISCOVERY_FAILURE_BACKOFF)
+                pool.blocked_until, pool.blocked_by = self._clock() + wait, error
+                if not pool.tickets:
+                    raise
+            else:
+                # A nonce is only good for the key its own answer named: where a new answer names another
+                # key for an instance, that instance's earlier nonces are dropped.
+                keys: Final = {ticket.instance_id: ticket.e2e_pubkey for ticket in fresh}
+                kept: Final = [ticket for ticket in pool.tickets
+                               if keys.get(ticket.instance_id, ticket.e2e_pubkey) == ticket.e2e_pubkey]
+                pool.tickets = (kept + fresh)[-MAX_POOL:]
+                pool.filled_at = self._clock()
+            return usable()
+
+    def take(self, chute_id: str, api_key: str, instance_id: str, e2e_pubkey: str) -> Ticket | None:
+        """Remove and return one unexpired nonce of this instance that was issued with this key.
+
+        ``e2e_pubkey`` is the key the caller checked: a nonce issued with any other key is never returned,
+        so a request is sealed only to the key that was checked. A nonce is never handed out again.
+        """
         pool: Final = self._pool(chute_id, api_key)
         now: Final = self._clock()
         for index, ticket in enumerate(pool.tickets):
-            if ticket.instance_id == instance_id and ticket.expires_at > now:
+            if ticket.instance_id == instance_id and ticket.e2e_pubkey == e2e_pubkey and ticket.expires_at > now:
                 return pool.tickets.pop(index)
         return None
 
@@ -617,8 +677,7 @@ _DEFAULT_MESSAGE: Final = "The upstream provider could not serve the request ove
 def _error_response(request: httpx.Request, state: str, status: int, outcome: str) -> httpx.Response:
     body: Final = {"error": {"message": _MESSAGES.get(status, _DEFAULT_MESSAGE), "type": "upstream_error",
                              "code": f"chutes_e2ee_{outcome}"}}
-    return httpx.Response(status, headers={"content-type": "application/json", "x-should-retry": "false",
-                                           STATE_HEADER: state},
+    return httpx.Response(status, headers={"content-type": "application/json", "x-should-retry": "false"},
                           content=json.dumps(body).encode(), request=request)
 
 
@@ -775,7 +834,8 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             for group, passed in ((admitted, True), ([] if enforce else candidates, False)):
                 while group:
                     instance_id = group.pop(secrets.randbelow(len(group)))
-                    ticket = self._discovery.take(chute_id, api_key, instance_id)
+                    # The nonce must have been issued with the key that was just checked.
+                    ticket = self._discovery.take(chute_id, api_key, instance_id, instances[instance_id])
                     if ticket is not None:
                         return ticket, passed
         if enforce and unadmitted:
@@ -802,6 +862,7 @@ class E2EETransport(httpx.AsyncHTTPTransport):
 
     async def _serve(self, request: httpx.Request, payload: dict[str, Any], model: str, stream: bool) -> httpx.Response:
         api_key: Final = self._api_key or request.headers.get("authorization", "").removeprefix("Bearer ")
+        large: Final = len(request.content) >= SEAL_IN_THREAD_FROM
         chute_id: Final = await self._chute_ids.resolve(model)
         turned_away: set[str] = set()
         refusal: Refused | None = None
@@ -813,7 +874,10 @@ class E2EETransport(httpx.AsyncHTTPTransport):
                     raise refusal from None  # every instance turned the request away: say why the last one did
                 raise
             response_key = new_response_key()
-            blob = seal_request(payload, ticket.e2e_pubkey, response_key)
+            if large:  # serialising, compressing and encrypting megabytes would hold the event loop
+                blob = await asyncio.to_thread(seal_request, payload, ticket.e2e_pubkey, response_key)
+            else:
+                blob = seal_request(payload, ticket.e2e_pubkey, response_key)
             response = await super().handle_async_request(self._invoke(request, api_key, chute_id, ticket, stream, blob))
             if response.status_code == 200:
                 return await self._answer(request, response, response_key, model, stream,
@@ -833,7 +897,7 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             await response.aclose()
             raise Refused("decrypt_failed", 502, "the answer arrived content-encoded")
         headers: Final = {name: value for name, value in response.headers.items() if name.startswith("x-ratelimit-")}
-        headers[STATE_HEADER] = self._mode
+        headers[STATE_HEADER] = _mark(self._mode)
         if stream:
             headers["content-type"] = "text/event-stream"
             return httpx.Response(200, headers=headers, request=request, stream=DecryptedStream(
@@ -882,12 +946,164 @@ def http_client(*, is_async: bool, tags: set[str], api_key: str | None) -> httpx
     return httpx.Client(transport=RefusingSyncTransport(verify=evidence.TLS))
 
 
+# --- the marker of an answer the transport built ---------------------------------------------------------------
+
+_markers: Final[dict[str, tuple[str, float]]] = {}  # token -> (state, monotonic expiry), oldest first
+
+
+def _mark(state: str) -> str:
+    """A fresh token for one answer the transport built, kept with its state for ``response_headers``."""
+    now: Final = time.monotonic()
+    while _markers and (len(_markers) >= MAX_MARKERS or next(iter(_markers.values()))[1] <= now):
+        del _markers[next(iter(_markers))]
+    token: Final = secrets.token_urlsafe(24)
+    _markers[token] = (state, now + MARKER_TTL)
+    return token
+
+
+def marker_state(token: object) -> str | None:
+    """The state the transport served under, for a token it issued and still keeps; else None."""
+    entry: Final = _markers.get(token) if isinstance(token, str) else None
+    return entry[0] if entry is not None and entry[1] > time.monotonic() else None
+
+
 def response_headers(response: object) -> dict[str, str]:
-    """``X-KubeTEE-Upstream-E2EE: record|enforce`` for a response the encrypted route served; else nothing."""
+    """``X-KubeTEE-Upstream-E2EE: record|enforce`` for a response the encrypted route served; else nothing.
+
+    Nothing while the setting is off. On, the response must carry a token this process's transport issued
+    for the answer it built: an upstream that sends the header itself does not know one.
+    """
+    if MODE == OFF:
+        return {}
     hidden: Final = getattr(response, "_hidden_params", None)
     upstream: Final = hidden.get("additional_headers") if isinstance(hidden, Mapping) else None
-    state: Final = upstream.get(f"llm_provider-{STATE_HEADER}") if isinstance(upstream, Mapping) else None
+    state: Final = marker_state(upstream.get(f"llm_provider-{STATE_HEADER}")) if isinstance(upstream, Mapping) else None
     return {CLIENT_HEADER: state} if state in (RECORD, ENFORCE) else {}
+
+
+# --- calls LiteLLM would send around the guarded client -------------------------------------------------------
+
+GUARD_MARK: Final = "_kubetee_chutes_e2ee_guard"
+TEXT_CLIENT_BUILDERS: Final = (("build_async_openai_client", True), ("build_openai_client", False))
+UNCARRIED_MESSAGE: Final = ("This endpoint is not available for this model: its requests are carried over the "
+                            "provider's encrypted route for chat completions and completions only.")
+_CALL_TYPE: Final = re.compile(r"[a-z_]{1,48}")
+
+
+def _api_host(api_base: object) -> str | None:
+    try:
+        return httpx.URL(api_base).host if isinstance(api_base, str) else None
+    except (httpx.InvalidURL, ValueError):
+        return None
+
+
+def _row_tags(kwargs: Mapping[str, Any]) -> set[str]:
+    """The row's own tags as the router passes them with a call. Never the request's ``tags``."""
+    info = kwargs.get("model_info")
+    if not isinstance(info, Mapping):
+        metadata = kwargs.get("litellm_metadata") or kwargs.get("metadata")
+        info = metadata.get("model_info") if isinstance(metadata, Mapping) else None
+    values: Final = info.get("tags") if isinstance(info, Mapping) else None
+    return {tag for tag in values if isinstance(tag, str)} if isinstance(values, (list, tuple, set, frozenset)) else set()
+
+
+def uncarried_call(kwargs: Mapping[str, Any], call_type: object) -> str | None:
+    """The call type, when this LiteLLM call would reach a Chutes ``tee`` row outside what the route carries.
+
+    A call to Chutes' host whose row tags are not known is treated as a ``tee`` row.
+    """
+    if MODE == OFF or _api_host(kwargs.get("api_base")) != PLAIN_HOST:
+        return None
+    name: Final = str(getattr(call_type, "value", call_type))
+    if name in CARRIED_CALL_TYPES:
+        return None
+    tags: Final = _row_tags(kwargs)
+    if tags and "tee" not in tags:
+        return None  # a Chutes row the setting does not govern
+    return name if _CALL_TYPE.fullmatch(name) else "other"
+
+
+def install_guards(build_client: Callable[..., Any], *, mode: str | None = None) -> bool:
+    """Close the ways LiteLLM reaches a Chutes ``tee`` row without the chat client. ``record``/``enforce`` only.
+
+    - The text-completion handler builds its OpenAI clients itself: for Chutes' host it gets the guarded
+      client (``build_client``), so ``/v1/completions`` is carried like chat completions.
+    - Any other call type on such a row is refused before LiteLLM's provider handler runs (the Responses
+      API, where LiteLLM also sends ``/v1/messages`` by default, uses an HTTP client of LiteLLM's own).
+
+    Off, nothing is installed and LiteLLM's functions stay as they are. Returns whether guards are in place.
+    """
+    if (MODE if mode is None else mode) == OFF:
+        return False
+    import litellm
+    import litellm.utils as utils
+    from litellm.llms.openai.completion import handler as text
+
+    original_hook: Final = utils.async_pre_call_deployment_hook
+    if not getattr(original_hook, GUARD_MARK, False):
+        async def guarded_hook(kwargs: Mapping[str, Any], call_type: Any, *args: Any, **more: Any) -> Any:
+            refused: Final = uncarried_call(kwargs, call_type)
+            if refused is not None:
+                model: Final = str(kwargs.get("model") or "").removeprefix("openai/")
+                record(model, MODE, "not_covered", f"call type {refused}")
+                raise litellm.BadRequestError(message=UNCARRIED_MESSAGE, model=model, llm_provider="openai")
+            return await original_hook(kwargs, call_type, *args, **more)
+        setattr(guarded_hook, GUARD_MARK, True)
+        guarded_hook._kubetee_original = original_hook  # type: ignore[attr-defined]
+        utils.async_pre_call_deployment_hook = guarded_hook
+
+    for name, is_async in TEXT_CLIENT_BUILDERS:
+        original = getattr(text, name)
+        if getattr(original, GUARD_MARK, False):
+            continue
+
+        def guarded_builder(*args: Any, _original: Any = original, _is_async: bool = is_async, **kwargs: Any) -> Any:
+            if MODE == OFF:
+                return _original(*args, **kwargs)
+            given: Final = inspect.signature(_original).bind(*args, **kwargs).arguments
+            if _api_host(given.get("api_base")) != PLAIN_HOST:
+                return _original(*args, **kwargs)
+            passed: Final = {key: given[key] for key in ("api_key", "api_base", "timeout", "organization", "litellm_params")
+                             if key in given}
+            if given.get("max_retries") is not None:
+                passed["max_retries"] = given["max_retries"]
+            return build_client(is_async=_is_async, **passed)
+        setattr(guarded_builder, GUARD_MARK, True)
+        guarded_builder._kubetee_original = original  # type: ignore[attr-defined]
+        setattr(text, name, guarded_builder)
+    return True
+
+
+def assert_guards() -> None:
+    """Raise unless the guards are installed, act, and LiteLLM still passes through the places they stand in."""
+    import litellm.utils as utils
+    from litellm.llms.openai.completion import handler as text
+
+    hook: Final = utils.async_pre_call_deployment_hook
+    builders: Final = {name: getattr(text, name) for name, _ in TEXT_CLIENT_BUILDERS}
+    missing: Final = [name for name, patched in {"async_pre_call_deployment_hook": hook, **builders}.items()
+                      if not getattr(patched, GUARD_MARK, False)]
+    if missing:
+        raise RuntimeError(f"kubetee_chutes_e2ee: guard not installed: {', '.join(missing)}")
+    # The base still calls what is guarded, by the names that are replaced.
+    if "await async_pre_call_deployment_hook(" not in inspect.getsource(utils.client):
+        raise RuntimeError("kubetee_chutes_e2ee: LiteLLM's async call wrapper no longer runs the deployment hook")
+    handler: Final = inspect.getsource(text.OpenAITextCompletion)
+    for name, _ in TEXT_CLIENT_BUILDERS:
+        if f"else {name}(" not in handler:
+            raise RuntimeError(f"kubetee_chutes_e2ee: LiteLLM's text-completion handler no longer builds with {name}")
+    row: Final = {"api_base": f"https://{PLAIN_HOST}/v1", "model": "openai/assert-installed-TEE",
+                  "model_info": {"tags": ["origin=chutes", "tee"]}}
+    if uncarried_call(row, "aresponses") != "aresponses" or uncarried_call(row, "acompletion") is not None:
+        raise RuntimeError("kubetee_chutes_e2ee: the call-type rule does not hold for a Chutes TEE row")
+    for (name, is_async), expected in zip(TEXT_CLIENT_BUILDERS, (E2EETransport, RefusingSyncTransport)):
+        client = builders[name](api_key="assert-installed", api_base=row["api_base"], litellm_params=row)
+        try:
+            carried = isinstance(client._client._transport, expected)
+        finally:
+            asyncio.run(client.close()) if is_async else client.close()
+        if not carried:
+            raise RuntimeError(f"kubetee_chutes_e2ee: the text-completion client from {name} lacks the encrypted transport")
 
 
 def self_test() -> None:
@@ -927,6 +1143,7 @@ def assert_installed(build_client: Callable[..., Any]) -> None:
         raise RuntimeError(f"kubetee_chutes_e2ee: {MODE_ENV}={mode} and the Chutes client lacks the encrypted transport")
     if os.environ.get(BYPASS_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
         raise RuntimeError(f"kubetee_chutes_e2ee: {BYPASS_ENV} routes chat around the encrypted transport")
+    assert_guards()
     self_test()
     try:
         evidence.references()
