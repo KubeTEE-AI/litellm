@@ -122,61 +122,114 @@ The image build is reproducible: the same commit gives the same image digest
 on any machine. `build-image.sh` is the one definition of the build. CI
 publishes with it, and you can run it yourself.
 
-You need `git`, `python3`, Docker with buildx, and `cosign` and `jq` to read
-the source commit from the signed provenance. The build runs for
-`linux/amd64`; on another host architecture Docker needs emulation for it.
+You need:
+
+- `git`, `tar`, `python3`, `curl` and `jq`;
+- Docker with buildx. The build runs for `linux/amd64`; on another host
+  architecture Docker needs emulation for it;
+- `cosign` 3.0.5 or later, to read the source commit from the signed
+  provenance;
+- network access to GHCR, Docker Hub and PyPI, which must still serve the
+  pinned inputs listed below.
 
 ```bash
-IMAGE=ghcr.io/kubetee-ai/litellm-database:<tag>
+# The released image as tag@sha256, from the signed measurements document.
+# For another release: IMAGE=ghcr.io/kubetee-ai/litellm-database:<tag>@sha256:<digest>
+IMAGE="$(curl -fsS https://kubetee.ai/.well-known/tee-measurements.json | jq -r .provenance.image_ref)"
 
 # 1. The commit the release was built from, read from its signed provenance.
 COMMIT="$(cosign verify-attestation --type slsaprovenance "$IMAGE" \
   --certificate-identity https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  | jq -r '.payload | @base64d | fromjson | .predicate.invocation.configSource.uri | sub("^.*@"; "")')"
+  | jq -r '.payload | @base64d | fromjson | .predicate.invocation.configSource.uri | sub("^.*@"; "")' | sort -u)"
+echo "$COMMIT"
 
-# 2. That commit, from a clean clone.
+# 2. That commit, in a clone.
 git clone https://github.com/KubeTEE-AI/litellm.git && cd litellm
 git checkout --detach "$COMMIT"
 
-# 3. Rebuild and compare with the published digest.
+# 3. Rebuild and compare with the published digest. The build time is the
+#    commit time, so the shell must not set another one.
+unset SOURCE_DATE_EPOCH
 tools/kubetee-litellm-overlay/build-image.sh compare "$IMAGE"
 ```
 
+`COMMIT` must be one commit id. `sort -u` folds the lines of an image that
+carries its provenance more than once; if it prints two different commits,
+stop there.
+
 The last lines name both digests and say `SAME` or `DIFFERENT`; the exit
-status is 0 only when they are equal. The published digest is the one in the
-measured container policy and in `https://kubetee.ai/.well-known/tee-measurements.json`.
+status is 0 only when they are equal. `$IMAGE` carries the digest, so the
+comparison is with the digest in the measurements document, which is also the
+one in the measured container policy, and not with whatever the tag names
+today.
 
-What the script fixes, so that nothing outside the commit reaches the image:
+The image depends on the commit and on the inputs the commit pins. This is
+what the script fixes so that the machine adds nothing:
 
+- The build context is `git archive` of the commit, unpacked into a temporary
+  directory: the files as committed, each with the commit time. The files in
+  the checkout are not read, so their times and modes, the line-ending
+  settings of the machine (`.gitattributes` here turns conversion off) and
+  uncommitted edits do not reach the image. An old checkout gives the same
+  digest as a new clone.
+- No build cache. A cached step keeps the file times of the build that made
+  it.
 - BuildKit, pinned by digest, in its own builder (`kubetee-overlay-repro`).
-- `SOURCE_DATE_EPOCH`, the commit time: the image `created` field, its
-  history, and the time of every file the build adds.
+- `SOURCE_DATE_EPOCH`, the commit time: the image `created` field and its
+  history. With `rewrite-timestamp` BuildKit also lowers to it every later
+  file time in the layers the build adds, which is everything the install
+  step writes. It does not raise an older time; the copied files have the
+  commit time because the archive gives it to them. The script refuses any
+  other `SOURCE_DATE_EPOCH` unless `ALLOW_OTHER_SOURCE_DATE_EPOCH=1` is set,
+  which builds something that is not the release.
 - BuildKit's `compatibility-version`, so a later BuildKit can still give the
   same bytes.
 - No buildx provenance or SBOM attestation in the image; the release gets its
   signature and provenance from cosign in the workflow.
 
-The Dockerfile does its part: the base image and the `uv` binary are pinned by
-digest, the wheels by hash, every `COPY` sets the file mode, and `uv` leaves
-no cache in the layer.
+The Dockerfile does its part: every `COPY` sets the file mode, `uv` leaves no
+cache in the layer, and no path is left whose content depends on the order
+the wheels install in.
+
+These are the inputs the build downloads, each pinned in the commit:
+
+| Input | Pinned by | Served by |
+|---|---|---|
+| Base image `ghcr.io/berriai/litellm` | digest, `BASE_DIGEST` in the Dockerfile | GHCR |
+| `uv` binary, `ghcr.io/astral-sh/uv` | tag and digest, in the Dockerfile | GHCR |
+| BuildKit, `moby/buildkit` | tag and digest, in `build-image.sh` | Docker Hub |
+| Wheels | SHA-256 of each file, in `gamma_hotkey_sdk/requirements.txt` | PyPI |
+
+Nothing in the build reads the clock or an input that is not in this table,
+so the date of a rebuild does not change the result: a rebuild months later
+gives the same digest for as long as those four are still served. When one of
+them has been withdrawn the build fails; it does not give another image. The
+equal digest has been checked on `linux/amd64` in CI and on an arm64 Mac
+under emulation, in the days after the commit. A rebuild long after a release
+has not been tried yet.
 
 To see what differs between two builds, write each one to an archive and
 compare them. The tool names the layer and the files:
 
 ```bash
 tools/kubetee-litellm-overlay/build-image.sh oci /tmp/first.tar
-NO_CACHE=1 tools/kubetee-litellm-overlay/build-image.sh oci /tmp/second.tar
+tools/kubetee-litellm-overlay/build-image.sh oci /tmp/second.tar
 python3 .github/scripts/kubetee_oci_diff.py /tmp/first.tar /tmp/second.tar
 ```
 
-CI runs those two builds on every run and stops before anything is pushed if
-their digests differ.
+CI runs those two builds on every run, gives every overlay file in its
+checkout an old time between them, and stops before anything is pushed if
+their digests differ. A release tag is given only to the manifest the two
+builds agreed on: the image is pushed by digest, the digest is checked, and
+only then does that manifest get its tag.
 
 This holds from the first release built with `build-image.sh`. Earlier tags
-were pushed through the Docker engine, which compresses the layers again, so
-their digests cannot be rebuilt; their signature and provenance still tie
-them to a commit.
+cannot be rebuilt to their digest: their builds set no `SOURCE_DATE_EPOCH`
+and did not rewrite file times, left the `uv` cache in a layer, and kept a
+`docs/` directory whose content depended on the order the wheels were
+installed in. Their base image layers are the upstream ones, byte for byte,
+and their signature and provenance still tie them to a commit.
 
 ## Rollout coupling
 

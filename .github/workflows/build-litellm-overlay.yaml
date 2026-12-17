@@ -593,22 +593,27 @@ jobs:
         with:
           version: v0.39.1
           driver: docker
+          # The client is downloaded in every run and never taken from, or
+          # saved to, the Actions cache.
+          cache-binary: false
 
       - name: Build the overlay image twice and require one digest
         # The same commit must give the same image, bit for bit, so that anyone
         # can rebuild a release and compare (README, "Rebuild a release and
-        # compare its digest"). Two builds, the second without the build cache;
-        # a difference stops the run before anything is pushed and names the
+        # compare its digest"). Two builds, neither with the build cache. The
+        # image is built from the commit, not from the files in the checkout,
+        # so before the second build every overlay file in the checkout gets
+        # an old time: a build that read the checkout would differ here. A
+        # difference stops the run before anything is pushed and names the
         # layer and the files that differ.
         run: |
           set -euo pipefail
           BUILD=tools/kubetee-litellm-overlay/build-image.sh
-          SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
-          export SOURCE_DATE_EPOCH
           FIRST="$("$BUILD" oci /tmp/kubetee-image-first.tar)"
-          SECOND="$(NO_CACHE=1 "$BUILD" oci /tmp/kubetee-image-second.tar)"
+          find tools/kubetee-litellm-overlay -type f -exec touch -d @978307200 {} +
+          SECOND="$("$BUILD" oci /tmp/kubetee-image-second.tar)"
           echo "first build:  ${FIRST}"
-          echo "second build: ${SECOND} (no build cache)"
+          echo "second build: ${SECOND} (checkout files set to an old time)"
           if [ "$FIRST" != "$SECOND" ]; then
             python3 .github/scripts/kubetee_oci_diff.py \
               /tmp/kubetee-image-first.tar /tmp/kubetee-image-second.tar || true
@@ -616,7 +621,6 @@ jobs:
             exit 1
           fi
           rm -f /tmp/kubetee-image-first.tar /tmp/kubetee-image-second.tar
-          echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" >> "$GITHUB_ENV"
           echo "REPRODUCIBLE_DIGEST=${FIRST}" >> "$GITHUB_ENV"
 
       - name: Build and push overlay image (publish only from kubetee-prod)
@@ -629,10 +633,13 @@ jobs:
           else
             MODE=load
           fi
-          IMAGE_DIGEST="$(METADATA_FILE=/tmp/kubetee-image-metadata.json \
+          # What is tagged (or loaded for the checks below) is the image the two
+          # builds above agreed on. In push mode the script pushes the manifest
+          # by digest, requires EXPECT_DIGEST, and only then gives that exact
+          # manifest the tag: a build that differs leaves no tag behind and
+          # does not use up the release number.
+          IMAGE_DIGEST="$(EXPECT_DIGEST="$REPRODUCIBLE_DIGEST" METADATA_FILE=/tmp/kubetee-image-metadata.json \
             tools/kubetee-litellm-overlay/build-image.sh "$MODE" "${REGISTRY}/${IMAGE_NAME}:${TAG}")"
-          # What is pushed (or loaded for the checks below) is the image the two
-          # builds above agreed on.
           test "$IMAGE_DIGEST" = "$REPRODUCIBLE_DIGEST"
           echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> "$GITHUB_ENV"
           echo "Built ${REGISTRY}/${IMAGE_NAME}:${TAG} ${IMAGE_DIGEST} (PUBLISH=${PUBLISH})"

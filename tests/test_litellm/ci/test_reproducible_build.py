@@ -8,7 +8,10 @@ quietly bring back a build input that changes between two builds:
 
 - the Dockerfile: file modes set by COPY, no uv cache in the layer, every
   image and wheel pinned;
-- ``build-image.sh``: the pinned BuildKit and the exporter options;
+- ``build-image.sh``: the pinned BuildKit and the exporter options; the build
+  context taken from the commit, not from the files in the checkout; no build
+  cache; a tag only after the digest was checked. The script is also run here,
+  in a throwaway repository with a stand-in for ``docker``;
 - the workflow: one build definition, two builds compared before any push;
 - ``check_install.py``: the build-time refusal of install-order dependent
   paths;
@@ -28,6 +31,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -191,9 +196,35 @@ class BuildScriptTests(unittest.TestCase):
     def test_no_attestation_is_added_and_the_time_is_passed_in(self) -> None:
         self.assertIn("--provenance=false --sbom=false", self.script)
         self.assertIn('--build-arg "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"', self.script)
-        self.assertIn('SOURCE_DATE_EPOCH="$(git -C "$here" log -1 --pretty=%ct)"', self.script)
+        self.assertIn('commit_time="$(git -C "$repository" log -1 --pretty=%ct HEAD)"', self.script)
+        self.assertIn('SOURCE_DATE_EPOCH="$commit_time"', self.script)
         self.assertRegex(self.script, r"(?m)^PLATFORM=linux/amd64$")
         self.assertIn('--platform "$PLATFORM"', self.script)
+
+    def test_the_context_is_the_commit_and_the_cache_is_never_used(self) -> None:
+        # `archive <commit> -- <path>` stamps every entry with the commit time.
+        # (`archive <commit>:<path>` names a tree, and git then stamps the
+        # current time.)
+        self.assertIn('archive --format=tar "$commit" -- "$OVERLAY_PATH"', self.script)
+        self.assertNotRegex(self.script, r'archive[^\n]*"?\$commit"?:')
+        self.assertIn("-c core.autocrlf=false -c core.eol=lf", self.script)
+        self.assertIn('docker buildx build "$@" "$context" >&2', self.script)
+        self.assertNotIn('"$here" >&2', self.script)
+        # A cached step keeps the file times of the build that made it.
+        self.assertRegex(self.script, r"(?m)^  --no-cache \\$")
+        self.assertNotIn("NO_CACHE", self.script)
+        attributes = (_OVERLAY / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("* -text\n", attributes)
+
+    def test_push_is_by_digest_and_the_tag_comes_after_the_check(self) -> None:
+        push = next(line for line in self.script.splitlines() if line.strip().startswith("push)"))
+        self.assertIn("name=${image_repository},push-by-digest=true,push=true", push)
+        self.assertNotIn("${target}", push)
+        check = self.script.index('if [ -n "${EXPECT_DIGEST:-}" ] && [ "$digest" != "$EXPECT_DIGEST" ]; then')
+        tag = self.script.index('imagetools create --builder "$builder" --tag "$target" "${image_repository}@${digest}"')
+        self.assertLess(self.script.index('docker buildx build "$@"'), check)
+        self.assertLess(check, tag)
+        self.assertEqual(self.script.count("imagetools create"), 1)
 
     def test_there_is_one_build_command(self) -> None:
         self.assertEqual(len(re.findall(r"(?m)^\s*docker buildx build ", self.script)), 1)
@@ -226,11 +257,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("if:", step)
         self.assertNotIn("continue-on-error", step)
         self.assertIn("set -euo pipefail", step)
-        self.assertIn('SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"', step)
-        self.assertIn('FIRST="$("$BUILD" oci /tmp/kubetee-image-first.tar)"', step)
-        # The second build does not use the build cache: a cached step would
-        # compare a layer with itself.
-        self.assertIn('SECOND="$(NO_CACHE=1 "$BUILD" oci /tmp/kubetee-image-second.tar)"', step)
+        # The script takes the time from the commit; the workflow sets none.
+        self.assertNotIn("SOURCE_DATE_EPOCH", self.workflow)
+        first = 'FIRST="$("$BUILD" oci /tmp/kubetee-image-first.tar)"'
+        age = "find tools/kubetee-litellm-overlay -type f -exec touch -d @978307200 {} +"
+        second = 'SECOND="$("$BUILD" oci /tmp/kubetee-image-second.tar)"'
+        # Between the two builds the checkout's files get an old time, so a
+        # build that read the checkout instead of the commit would differ.
+        positions = [step.index(text) for text in (first, age, second)]
+        self.assertEqual(positions, sorted(positions))
         failure = step.split('if [ "$FIRST" != "$SECOND" ]; then', 1)[1].split("\n          fi\n", 1)[0]
         self.assertIn("kubetee_oci_diff.py", failure)
         self.assertIn("exit 1", failure)
@@ -240,6 +275,8 @@ class WorkflowTests(unittest.TestCase):
         step = _step(self.workflow, "Build and push overlay image (publish only from kubetee-prod)")
         self.assertIn("set -euo pipefail", step)
         self.assertIn('build-image.sh "$MODE" "${REGISTRY}/${IMAGE_NAME}:${TAG}"', step)
+        # The script gets the agreed digest and tags nothing else.
+        self.assertIn('IMAGE_DIGEST="$(EXPECT_DIGEST="$REPRODUCIBLE_DIGEST" ', step)
         self.assertIn('test "$IMAGE_DIGEST" = "$REPRODUCIBLE_DIGEST"', step)
         self.assertLess(
             step.index('test "$IMAGE_DIGEST" = "$REPRODUCIBLE_DIGEST"'),
@@ -252,6 +289,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(step, r"\n\s+version: v\d+\.\d+\.\d+\n")
         # The action installs the client only; the script owns the builder.
         self.assertRegex(step, r"\n\s+driver: docker\n")
+        # And the client never comes from the Actions cache.
+        self.assertRegex(step, r"\n\s+cache-binary: false\n")
 
     def test_the_built_image_is_checked_for_leftovers(self) -> None:
         check = _step(self.workflow, "Verify built image and published registry reference")
@@ -270,7 +309,294 @@ class WorkflowTests(unittest.TestCase):
         section = readme.split("## Rebuild a release and compare its digest\n", 1)[1].split("\n## ", 1)[0]
         self.assertIn('tools/kubetee-litellm-overlay/build-image.sh compare "$IMAGE"', section)
         self.assertIn("cosign verify-attestation --type slsaprovenance", section)
+        self.assertIn("| sort -u", section)
+        self.assertIn("unset SOURCE_DATE_EPOCH", section)
         self.assertIn("kubetee_oci_diff.py", section)
+        self.assertNotIn("NO_CACHE", readme)
+
+
+_FAKE_DOCKER: Final = r"""#!/usr/bin/env python3
+# A stand-in for docker in the build-image.sh tests: records each call and
+# answers the few subcommands the script uses. It builds nothing.
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\n")
+if args[:2] == ["buildx", "inspect"]:
+    print('Driver Options:  image="%s"' % os.environ["FAKE_BUILDKIT_IMAGE"])
+elif args[:2] == ["buildx", "build"]:
+    context = args[-1]
+    files = {}
+    for root, _, names in os.walk(context):
+        for name in names:
+            path = os.path.join(root, name)
+            status = os.stat(path)
+            with open(path, "rb") as handle:
+                content = handle.read().decode("latin-1")
+            files[os.path.relpath(path, context)] = [int(status.st_mtime), status.st_mode & 0o777, content]
+    output = args[args.index("--output") + 1]
+    with open(os.environ["FAKE_BUILD_RECORD"], "w", encoding="utf-8") as record:
+        json.dump({"context": context, "files": files, "output": output}, record)
+    with open(args[args.index("--metadata-file") + 1], "w", encoding="utf-8") as metadata:
+        json.dump({"containerimage.digest": os.environ["FAKE_DIGEST"]}, metadata)
+elif args[:3] == ["buildx", "imagetools", "inspect"]:
+    print(os.environ["FAKE_TAG_DIGEST"])
+"""
+
+_COMMIT_TIME: Final = 1700000000
+_DIGEST_A: Final = "sha256:" + "a" * 64
+_DIGEST_B: Final = "sha256:" + "b" * 64
+
+
+class BuildScriptRunTests(unittest.TestCase):
+    """build-image.sh, run in a throwaway repository with a stand-in for docker."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.repository = self.root / "repository"
+        self.overlay = self.repository / "tools" / "kubetee-litellm-overlay"
+        (self.overlay / "gamma_hotkey_sdk").mkdir(parents=True)
+        self.script = self.overlay / "build-image.sh"
+        shutil.copyfile(_BUILD_SCRIPT, self.script)
+        self.script.chmod(0o755)
+        (self.overlay / "Dockerfile").write_bytes(b"FROM scratch\n")
+        (self.overlay / "module.py").write_bytes(b"x = 1\n")
+        (self.overlay / "gamma_hotkey_sdk" / "requirements.txt").write_bytes(b"one==1.0\n")
+        (self.overlay / "entrypoint.sh").write_bytes(b"#!/bin/sh\n")
+        (self.overlay / "entrypoint.sh").chmod(0o755)
+        (self.repository / "outside.txt").write_bytes(b"not part of the image\n")
+
+        self.git_environment = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.root),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "GIT_AUTHOR_DATE": f"{_COMMIT_TIME} +0000",
+            "GIT_COMMITTER_DATE": f"{_COMMIT_TIME} +0000",
+        }
+        self._git("init", "-q")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "release")
+        self.commit = self._git("rev-parse", "HEAD").strip()
+
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "docker").write_text(_FAKE_DOCKER, encoding="utf-8")
+        (fake_bin / "docker").chmod(0o755)
+        self.log = self.root / "docker.log"
+        self.record = self.root / "build.json"
+        buildkit = re.search(r'^BUILDKIT_IMAGE="(.+)"$', _BUILD_SCRIPT.read_text(encoding="utf-8"), re.MULTILINE)
+        assert buildkit is not None
+        self.environment = {
+            **self.git_environment,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "TMPDIR": str(self.root),
+            "FAKE_DOCKER_LOG": str(self.log),
+            "FAKE_BUILD_RECORD": str(self.record),
+            "FAKE_BUILDKIT_IMAGE": buildkit.group(1),
+            "FAKE_DIGEST": _DIGEST_A,
+            "FAKE_TAG_DIGEST": _DIGEST_A,
+        }
+
+    def _git(self, *arguments: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(self.repository), *arguments],
+            check=True, capture_output=True, text=True, env=self.git_environment,
+        ).stdout
+
+    def _run(self, mode: str, target: str, **environment: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.script), mode, target],
+            capture_output=True, text=True, cwd=self.root, env={**self.environment, **environment},
+        )
+
+    def _calls(self) -> list[list[str]]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def _build(self) -> dict[str, Any]:
+        return json.loads(self.record.read_text(encoding="utf-8"))
+
+    def _build_arguments(self) -> list[str]:
+        builds = [call for call in self._calls() if call[:2] == ["buildx", "build"]]
+        self.assertEqual(len(builds), 1)
+        return builds[0]
+
+    def _age_the_checkout(self) -> None:
+        """Old and future file times, an uncommitted edit, an untracked file, other modes."""
+        os.utime(self.overlay / "Dockerfile", (978307200, 978307200))
+        os.utime(self.overlay / "module.py", (_COMMIT_TIME + 86400, _COMMIT_TIME + 86400))
+        (self.overlay / "module.py").write_bytes(b"x = 2  # not committed\n")
+        (self.overlay / "untracked.py").write_bytes(b"y = 1\n")
+        (self.overlay / "gamma_hotkey_sdk" / "requirements.txt").chmod(0o600)
+
+    def test_the_context_is_the_commit_whatever_the_checkout_looks_like(self) -> None:
+        self._age_the_checkout()
+        done = self._run("oci", str(self.root / "image.tar"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip().splitlines()[-1], _DIGEST_A)
+        self.assertIn("uncommitted changes", done.stderr)
+        build = self._build()
+        self.assertEqual(
+            sorted(build["files"]),
+            ["Dockerfile", "build-image.sh", "entrypoint.sh", "gamma_hotkey_sdk/requirements.txt", "module.py"],
+        )
+        # Every file has the commit time and the committed content and mode.
+        self.assertEqual({time for time, _, _ in build["files"].values()}, {_COMMIT_TIME})
+        self.assertEqual(build["files"]["module.py"][2], "x = 1\n")
+        self.assertEqual(build["files"]["gamma_hotkey_sdk/requirements.txt"][1], 0o644)
+        self.assertEqual(build["files"]["entrypoint.sh"][1], 0o755)
+        # The context is a temporary directory, not the checkout, and it is
+        # gone when the script ends.
+        self.assertNotEqual(Path(build["context"]).resolve(), self.overlay)
+        self.assertFalse(Path(build["context"]).exists())
+        arguments = self._build_arguments()
+        self.assertEqual(arguments[arguments.index("-f") + 1], f"{build['context']}/Dockerfile")
+        self.assertIn("--no-cache", arguments)
+        self.assertIn(f"SOURCE_DATE_EPOCH={_COMMIT_TIME}", arguments)
+
+    def test_line_endings_are_not_converted(self) -> None:
+        # A machine set to check files out with CRLF still builds the bytes
+        # the commit has.
+        self._git("config", "core.autocrlf", "true")
+        self._git("config", "core.eol", "crlf")
+        done = self._run("oci", str(self.root / "image.tar"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self._build()["files"]["module.py"][2], "x = 1\n")
+
+    def test_the_context_mode_writes_the_same_files(self) -> None:
+        self._age_the_checkout()
+        target = self.root / "context"
+        done = self._run("context", str(target))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip(), self.commit)
+        self.assertEqual((target / "module.py").read_bytes(), b"x = 1\n")
+        self.assertFalse((target / "untracked.py").exists())
+        self.assertEqual(int((target / "Dockerfile").stat().st_mtime), _COMMIT_TIME)
+        self.assertEqual(self._calls(), [])
+        # A directory with something in it is left alone.
+        again = self._run("context", str(target))
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("not empty", again.stderr)
+
+    def test_another_source_date_epoch_is_refused_unless_forced(self) -> None:
+        for value, message in (
+            ("1", "is not the commit time of HEAD"),
+            (str(_COMMIT_TIME + 1), "is not the commit time of HEAD"),
+            ("yesterday", "must be a Unix time in seconds"),
+        ):
+            done = self._run("oci", str(self.root / "image.tar"), SOURCE_DATE_EPOCH=value)
+            self.assertEqual(done.returncode, 1, value)
+            self.assertEqual(done.stdout, "")
+            self.assertIn(message, done.stderr)
+        self.assertEqual(self._calls(), [], "nothing may be built with a refused time")
+
+        same = self._run("oci", str(self.root / "image.tar"), SOURCE_DATE_EPOCH=str(_COMMIT_TIME))
+        self.assertEqual(same.returncode, 0, same.stderr)
+        self.log.unlink()
+        forced = self._run(
+            "oci", str(self.root / "image.tar"), SOURCE_DATE_EPOCH="1", ALLOW_OTHER_SOURCE_DATE_EPOCH="1"
+        )
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertIn("SOURCE_DATE_EPOCH=1", self._build_arguments())
+
+    def test_push_tags_the_manifest_only_after_the_digest_was_checked(self) -> None:
+        target = "registry.example/kubetee/gateway:1.2.3-kubetee.4"
+        done = self._run("push", target, EXPECT_DIGEST=_DIGEST_A)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.strip().splitlines()[-1], _DIGEST_A)
+        output = self._build()["output"]
+        # Pushed by digest: the build names the repository and no tag.
+        self.assertTrue(output.startswith("type=image,name=registry.example/kubetee/gateway,push-by-digest=true,push=true,"))
+        self.assertNotIn("1.2.3-kubetee.4", output)
+        calls = self._calls()
+        create = [call for call in calls if call[:3] == ["buildx", "imagetools", "create"]]
+        self.assertEqual(len(create), 1)
+        self.assertEqual(create[0][-3:], ["--tag", target, f"registry.example/kubetee/gateway@{_DIGEST_A}"])
+        self.assertLess(calls.index(self._build_arguments()), calls.index(create[0]))
+
+    def test_push_leaves_no_tag_when_the_build_differs(self) -> None:
+        target = "registry.example/kubetee/gateway:1.2.3-kubetee.4"
+        done = self._run("push", target, EXPECT_DIGEST=_DIGEST_B)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.stdout, "")
+        self.assertIn(f"built {_DIGEST_A}, expected {_DIGEST_B}", done.stderr)
+        self.assertIn("nothing was tagged", done.stderr)
+        self.assertEqual([call for call in self._calls() if "imagetools" in call], [])
+
+    def test_push_fails_when_the_tag_does_not_resolve_to_the_pushed_manifest(self) -> None:
+        done = self._run(
+            "push", "registry.example/kubetee/gateway:1.2.3-kubetee.4",
+            EXPECT_DIGEST=_DIGEST_A, FAKE_TAG_DIGEST=_DIGEST_B,
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.stdout, "")
+        self.assertIn(f"resolves to {_DIGEST_B}", done.stderr)
+
+    def test_push_needs_a_tag_and_the_expected_digest(self) -> None:
+        for target, environment in (
+            ("registry.example/kubetee/gateway:1.2.3", {}),
+            ("registry.example/kubetee/gateway:1.2.3", {"EXPECT_DIGEST": "sha256:abc"}),
+            ("registry.example/kubetee/gateway", {"EXPECT_DIGEST": _DIGEST_A}),
+            ("registry.example:5000/kubetee/gateway", {"EXPECT_DIGEST": _DIGEST_A}),
+        ):
+            done = self._run("push", target, **environment)
+            self.assertEqual(done.returncode, 1, (target, environment))
+            self.assertIn("push needs", done.stderr)
+        self.assertEqual(self._calls(), [], "nothing may be built or pushed")
+
+    def test_load_checks_an_expected_digest(self) -> None:
+        done = self._run("load", "gateway:test", EXPECT_DIGEST=_DIGEST_B)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.stdout, "")
+        self.assertEqual(self._run("load", "gateway:test", EXPECT_DIGEST=_DIGEST_A).returncode, 0)
+        self.assertEqual(self._run("load", "gateway:test").returncode, 0)
+
+    def test_compare_says_same_or_different_and_leaves_nothing_behind(self) -> None:
+        same = self._run("compare", "registry.example/kubetee/gateway:1.2.3")
+        self.assertEqual(same.returncode, 0, same.stderr)
+        self.assertIn(f"SAME: the published image is commit {self.commit}", same.stderr)
+        archive = self._build()["output"].split("dest=", 1)[1].split(",", 1)[0]
+        self.assertFalse(Path(archive).exists())
+
+        different = self._run("compare", "registry.example/kubetee/gateway:1.2.3", FAKE_TAG_DIGEST=_DIGEST_B)
+        self.assertEqual(different.returncode, 1)
+        self.assertEqual(different.stdout, "")
+        self.assertIn("DIFFERENT", different.stderr)
+        archive = self._build()["output"].split("dest=", 1)[1].split(",", 1)[0]
+        self.assertFalse(Path(archive).exists())
+        # Only the repository, the stand-in and its two records are left in
+        # the temporary directory: no context, archive or metadata file.
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["bin", "build.json", "docker.log", "repository"])
+
+    def test_a_builder_on_another_buildkit_is_refused(self) -> None:
+        done = self._run("oci", str(self.root / "image.tar"), FAKE_BUILDKIT_IMAGE="moby/buildkit:latest")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("does not run", done.stderr)
+        self.assertEqual([call for call in self._calls() if call[:2] == ["buildx", "build"]], [])
+
+    def test_outside_a_git_clone_the_script_says_so(self) -> None:
+        copy = self.root / "plain" / "build-image.sh"
+        copy.parent.mkdir()
+        shutil.copyfile(_BUILD_SCRIPT, copy)
+        copy.chmod(0o755)
+        done = subprocess.run(
+            [str(copy), "oci", str(self.root / "image.tar")],
+            capture_output=True, text=True, cwd=self.root,
+            env={**self.environment, "GIT_CEILING_DIRECTORIES": str(self.root)},
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("run it from a git clone", done.stderr)
 
 
 class CheckInstallTests(unittest.TestCase):
@@ -460,6 +786,65 @@ class OciDiffTests(unittest.TestCase):
     def test_wrong_usage_fails(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(oci_diff.main(["kubetee_oci_diff.py"]), 2)
+
+    def _error(self, first: Path, second: Path) -> str:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(oci_diff.main(["kubetee_oci_diff.py", str(first), str(second)]), 2)
+        self.assertNotIn("Traceback", err.getvalue())
+        return err.getvalue()
+
+    def test_an_image_index_gets_a_message_not_a_traceback(self) -> None:
+        # What buildx writes with attestations or several platforms:
+        # index.json names an index, which names the image manifests.
+        good = self._archive("a.tar", [("app/module.py", b"x = 1\n", 0o644, 100)])
+        nested = json.dumps({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + "0" * 64}],
+        }).encode()
+        digest = "sha256:" + hashlib.sha256(nested).hexdigest()
+        index = json.dumps({"schemaVersion": 2, "manifests": [{"digest": digest, "size": len(nested)}]}).encode()
+        path = self.directory / "index.tar"
+        with tarfile.open(path, "w") as archive:
+            for name, content in (("index.json", index), (f"blobs/sha256/{digest.split(':', 1)[1]}", nested)):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
+        message = self._error(good, path)
+        self.assertIn("is an image index, not one image", message)
+        self.assertIn("build-image.sh oci", message)
+
+    def test_an_unreadable_archive_gets_a_message(self) -> None:
+        good = self._archive("a.tar", [("app/module.py", b"x = 1\n", 0o644, 100)])
+        plain = self.directory / "plain.tar"
+        plain.write_bytes(b"not a tar archive")
+        self.assertIn("not a readable tar archive", self._error(good, plain))
+        self.assertIn("not a readable tar archive", self._error(self.directory / "missing.tar", good))
+        empty = self.directory / "empty.tar"
+        with tarfile.open(empty, "w"):
+            pass
+        self.assertIn("has no index.json", self._error(good, empty))
+
+    def test_a_zstd_layer_is_reported_by_digest_and_its_files_are_not_listed(self) -> None:
+        first = self.directory / "a.tar"
+        second = self.directory / "b.tar"
+        _oci_archive(first, [self.base, b"\x28\xb5\x2f\xfd" + b"one"], "t0")
+        _oci_archive(second, [self.base, b"\x28\xb5\x2f\xfd" + b"two"], "t0")
+        status, out = self._diff(first, second)
+        self.assertEqual(status, 1)
+        self.assertIn("layer 1 differs", out)
+        self.assertIn("files not listed", out)
+        self.assertIn("zstd-compressed", out)
+
+    def test_a_layer_that_is_no_tar_is_reported_without_a_traceback(self) -> None:
+        first = self.directory / "a.tar"
+        second = self.directory / "b.tar"
+        _oci_archive(first, [self.base, b"\x1f\x8bbroken gzip"], "t0")
+        _oci_archive(second, [self.base, _tar([("app/module.py", b"x = 1\n", 0o644, 100)])], "t0")
+        status, out = self._diff(first, second)
+        self.assertEqual(status, 1)
+        self.assertIn("files not listed", out)
 
 
 if __name__ == "__main__":
