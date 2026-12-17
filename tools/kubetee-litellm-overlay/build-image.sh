@@ -193,8 +193,18 @@ if [ -n "${EXPECT_DIGEST:-}" ] && [ "$digest" != "$EXPECT_DIGEST" ]; then
 fi
 
 if [ "$mode" = "push" ]; then
-  # Name the manifest that was just checked; the tag must resolve to it.
-  docker buildx imagetools create --builder "$builder" --tag "$target" "${image_repository}@${digest}" >&2
+  # Give the tag to the manifest that was just checked, as it is.
+  # --prefer-index=false: imagetools copies a single image unchanged; without
+  # it buildx wraps the image in a new index, which has another digest. The
+  # dry run shows what would be tagged while no tag exists yet.
+  pushed_ref="${image_repository}@${digest}"
+  pushed="$(docker buildx imagetools inspect --builder "$builder" --raw "$pushed_ref")"
+  planned="$(docker buildx imagetools create --builder "$builder" --prefer-index=false --dry-run --tag "$target" "$pushed_ref")"
+  if ! python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1]) == json.loads(sys.argv[2]) else 1)' "$pushed" "$planned"; then
+    echo "the tag would not name ${pushed_ref} as it is; nothing was tagged" >&2
+    exit 1
+  fi
+  docker buildx imagetools create --builder "$builder" --prefer-index=false --tag "$target" "$pushed_ref" >&2
   tagged="$(docker buildx imagetools inspect --builder "$builder" "$target" --format '{{.Manifest.Digest}}')"
   if [ "$tagged" != "$digest" ]; then
     echo "${target} resolves to ${tagged}, not to the pushed ${digest}" >&2

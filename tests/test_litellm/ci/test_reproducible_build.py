@@ -221,10 +221,17 @@ class BuildScriptTests(unittest.TestCase):
         self.assertIn("name=${image_repository},push-by-digest=true,push=true", push)
         self.assertNotIn("${target}", push)
         check = self.script.index('if [ -n "${EXPECT_DIGEST:-}" ] && [ "$digest" != "$EXPECT_DIGEST" ]; then')
-        tag = self.script.index('imagetools create --builder "$builder" --tag "$target" "${image_repository}@${digest}"')
+        dry_run = self.script.index(
+            'imagetools create --builder "$builder" --prefer-index=false --dry-run --tag "$target" "$pushed_ref"'
+        )
+        tag = self.script.index('imagetools create --builder "$builder" --prefer-index=false --tag "$target" "$pushed_ref"')
         self.assertLess(self.script.index('docker buildx build "$@"'), check)
-        self.assertLess(check, tag)
-        self.assertEqual(self.script.count("imagetools create"), 1)
+        self.assertLess(check, dry_run)
+        self.assertLess(dry_run, tag)
+        # Never the default, which tags a new index with another digest.
+        for line in self.script.splitlines():
+            if "imagetools create" in line and not line.lstrip().startswith("#"):
+                self.assertIn("--prefer-index=false", line)
 
     def test_there_is_one_build_command(self) -> None:
         self.assertEqual(len(re.findall(r"(?m)^\s*docker buildx build ", self.script)), 1)
@@ -343,12 +350,20 @@ elif args[:2] == ["buildx", "build"]:
     with open(args[args.index("--metadata-file") + 1], "w", encoding="utf-8") as metadata:
         json.dump({"containerimage.digest": os.environ["FAKE_DIGEST"]}, metadata)
 elif args[:3] == ["buildx", "imagetools", "inspect"]:
-    print(os.environ["FAKE_TAG_DIGEST"])
+    # --raw: the pushed manifest; otherwise: the digest a tag resolves to.
+    print(os.environ["FAKE_MANIFEST"] if "--raw" in args else os.environ["FAKE_TAG_DIGEST"])
+elif args[:3] == ["buildx", "imagetools", "create"] and "--dry-run" in args:
+    print(os.environ["FAKE_PLANNED"])
 """
 
 _COMMIT_TIME: Final = 1700000000
 _DIGEST_A: Final = "sha256:" + "a" * 64
 _DIGEST_B: Final = "sha256:" + "b" * 64
+_MANIFEST: Final = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "layers": []})
+# What buildx tags by default for a single image: a new index around it.
+_INDEX: Final = json.dumps(
+    {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [{"digest": _DIGEST_A}]}
+)
 
 
 class BuildScriptRunTests(unittest.TestCase):
@@ -405,6 +420,9 @@ class BuildScriptRunTests(unittest.TestCase):
             "FAKE_BUILDKIT_IMAGE": buildkit.group(1),
             "FAKE_DIGEST": _DIGEST_A,
             "FAKE_TAG_DIGEST": _DIGEST_A,
+            "FAKE_MANIFEST": _MANIFEST,
+            # The dry run prints the same manifest, formatted differently.
+            "FAKE_PLANNED": json.dumps(json.loads(_MANIFEST), indent=2),
         }
 
     def _git(self, *arguments: str) -> str:
@@ -521,9 +539,22 @@ class BuildScriptRunTests(unittest.TestCase):
         self.assertNotIn("1.2.3-kubetee.4", output)
         calls = self._calls()
         create = [call for call in calls if call[:3] == ["buildx", "imagetools", "create"]]
-        self.assertEqual(len(create), 1)
-        self.assertEqual(create[0][-3:], ["--tag", target, f"registry.example/kubetee/gateway@{_DIGEST_A}"])
+        # A dry run first, then the tag; both copy the image as it is.
+        self.assertEqual([("--dry-run" in call) for call in create], [True, False])
+        for call in create:
+            self.assertIn("--prefer-index=false", call)
+            self.assertEqual(call[-3:], ["--tag", target, f"registry.example/kubetee/gateway@{_DIGEST_A}"])
         self.assertLess(calls.index(self._build_arguments()), calls.index(create[0]))
+
+    def test_push_leaves_no_tag_when_the_tag_would_be_a_new_index(self) -> None:
+        done = self._run(
+            "push", "registry.example/kubetee/gateway:1.2.3-kubetee.4", EXPECT_DIGEST=_DIGEST_A, FAKE_PLANNED=_INDEX
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(done.stdout, "")
+        self.assertIn("nothing was tagged", done.stderr)
+        create = [call for call in self._calls() if call[:3] == ["buildx", "imagetools", "create"]]
+        self.assertEqual([("--dry-run" in call) for call in create], [True])
 
     def test_push_leaves_no_tag_when_the_build_differs(self) -> None:
         target = "registry.example/kubetee/gateway:1.2.3-kubetee.4"
