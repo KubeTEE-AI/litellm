@@ -932,15 +932,23 @@ async def test_a_client_leaving_mid_answer_closes_at_once():
     assert inner.closed and finished == [capture] and capture.completed is False
 
 
-async def test_close_after_done_reads_the_end_of_the_body():
+@pytest.mark.parametrize("done", [b"data: [DONE]\n\n", b"data:[DONE]\n\n", b"data:[DONE]"])
+async def test_close_after_done_reads_the_end_of_the_body(done):
+    """SSE allows "data:" with or without the space: either ending lets close read the rest."""
+    chunks = [*STREAM[:-1], done]
     finished: list = []
     log: list[str] = []
-    stream, capture = observed(ChunkStream(STREAM, log), finished)
+    stream, capture = observed(ChunkStream(chunks, log), finished)
     iterator = stream.__aiter__()
-    for _ in STREAM:
+    for _ in chunks:
         await iterator.__anext__()
     await stream.aclose()
-    assert capture.completed is True and capture.response_sha256 == hashlib.sha256(b"".join(STREAM)).hexdigest()
+    assert capture.completed is True and capture.response_sha256 == hashlib.sha256(b"".join(chunks)).hexdigest()
+
+
+def test_done_inside_a_content_line_is_not_the_end():
+    assert receipts.SSE_DONE_TAIL.search(b'data: {"content":"data: [DONE]"}\n\n') is None
+    assert receipts.SSE_DONE_TAIL.search(b'"}\n\ndata:[DONE]\n\n') is not None
 
 
 async def test_fetches_reuse_one_client_and_one_tls_context(monkeypatch):
@@ -974,6 +982,143 @@ async def test_failed_receipt_fetches_are_counted_by_status(monkeypatch):
     with pytest.raises(receipts.Rejected, match="status 429"):
         await receipts.fetch_receipt("rcpt-0123456789abcdef01234567", "k")
     assert receipts.fetch_failure_counts()["429"] == before + 1
+
+
+async def test_a_burst_of_receipt_fetches_queues_and_a_full_queue_is_its_own_outcome(monkeypatch):
+    """Fetches run FETCH_CONCURRENCY at a time on a pool one larger; a slot not free in time is fetch_queue_full,
+    never receipt_fetch_failed."""
+    monkeypatch.setattr(receipts, "FETCH_CONCURRENCY", 2)
+    monkeypatch.setattr(receipts, "FETCH_QUEUE_SECONDS", 0.05)
+    await receipts.aclose()
+    fetcher = receipts._current()
+    assert fetcher.client._transport._pool._max_connections == 3
+    release = asyncio.Event()
+    running: list[int] = []
+
+    async def slow(receipt_id: str, api_key: str) -> bytes:
+        running.append(1)
+        await release.wait()
+        return b"{}"
+    monkeypatch.setattr(receipts, "_fetch_receipt", slow)
+    before = dict(receipts.fetch_failure_counts())
+    held = [asyncio.create_task(receipts.fetch_receipt("rcpt-0123456789abcdef01234567", "k")) for _ in range(2)]
+    await asyncio.sleep(0)
+    with pytest.raises(receipts.Rejected) as refused:
+        await receipts.fetch_receipt("rcpt-0123456789abcdef01234567", "k")
+    assert refused.value.outcome == "fetch_queue_full" and len(running) == 2
+    release.set()
+    assert await asyncio.gather(*held) == [b"{}", b"{}"]
+    assert receipts.fetch_failure_counts() == before
+    await receipts.aclose()
+
+
+async def test_a_pool_timeout_is_a_queue_refusal_not_a_failed_fetch(monkeypatch):
+    async def pool_full(path: str, headers: dict | None = None) -> tuple[int, bytes]:
+        raise httpx.PoolTimeout("no connection free")
+    monkeypatch.setattr(receipts, "_get", pool_full)
+    before = dict(receipts.fetch_failure_counts())
+    with pytest.raises(receipts.Rejected) as refused:
+        await receipts.fetch_receipt("rcpt-0123456789abcdef01234567", "k")
+    assert refused.value.outcome == "fetch_queue_full"
+    assert receipts.fetch_failure_counts() == before
+
+
+def test_a_client_left_by_another_loop_is_closed_on_that_loop():
+    import threading
+
+    other = asyncio.new_event_loop()
+    thread = threading.Thread(target=other.run_forever, daemon=True)
+    thread.start()
+    try:
+        first = asyncio.run_coroutine_threadsafe(_fetcher_now(), other).result(5)
+        second = asyncio.run(_fetcher_now())
+        assert second is not first
+        deadline = time.time() + 5
+        while not first.client.is_closed and time.time() < deadline:
+            time.sleep(0.01)
+        assert first.client.is_closed
+        asyncio.run(receipts.aclose())
+    finally:
+        other.call_soon_threadsafe(other.stop)
+        thread.join(5)
+        other.close()
+
+
+async def _fetcher_now() -> Any:
+    return receipts._current()
+
+
+async def test_asgi_shutdown_closes_the_fetch_client():
+    import contextlib
+
+    import kubetee_privacy as privacy
+
+    class App:
+        def __init__(self) -> None:
+            self.router = self
+
+        @contextlib.asynccontextmanager
+        async def lifespan_context(self, app):
+            yield {}
+
+    class Module:
+        app = App()
+
+    was_serving = privacy._SERVING.is_set()
+    privacy.install_serving_signal(Module)
+    try:
+        async with Module.app.router.lifespan_context(Module.app):
+            client = receipts._client()
+            assert not client.is_closed
+        assert client.is_closed and receipts._fetcher is None
+    finally:
+        if not was_serving:
+            privacy._SERVING.clear()
+
+
+async def test_a_failed_refresh_still_verifies_under_a_keyset_attested_when_the_request_was_sent():
+    """The refresh fails (counted); the retained keyset covers the request within valid_until and not_after."""
+    now = [float(served_at(FIRST) - 1)]
+
+    async def down(nonce: str) -> bytes:
+        raise receipts.Rejected("attestation_failed", "attestation fetch status 503")
+
+    cache = receipts.AttestationCache(fetch=down, clock=lambda: now[0])
+    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    cache._value = real
+    cache._attested[real.keyset_digest] = real
+    now[0] = real.valid_until + 1  # the cache must refresh, and the refresh fails
+    before = receipts.refresh_failure_count()
+    outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
+                                            clock=lambda: now[0])
+    assert outcome == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+    assert receipts.refresh_failure_count() == before + 1
+
+
+async def test_a_failed_refresh_does_not_cover_a_request_sent_after_the_retained_keyset_was_current():
+    now = [float(served_at(FIRST) - receipts.GATEWAY_TTL - 10)]
+
+    async def down(nonce: str) -> bytes:
+        raise receipts.Rejected("attestation_failed", "attestation fetch status 503")
+
+    cache = receipts.AttestationCache(fetch=down, clock=lambda: now[0])
+    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    cache._value = real
+    cache._attested[real.keyset_digest] = real
+    now[0] = float(served_at(FIRST) + 1)
+    outcome, _ = await receipts.verify_capture(recorded_capture(FIRST), "k", cache,
+                                               receipt_server(receipt_bytes(FIRST)), clock=lambda: now[0])
+    assert outcome == "attestation_failed"
+
+
+async def test_a_failed_refresh_with_no_retained_keyset_is_attestation_failed():
+    async def down(nonce: str) -> bytes:
+        raise receipts.Rejected("attestation_failed", "attestation fetch status 503")
+
+    cache = receipts.AttestationCache(fetch=down, clock=lambda: float(served_at(FIRST) + 1))
+    outcome, _ = await receipts.verify_capture(recorded_capture(FIRST), "k", cache,
+                                               receipt_server(receipt_bytes(FIRST)), clock=lambda: served_at(FIRST) + 1)
+    assert outcome == "attestation_failed"
 
 
 def test_model_labels_are_capped(monkeypatch, caplog):

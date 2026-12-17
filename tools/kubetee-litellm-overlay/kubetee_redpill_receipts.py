@@ -70,6 +70,9 @@ MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
 DRAIN_SECONDS: Final = 2.0
 MAX_PENDING: Final = 512  # background verifications in flight; beyond it an outcome is recorded, not run
+FETCH_CONCURRENCY: Final = 32  # receipt fetches at once; the fetch client's pool has one more for the attestation
+FETCH_QUEUE_SECONDS: Final = 60.0  # a receipt fetch waits this long for a slot, then records fetch_queue_full
+SSE_DONE_TAIL: Final = re.compile(rb"(?:^|\n)data: ?\[DONE\]\s*$")  # SSE allows "data:" with or without a space
 TDX_QUOTE_V4: Final = 4
 TDX_TEE_TYPE: Final = 0x81
 TDX_V4_REPORT_DATA: Final = slice(48 + 520, 48 + 584)  # header, then TD report body up to REPORTDATA
@@ -98,6 +101,7 @@ OUTCOMES: Final = (
     "capture_incomplete",  # the body was not read to its end, or arrived content-encoded
     "receipt_id_missing",
     "receipt_fetch_failed",
+    "fetch_queue_full",
     "receipt_malformed",
     "attestation_failed",
     "tls_key_not_attested",
@@ -480,27 +484,54 @@ def _ssl_context() -> ssl.SSLContext:
 # Loaded once at import, not on the event loop per fetch. Used only for the attestation and receipt fetches;
 # the TLS key of each request's own connection is read by that request's transport.
 _FETCH_SSL: Final = _ssl_context()
-_fetch_client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
+@dataclass
+class _Fetcher:
+    loop: asyncio.AbstractEventLoop
+    client: httpx.AsyncClient
+    slots: asyncio.Semaphore  # receipt fetches; sized with the pool so a burst queues here, not in the pool
+
+
+_fetcher: _Fetcher | None = None
+
+
+def _close_replaced(old: _Fetcher) -> None:
+    """Close a client left behind by another event loop, on that loop when it still runs."""
+    if old.client.is_closed or old.loop.is_closed():
+        return  # a closed loop's connections are gone with it
+    if old.loop.is_running():
+        asyncio.run_coroutine_threadsafe(old.client.aclose(), old.loop)
+    # A stopped loop cannot be resumed from inside another running one: its client is dropped unclosed.
+
+
+def _current() -> _Fetcher:
+    """One reused client for the fetches, per event loop (a client's connections belong to one loop)."""
+    global _fetcher
+    loop = asyncio.get_running_loop()
+    if _fetcher is None or _fetcher.loop is not loop or _fetcher.client.is_closed:
+        if _fetcher is not None and _fetcher.loop is not loop:
+            _close_replaced(_fetcher)
+        pool = FETCH_CONCURRENCY + 1
+        _fetcher = _Fetcher(loop, httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(
+                verify=_FETCH_SSL, limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool)),
+            timeout=FETCH_TIMEOUT, base_url=ORIGIN, follow_redirects=False,
+        ), asyncio.Semaphore(FETCH_CONCURRENCY))
+    return _fetcher
 
 
 def _client() -> httpx.AsyncClient:
-    """One reused client for the fetches, per event loop (a client's connections belong to one loop)."""
-    global _fetch_client
-    loop = asyncio.get_running_loop()
-    if _fetch_client is None or _fetch_client[0] is not loop or _fetch_client[1].is_closed:
-        _fetch_client = (loop, httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(verify=_FETCH_SSL), timeout=FETCH_TIMEOUT,
-            base_url=ORIGIN, follow_redirects=False,
-        ))
-    return _fetch_client[1]
+    return _current().client
 
 
 async def aclose() -> None:
-    """Close the fetch client (process shutdown, tests)."""
-    global _fetch_client
-    if _fetch_client is not None:
-        client, _fetch_client = _fetch_client[1], None
-        await client.aclose()
+    """Close the fetch client (process shutdown through the overlay's ASGI lifespan, tests)."""
+    global _fetcher
+    if _fetcher is not None:
+        old, _fetcher = _fetcher, None
+        if old.loop is asyncio.get_running_loop():
+            await old.client.aclose()
+        else:
+            _close_replaced(old)
 
 
 async def _get(path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
@@ -543,6 +574,36 @@ def _fetch_failure_counter() -> Any:
 
 
 _prometheus_fetch: Final = _fetch_failure_counter()
+_refresh_failures: Final[Counter[str]] = Counter()
+
+
+def _refresh_failure_counter() -> Any:
+    name = "kubetee_redpill_attestation_refresh_failures"
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PromCounter
+    except ImportError:
+        return None
+    existing = getattr(REGISTRY, "_names_to_collectors", {}).get(name + "_total")
+    if existing is not None:
+        return existing
+    return PromCounter(name, "RedPill gateway attestation refreshes that failed (fetch or verification).")
+
+
+_prometheus_refresh: Final = _refresh_failure_counter()
+
+
+def _refresh_failed() -> None:
+    _refresh_failures["failed"] += 1
+    if _prometheus_refresh is not None:
+        try:
+            _prometheus_refresh.inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+
+
+def refresh_failure_count() -> int:
+    return _refresh_failures["failed"]
 
 
 def _fetch_failed(status: str) -> None:
@@ -559,12 +620,27 @@ def fetch_failure_counts() -> dict[str, int]:
 
 
 async def fetch_receipt(receipt_id: str, api_key: str) -> bytes:
+    """The signed receipt, at most ``FETCH_CONCURRENCY`` fetches at once; a slot not free in time is a queue refusal."""
+    slots = _current().slots
+    try:
+        await asyncio.wait_for(slots.acquire(), FETCH_QUEUE_SECONDS)
+    except asyncio.TimeoutError as error:
+        raise Rejected("fetch_queue_full", "no receipt fetch slot free in time") from error
+    try:
+        return await _fetch_receipt(receipt_id, api_key)
+    finally:
+        slots.release()
+
+
+async def _fetch_receipt(receipt_id: str, api_key: str) -> bytes:
     status = 0
     for delay in RECEIPT_FETCH_DELAYS:
         if delay:
             await asyncio.sleep(delay)
         try:
             status, body = await _get(f"/v1/aci/receipts/{receipt_id}", {"Authorization": f"Bearer {api_key}"})
+        except httpx.PoolTimeout as error:  # not a RedPill failure: our own pool had no connection free
+            raise Rejected("fetch_queue_full", "fetch connection pool exhausted") from error
         except httpx.HTTPError as error:
             _fetch_failed(type(error).__name__)
             raise Rejected("receipt_fetch_failed", f"receipt fetch failed ({type(error).__name__})") from error
@@ -600,13 +676,20 @@ class AttestationCache:
         on. That attestation covers only requests sent before its ``valid_until`` (``verify_receipt``), so the
         receipt's choice of keyset cannot stretch an old keyset past the time it was attested as current.
         """
-        current = await self.get()
-        if digest == current.keyset_digest or not isinstance(digest, str):
+        earlier = self._attested.get(digest) if isinstance(digest, str) else None
+        if earlier is not None and not self._clock() < _kept_until(earlier):
+            earlier = None
+        try:
+            current = await self.get()
+        except Rejected:
+            # The refresh failed (counted in get). A keyset we attested earlier still covers a request sent while it
+            # was current: verify_receipt holds it to valid_until and not_after, as on the success path.
+            if earlier is not None:
+                return earlier
+            raise
+        if digest == current.keyset_digest or earlier is None:
             return current
-        earlier = self._attested.get(digest)
-        if earlier is not None and self._clock() < _kept_until(earlier):
-            return earlier
-        return current
+        return earlier
 
     async def get(self) -> GatewayAttestation:
         if self._lock is None:
@@ -622,6 +705,7 @@ class AttestationCache:
                 value = verify_attestation(await self._fetch(nonce), nonce, now)
             except Rejected as rejected:
                 self._value, self._failure, self._retry_at = None, rejected, now + ATTESTATION_RETRY_AFTER
+                _refresh_failed()
                 raise
             previous = self._attested.get(value.keyset_digest)
             if previous is not None and now < _kept_until(previous):
@@ -836,7 +920,7 @@ class ObservedStream(httpx.AsyncByteStream):
         """Whether the body has delivered all of its content, so only its end is left to read."""
         if self._content_length is not None:
             return self._read >= self._content_length
-        return self._capture.stream and self._tail.rstrip().endswith(b"data: [DONE]")
+        return self._capture.stream and SSE_DONE_TAIL.search(self._tail) is not None
 
     async def _drain(self) -> None:
         read = 0
