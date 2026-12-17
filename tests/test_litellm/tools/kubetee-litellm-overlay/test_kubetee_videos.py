@@ -889,6 +889,44 @@ def test_the_download_routes_share_one_wrapper_with_upstreams_signature(installe
     assert wrapper.__wrapped__ is endpoints_module.video_content
 
 
+async def test_a_proxy_loaded_before_the_hook_is_patched_in_place(installed, gateway, monkeypatch):
+    """A process that imported the proxy first (kubetee_attestation does) holds the app's route copies."""
+    for path in videos.CONTENT_PATHS:
+        route = _app_content_route(path)
+        monkeypatch.setattr(route, "endpoint", route.endpoint.__wrapped__)
+        monkeypatch.setattr(route.dependant, "call", route.endpoint)
+    with pytest.raises(RuntimeError, match="video download response headers"):
+        videos.assert_installed()
+
+    videos.install_content_headers(endpoints_module)
+
+    videos.assert_installed()
+    monkeypatch.setattr(litellm, "callbacks", [gateway.capture, HEADER_HOOK])
+    video_id = await _created_video_id(gateway)
+    response = await _download(f"/videos/{video_id}/content")
+    assert response.status_code == 200, response.text
+    assert response.content == MP4
+    assert response.headers.get_list("x-kubetee-unit-evidence") == [f"for {video_id}"]
+
+
+def test_the_ci_smoke_order_is_asserted_in_a_fresh_interpreter():
+    """build-litellm-overlay.yaml's smoke step imports kubetee_attestation (and so the proxy) before sitecustomize."""
+    import os
+    import subprocess
+
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import kubetee_attestation, sitecustomize, kubetee_videos; "
+        "kubetee_videos.assert_installed(); print('download headers asserted')"
+    )
+    env = {**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(OVERLAY)], capture_output=True, text=True, env=env, timeout=300
+    )
+    assert done.returncode == 0, done.stderr[-4000:]
+    assert "download headers asserted" in done.stdout
+
+
 def test_assert_installed_refuses_a_missing_download_patch(installed, monkeypatch):
     route = _app_content_route("/videos/{video_id}/content")
     monkeypatch.setattr(route, "endpoint", route.endpoint.__wrapped__)

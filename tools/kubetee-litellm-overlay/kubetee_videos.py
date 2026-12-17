@@ -62,7 +62,11 @@ Upstream gaps on the proxy path, closed here without touching core:
    header the download sets itself (content type, length, disposition) wins.
    The wrapper replaces ``route.endpoint`` on the module router right after the
    module executes, before ``proxy_server`` copies the routes with
-   ``include_router``; ``assert_installed`` checks the routes of the real app.
+   ``include_router``. A process that loaded the proxy before the hook ran
+   (importing ``kubetee_attestation`` first does) already holds the app's
+   copies: those routes get the wrapper as their endpoint and as the call
+   their request handler makes. ``assert_installed`` checks the routes of the
+   real app.
 
 sitecustomize installs the patches after their modules execute (one callback
 per module: patches 2a and 4 share the endpoints module's);
@@ -78,6 +82,7 @@ import math
 import mimetypes
 import os
 import re
+import sys
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
@@ -295,13 +300,23 @@ def _content_routes(routes: Any) -> list[Any]:
 
 
 def install_content_headers(module: Any) -> None:
-    """Wrap the download endpoint on the module router, before the proxy includes it."""
+    """Wrap the download endpoint on the module router, and on the app's routes if the proxy already has them."""
     wrapped: dict[int, Callable[..., Any]] = {}
     for route in _content_routes(module.router.routes):
         current = route.endpoint
         if getattr(current, _MARKER, False):
             continue
         route.endpoint = wrapped.setdefault(id(current), _keeping_response_headers(current))
+    proxy = sys.modules.get("litellm.proxy.proxy_server")
+    app = getattr(proxy, "app", None)
+    for route in _content_routes(getattr(app, "routes", ())):
+        current = route.endpoint
+        if getattr(current, _MARKER, False):
+            continue
+        wrapper = wrapped.setdefault(id(current), _keeping_response_headers(current))
+        # The request handler FastAPI built for this route calls dependant.call at request time.
+        route.endpoint = wrapper
+        route.dependant.call = wrapper
 
 
 # --- 2b. one input_references file part per reference ------------------------

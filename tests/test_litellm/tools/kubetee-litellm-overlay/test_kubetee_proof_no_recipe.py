@@ -307,3 +307,117 @@ def test_chat_and_decision_proofs_keep_a_nonce_anchor(route: str) -> None:
     assert headers["X-KubeTEE-Proof-Response-Digest"] == expected["X-KubeTEE-Proof-Response-Digest"]
     assert headers["X-KubeTEE-Proof-Anchor-Kind"] == "nonce"
     assert headers["X-KubeTEE-Proof-Anchor-Value"] == _PROOF_NONCE
+
+
+# --------------------------------------------- the 429's advice follows the recipe test
+
+
+class _Key:
+    token = "sk-unit-test-429"
+
+
+class _Refusing:
+    """The fresh-mint limiter, past its limit: every check is refused, retry after 42 s."""
+
+    def check(self, key: str) -> tuple[bool, float]:
+        return False, 42.0
+
+    def reset(self) -> None:
+        pass
+
+
+def _refused(data: dict, monkeypatch, call_type: str):
+    import fastapi
+
+    _install_seams()
+    monkeypatch.setattr(ka, "_fresh_mint_limiter", _Refusing())
+    data = json.loads(json.dumps(data))
+    data["proxy_server_request"]["headers"] = {"x-kubetee-nonce": _NONCE}
+    with pytest.raises(fastapi.HTTPException) as refused:
+        asyncio.run(ka.KubeTEEAttestationLogger().async_pre_call_hook(_Key(), None, data, call_type))
+    assert refused.value.status_code == 429
+    return refused.value
+
+
+# Today's 429 (kubetee-prod e0dec43dca4) for retry_after 42 s: chat keeps it byte for byte.
+_CHAT_429_DETAIL: Final = {
+    "error": {
+        "type": "kubetee_evidence_rate_limited",
+        "message": (
+            "X-KubeTEE-Nonce (fresh silicon mint) is limited to 1 per 60s per key. For the last attestation "
+            "+ a proof binding this response to the TEE now, send header `X-KubeTEE-Proof: 1` (no rate limit). "
+            "Retry the fresh mint after 42s."
+        ),
+        "limit": "1/60s per key",
+        "retry_after_seconds": 42,
+        "use_instead": {
+            "header": "X-KubeTEE-Proof",
+            "value": "1",
+            "effect": (
+                "returns the most recent hardware attestation of the serving pod + a signature binding this "
+                "response and your request to the attested TEE (uncached proof, no rate limit)"
+            ),
+        },
+    }
+}
+_CHAT_429_HEADERS: Final = {
+    "X-KubeTEE-RateLimit-Limit": "1",
+    "X-KubeTEE-RateLimit-Window": "60s",
+    "X-KubeTEE-RateLimit-Policy": "x-kubetee-nonce (fresh mint) is limited to 1 per 60s per key",
+    "X-KubeTEE-RateLimit-Alternative": "send X-KubeTEE-Proof: 1 to get the last evidence now (uncached proof, no rate limit)",
+    "Retry-After": "42",
+}
+
+
+@pytest.mark.parametrize(
+    "route, call_type",
+    [("chat", "acompletion"), ("systemone", "asystemone"), ("decisions", "adecisions")],
+)
+def test_the_429_on_a_route_with_a_recipe_is_unchanged(route: str, call_type: str, monkeypatch) -> None:
+    data, _ = _PINNED[route][0]()
+    refused = _refused(data, monkeypatch, call_type)
+    assert refused.detail == _CHAT_429_DETAIL
+    assert refused.headers == _CHAT_429_HEADERS
+    assert json.dumps(refused.detail) == json.dumps(_CHAT_429_DETAIL)
+
+
+@pytest.mark.parametrize(
+    "route, call_type",
+    [
+        ("video status", "avideo_status"),
+        ("video content", "avideo_content"),
+        ("video create", "avideo_generation"),
+        ("image generation", "aimage_generation"),
+    ],
+)
+def test_the_429_on_a_route_without_a_recipe_promises_no_proof(route: str, call_type: str, monkeypatch) -> None:
+    pytest.importorskip("litellm.types.videos.main")
+    data, _ = _NO_RECIPE[route]()
+    refused = _refused(data, monkeypatch, call_type)
+    error = refused.detail["error"]
+    assert error["message"] == (
+        "X-KubeTEE-Nonce (fresh silicon mint) is limited to 1 per 60s per key. For the serving backend's most "
+        "recent attestation now, send header `X-KubeTEE-Proof: 1` (no rate limit; this route has no signed proof). "
+        "Retry the fresh mint after 42s."
+    )
+    assert "proof binding" not in json.dumps(refused.detail)
+    assert error["use_instead"]["header"] == "X-KubeTEE-Proof"
+    assert error["use_instead"]["value"] == "1"
+    assert "no signed proof is returned" in error["use_instead"]["effect"]
+    assert refused.headers["X-KubeTEE-RateLimit-Alternative"] == (
+        "send X-KubeTEE-Proof: 1 to get the serving backend's most recent attestation now "
+        "(no rate limit; no signed proof on this route)"
+    )
+    # Everything else about the refusal is as on chat.
+    unchanged = {k: v for k, v in _CHAT_429_HEADERS.items() if k != "X-KubeTEE-RateLimit-Alternative"}
+    assert {k: v for k, v in refused.headers.items() if k != "X-KubeTEE-RateLimit-Alternative"} == unchanged
+    assert (error["type"], error["limit"], error["retry_after_seconds"]) == ("kubetee_evidence_rate_limited", "1/60s per key", 42)
+
+
+@pytest.mark.parametrize("route", list(_NO_RECIPE) + list(_PINNED))
+def test_the_429_advice_and_the_proof_use_one_recipe_test(route: str) -> None:
+    pytest.importorskip("litellm.types.videos.main")
+    data, response = (_NO_RECIPE.get(route) or _PINNED[route][0])()
+    _install_seams()
+    proof = _hook(data, response, {"x-kubetee-proof": "1"})
+    assert ("X-KubeTEE-Proof-Error" in proof) is (not kp.has_proof_recipe(data))

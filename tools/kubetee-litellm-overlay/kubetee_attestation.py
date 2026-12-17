@@ -1848,16 +1848,16 @@ async def _proof_headers(
     # bind their answers and decision request instead (kubetee_proof). Any
     # other request without chat messages has no recipe and gets
     # X-KubeTEE-Proof-Error instead of a proof.
+    if not kubetee_proof.has_proof_recipe(data, response):
+        # No recipe for this route (image, video, ...): an error, never a
+        # signature over {messages: null, model}.
+        return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
     decision = kubetee_proof.decision_proof_inputs(data, response)
     if decision is not None:
         mode = decision.response_mode
         r_input = decision.response_input
         r_digest = decision.response_digest
         req_digest = decision.request_digest
-    elif not kubetee_proof.has_chat_messages(data):
-        # No recipe for this route (image, video, ...): an error, never a
-        # signature over {messages: null, model}.
-        return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
     else:
         is_stream = bool((data or {}).get("stream"))
         content, model = kubetee_proof.extract_response_content(response)
@@ -2725,10 +2725,17 @@ class KubeTEEAttestationLogger(CustomLogger):
 
         from fastapi import HTTPException
 
+        # The advice names what X-KubeTEE-Proof: 1 returns on THIS route: the
+        # same recipe test as the response hook's proof.
+        recipe = kubetee_proof.has_proof_recipe(data)
         raise HTTPException(
             status_code=429,
-            detail=kubetee_proof.rate_limit_error(_FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after),
-            headers=kubetee_proof.rate_limit_headers(_FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after),
+            detail=kubetee_proof.rate_limit_error(
+                _FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after, proof_recipe=recipe
+            ),
+            headers=kubetee_proof.rate_limit_headers(
+                _FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after, proof_recipe=recipe
+            ),
         )
 
     async def async_pre_call_check(self, deployment: dict, parent_otel_span: Any = None) -> dict | None:
