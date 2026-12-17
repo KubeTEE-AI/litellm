@@ -272,9 +272,36 @@ def test_served_at_must_be_near_the_request():
     assert rejected(receipt_bytes(FIRST), gateway, early) == "served_at_out_of_window"
 
 
-def test_a_request_outside_the_attestation_validity_is_refused():
-    gateway = real_gateway(served_at(FIRST) + 2 * receipts.GATEWAY_TTL)
+def test_a_request_sent_after_the_keyset_expired_is_refused():
+    gateway = dataclasses.replace(real_gateway(served_at(FIRST) - 1), not_after=served_at(FIRST) - 2)
     assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST)) == "attestation_failed"
+
+
+def test_a_stream_longer_than_the_attestation_cache_passes():
+    """Point 4: rows allow 3,600 s; the attestation was refreshed long after the request was sent."""
+    hour = 3_600
+    gateway = real_gateway(served_at(FIRST) + hour)  # attested_at far past sent_at + GATEWAY_TTL
+    long = expectation(FIRST, sent_at=served_at(FIRST) - 2, now=served_at(FIRST) + hour)
+    assert receipts.verify_receipt(receipt_bytes(FIRST), gateway, long).session_id == FIRST["session_id"]
+
+
+async def test_a_receipt_on_a_keyset_attested_before_a_rotation_still_verifies():
+    """The cache keeps keysets it attested until their not_after, for streams that outlive a rotation."""
+    now = [float(served_at(FIRST) - 1)]
+
+    async def rotated(nonce: str) -> bytes:
+        return synthetic_attestation(synthetic_keyset(), nonce)
+
+    cache = receipts.AttestationCache(fetch=rotated, clock=lambda: now[0])
+    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    cache._value = real
+    cache._attested[real.keyset_digest] = real
+    now[0] += receipts.GATEWAY_TTL + 1  # the cache refreshes onto the rotated keyset
+    outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
+                                            clock=lambda: now[0])
+    assert outcome == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+    assert (await cache.get()).keyset_digest != real.keyset_digest
+    assert await cache.for_keyset(real.keyset_digest) is real
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -786,6 +813,137 @@ def test_every_outcome_is_counted(monkeypatch):
     assert receipts.outcome_counts()["receipt_id_missing"] == before + 1
     receipts.record("z-ai/glm-5.3", "made-up", "x")
     assert receipts.outcome_counts()["verifier_error"] >= 1
+
+
+class FailingStream(httpx.AsyncByteStream):
+    """Two chunks, then the read fails (or blocks until cancelled); records whether it was closed."""
+
+    def __init__(self, error: BaseException | None) -> None:
+        self.error, self.closed = error, False
+        self.blocked = asyncio.Event()
+
+    async def __aiter__(self):
+        yield STREAM[0]
+        yield STREAM[1]
+        if self.error is not None:
+            raise self.error
+        self.blocked.set()
+        await asyncio.Event().wait()  # a generation still running
+        yield b""
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def observed(inner: httpx.AsyncByteStream, outcomes: list) -> tuple[receipts.ObservedStream, receipts.Capture]:
+    capture = receipts.Capture(endpoint="/v1/chat/completions", model="z-ai/glm-5.3", stream=True,
+                               request_sha256="0" * 64, sent_at=time.time(), status=200,
+                               receipt_id="rcpt-0123456789abcdef01234567", connection_spki_sha256=SPKI)
+
+    async def fetch_forbidden(*_: Any) -> bytes:
+        raise AssertionError("an incomplete capture spends no receipt fetch")
+
+    def done(finished: receipts.Capture) -> None:
+        outcomes.append(finished)
+    return receipts.ObservedStream(inner, capture, done), capture
+
+
+async def test_a_read_error_mid_stream_is_incomplete_not_tampering():
+    """Point 1: the inner generator already failed, so a later drain sees a normal end; never call it complete."""
+    finished: list = []
+    stream, capture = observed(FailingStream(httpx.ReadError("connection reset")), finished)
+    with pytest.raises(httpx.ReadError):
+        async for _ in stream:
+            pass
+    await stream.aclose()
+    assert finished == [capture] and capture.completed is False
+    assert await receipts.verify_capture(capture, "k", receipts.AttestationCache(), lambda *_: None) == (
+        "capture_incomplete", "response body not read to its end")
+
+
+async def test_a_read_cancelled_mid_stream_is_incomplete():
+    finished: list = []
+    inner = FailingStream(None)
+    stream, capture = observed(inner, finished)
+
+    async def consume() -> None:
+        async for _ in stream:
+            pass
+    task = asyncio.create_task(consume())
+    await inner.blocked.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await stream.aclose()
+    assert capture.completed is False and inner.closed
+
+
+async def test_a_client_leaving_mid_answer_closes_at_once():
+    """Point 2: no drain wait when the stream has not reached [DONE]; RedPill's connection closes now."""
+    finished: list = []
+    inner = FailingStream(None)
+    stream, capture = observed(inner, finished)
+    iterator = stream.__aiter__()
+    await iterator.__anext__()
+    await iterator.__anext__()
+    started = time.monotonic()
+    await stream.aclose()
+    assert time.monotonic() - started < 0.2
+    assert inner.closed and finished == [capture] and capture.completed is False
+
+
+async def test_close_after_done_reads_the_end_of_the_body():
+    finished: list = []
+    log: list[str] = []
+    stream, capture = observed(ChunkStream(STREAM, log), finished)
+    iterator = stream.__aiter__()
+    for _ in STREAM:
+        await iterator.__anext__()
+    await stream.aclose()
+    assert capture.completed is True and capture.response_sha256 == hashlib.sha256(b"".join(STREAM)).hexdigest()
+
+
+async def test_fetches_reuse_one_client_and_one_tls_context(monkeypatch):
+    """Point 3: no CA bundle load and no new client per receipt."""
+    def no_new_context(*_: Any, **__: Any):
+        raise AssertionError("the CA bundle is loaded once, at import")
+    monkeypatch.setattr(receipts.ssl, "create_default_context", no_new_context)
+    transports: list = []
+
+    async def answer(transport: Any, request: httpx.Request) -> httpx.Response:
+        transports.append(transport)
+        return httpx.Response(200, content=b'{"ok":true}')
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    await receipts.aclose()
+    for _ in range(3):
+        assert await receipts.fetch_receipt("rcpt-0123456789abcdef01234567", "k") == b'{"ok":true}'
+    assert len(transports) == 3 and len({id(transport) for transport in transports}) == 1
+    assert transports[0]._pool._ssl_context is receipts._FETCH_SSL
+    assert receipts._FETCH_SSL.minimum_version == receipts.ssl.TLSVersion.TLSv1_3
+    await receipts.aclose()
+
+
+async def test_failed_receipt_fetches_are_counted_by_status(monkeypatch):
+    """Point 6: a 429 on the row's key shows in its own counter."""
+    statuses = iter([429])
+
+    async def answer(path: str, headers: dict | None = None) -> tuple[int, bytes]:
+        return next(statuses), b"{}"
+    monkeypatch.setattr(receipts, "_get", answer)
+    before = receipts.fetch_failure_counts().get("429", 0)
+    with pytest.raises(receipts.Rejected, match="status 429"):
+        await receipts.fetch_receipt("rcpt-0123456789abcdef01234567", "k")
+    assert receipts.fetch_failure_counts()["429"] == before + 1
+
+
+def test_model_labels_are_capped(monkeypatch, caplog):
+    """A wildcard row would pass the client's model name through; the label set stays bounded."""
+    monkeypatch.setattr(receipts, "_labels", set())
+    caplog.set_level(logging.INFO, logger="kubetee.redpill_receipts")
+    for index in range(receipts.MAX_MODEL_LABELS + 3):
+        receipts.record(f"client/model-{index}", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+    assert len(receipts._labels) == receipts.MAX_MODEL_LABELS
+    assert caplog.text.count("model=other") == 3
 
 
 # --- the real router path: chat, stream and embeddings reach the capturing transport ----------------------

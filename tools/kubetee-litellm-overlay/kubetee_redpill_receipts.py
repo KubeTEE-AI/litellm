@@ -114,6 +114,8 @@ QUOTE_NOT_VERIFIED: Final = "receipt and keyset binding checked; TDX quote signa
 
 _log: Final = logging.getLogger("kubetee.redpill_receipts")
 _counts: Final[Counter[str]] = Counter()
+_labels: Final[set[str]] = set()
+MAX_MODEL_LABELS: Final = 64
 
 
 class Rejected(Exception):
@@ -151,6 +153,12 @@ def record(model: str | None, outcome: str, reason: str) -> None:
     # The model comes from the row (LiteLLM writes the deployment's model into the body); the character set
     # keeps a log line on one line and the metric label printable even so.
     label = model if isinstance(model, str) and MODEL_LABEL.fullmatch(model) else "unknown"
+    if label not in _labels:
+        # Rows fix the model today; a wildcard row would pass the client's name through, so cap the set.
+        if len(_labels) >= MAX_MODEL_LABELS:
+            label = "other"
+        else:
+            _labels.add(label)
     if _prometheus is not None:
         try:
             _prometheus.labels(model=label, outcome=outcome).inc()
@@ -393,8 +401,10 @@ def verify_receipt(body: bytes, gateway: GatewayAttestation, expected: Expectati
         raise Rejected("tls_key_not_attested", "connection TLS key not captured")
     if connection not in gateway.tls_spki_sha256:
         raise Rejected("tls_key_not_attested", "connection TLS key is not in the attested keyset")
-    if not gateway.attested_at - GATEWAY_TTL <= expected.sent_at < gateway.valid_until:
-        raise Rejected("attestation_failed", "request sent outside the attestation's validity")
+    # What the attestation vouches for is the keyset, until its not_after: a request sent while that keyset was
+    # valid is covered however long its stream ran. The receipt's keyset must be an attested one (below).
+    if expected.sent_at >= gateway.not_after:
+        raise Rejected("attestation_failed", "request sent after the keyset's not_after")
     try:
         receipt = parse_json(body)
     except (ValueError, UnicodeDecodeError) as error:
@@ -455,11 +465,34 @@ def _ssl_context() -> ssl.SSLContext:
     return context
 
 
+# Loaded once at import, not on the event loop per fetch. Used only for the attestation and receipt fetches;
+# the TLS key of each request's own connection is read by that request's transport.
+_FETCH_SSL: Final = _ssl_context()
+_fetch_client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
+
+
+def _client() -> httpx.AsyncClient:
+    """One reused client for the fetches, per event loop (a client's connections belong to one loop)."""
+    global _fetch_client
+    loop = asyncio.get_running_loop()
+    if _fetch_client is None or _fetch_client[0] is not loop or _fetch_client[1].is_closed:
+        _fetch_client = (loop, httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(verify=_FETCH_SSL), timeout=FETCH_TIMEOUT,
+            base_url=ORIGIN, follow_redirects=False,
+        ))
+    return _fetch_client[1]
+
+
+async def aclose() -> None:
+    """Close the fetch client (process shutdown, tests)."""
+    global _fetch_client
+    if _fetch_client is not None:
+        client, _fetch_client = _fetch_client[1], None
+        await client.aclose()
+
+
 async def _get(path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
-    async with httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(verify=_ssl_context()), timeout=FETCH_TIMEOUT,
-        base_url=ORIGIN, follow_redirects=False,
-    ) as client, client.stream("GET", path, headers=headers) as response:
+    async with _client().stream("GET", path, headers=headers) as response:
         chunks: list[bytes] = []
         size = 0
         async for chunk in response.aiter_bytes():
@@ -480,6 +513,39 @@ async def fetch_attestation(nonce_hex: str) -> bytes:
     return body
 
 
+_fetch_failures: Final[Counter[str]] = Counter()
+
+
+def _fetch_failure_counter() -> Any:
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PromCounter
+    except ImportError:
+        return None
+    name = "kubetee_redpill_receipt_fetch_failures"
+    existing = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{name}_total")
+    if existing is not None:
+        return existing
+    return PromCounter(name, "RedPill receipt fetches that failed, by HTTP status or error class "
+                       "(429 is the row key's rate limit).", ("status",))
+
+
+_prometheus_fetch: Final = _fetch_failure_counter()
+
+
+def _fetch_failed(status: str) -> None:
+    _fetch_failures[status] += 1
+    if _prometheus_fetch is not None:
+        try:
+            _prometheus_fetch.labels(status=status).inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+
+
+def fetch_failure_counts() -> dict[str, int]:
+    return dict(_fetch_failures)
+
+
 async def fetch_receipt(receipt_id: str, api_key: str) -> bytes:
     status = 0
     for delay in RECEIPT_FETCH_DELAYS:
@@ -488,9 +554,11 @@ async def fetch_receipt(receipt_id: str, api_key: str) -> bytes:
         try:
             status, body = await _get(f"/v1/aci/receipts/{receipt_id}", {"Authorization": f"Bearer {api_key}"})
         except httpx.HTTPError as error:
+            _fetch_failed(type(error).__name__)
             raise Rejected("receipt_fetch_failed", f"receipt fetch failed ({type(error).__name__})") from error
         if status == 200:
             return body
+        _fetch_failed(str(status))
         if status != 404:
             break
     raise Rejected("receipt_fetch_failed", f"receipt fetch status {status}")
@@ -507,9 +575,25 @@ class AttestationCache:
         self._failure: Rejected | None = None
         self._retry_at = 0.0
         self._lock: asyncio.Lock | None = None
+        self._attested: dict[str, GatewayAttestation] = {}  # keysets attested earlier, until their not_after
 
     def clear(self) -> None:
         self._value, self._failure, self._retry_at = None, None, 0.0
+        self._attested.clear()
+
+    async def for_keyset(self, digest: object) -> GatewayAttestation:
+        """The current attestation, or an earlier one of ours for ``digest`` whose keyset has not expired.
+
+        A long stream's receipt can name the keyset that was current when it was sent, after the cache has
+        moved on; it is still a keyset this gateway attested with its own nonce.
+        """
+        current = await self.get()
+        if digest == current.keyset_digest or not isinstance(digest, str):
+            return current
+        earlier = self._attested.get(digest)
+        if earlier is not None and self._clock() < earlier.not_after:
+            return earlier
+        return current
 
     async def get(self) -> GatewayAttestation:
         if self._lock is None:
@@ -527,6 +611,10 @@ class AttestationCache:
                 self._value, self._failure, self._retry_at = None, rejected, now + ATTESTATION_RETRY_AFTER
                 raise
             self._value, self._failure = value, None
+            self._attested = {digest: earlier for digest, earlier in self._attested.items() if now < earlier.not_after}
+            self._attested[value.keyset_digest] = value
+            while len(self._attested) > 8:
+                self._attested.pop(next(iter(self._attested)))
             return value
 
 
@@ -599,6 +687,14 @@ def with_aci_verified(body: bytes) -> bytes:
     return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _named_keyset(body: bytes) -> object:
+    try:
+        document = parse_json(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return document.get("workload_keyset_digest") if isinstance(document, dict) else None
+
+
 async def verify_capture(capture: Capture, api_key: str, attestations: AttestationCache | None = None,
                          receipt_fetch: Callable[[str, str], Awaitable[bytes]] | None = None,
                          clock: Callable[[], float] = time.time) -> tuple[str, str]:
@@ -616,8 +712,8 @@ async def verify_capture(capture: Capture, api_key: str, attestations: Attestati
             return "receipt_id_missing", "no x-receipt-id header"
         if not RECEIPT_ID.fullmatch(capture.receipt_id):
             return "receipt_malformed", "x-receipt-id has an unexpected form"
-        gateway = await (attestations or ATTESTATIONS).get()
         body = await (receipt_fetch or fetch_receipt)(capture.receipt_id, api_key)
+        gateway = await (attestations or ATTESTATIONS).for_keyset(_named_keyset(body))
         verify_receipt(body, gateway, Expectation(
             receipt_id=capture.receipt_id, endpoint=capture.endpoint, model=capture.model,
             request_sha256=capture.request_sha256, response_sha256=capture.response_sha256,
@@ -665,17 +761,27 @@ async def drain() -> None:
 class ObservedStream(httpx.AsyncByteStream):
     """Passes every chunk on at once; hashes it; schedules verification once the body has ended.
 
-    The OpenAI SDK stops reading a stream at ``[DONE]`` and closes the response without reading to its end, so
-    the body's end has not been seen yet. On close, the rest is read (at most ``DRAIN_BYTES`` within
-    ``DRAIN_SECONDS``): after ``[DONE]`` that is nothing but the end of the body. A consumer that closes in the
-    middle of a generation (a client that went away) leaves more than that, and the capture stays incomplete.
+    Completeness is decided in the read path, never inferred: the body is complete only when the inner stream
+    raised ``StopAsyncIteration``. A read that raised (a broken connection, a cancelled task) marks the capture
+    failed for good, and it is recorded ``capture_incomplete`` without any receipt fetch.
+
+    The OpenAI SDK stops reading a stream at ``[DONE]`` and closes the response without reading its end. Only
+    then, or when a non-stream body has delivered its whole ``Content-Length``, does close read what is left (at
+    most ``DRAIN_BYTES`` within ``DRAIN_SECONDS``: after ``[DONE]`` that is just the end of the body). A consumer
+    that closes in the middle of an answer (a client that went away) gets the connection closed at once, so
+    RedPill stops generating, and the capture stays incomplete.
     """
 
-    def __init__(self, inner: httpx.AsyncByteStream, capture: Capture, on_done: Callable[[Capture], None]) -> None:
+    def __init__(self, inner: httpx.AsyncByteStream, capture: Capture, on_done: Callable[[Capture], None],
+                 content_length: int | None = None) -> None:
         self._inner = inner
         self._capture = capture
         self._on_done = on_done
+        self._content_length = content_length
         self._iterator: AsyncIterator[bytes] | None = None
+        self._read = 0
+        self._tail = b""
+        self._failed = False
         self._done = False
 
     def _finish(self) -> None:
@@ -683,32 +789,52 @@ class ObservedStream(httpx.AsyncByteStream):
             self._done = True
             self._on_done(self._capture)
 
+    async def _next(self) -> bytes | None:
+        """The next chunk, None at the end of the body; a read that raises marks the capture failed."""
+        assert self._iterator is not None
+        try:
+            chunk = await self._iterator.__anext__()
+        except StopAsyncIteration:
+            self._capture.completed = not self._failed
+            return None
+        except BaseException:
+            self._failed = True
+            raise
+        self._capture.update(chunk)
+        self._read += len(chunk)
+        self._tail = (self._tail + chunk)[-64:]
+        return chunk
+
     async def __aiter__(self) -> AsyncIterator[bytes]:
         self._iterator = self._inner.__aiter__()
-        async for chunk in self._iterator:
-            self._capture.update(chunk)
+        while (chunk := await self._next()) is not None:
             yield chunk
-        self._capture.completed = True
         self._finish()
 
+    def _at_end(self) -> bool:
+        """Whether the body has delivered all of its content, so only its end is left to read."""
+        if self._content_length is not None:
+            return self._read >= self._content_length
+        return self._capture.stream and self._tail.rstrip().endswith(b"data: [DONE]")
+
     async def _drain(self) -> None:
-        if self._iterator is None:
-            return
         read = 0
-        async for chunk in self._iterator:
+        while (chunk := await self._next()) is not None:
             read += len(chunk)
             if read > DRAIN_BYTES:
+                self._failed = True
+                self._capture.completed = False
                 return
-            self._capture.update(chunk)
-        self._capture.completed = True
 
     async def aclose(self) -> None:
         try:
-            if not self._capture.completed and not self._done:
+            if (self._iterator is not None and not self._capture.completed and not self._failed
+                    and not self._done and self._at_end()):
                 try:
                     await asyncio.wait_for(self._drain(), DRAIN_SECONDS)
-                except Exception:  # noqa: BLE001 -- the capture stays incomplete
-                    pass
+                except Exception:  # noqa: BLE001 -- _next marked the capture failed
+                    self._failed = True
+                    self._capture.completed = False
         finally:
             try:
                 await self._inner.aclose()
@@ -794,6 +920,11 @@ def _refusal(request: httpx.Request) -> httpx.Response:
                           content=_FAILED_BODY, request=request)
 
 
+def _content_length(response: httpx.Response) -> int | None:
+    value = response.headers.get("content-length")
+    return int(value) if value is not None and value.isdigit() else None
+
+
 def _covered(request: httpx.Request) -> bool:
     return request.method == "POST" and request.url.host == HOST and request.url.path in COVERED_PATHS
 
@@ -847,7 +978,8 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
         except Exception:  # noqa: BLE001 -- recorded below as an unattested connection
             capture.connection_spki_sha256 = None
         if not self._enforce:
-            response.stream = ObservedStream(response.stream, capture, lambda done: schedule(done, self._api_key))
+            response.stream = ObservedStream(response.stream, capture, lambda done: schedule(done, self._api_key),
+                                             _content_length(response))
             return response
         if response.status_code >= 400:
             # An error answer carries no content to vouch for; the client gets the error.
