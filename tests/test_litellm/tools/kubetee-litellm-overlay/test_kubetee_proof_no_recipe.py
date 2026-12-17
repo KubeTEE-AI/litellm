@@ -194,11 +194,28 @@ def test_the_request_url_decides_the_recipe(path: str, body: dict, route: str | 
     data = _data({"model": "m", **body}, path)
     assert kp.proof_route(data) == route
     assert kp.has_proof_recipe(data) is (route is not None)
-    # The same answer whatever the body holds at that moment (upstream's image
-    # endpoint adds `messages` before the pre-call hook and pops it afterwards).
+    # Off the chat paths, the same answer whatever the body holds (upstream's
+    # image endpoint adds `messages` before the pre-call hook and pops it
+    # afterwards). On a chat path the chat recipe needs a `messages` list.
     without = {k: v for k, v in data.items() if k != "messages"}
-    if route in (None, kp.ROUTE_CHAT):
-        assert kp.proof_route(without) == route
+    if route is None:
+        assert kp.proof_route(without) is None
+    if route == kp.ROUTE_CHAT:
+        assert kp.proof_route(without) is None
+        assert kp.proof_route({**without, "messages": None}) is None
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("body", [{}, {"input": "x"}, {"messages": None}, {"messages": "q"}],
+                         ids=["model only", "input", "null messages", "string messages"])
+def test_a_chat_path_without_a_messages_list_gets_no_proof(path: str, body: dict) -> None:
+    data = _data({"model": "m", **body}, path)
+    assert kp.proof_route(data) is None
+    _install_seams()
+    # The hook runs with no response (an error response) and with one.
+    for response in (None, {"choices": []}):
+        proof = _hook(data, response, {"x-kubetee-proof": "1"})
+        assert _proof_headers(proof) == {"X-KubeTEE-Proof-Error": kp.PROOF_ERROR_NO_RECIPE}
 
 
 def test_without_a_url_the_body_shape_decides() -> None:

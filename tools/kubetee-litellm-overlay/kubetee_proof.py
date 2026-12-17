@@ -119,9 +119,11 @@ def proof_route(data: Any, response: Any = None) -> str | None:
     The request URL decides, so the answer is the same before and after the
     call whatever the body holds at that moment: upstream's image endpoint adds
     `messages` for its pre-call hook and removes it afterwards, and a client
-    can add a `messages` field to any body. Without a URL (a hook called
-    directly, not through the proxy) the body shape decides, as before: a
-    decision body, else a chat `messages` list.
+    can add a `messages` field to any body. A chat path takes the chat recipe
+    only with a chat `messages` list: without one the recipe would sign
+    {messages: null, model}, one digest for every such request. Without a URL
+    (a hook called directly, not through the proxy) the body shape decides, as
+    before: a decision body, else a chat `messages` list.
     """
     request = data if isinstance(data, Mapping) else None
     decision = decision_route(request, response)
@@ -129,7 +131,7 @@ def proof_route(data: Any, response: Any = None) -> str | None:
         return decision
     path = _request_path(request)
     if path is not None:
-        return ROUTE_CHAT if path.endswith(_CHAT_PATH_SUFFIXES) else None
+        return ROUTE_CHAT if path.endswith(_CHAT_PATH_SUFFIXES) and has_chat_messages(request) else None
     return ROUTE_CHAT if has_chat_messages(request) else None
 
 

@@ -344,6 +344,9 @@ async def test_a_client_messages_field_buys_no_chat_proof_on_embeddings(gateway,
 # served response, or with None where the call fails (no video backend here).
 _AGREEMENT = [
     ("POST", "/v1/chat/completions", CHAT, "chat"),
+    ("POST", "/v1/chat/completions", {**CHAT, "stream": True}, "chat"),
+    ("POST", "/v1/chat/completions", {**CHAT, "model": FAILING}, "chat"),
+    ("POST", "/v1/messages", {"model": SERVED, "max_tokens": 8, "messages": [{"role": "user", "content": "q"}]}, "chat"),
     ("POST", "/v1/embeddings", {"model": EMBED, "input": "hi", "messages": [{"role": "user", "content": "q"}]}, None),
     ("POST", "/v1/embeddings", {"model": EMBED, "input": "hi", "questions": {"a": {}}, "state": "s"}, None),
     ("GET", "/v1/videos/video_unit_test_1", None, None),
@@ -352,7 +355,7 @@ _AGREEMENT = [
 
 
 @pytest.mark.parametrize("method, path, body, route", _AGREEMENT,
-                         ids=["chat", "embeddings+messages", "embeddings+decision body", "video status",
+                         ids=["chat", "chat streamed", "chat backend error", "messages", "embeddings+messages", "embeddings+decision body", "video status",
                               "video download"])
 async def test_the_pre_call_and_response_hooks_agree_on_the_recipe(gateway, monkeypatch, method, path, body, route):
     monkeypatch.setattr(att, "_fresh_mint_limiter", Limiter(allowed=True))
@@ -375,6 +378,25 @@ async def test_the_pre_call_and_response_hooks_agree_on_the_recipe(gateway, monk
 
     assert answers["pre"] == [route]
     assert answers["response"] == [route]
+
+
+@pytest.mark.parametrize("body", [{"model": SERVED}, {"model": SERVED, "input": "x"}], ids=["model only", "input"])
+async def test_a_chat_request_without_messages_gets_no_proof(gateway, monkeypatch, body):
+    statements: list[dict] = []
+    real = kubetee_proof.proof_headers
+
+    def spy(**kwargs):
+        statements.append(kwargs)
+        return real(**kwargs)
+
+    monkeypatch.setattr(kubetee_proof, "proof_headers", spy)
+
+    response = await _call("POST", "/v1/chat/completions", body, headers={"X-KubeTEE-Proof": "1"})
+
+    assert 400 <= response.status_code < 500, response.text
+    assert statements == []
+    assert response.headers["x-kubetee-proof-error"] == kubetee_proof.PROOF_ERROR_NO_RECIPE
+    assert "x-kubetee-proof-statement" not in response.headers
 
 
 def test_the_mark_is_the_call_id_once():
