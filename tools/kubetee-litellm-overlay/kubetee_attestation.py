@@ -92,6 +92,13 @@ import kubetee_proof
 
 from litellm.integrations.custom_logger import CustomLogger
 
+# Opt-in backend evidence verification and connection key pinning (kubetee_backend_pin). Loaded only when
+# the gateway sets KUBETEE_BACKEND_PIN; without it the router pre-call step and the evidence path below run
+# exactly as before.
+_BACKEND_PIN: Any = None
+if os.environ.get("KUBETEE_BACKEND_PIN") is not None:
+    import kubetee_backend_pin as _BACKEND_PIN
+
 # kubetee.attestation.v2 only (zero-operator trust). The report_data binds a
 # per-boot in-guest generated key and the possession proof signs the
 # quote-bound value under that key. Legacy v1 (KBS-released keyset + SHA-256
@@ -485,6 +492,8 @@ async def _backend_evidence(
         entry["_minted_monotonic"] = time.monotonic()
         entry["_source"] = "fresh-nonce"
         await _observe_backend_evidence(key, entry)  # fresh verify (breaker)
+        if _BACKEND_PIN is not None:
+            _BACKEND_PIN.observe_fresh(api_base, entry, nonce)  # behind the request; records only
         return entry
     entry = _backend_quotes.get(key)
     if entry is not None and (time.monotonic() - entry["_minted_monotonic"]) < _BACKEND_QUOTE_TTL_S:
@@ -2726,12 +2735,19 @@ class KubeTEEAttestationLogger(CustomLogger):
         )
 
     async def async_pre_call_check(self, deployment: dict, parent_otel_span: Any = None) -> dict | None:
-        """Router hop check: a verification stream is not continued on another provider."""
+        """Router hop check: a verification stream is not continued on another provider.
+
+        With KUBETEE_BACKEND_PIN set, also the backend evidence check of this attempt (kubetee_backend_pin).
+        """
         refuse_provider_switch(deployment)
+        if _BACKEND_PIN is not None:
+            await _BACKEND_PIN.check_deployment(deployment)
         return None
 
     def pre_call_check(self, deployment: dict) -> dict | None:
         refuse_provider_switch(deployment)
+        if _BACKEND_PIN is not None:
+            _BACKEND_PIN.check_deployment_sync(deployment)
         return None
 
     async def async_post_call_response_headers_hook(

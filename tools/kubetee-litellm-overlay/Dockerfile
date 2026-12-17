@@ -47,6 +47,19 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476a
     && rm -f /tmp/gamma-hotkey-sdk-requirements.txt
 COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
 
+# The TDX quote verification library of kubetee_tdx_quote.py (dcap-qvl, one
+# compiled extension, no Python dependencies), hash-pinned and in its own target
+# after base site-packages, like the SDK above. It is imported only by a gateway
+# that sets KUBETEE_BACKEND_PIN.
+COPY backend_pin/requirements.txt /tmp/backend-pin-requirements.txt
+RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --target /opt/kubetee-backend-pin \
+      --python /app/.venv/bin/python \
+      --require-hashes --no-deps \
+      --requirement /tmp/backend-pin-requirements.txt \
+    && rm -f /tmp/backend-pin-requirements.txt
+COPY backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-backend-pin.pth
+
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
 # kubetee_binding.py: the kubetee.attestation.v1 report_data construction
@@ -111,6 +124,12 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 #   the field and reason without backend paths, tracebacks, engine/provider
 #   names, internal rows or fallback narration, carry request_id (the call id,
 #   logged without error text), and x-litellm-model-api-base/-name are dropped.
+# kubetee_backend_pin.py, kubetee_tdx_quote.py: opt-in (KUBETEE_BACKEND_PIN=
+#   report|enforce); the gateway verifies each KubeTEE backend's TDX evidence
+#   against Intel collateral and a stated TCB policy and compares the key of
+#   every connection to that backend with the keyset the evidence binds. report
+#   records only; the entrypoint asserts the setting and the attachment.
+COPY kubetee_backend_pin.py kubetee_tdx_quote.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
