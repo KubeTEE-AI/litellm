@@ -3,7 +3,8 @@
 What it checks, per request on a RedPill row (chat completions, completions, embeddings; streams too):
 
 1. The gateway's ACI attestation, ``GET /v1/aci/attestation?nonce=<64 hex>`` (public, no key), fetched with a
-   fresh nonce and cached for ``GATEWAY_TTL`` seconds, never past the keyset's ``not_after``. The keyset digest
+   fresh nonce and cached for ``GATEWAY_TTL`` seconds, never past the keyset's ``not_after``; a receipt verifies only
+   if its request was sent while its keyset was attested as current (``verify_receipt``). The keyset digest
    is ``sha256:`` over the RFC 8785 (JCS) form of ``attestation.workload_keyset``; the TDX quote's REPORTDATA must
    be ``SHA-256({"keyset_digest":…,"nonce":…,"purpose":"aci.report_data.v1"}) || 0^32``, read from the quote
    bytes themselves and from both served copies (``report_data``, ``evidence.quote_report_data``). The keyset must
@@ -49,7 +50,7 @@ import ssl
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 import httpx
@@ -60,6 +61,7 @@ API_VERSION: Final = "aci/1"
 REPORT_DATA_PURPOSE: Final = "aci.report_data.v1"
 COVERED_PATHS: Final = frozenset({"/v1/chat/completions", "/v1/completions", "/v1/embeddings"})
 GATEWAY_TTL: Final = 300  # seconds an attestation result covers, cut short by the keyset's not_after
+MAX_STREAM_SECONDS: Final = 3_600  # the RedPill rows' timeout: the longest a request can run before its receipt
 SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
 ATTESTATION_RETRY_AFTER: Final = 30  # a failed attestation fetch is not retried for this long
 RECEIPT_FETCH_DELAYS: Final = (0.0, 0.25, 1.0)  # a receipt can lag the last byte by a moment
@@ -268,6 +270,13 @@ class GatewayAttestation:
     attested_at: float
     valid_until: float
     quote_verified: bool = False  # TDX quote signature, collateral and measurements: not checked here
+    first_attested_at: float | None = None  # earliest fresh attestation of this keyset by this cache
+
+    @property
+    def current_since(self) -> float:
+        return self.attested_at if self.first_attested_at is None else self.first_attested_at
+
+
 
 
 def report_data(keyset_digest: str, nonce_hex: str) -> bytes:
@@ -401,10 +410,13 @@ def verify_receipt(body: bytes, gateway: GatewayAttestation, expected: Expectati
         raise Rejected("tls_key_not_attested", "connection TLS key not captured")
     if connection not in gateway.tls_spki_sha256:
         raise Rejected("tls_key_not_attested", "connection TLS key is not in the attested keyset")
-    # What the attestation vouches for is the keyset, until its not_after: a request sent while that keyset was
-    # valid is covered however long its stream ran. The receipt's keyset must be an attested one (below).
-    if expected.sent_at >= gateway.not_after:
-        raise Rejected("attestation_failed", "request sent after the keyset's not_after")
+    # The request must have been sent while this keyset was attested as current: no later than its last fresh
+    # attestation's ``valid_until`` (``GATEWAY_TTL`` after it, never past ``not_after``), so a keyset RedPill has
+    # rotated away from stops covering new requests within the TTL. How long the stream then ran does not matter;
+    # a request sent before the keyset's first attestation is covered for one row timeout (long streams).
+    earliest = gateway.current_since - MAX_STREAM_SECONDS - SERVED_AT_SKEW
+    if not earliest <= expected.sent_at < min(gateway.valid_until, gateway.not_after):
+        raise Rejected("attestation_failed", "request not sent while this keyset was attested as current")
     try:
         receipt = parse_json(body)
     except (ValueError, UnicodeDecodeError) as error:
@@ -575,23 +587,24 @@ class AttestationCache:
         self._failure: Rejected | None = None
         self._retry_at = 0.0
         self._lock: asyncio.Lock | None = None
-        self._attested: dict[str, GatewayAttestation] = {}  # keysets attested earlier, until their not_after
+        self._attested: dict[str, GatewayAttestation] = {}  # last attestation per keyset, while a stream may need it
 
     def clear(self) -> None:
         self._value, self._failure, self._retry_at = None, None, 0.0
         self._attested.clear()
 
     async def for_keyset(self, digest: object) -> GatewayAttestation:
-        """The current attestation, or an earlier one of ours for ``digest`` whose keyset has not expired.
+        """The current attestation, or the last one of ours for ``digest``.
 
-        A long stream's receipt can name the keyset that was current when it was sent, after the cache has
-        moved on; it is still a keyset this gateway attested with its own nonce.
+        A long stream's receipt can name the keyset that was current when it was sent, after the cache has moved
+        on. That attestation covers only requests sent before its ``valid_until`` (``verify_receipt``), so the
+        receipt's choice of keyset cannot stretch an old keyset past the time it was attested as current.
         """
         current = await self.get()
         if digest == current.keyset_digest or not isinstance(digest, str):
             return current
         earlier = self._attested.get(digest)
-        if earlier is not None and self._clock() < earlier.not_after:
+        if earlier is not None and self._clock() < _kept_until(earlier):
             return earlier
         return current
 
@@ -610,12 +623,20 @@ class AttestationCache:
             except Rejected as rejected:
                 self._value, self._failure, self._retry_at = None, rejected, now + ATTESTATION_RETRY_AFTER
                 raise
+            previous = self._attested.get(value.keyset_digest)
+            if previous is not None and now < _kept_until(previous):
+                value = replace(value, first_attested_at=previous.current_since)
             self._value, self._failure = value, None
-            self._attested = {digest: earlier for digest, earlier in self._attested.items() if now < earlier.not_after}
+            self._attested = {digest: earlier for digest, earlier in self._attested.items() if now < _kept_until(earlier)}
             self._attested[value.keyset_digest] = value
             while len(self._attested) > 8:
                 self._attested.pop(next(iter(self._attested)))
             return value
+
+
+def _kept_until(attestation: GatewayAttestation) -> float:
+    """A request sent before ``valid_until`` may run one row timeout, then wait for its receipt."""
+    return min(attestation.valid_until + MAX_STREAM_SECONDS + SERVED_AT_SKEW, float(attestation.not_after))
 
 
 ATTESTATIONS: Final = AttestationCache()

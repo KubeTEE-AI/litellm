@@ -304,6 +304,46 @@ async def test_a_receipt_on_a_keyset_attested_before_a_rotation_still_verifies()
     assert await cache.for_keyset(real.keyset_digest) is real
 
 
+def test_a_rotated_away_keyset_does_not_cover_requests_sent_after_its_last_attestation():
+    """A keyset RedPill stopped serving (rotation, revocation) covers no request sent after its valid_until,
+    even though its not_after is far ahead."""
+    gateway = real_gateway(served_at(FIRST) - receipts.GATEWAY_TTL - 10)  # last attested, then rotated away
+    assert gateway.not_after > served_at(FIRST)
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST)) == "attestation_failed"
+
+
+async def test_the_cache_keeps_an_earlier_keyset_only_while_a_stream_sent_under_it_can_run():
+    now = [float(served_at(FIRST) - 1)]
+
+    async def rotated(nonce: str) -> bytes:
+        return synthetic_attestation(synthetic_keyset(), nonce)
+
+    cache = receipts.AttestationCache(fetch=rotated, clock=lambda: now[0])
+    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    cache._value = real
+    cache._attested[real.keyset_digest] = real
+    now[0] = real.valid_until + receipts.MAX_STREAM_SECONDS + receipts.SERVED_AT_SKEW
+    current = await cache.get()
+    assert current.keyset_digest != real.keyset_digest
+    assert await cache.for_keyset(real.keyset_digest) is current
+    assert real.keyset_digest not in cache._attested
+
+
+async def test_a_refresh_of_the_same_keyset_keeps_when_it_was_first_attested():
+    now = [100.0]
+    keyset = synthetic_keyset()
+
+    async def same(nonce: str) -> bytes:
+        return synthetic_attestation(keyset, nonce)
+
+    cache = receipts.AttestationCache(fetch=same, clock=lambda: now[0])
+    first = await cache.get()
+    now[0] += receipts.GATEWAY_TTL + 1
+    second = await cache.get()
+    assert second is not first and second.keyset_digest == first.keyset_digest
+    assert second.current_since == first.attested_at == 100.0
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("model", "z-ai/other"), ("endpoint", "/v1/embeddings"), ("receipt_id", "rcpt-000000000000000000000000"),
 ])
