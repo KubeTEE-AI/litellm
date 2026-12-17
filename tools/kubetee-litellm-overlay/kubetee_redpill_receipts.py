@@ -74,6 +74,7 @@ TDX_V4_REPORT_DATA: Final = slice(48 + 520, 48 + 584)  # header, then TD report 
 RECEIPT_ID: Final = re.compile(r"rcpt-[0-9a-f]{8,64}")
 SESSION_ID: Final = re.compile(r"[0-9a-f]{64}")
 HEX64: Final = re.compile(r"[0-9a-f]{64}")
+MODEL_LABEL: Final = re.compile(r"[A-Za-z0-9._:/@+-]{1,128}")
 
 ENFORCE_ENV: Final = "KUBETEE_REDPILL_RECEIPTS_ENFORCE"
 
@@ -90,7 +91,8 @@ NOT_APPLICABLE: Final = "not_applicable_status"  # RedPill answered an error sta
 OUTCOMES: Final = (
     VERIFIED,
     NOT_APPLICABLE,
-    "not_covered",  # a request the transport cannot capture (sync client)
+    "not_covered",  # a request the transport cannot capture (sync client, an endpoint without receipts)
+    "unexpected_status",  # a success status other than 200, or a redirect: no receipt is checked for it
     "capture_incomplete",  # the body was not read to its end, or arrived content-encoded
     "receipt_id_missing",
     "receipt_fetch_failed",
@@ -146,7 +148,9 @@ def record(model: str | None, outcome: str, reason: str) -> None:
     if outcome not in OUTCOMES:
         outcome, reason = "verifier_error", "unknown outcome"
     _counts[outcome] += 1
-    label = model if isinstance(model, str) and len(model) <= 128 else "unknown"
+    # The model comes from the row (LiteLLM writes the deployment's model into the body); the character set
+    # keeps a log line on one line and the metric label printable even so.
+    label = model if isinstance(model, str) and MODEL_LABEL.fullmatch(model) else "unknown"
     if _prometheus is not None:
         try:
             _prometheus.labels(model=label, outcome=outcome).inc()
@@ -600,8 +604,10 @@ async def verify_capture(capture: Capture, api_key: str, attestations: Attestati
                          clock: Callable[[], float] = time.time) -> tuple[str, str]:
     """(outcome, reason) for a captured exchange. Never raises."""
     try:
-        if capture.status != 200:
+        if capture.status is not None and capture.status >= 400:
             return NOT_APPLICABLE, f"status {capture.status}"
+        if capture.status != 200:
+            return "unexpected_status", f"status {capture.status}"
         if not capture.completed:
             return "capture_incomplete", "response body not read to its end"
         if capture.content_encoding not in (None, "", "identity"):
@@ -792,6 +798,11 @@ def _covered(request: httpx.Request) -> bool:
     return request.method == "POST" and request.url.host == HOST and request.url.path in COVERED_PATHS
 
 
+def _uncovered_upstream_call(request: httpx.Request) -> bool:
+    """A call to RedPill that carries no checked receipt (anything but listing models)."""
+    return request.url.host == HOST and not (request.method == "GET" and request.url.path == "/v1/models")
+
+
 class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
     """The RedPill rows' async transport: captures each covered exchange and verifies its receipt."""
 
@@ -805,6 +816,10 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if not _covered(request):
+            if _uncovered_upstream_call(request):
+                record(None, "not_covered", "endpoint without a checked receipt")
+                if self._enforce:
+                    return _refusal(request)
             return await super().handle_async_request(request)
         body = await request.aread()
         if self._enforce:
@@ -834,10 +849,15 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
         if not self._enforce:
             response.stream = ObservedStream(response.stream, capture, lambda done: schedule(done, self._api_key))
             return response
-        if response.status_code != 200:
+        if response.status_code >= 400:
+            # An error answer carries no content to vouch for; the client gets the error.
             response.stream = ObservedStream(response.stream, capture, lambda done: record(
                 done.model, NOT_APPLICABLE, f"status {done.status}"))
             return response
+        if response.status_code != 200:
+            await response.aclose()
+            record(capture.model, "unexpected_status", f"status {response.status_code}")
+            return _refusal(request)
         if stream:
             response.stream = EnforcedStream(response.stream, capture, self._verify)
             return response

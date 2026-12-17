@@ -371,6 +371,8 @@ async def test_verify_capture_passes_a_real_exchange_and_names_what_is_not_verif
     ({"completed": False}, "capture_incomplete"),
     ({"content_encoding": "gzip"}, "capture_incomplete"),
     ({"status": 429}, receipts.NOT_APPLICABLE),
+    ({"status": 204}, "unexpected_status"),
+    ({"status": 302}, "unexpected_status"),
 ])
 async def test_verify_capture_outcomes_before_any_fetch(overrides, outcome):
     async def never(*_: Any) -> bytes:
@@ -650,6 +652,33 @@ async def test_uncovered_paths_and_hosts_pass_through(network, recorded):
         await receipts.drain()
     assert recorded == []
     assert all(request.headers.get("accept-encoding") != "identity" for request in upstream.requests)
+    async with client(enforce=False) as http:
+        assert (await http.post("/images/generations", json=CHAT)).status_code == 200
+    assert recorded == [(None, "not_covered", "endpoint without a checked receipt")]
+
+
+async def test_enforce_refuses_redpill_calls_without_a_checked_receipt(network, recorded):
+    upstream, _ = network(COMPLETION)
+    async with client(enforce=True) as http:
+        assert (await http.get("/models")).status_code == 200
+        response = await http.post("/images/generations", json=CHAT)
+    assert response.status_code == 502 and response.headers["x-should-retry"] == "false"
+    assert [request.url.path for request in upstream.requests] == ["/v1/models"]
+
+
+async def test_enforce_refuses_a_success_status_other_than_200(network, recorded):
+    network(COMPLETION, status=203)
+    async with client(enforce=True) as http:
+        response = await http.post("/chat/completions", json=CHAT)
+    assert response.status_code == 502
+    assert recorded[-1][1] == "unexpected_status"
+
+
+def test_the_model_label_is_printable_and_bounded(caplog):
+    caplog.set_level(logging.INFO, logger="kubetee.redpill_receipts")
+    receipts.record("bad\nmodel=x outcome=forged", "receipt_id_missing", "no x-receipt-id header")
+    receipts.record("z" * 129, "receipt_id_missing", "no x-receipt-id header")
+    assert caplog.text.count("model=unknown") == 2 and "forged" not in caplog.text
 
 
 async def test_enforce_holds_a_non_stream_answer_and_adds_aci_verified(network, recorded):
