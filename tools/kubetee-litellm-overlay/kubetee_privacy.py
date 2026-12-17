@@ -1105,7 +1105,7 @@ def settings_logging_violations(settings: Mapping[str, object]) -> list[str]:
 
 
 def install_proxy_server(module: Any) -> None:
-    """One installer per module: ``after_import`` keeps the first callback registered for a module."""
+    """The proxy module's patches of this file, installed together."""
     install_alerting_loader(module)
     install_config_write_refusal(module)
     install_serving_signal(module)

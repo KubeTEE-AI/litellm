@@ -1,8 +1,11 @@
-"""Run a callback on a module right after it executes, before any importer binds its names.
+"""Run callbacks on a module right after it executes, before any importer binds its names.
 
 Shared by the overlay's import-time patches (kubetee_code_guard,
-kubetee_metrics_auth). sitecustomize installs them at interpreter start, so
-the finder sits in front of the path finders before LiteLLM imports anything.
+kubetee_metrics_auth, kubetee_privacy, kubetee_client_tls, ...). sitecustomize
+installs them at interpreter start, so the finder sits in front of the path
+finders before LiteLLM imports anything. Several overlay modules may patch the
+same LiteLLM module: one finder per module name holds every callback and runs
+them in the order they were registered.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from typing import Any
 class _AfterImport(importlib.abc.MetaPathFinder):
     def __init__(self, module_name: str, callback: Callable[[Any], object]) -> None:
         self.module_name = module_name
-        self.callback = callback
+        self.callbacks = [callback]
 
     def find_spec(self, fullname: str, path: Any, target: Any = None) -> importlib.machinery.ModuleSpec | None:
         if fullname != self.module_name:
@@ -33,7 +36,8 @@ class _AfterImport(importlib.abc.MetaPathFinder):
             execute(module)
             if finder in sys.meta_path:
                 sys.meta_path.remove(finder)
-            finder.callback(module)
+            for callback in finder.callbacks:
+                callback(module)
 
         loader.exec_module = exec_module  # type: ignore[method-assign]
         return spec
@@ -45,5 +49,9 @@ def after_import(module_name: str, callback: Callable[[Any], object]) -> None:
     if module is not None:
         callback(module)
         return
-    if not any(isinstance(finder, _AfterImport) and finder.module_name == module_name for finder in sys.meta_path):
-        sys.meta_path.insert(0, _AfterImport(module_name, callback))
+    for finder in sys.meta_path:
+        if isinstance(finder, _AfterImport) and finder.module_name == module_name:
+            if callback not in finder.callbacks:
+                finder.callbacks.append(callback)
+            return
+    sys.meta_path.insert(0, _AfterImport(module_name, callback))

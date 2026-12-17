@@ -83,6 +83,7 @@ def test_the_entrypoint_assertion_lines_are_found():
         "assert_download_gate(_app)",
         "assert_hotkey_auth(_app)",
         "redpill_tee.assert_installed()",
+        "kubetee_client_tls.assert_installed()",
     ):
         assert call in proxy[0], call
     assert any("kubetee_code_guard.assert_installed()" in code for code in codes), codes
