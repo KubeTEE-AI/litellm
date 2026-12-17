@@ -21,6 +21,17 @@
 # The AMD64 build resolves and records the matching child image digest.
 # From 1.112 upstream publishes only ghcr.io/berriai/litellm (litellm-database
 # stopped after 1.110.4); it carries prisma and pgbouncer and runs as 65532.
+#
+# The build is reproducible: build-image.sh gives the same image digest for the
+# same commit (README.md, "Rebuild a release and compare its digest"). Three
+# things in this file keep it so:
+#   - every COPY sets the file mode, so the umask of the checkout does not
+#     reach the image;
+#   - uv installs with --no-cache, so its cache (random directory names,
+#     index responses that change over time) is not left in the layer, and
+#     no path is left whose content depends on the order wheels install in;
+#   - nothing here reads the clock, the network beyond hash-pinned wheels, or
+#     an unpinned image.
 ARG BASE_TAG=1.112.7
 ARG BASE_DIGEST=sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478
 FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
@@ -38,14 +49,24 @@ USER root
 # The Gamma SDK target holds only closure packages absent from this exact base.
 # Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter
 # startup, preserving inherited versions. This adds imports, not middleware wiring.
-COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
+#
+# eth-abi, eth-rlp and hexbytes each ship a top-level docs/ directory (Sphinx
+# sources, nothing imports them) with different files under the same names. uv
+# installs wheels in parallel, so the last one to finish would decide the
+# content. The directory is removed, and check_install.py fails the build if
+# any other path is installed by several wheels with different content.
+COPY --chmod=0644 gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
 RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
+    --mount=type=bind,source=gamma_hotkey_sdk/check_install.py,target=/usr/local/bin/kubetee-check-install.py \
     uv pip install --target /opt/kubetee-gamma-sdk \
       --python /app/.venv/bin/python \
+      --no-cache \
       --require-hashes --no-deps \
       --requirement /tmp/gamma-hotkey-sdk-requirements.txt \
-    && rm -f /tmp/gamma-hotkey-sdk-requirements.txt
-COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
+    && rm -f /tmp/gamma-hotkey-sdk-requirements.txt \
+    && rm -rf /opt/kubetee-gamma-sdk/docs \
+    && /app/.venv/bin/python -B /usr/local/bin/kubetee-check-install.py /opt/kubetee-gamma-sdk
+COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
 
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
@@ -111,9 +132,8 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 #   the field and reason without backend paths, tracebacks, engine/provider
 #   names, internal rows or fallback narration, carry request_id (the call id,
 #   logged without error text), and x-litellm-model-api-base/-name are dropped.
-COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py /app/.venv/lib/python3.13/site-packages/
-COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
-RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
+COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

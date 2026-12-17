@@ -116,6 +116,68 @@ locally without login, publishing, or signing. Only pushes and manual dispatches
 on `kubetee-prod` publish and sign an image. Production deployment is always a
 separate, reviewed measured-allowlist and Fleet change.
 
+## Rebuild a release and compare its digest
+
+The image build is reproducible: the same commit gives the same image digest
+on any machine. `build-image.sh` is the one definition of the build. CI
+publishes with it, and you can run it yourself.
+
+You need `git`, `python3`, Docker with buildx, and `cosign` and `jq` to read
+the source commit from the signed provenance. The build runs for
+`linux/amd64`; on another host architecture Docker needs emulation for it.
+
+```bash
+IMAGE=ghcr.io/kubetee-ai/litellm-database:<tag>
+
+# 1. The commit the release was built from, read from its signed provenance.
+COMMIT="$(cosign verify-attestation --type slsaprovenance "$IMAGE" \
+  --certificate-identity https://github.com/KubeTEE-AI/litellm/.github/workflows/build-litellm-overlay.yaml@refs/heads/kubetee-prod \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  | jq -r '.payload | @base64d | fromjson | .predicate.invocation.configSource.uri | sub("^.*@"; "")')"
+
+# 2. That commit, from a clean clone.
+git clone https://github.com/KubeTEE-AI/litellm.git && cd litellm
+git checkout --detach "$COMMIT"
+
+# 3. Rebuild and compare with the published digest.
+tools/kubetee-litellm-overlay/build-image.sh compare "$IMAGE"
+```
+
+The last lines name both digests and say `SAME` or `DIFFERENT`; the exit
+status is 0 only when they are equal. The published digest is the one in the
+measured container policy and in `https://kubetee.ai/.well-known/tee-measurements.json`.
+
+What the script fixes, so that nothing outside the commit reaches the image:
+
+- BuildKit, pinned by digest, in its own builder (`kubetee-overlay-repro`).
+- `SOURCE_DATE_EPOCH`, the commit time: the image `created` field, its
+  history, and the time of every file the build adds.
+- BuildKit's `compatibility-version`, so a later BuildKit can still give the
+  same bytes.
+- No buildx provenance or SBOM attestation in the image; the release gets its
+  signature and provenance from cosign in the workflow.
+
+The Dockerfile does its part: the base image and the `uv` binary are pinned by
+digest, the wheels by hash, every `COPY` sets the file mode, and `uv` leaves
+no cache in the layer.
+
+To see what differs between two builds, write each one to an archive and
+compare them. The tool names the layer and the files:
+
+```bash
+tools/kubetee-litellm-overlay/build-image.sh oci /tmp/first.tar
+NO_CACHE=1 tools/kubetee-litellm-overlay/build-image.sh oci /tmp/second.tar
+python3 .github/scripts/kubetee_oci_diff.py /tmp/first.tar /tmp/second.tar
+```
+
+CI runs those two builds on every run and stops before anything is pushed if
+their digests differ.
+
+This holds from the first release built with `build-image.sh`. Earlier tags
+were pushed through the Docker engine, which compresses the layers again, so
+their digests cannot be rebuilt; their signature and provenance still tie
+them to a commit.
+
 ## Rollout coupling
 
 The measured container allowlist (`policy-litellm.rego` →
