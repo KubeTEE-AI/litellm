@@ -120,6 +120,9 @@ spec() {
         # Imports the real proxy with the sitecustomize hook (error text middleware).
         test_kubetee_error_text.py)
           NET=off ;;
+        # Fixture receipts and synthetic exchanges; the real router path with the network replaced.
+        test_kubetee_redpill_receipts.py)
+          NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;
       esac ;;

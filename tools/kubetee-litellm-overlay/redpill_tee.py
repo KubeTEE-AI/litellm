@@ -30,6 +30,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
+import kubetee_redpill_receipts
+
 
 @dataclass(frozen=True, slots=True)
 class PublicUpstream:
@@ -152,7 +154,15 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
         raise ValueError(upstream.error)
     _check_tee_label(upstream, deployment_tags(litellm_params), model)
     context = ssl.create_default_context(cafile=certifi.where())
-    if is_async:
+    if upstream is REDPILL:
+        # Captures the exact bytes and the x-receipt-id of each covered exchange and verifies its signed
+        # receipt (kubetee_redpill_receipts: observe mode unless KUBETEE_REDPILL_RECEIPTS_ENFORCE is on).
+        if is_async:
+            http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
+                verify=context, api_key=api_key))
+        else:
+            http = httpx.Client(transport=kubetee_redpill_receipts.UncoveredSyncTransport(verify=context))
+    elif is_async:
         transport = httpx.AsyncHTTPTransport(verify=context)
         http = httpx.AsyncClient(transport=transport)
     else:
@@ -587,6 +597,9 @@ def assert_installed() -> None:
     if missing:
         raise RuntimeError(f"redpill_tee: guard not installed in pid {os.getpid()}: {', '.join(missing)}")
     _probe_build_paths()
+    kubetee_redpill_receipts.assert_installed(build_public_upstream_client, {
+        "model_info": {"tags": [REDPILL.origin_tag, "tee"]},
+    })
 
 
 def stamp_charged_usage_cost(response: object) -> None:

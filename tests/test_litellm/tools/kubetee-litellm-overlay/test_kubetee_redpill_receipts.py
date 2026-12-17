@@ -1,0 +1,866 @@
+"""RedPill receipt-level verification (kubetee_redpill_receipts), observe and enforce.
+
+Real fixtures: six receipts RedPill signed on 2026-12-17 (five models and one stream) with the SHA-256 of the
+exact request and response bytes recorded at the time, and the gateway's ACI attestation fetched without a key
+with a known nonce. Neither holds request or response content or a key. Synthetic fixtures (a test Ed25519 key,
+a TDX v4 quote shell carrying the REPORTDATA) cover what the real ones cannot: other keysets, failed upstream
+results, and whole exchanges whose bytes the test controls.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import datetime
+import hashlib
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.x509.oid import NameOID
+
+OVERLAY = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay"
+sys.path.insert(0, str(OVERLAY))
+
+import kubetee_redpill_receipts as receipts  # noqa: E402
+
+REAL_VERIFY_CAPTURE = receipts.verify_capture
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures/redpill_aci"
+META = json.loads((FIXTURES / "exchanges.json").read_text())
+ATTESTATION = (FIXTURES / "attestation.json").read_bytes()
+NONCE = META["nonce"]
+SPKI = META["tls_spki_sha256"]
+EXCHANGES = META["exchanges"]
+
+
+def receipt_bytes(exchange: dict) -> bytes:
+    return (FIXTURES / "receipts" / exchange["receipt"]).read_bytes()
+
+
+def served_at(exchange: dict) -> int:
+    return json.loads(receipt_bytes(exchange))["served_at"]
+
+
+def real_gateway(at: float) -> receipts.GatewayAttestation:
+    return receipts.verify_attestation(ATTESTATION, NONCE, at)
+
+
+def expectation(exchange: dict, **overrides: Any) -> receipts.Expectation:
+    served = served_at(exchange)
+    values = {
+        "receipt_id": exchange["receipt_id"], "endpoint": exchange["endpoint"], "model": exchange["model"],
+        "request_sha256": exchange["request_sha256"], "response_sha256": exchange["response_sha256"],
+        "connection_spki_sha256": SPKI, "sent_at": served - 2, "now": served + 1,
+    }
+    return receipts.Expectation(**{**values, **overrides})
+
+
+def rejected(body: bytes, gateway: receipts.GatewayAttestation, expected: receipts.Expectation) -> str:
+    with pytest.raises(receipts.Rejected) as caught:
+        receipts.verify_receipt(body, gateway, expected)
+    return caught.value.outcome
+
+
+# --- synthetic gateway: our own receipt key in a keyset a synthetic TDX v4 quote binds ---------------------
+
+TEST_KEY = Ed25519PrivateKey.generate()
+TEST_KEY_ID = "unit-receipt-ed25519"
+
+
+def raw_public(key: Ed25519PrivateKey) -> str:
+    return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+
+
+def synthetic_keyset(key: Ed25519PrivateKey = TEST_KEY, key_id: str = TEST_KEY_ID,
+                     spki: str = SPKI, not_after: int = 4_000_000_000) -> dict:
+    return {
+        "subject": None, "not_after": not_after,
+        "receipt_signing_keys": [{"key_id": key_id, "algo": "ed25519", "public_key": raw_public(key)}],
+        "e2ee_public_keys": [],
+        "tls_public_keys": [{"spki_sha256": spki, "domain": receipts.HOST}],
+    }
+
+
+def synthetic_quote(report_data: bytes) -> str:
+    quote = bytearray(1000)
+    quote[0:2] = (4).to_bytes(2, "little")
+    quote[4:8] = (0x81).to_bytes(4, "little")
+    quote[568:632] = report_data
+    return quote.hex()
+
+
+def synthetic_attestation(keyset: dict, nonce: str = NONCE) -> bytes:
+    digest = "sha256:" + hashlib.sha256(receipts.jcs(keyset)).hexdigest()
+    bound = receipts.report_data(digest, nonce)
+    return json.dumps({
+        "api_version": "aci/1", "workload_keyset_digest": digest,
+        "attestation": {
+            "tee_type": "tdx", "workload_keyset": keyset, "report_data": bound[:32].hex(),
+            "evidence": {"quote": synthetic_quote(bound), "quote_report_data": bound.hex()},
+        },
+    }).encode()
+
+
+def synthetic_gateway(at: float, keyset: dict | None = None) -> receipts.GatewayAttestation:
+    return receipts.verify_attestation(synthetic_attestation(keyset or synthetic_keyset()), NONCE, at)
+
+
+def sign(receipt: dict, key: Ed25519PrivateKey = TEST_KEY) -> bytes:
+    unsigned = {name: value for name, value in receipt.items() if name != "signature"}
+    return json.dumps({**unsigned, "signature": key.sign(receipts.jcs(unsigned)).hex()}).encode()
+
+
+def resigned(exchange: dict, gateway: receipts.GatewayAttestation, change=lambda receipt: None,
+             key: Ed25519PrivateKey = TEST_KEY, key_id: str = TEST_KEY_ID) -> bytes:
+    """A real receipt moved to the synthetic keyset, optionally changed, and signed with the test key."""
+    receipt = json.loads(receipt_bytes(exchange))
+    receipt["workload_keyset_digest"] = gateway.keyset_digest
+    receipt["key_id"] = key_id
+    change(receipt)
+    return sign(receipt, key)
+
+
+# --- RFC 8785 ---------------------------------------------------------------------------------------------
+
+def test_jcs_sorts_by_utf16_code_units_and_escapes_like_rfc8785():
+    value = {"\U0001f600": 1, "": 2, "b": [True, False, None], "a": "\u0001\n\"\\/\u007f€"}
+    assert receipts.jcs(value) == '{"a":"\\u0001\\n\\"\\\\/\u007f€","b":[true,false,null],"\U0001f600":1,"":2}'.encode()
+
+
+@pytest.mark.parametrize("value", [1.5, 2 ** 53, {"a": float("nan")}])
+def test_jcs_refuses_numbers_it_cannot_write_exactly(value):
+    with pytest.raises(ValueError):
+        receipts.jcs(value)
+
+
+def test_strict_json_refuses_duplicate_members_and_constants():
+    with pytest.raises(ValueError):
+        receipts.parse_json(b'{"a":1,"a":2}')
+    with pytest.raises(ValueError):
+        receipts.parse_json(b'{"a":NaN}')
+
+
+# --- gateway attestation (real) --------------------------------------------------------------------------
+
+def test_real_attestation_binds_keyset_nonce_and_tls_key():
+    gateway = real_gateway(1_797_500_000)
+    assert gateway.keyset_digest == "sha256:d9abe2187d6258e4a3e45bbcf3a39684bf015c5ca45af92d0f4a6452739eb14f"
+    assert SPKI in gateway.tls_spki_sha256
+    assert set(gateway.receipt_keys) == {"dstack-kms-receipt-ed25519-v1"}
+    assert gateway.valid_until == 1_797_500_000 + receipts.GATEWAY_TTL
+    assert gateway.quote_verified is False
+
+
+def test_attestation_never_outlives_the_keyset():
+    not_after = json.loads(ATTESTATION)["attestation"]["workload_keyset"]["not_after"]
+    gateway = real_gateway(not_after - 10)
+    assert gateway.valid_until == not_after
+    with pytest.raises(receipts.Rejected, match="expired"):
+        real_gateway(not_after)
+
+
+def test_attestation_for_another_nonce_is_refused():
+    with pytest.raises(receipts.Rejected) as caught:
+        receipts.verify_attestation(ATTESTATION, "00" * 32, 1_797_500_000)
+    assert caught.value.outcome == "attestation_failed"
+
+
+def test_attestation_with_a_changed_keyset_is_refused():
+    document = json.loads(ATTESTATION)
+    document["attestation"]["workload_keyset"]["tls_public_keys"].append({"spki_sha256": "ab" * 32, "domain": receipts.HOST})
+    with pytest.raises(receipts.Rejected, match="served keyset digest"):
+        receipts.verify_attestation(json.dumps(document).encode(), NONCE, 1_797_500_000)
+    document["workload_keyset_digest"] = "sha256:" + hashlib.sha256(receipts.jcs(document["attestation"]["workload_keyset"])).hexdigest()
+    with pytest.raises(receipts.Rejected, match="report_data does not bind"):
+        receipts.verify_attestation(json.dumps(document).encode(), NONCE, 1_797_500_000)
+
+
+def test_attestation_whose_quote_does_not_carry_the_binding_is_refused():
+    document = json.loads(ATTESTATION)
+    quote = bytearray.fromhex(document["attestation"]["evidence"]["quote"])
+    quote[570] ^= 1
+    document["attestation"]["evidence"]["quote"] = quote.hex()
+    with pytest.raises(receipts.Rejected, match="quote REPORTDATA"):
+        receipts.verify_attestation(json.dumps(document).encode(), NONCE, 1_797_500_000)
+    quote[570] ^= 1
+    quote[0:2] = (5).to_bytes(2, "little")
+    document["attestation"]["evidence"]["quote"] = quote.hex()
+    with pytest.raises(receipts.Rejected, match="not a TDX v4 quote"):
+        receipts.verify_attestation(json.dumps(document).encode(), NONCE, 1_797_500_000)
+
+
+# --- receipts (real) -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("exchange", EXCHANGES, ids=[e["receipt"] for e in EXCHANGES])
+def test_real_receipts_verify_against_the_attested_keyset(exchange):
+    gateway = real_gateway(served_at(exchange) - 1)
+    verified = receipts.verify_receipt(receipt_bytes(exchange), gateway, expectation(exchange))
+    assert verified.session_id == exchange["session_id"]
+
+
+def test_the_stream_receipt_hashes_the_raw_event_bytes():
+    (stream,) = [e for e in EXCHANGES if e["stream"]]
+    receipt = json.loads(receipt_bytes(stream))
+    assert receipt["endpoint"] == "/v1/chat/completions"
+    returned = [e for e in receipt["event_log"] if e["type"] == "response.returned"]
+    assert returned == [{"type": "response.returned", "body_hash": "sha256:" + stream["response_sha256"]}]
+
+
+FIRST = EXCHANGES[0]
+
+
+def test_tampered_request_bytes_are_refused():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    other = hashlib.sha256(b"{}").hexdigest()
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST, request_sha256=other)) == "request_hash_mismatch"
+
+
+def test_tampered_response_bytes_are_refused():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    other = hashlib.sha256(b"{}").hexdigest()
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST, response_sha256=other)) == "response_hash_mismatch"
+
+
+def test_a_wrong_signature_is_refused():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    receipt = json.loads(receipt_bytes(FIRST))
+    receipt["signature"] = ("0" if receipt["signature"][0] != "0" else "1") + receipt["signature"][1:]
+    assert rejected(json.dumps(receipt).encode(), gateway, expectation(FIRST)) == "signature_invalid"
+
+
+def test_a_changed_signed_field_is_refused():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    receipt = json.loads(receipt_bytes(FIRST))
+    receipt["event_log"][0]["body_hash"] = "sha256:" + "0" * 64
+    expected = expectation(FIRST, request_sha256="0" * 64)
+    assert rejected(json.dumps(receipt).encode(), gateway, expected) == "signature_invalid"
+
+
+def test_a_receipt_from_another_keyset_is_refused():
+    gateway = synthetic_gateway(served_at(FIRST) - 1)
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST)) == "keyset_mismatch"
+
+
+def test_a_receipt_signed_by_a_key_outside_the_attested_keyset_is_refused():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    forged = resigned(FIRST, gateway, key_id="dstack-kms-receipt-ed25519-v1")  # right id, wrong key
+    assert rejected(forged, gateway, expectation(FIRST)) == "signature_invalid"
+    unknown = resigned(FIRST, gateway)
+    assert rejected(unknown, gateway, expectation(FIRST)) == "signature_invalid"
+
+
+def test_the_connection_tls_key_must_be_attested():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST, connection_spki_sha256="ab" * 32)) == "tls_key_not_attested"
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST, connection_spki_sha256=None)) == "tls_key_not_attested"
+
+
+def test_served_at_must_be_near_the_request():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    late = expectation(FIRST, sent_at=served_at(FIRST) + 61, now=served_at(FIRST) + 62)
+    assert rejected(receipt_bytes(FIRST), real_gateway(served_at(FIRST) + 60), late) == "served_at_out_of_window"
+    early = expectation(FIRST, sent_at=served_at(FIRST) - 200, now=served_at(FIRST) - 120)
+    assert rejected(receipt_bytes(FIRST), gateway, early) == "served_at_out_of_window"
+
+
+def test_a_request_outside_the_attestation_validity_is_refused():
+    gateway = real_gateway(served_at(FIRST) + 2 * receipts.GATEWAY_TTL)
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST)) == "attestation_failed"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("model", "z-ai/other"), ("endpoint", "/v1/embeddings"), ("receipt_id", "rcpt-000000000000000000000000"),
+])
+def test_a_receipt_for_another_request_is_refused(field, value):
+    gateway = real_gateway(served_at(FIRST) - 1)
+    assert rejected(receipt_bytes(FIRST), gateway, expectation(FIRST, **{field: value})) == "receipt_mismatch"
+
+
+# --- receipts (synthetic signatures over changed real receipts) -------------------------------------------
+
+def _upstream(receipt: dict) -> dict:
+    (event,) = [e for e in receipt["event_log"] if e["type"] == "upstream.verified"]
+    return event
+
+
+def test_a_resigned_receipt_under_an_attested_test_key_verifies():
+    gateway = synthetic_gateway(served_at(FIRST) - 1)
+    assert receipts.verify_receipt(resigned(FIRST, gateway), gateway, expectation(FIRST)).session_id == FIRST["session_id"]
+
+
+@pytest.mark.parametrize(("change", "outcome"), [
+    (lambda r: _upstream(r).update(result="failed"), "upstream_not_verified"),
+    (lambda r: _upstream(r).update(required=False), "upstream_not_required"),
+    (lambda r: r["event_log"].append(dict(_upstream(r))), "upstream_not_verified"),
+    (lambda r: r.update(event_log=[e for e in r["event_log"] if e["type"] != "upstream.verified"]), "upstream_not_verified"),
+    (lambda r: _upstream(r).update(session_id="not-a-digest"), "upstream_not_verified"),
+    (lambda r: r["event_log"].append({"type": "response.returned", "body_hash": "sha256:" + "0" * 64}), "response_hash_mismatch"),
+])
+def test_upstream_result_and_event_shape_are_checked(change, outcome):
+    gateway = synthetic_gateway(served_at(FIRST) - 1)
+    assert rejected(resigned(FIRST, gateway, change), gateway, expectation(FIRST)) == outcome
+
+
+# --- capture and the verify_capture outcomes ---------------------------------------------------------------
+
+def capture_for(exchange: dict, **overrides: Any) -> receipts.Capture:
+    capture = receipts.Capture(endpoint=exchange["endpoint"], model=exchange["model"], stream=exchange["stream"],
+                               request_sha256=exchange["request_sha256"], sent_at=served_at(exchange) - 2,
+                               status=200, receipt_id=exchange["receipt_id"], connection_spki_sha256=SPKI,
+                               completed=True)
+    for name, value in overrides.items():
+        setattr(capture, name, value)
+    return capture
+
+
+class FixedResponseHash(receipts.Capture):
+    """A capture whose response hash is the recorded one (the real bytes are not in the fixtures)."""
+
+    recorded: str = ""
+
+    @property
+    def response_sha256(self) -> str:
+        return self.recorded
+
+
+def recorded_capture(exchange: dict, **overrides: Any) -> receipts.Capture:
+    capture = FixedResponseHash(**{**capture_for(exchange).__dict__, **overrides})
+    capture.recorded = exchange["response_sha256"]
+    return capture
+
+
+def fixed_attestations(gateway: receipts.GatewayAttestation) -> receipts.AttestationCache:
+    async def unused(_: str) -> bytes:
+        raise AssertionError("the cache was primed")
+    cache = receipts.AttestationCache(fetch=unused, clock=lambda: gateway.attested_at)
+    cache._value = gateway
+    return cache
+
+
+def receipt_server(body: bytes, seen: list | None = None):
+    async def fetch(receipt_id: str, api_key: str) -> bytes:
+        if seen is not None:
+            seen.append((receipt_id, api_key))
+        return body
+    return fetch
+
+
+async def test_verify_capture_passes_a_real_exchange_and_names_what_is_not_verified():
+    gateway = real_gateway(served_at(FIRST) - 1)
+    seen: list = []
+    outcome, reason = await receipts.verify_capture(
+        recorded_capture(FIRST), "row-key", fixed_attestations(gateway), receipt_server(receipt_bytes(FIRST), seen),
+        clock=lambda: served_at(FIRST) + 1)
+    assert (outcome, reason) == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+    assert "quote" in reason and "not verified" in reason
+    assert seen == [(FIRST["receipt_id"], "row-key")]
+
+
+@pytest.mark.parametrize(("overrides", "outcome"), [
+    ({"receipt_id": None}, "receipt_id_missing"),
+    ({"receipt_id": "rcpt-../../admin"}, "receipt_malformed"),
+    ({"completed": False}, "capture_incomplete"),
+    ({"content_encoding": "gzip"}, "capture_incomplete"),
+    ({"status": 429}, receipts.NOT_APPLICABLE),
+])
+async def test_verify_capture_outcomes_before_any_fetch(overrides, outcome):
+    async def never(*_: Any) -> bytes:
+        raise AssertionError("nothing is fetched")
+    cache = receipts.AttestationCache(fetch=never)
+    assert (await receipts.verify_capture(recorded_capture(FIRST, **overrides), "k", cache, never))[0] == outcome
+
+
+async def test_verify_capture_never_raises():
+    async def broken(*_: Any) -> bytes:
+        raise KeyError("boom")
+    gateway = real_gateway(served_at(FIRST) - 1)
+    assert await receipts.verify_capture(recorded_capture(FIRST), "k", fixed_attestations(gateway), broken) == (
+        "verifier_error", "KeyError")
+
+
+async def test_receipt_fetch_failure_is_an_outcome():
+    async def missing(*_: Any) -> bytes:
+        raise receipts.Rejected("receipt_fetch_failed", "receipt fetch status 404")
+    gateway = real_gateway(served_at(FIRST) - 1)
+    assert (await receipts.verify_capture(recorded_capture(FIRST), "k", fixed_attestations(gateway), missing))[0] == (
+        "receipt_fetch_failed")
+
+
+# --- the attestation cache ---------------------------------------------------------------------------------
+
+async def test_attestation_cache_reuses_until_ttl_then_fetches_a_fresh_nonce():
+    now = [1_800_000_000.0]
+    nonces: list[str] = []
+
+    async def fetch(nonce: str) -> bytes:
+        nonces.append(nonce)
+        return synthetic_attestation(synthetic_keyset(), nonce)
+
+    cache = receipts.AttestationCache(fetch=fetch, clock=lambda: now[0])
+    first = await cache.get()
+    now[0] += receipts.GATEWAY_TTL - 1
+    assert await cache.get() is first
+    now[0] += 1
+    assert await cache.get() is not first
+    assert len(nonces) == 2 and nonces[0] != nonces[1]
+
+
+async def test_attestation_cache_backs_off_after_a_failure():
+    now = [1_800_000_000.0]
+    calls = []
+
+    async def fetch(nonce: str) -> bytes:
+        calls.append(nonce)
+        return b"{}"
+
+    cache = receipts.AttestationCache(fetch=fetch, clock=lambda: now[0])
+    for _ in range(2):
+        with pytest.raises(receipts.Rejected):
+            await cache.get()
+    assert len(calls) == 1
+    now[0] += receipts.ATTESTATION_RETRY_AFTER
+    with pytest.raises(receipts.Rejected):
+        await cache.get()
+    assert len(calls) == 2
+
+
+# --- the transport: whole exchanges whose bytes the test controls ------------------------------------------
+
+def self_signed_der() -> bytes:
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, receipts.HOST)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                   .serial_number(1).not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
+                   .sign(key, hashes.SHA256()))
+    return certificate.public_bytes(serialization.Encoding.DER)
+
+
+CERT_DER = self_signed_der()
+CERT_SPKI = hashlib.sha256(x509.load_der_x509_certificate(CERT_DER).public_key().public_bytes(
+    serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
+
+
+class FakeNetworkStream:
+    class _Ssl:
+        @staticmethod
+        def getpeercert(binary_form: bool = False) -> bytes:
+            assert binary_form
+            return CERT_DER
+
+    def get_extra_info(self, name: str) -> Any:
+        return self._Ssl() if name == "ssl_object" else None
+
+
+class ChunkStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], log: list[str]) -> None:
+        self.chunks, self.log, self.closed = chunks, log, False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.log.append("chunk")
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class Upstream:
+    """Stands in for the network under ReceiptCapturingTransport (its httpx.AsyncHTTPTransport parent)."""
+
+    def __init__(self, chunks: list[bytes], headers: dict[str, str] | None = None, status: int = 200) -> None:
+        self.chunks, self.status = chunks, status
+        self.headers = {"x-receipt-id": "rcpt-0123456789abcdef01234567", **(headers or {})}
+        self.requests: list[httpx.Request] = []
+        self.bodies: list[bytes] = []
+        self.log: list[str] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        self.bodies.append(await request.aread())
+        return httpx.Response(self.status, headers=self.headers, stream=ChunkStream(self.chunks, self.log),
+                              extensions={"network_stream": FakeNetworkStream()})
+
+
+class Verifier:
+    """Signs a receipt for whatever the upstream actually saw, and records when verification ran."""
+
+    def __init__(self, upstream: Upstream, log: list[str], change=lambda receipt: None, fail: bool = False) -> None:
+        self.upstream, self.log, self.change, self.fail = upstream, log, change, fail
+        self.gateway = synthetic_gateway(1_800_000_000, synthetic_keyset(spki=CERT_SPKI))
+        self.gate = asyncio.Event()
+        self.gate.set()
+
+    def receipt(self, receipt_id: str) -> bytes:
+        body = self.upstream.bodies[-1]
+        document = json.loads(body)
+        receipt = {
+            "api_version": "aci/1", "receipt_id": receipt_id, "method": "POST",
+            "endpoint": self.upstream.requests[-1].url.path, "model": document["model"],
+            "served_at": int(time.time()), "key_id": TEST_KEY_ID,
+            "workload_keyset_digest": self.gateway.keyset_digest,
+            "event_log": [
+                {"type": "request.received", "body_hash": "sha256:" + hashlib.sha256(body).hexdigest()},
+                {"type": "upstream.verified", "required": True, "result": "verified", "session_id": "ab" * 32},
+                {"type": "response.returned", "body_hash": "sha256:" + hashlib.sha256(b"".join(self.upstream.chunks)).hexdigest()},
+            ],
+        }
+        self.change(receipt)
+        return sign(receipt)
+
+    async def __call__(self, capture: receipts.Capture, api_key: str, *_: Any) -> tuple[str, str]:
+        await self.gate.wait()
+        self.log.append("verify")
+        if self.fail:
+            return "signature_invalid", "receipt signature does not verify"
+        now = time.time()
+        cache = receipts.AttestationCache(clock=lambda: now)
+        cache._value = dataclasses.replace(self.gateway, attested_at=now, valid_until=now + receipts.GATEWAY_TTL)
+        return await REAL_VERIFY_CAPTURE(capture, api_key, cache, lambda rid, key: asyncio.sleep(0, self.receipt(rid)))
+
+
+@pytest.fixture
+def network(monkeypatch):
+    def install(chunks: list[bytes], verifier_change=lambda receipt: None, fail: bool = False, **kwargs: Any):
+        upstream = Upstream(chunks, **kwargs)
+        verifier = Verifier(upstream, upstream.log, verifier_change, fail)
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", lambda _transport, request: upstream(request))
+        monkeypatch.setattr(receipts, "verify_capture", verifier)
+        return upstream, verifier
+    return install
+
+
+@pytest.fixture
+def recorded(monkeypatch):
+    outcomes: list[tuple[str | None, str, str]] = []
+    original = receipts.record
+
+    def spy(model, outcome, reason):
+        outcomes.append((model, outcome, reason))
+        original(model, outcome, reason)
+    monkeypatch.setattr(receipts, "record", spy)
+    return outcomes
+
+
+def client(enforce: bool, api_key: str = "row-key") -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=receipts.ReceiptCapturingTransport(api_key=api_key, enforce=enforce),
+                             base_url=f"{receipts.ORIGIN}/v1")
+
+
+CHAT = {"model": "z-ai/glm-5.3", "messages": [{"role": "user", "content": "SECRET-PROMPT"}]}
+COMPLETION = [b'{"id":"c","object":"chat.completion","choices":[{"index":0,"message":',
+              b'{"role":"assistant","content":"SECRET-ANSWER"}}],"usage":{"total_tokens":3}}']
+STREAM = [
+    b'data: {"choices":[{"delta":{"content":"A"}}],"usage":null}\n\n',
+    b'data: {"choices":[{"delta":{"content":"B"}}],"usage":null}\n\ndata: {"choices":[],',
+    b'"usage":{"total_tokens":3}}\n\n',
+    b"data: [DONE]\n\n",
+]
+
+
+async def test_observe_passes_the_exchange_unchanged_and_verifies_after_the_body(network, recorded, caplog):
+    upstream, verifier = network(COMPLETION)
+    verifier.gate.clear()  # the receipt fetch cannot finish until the client has its answer
+    caplog.set_level(logging.INFO, logger="kubetee.redpill_receipts")
+    async with client(enforce=False, api_key="sk-SECRET-KEY") as http:
+        response = await http.post("/chat/completions", json=CHAT)
+        assert response.content == b"".join(COMPLETION)
+        assert upstream.log == ["chunk", "chunk"]  # answered before any verification ran
+        assert json.loads(upstream.bodies[0]) == CHAT  # no field added in observe mode
+        assert upstream.requests[0].headers["accept-encoding"] == "identity"
+        verifier.gate.set()
+        await receipts.drain()
+    assert upstream.log == ["chunk", "chunk", "verify"]
+    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+    logged = caplog.text
+    assert "outcome=receipt_verified_quote_unverified" in logged and "model=z-ai/glm-5.3" in logged
+    assert "SECRET" not in logged and "rcpt-" not in logged
+
+
+async def test_observe_stream_passes_every_event_at_once_and_verifies_after_the_end(network, recorded):
+    upstream, verifier = network(STREAM)
+    verifier.gate.clear()
+    seen = []
+    async with client(enforce=False) as http:
+        async with http.stream("POST", "/chat/completions", json={**CHAT, "stream": True}) as response:
+            async for chunk in response.aiter_raw():
+                seen.append(chunk)
+                assert "verify" not in upstream.log
+        verifier.gate.set()
+        await receipts.drain()
+    assert seen == STREAM
+    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+
+
+async def test_observe_records_failures_without_touching_the_response(network, recorded):
+    upstream, _ = network(COMPLETION, verifier_change=lambda r: r["event_log"][2].update(body_hash="sha256:" + "0" * 64))
+    async with client(enforce=False) as http:
+        response = await http.post("/chat/completions", json=CHAT)
+        await receipts.drain()
+    assert response.status_code == 200 and response.content == b"".join(COMPLETION)
+    assert recorded[-1][1] == "response_hash_mismatch"
+
+
+async def test_observe_missing_receipt_id_is_recorded(network, recorded):
+    upstream, _ = network(COMPLETION)
+    upstream.headers.pop("x-receipt-id")
+    async with client(enforce=False) as http:
+        assert (await http.post("/chat/completions", json=CHAT)).status_code == 200
+        await receipts.drain()
+    assert recorded[-1][1] == "receipt_id_missing"
+
+
+async def test_observe_stream_closed_after_done_reads_the_end_and_verifies(network, recorded):
+    """The OpenAI SDK closes the response at ``[DONE]`` without reading to the end of the body."""
+    network(STREAM)
+    async with client(enforce=False) as http:
+        async with http.stream("POST", "/chat/completions", json={**CHAT, "stream": True}) as response:
+            async for chunk in response.aiter_raw():
+                if b"[DONE]" in chunk:
+                    break
+        await receipts.drain()
+    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+
+
+async def test_observe_stream_closed_in_the_middle_is_incomplete(network, recorded):
+    generation = [STREAM[0]] + [b'data: {"choices":[{"delta":{"content":"' + b"x" * 1024 + b'"}}]}\n\n'] * 80 + STREAM[3:]
+    network(generation)
+    async with client(enforce=False) as http:
+        async with http.stream("POST", "/chat/completions", json={**CHAT, "stream": True}) as response:
+            async for _ in response.aiter_raw():
+                break
+        await receipts.drain()
+    assert recorded == [("z-ai/glm-5.3", "capture_incomplete", "response body not read to its end")]
+
+
+async def test_uncovered_paths_and_hosts_pass_through(network, recorded):
+    upstream, _ = network(COMPLETION)
+    async with client(enforce=False) as http:
+        await http.get("/models")
+        await http.post("https://example.invalid/v1/chat/completions", json=CHAT)
+        await receipts.drain()
+    assert recorded == []
+    assert all(request.headers.get("accept-encoding") != "identity" for request in upstream.requests)
+
+
+async def test_enforce_holds_a_non_stream_answer_and_adds_aci_verified(network, recorded):
+    upstream, _ = network(COMPLETION)
+    async with client(enforce=True) as http:
+        response = await http.post("/chat/completions", json=CHAT)
+    assert response.status_code == 200 and response.content == b"".join(COMPLETION)
+    assert json.loads(upstream.bodies[0]) == {**CHAT, "provider": {"aci_verified": True}}
+    assert int(upstream.requests[0].headers["content-length"]) == len(upstream.bodies[0])
+    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+
+
+async def test_enforce_refuses_a_non_stream_answer_that_does_not_verify(network, recorded):
+    network(COMPLETION, fail=True)
+    async with client(enforce=True) as http:
+        response = await http.post("/chat/completions", json=CHAT)
+    assert response.status_code == 502
+    assert response.headers["x-should-retry"] == "false"
+    assert b"SECRET-ANSWER" not in response.content
+    assert response.json()["error"]["code"] == "upstream_receipt_unverified"
+
+
+async def test_enforce_stream_withholds_usage_and_done_until_verified(network, recorded):
+    upstream, verifier = network(STREAM)
+    verifier.gate.clear()
+    seen: list[bytes] = []
+    async with client(enforce=True) as http:
+        async with http.stream("POST", "/chat/completions", json={**CHAT, "stream": True}) as response:
+            iterator = response.aiter_raw()
+            seen.append(await iterator.__anext__())
+            seen.append(await iterator.__anext__())
+            assert b"usage\":{" not in b"".join(seen) and b"[DONE]" not in b"".join(seen)
+            verifier.gate.set()
+            seen.extend([chunk async for chunk in iterator])
+    assert b"".join(seen) == b"".join(STREAM)
+    assert seen[-1] == b"data: [DONE]\n\n"
+    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+
+
+async def test_enforce_stream_that_does_not_verify_ends_without_usage_or_done(network, recorded):
+    network(STREAM, fail=True)
+    seen: list[bytes] = []
+    async with client(enforce=True) as http:
+        async with http.stream("POST", "/chat/completions", json={**CHAT, "stream": True}) as response:
+            with pytest.raises(receipts.ReceiptVerificationFailed):
+                async for chunk in response.aiter_raw():
+                    seen.append(chunk)
+    joined = b"".join(seen)
+    assert b'"content":"A"' in joined and b'"content":"B"' in joined
+    assert b"total_tokens" not in joined and b"[DONE]" not in joined
+    assert recorded[-1][1] == "signature_invalid"
+
+
+async def test_enforce_stream_closed_by_its_consumer_is_recorded_incomplete(network, recorded):
+    network(STREAM)
+    async with client(enforce=True) as http:
+        async with http.stream("POST", "/chat/completions", json={**CHAT, "stream": True}) as response:
+            async for _ in response.aiter_raw():
+                break
+    assert recorded == [("z-ai/glm-5.3", "capture_incomplete", "stream closed before its end")]
+
+
+async def test_enforce_error_status_is_passed_on_unverified(network, recorded):
+    network([b'{"error":{"message":"rate limited"}}'], status=429)
+    async with client(enforce=True) as http:
+        response = await http.post("/chat/completions", json=CHAT)
+    assert response.status_code == 429
+    assert recorded[-1][1] == receipts.NOT_APPLICABLE
+
+
+def test_sync_transport_records_not_covered_and_refuses_in_enforce(monkeypatch, recorded):
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: httpx.Response(200, content=b"{}"))
+    with httpx.Client(transport=receipts.UncoveredSyncTransport(enforce=False), base_url=f"{receipts.ORIGIN}/v1") as http:
+        assert http.post("/chat/completions", json=CHAT).status_code == 200
+    with httpx.Client(transport=receipts.UncoveredSyncTransport(enforce=True), base_url=f"{receipts.ORIGIN}/v1") as http:
+        assert http.post("/chat/completions", json=CHAT).status_code == 502
+    assert [outcome for _, outcome, _ in recorded] == ["not_covered", "not_covered"]
+
+
+def test_peer_spki_is_read_from_the_connection_certificate():
+    response = httpx.Response(200, extensions={"network_stream": FakeNetworkStream()})
+    assert receipts.peer_spki_sha256(response) == CERT_SPKI
+    assert receipts.peer_spki_sha256(httpx.Response(200)) is None
+
+
+def test_enforce_setting_follows_the_breaker_switch_values(monkeypatch):
+    for value, expected in (("1", True), ("on", True), ("TRUE", True), ("0", False), ("", False), ("enforce", False)):
+        monkeypatch.setenv(receipts.ENFORCE_ENV, value)
+        assert receipts.enforce_from_env() is expected
+    monkeypatch.delenv(receipts.ENFORCE_ENV)
+    assert receipts.enforce_from_env() is False
+    assert receipts.ENFORCE is False  # the module default in the test environment
+
+
+def test_with_aci_verified_keeps_the_body_and_refuses_a_non_object_provider():
+    body = json.dumps({**CHAT, "provider": {"order": ["x"]}}).encode()
+    assert json.loads(receipts.with_aci_verified(body))["provider"] == {"order": ["x"], "aci_verified": True}
+    with pytest.raises(receipts.Rejected):
+        receipts.with_aci_verified(json.dumps({**CHAT, "provider": "x"}).encode())
+
+
+def test_every_outcome_is_counted(monkeypatch):
+    before = receipts.outcome_counts().get("receipt_id_missing", 0)
+    receipts.record("z-ai/glm-5.3", "receipt_id_missing", "no x-receipt-id header")
+    assert receipts.outcome_counts()["receipt_id_missing"] == before + 1
+    receipts.record("z-ai/glm-5.3", "made-up", "x")
+    assert receipts.outcome_counts()["verifier_error"] >= 1
+
+
+# --- the real router path: chat, stream and embeddings reach the capturing transport ----------------------
+
+@pytest.fixture
+def router_path(monkeypatch):
+    """A real Router with a RedPill row, the RedPill guard applied, and only the network replaced."""
+    import redpill_tee
+
+    from litellm.router import Router
+
+    monkeypatch.setenv("REDPILL_API_KEY", "resolved-secret")
+    redpill_tee.apply_redpill_tee_trust()
+    captures: list[receipts.Capture] = []
+    monkeypatch.setattr(receipts, "schedule", lambda capture, api_key: captures.append(capture))
+    info = {"id": "unit-row", "tags": ["origin=redpill", "tee"], "allow_fail_open": False,
+            "access_groups": ["origin-redpill-models"], "upstream_tracking": "receipt-forwarded-unverified"}
+    router = Router(model_list=[
+        {"model_name": name, "litellm_params": {"model": f"openai/{upstream}", "api_base": redpill_tee.TEE_API_BASE,
+                                                "api_key": "os.environ/REDPILL_API_KEY", "num_retries": 0},
+         "model_info": {**info, "id": f"unit-{index}"}}
+        for index, (name, upstream) in enumerate((("glm-tee", "z-ai/glm-5.3"),
+                                                   ("minilm-tee", "sentence-transformers/all-minilm-l6-v2")))
+    ])
+    return router, captures
+
+
+def install_upstream(monkeypatch, chunks: list[bytes], content_type: str) -> Upstream:
+    upstream = Upstream(chunks, headers={"content-type": content_type})
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", lambda _transport, request: upstream(request))
+    return upstream
+
+
+async def test_router_chat_goes_through_the_receipt_transport(router_path, monkeypatch):
+    router, captures = router_path
+    upstream = install_upstream(monkeypatch, [
+        b'{"id":"c","object":"chat.completion","created":1,"model":"z-ai/glm-5.3","choices":[{"index":0,',
+        b'"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}',
+    ], "application/json")
+    response = await router.acompletion(model="glm-tee", messages=[{"role": "user", "content": "hi"}], num_retries=0)
+    assert response.choices[0].message.content == "OK"
+    (capture,) = captures
+    assert capture.endpoint == "/v1/chat/completions" and capture.model == "z-ai/glm-5.3" and not capture.stream
+    assert capture.request_sha256 == hashlib.sha256(upstream.bodies[0]).hexdigest()
+    assert capture.response_sha256 == hashlib.sha256(b"".join(upstream.chunks)).hexdigest()
+    assert capture.completed and capture.receipt_id == upstream.headers["x-receipt-id"]
+    assert capture.connection_spki_sha256 == CERT_SPKI
+
+
+async def test_router_stream_goes_through_the_receipt_transport(router_path, monkeypatch):
+    router, captures = router_path
+    events = [
+        b'data: {"id":"s","object":"chat.completion.chunk","created":1,"model":"z-ai/glm-5.3","choices":[{"index":0,"delta":{"role":"assistant","content":"TEE"}}]}\n\n',
+        b'data: {"id":"s","object":"chat.completion.chunk","created":1,"model":"z-ai/glm-5.3","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    upstream = install_upstream(monkeypatch, events, "text/event-stream")
+    stream = await router.acompletion(model="glm-tee", messages=[{"role": "user", "content": "hi"}], stream=True, num_retries=0)
+    contents = [chunk.choices[0].delta.content async for chunk in stream]
+    assert "TEE" in contents
+    (capture,) = captures
+    assert capture.stream and capture.completed
+    assert capture.response_sha256 == hashlib.sha256(b"".join(events)).hexdigest()
+    assert capture.request_sha256 == hashlib.sha256(upstream.bodies[0]).hexdigest()
+
+
+async def test_router_embeddings_go_through_the_receipt_transport(router_path, monkeypatch):
+    router, captures = router_path
+    upstream = install_upstream(monkeypatch, [
+        b'{"object":"list","model":"sentence-transformers/all-minilm-l6-v2","data":[{"object":"embedding","index":0,"embedding":[0.5,0.25]}],',
+        b'"usage":{"prompt_tokens":1,"total_tokens":1}}',
+    ], "application/json")
+    response = await router.aembedding(model="minilm-tee", input=["hi"], num_retries=0)
+    assert response.data[0]["embedding"] == [0.5, 0.25]
+    (capture,) = captures
+    assert capture.endpoint == "/v1/embeddings" and capture.model == "sentence-transformers/all-minilm-l6-v2"
+    assert capture.request_sha256 == hashlib.sha256(upstream.bodies[0]).hexdigest()
+    assert capture.response_sha256 == hashlib.sha256(b"".join(upstream.chunks)).hexdigest()
+
+
+def test_the_guard_builds_redpill_clients_on_the_receipt_transport_and_others_unchanged():
+    import redpill_tee
+    tags = {"model_info": {"tags": ["origin=redpill", "tee"]}}
+    redpill = redpill_tee.build_public_upstream_client(is_async=True, api_base=redpill_tee.TEE_API_BASE,
+                                                       api_key="k", litellm_params=tags)
+    assert isinstance(redpill._client._transport, receipts.ReceiptCapturingTransport)
+    sync = redpill_tee.build_public_upstream_client(is_async=False, api_base=redpill_tee.TEE_API_BASE,
+                                                    api_key="k", litellm_params=tags)
+    assert isinstance(sync._client._transport, receipts.UncoveredSyncTransport)
+    chutes = redpill_tee.build_public_upstream_client(is_async=True, api_base=redpill_tee.CHUTES.api_base, api_key="k",
+                                                      litellm_params={"model_info": {"tags": ["origin=chutes", "tee"]}},
+                                                      model="x-TEE")
+    assert type(chutes._client._transport) is httpx.AsyncHTTPTransport
+    for built in (redpill, chutes):
+        asyncio.run(built.close())
+    sync.close()
+    receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)
+
+
+def test_assert_installed_refuses_the_bypass_handler_in_enforce(monkeypatch):
+    import redpill_tee
+    tags = {"model_info": {"tags": ["origin=redpill", "tee"]}}
+    monkeypatch.setenv(receipts.BYPASS_ENV, "1")
+    receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)  # observe: a warning only
+    monkeypatch.setenv(receipts.ENFORCE_ENV, "1")
+    with pytest.raises(RuntimeError, match=receipts.BYPASS_ENV):
+        receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)

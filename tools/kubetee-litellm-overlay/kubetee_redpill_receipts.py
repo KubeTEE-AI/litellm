@@ -1,0 +1,900 @@
+"""Receipt-level verification of RedPill (``tee.redpill.ai``) responses, observe mode by default.
+
+What it checks, per request on a RedPill row (chat completions, completions, embeddings; streams too):
+
+1. The gateway's ACI attestation, ``GET /v1/aci/attestation?nonce=<64 hex>`` (public, no key), fetched with a
+   fresh nonce and cached for ``GATEWAY_TTL`` seconds, never past the keyset's ``not_after``. The keyset digest
+   is ``sha256:`` over the RFC 8785 (JCS) form of ``attestation.workload_keyset``; the TDX quote's REPORTDATA must
+   be ``SHA-256({"keyset_digest":…,"nonce":…,"purpose":"aci.report_data.v1"}) || 0^32``, read from the quote
+   bytes themselves and from both served copies (``report_data``, ``evidence.quote_report_data``). The keyset must
+   list, for ``tee.redpill.ai``, the SHA-256 of the TLS ``SubjectPublicKeyInfo`` of the connection the request
+   actually went over.
+2. The signed receipt, ``GET /v1/aci/receipts/{x-receipt-id}`` with the row's own key, fetched after the response:
+   Ed25519 over the JCS of the receipt without ``signature``, under a receipt key of the attested keyset (by
+   ``key_id``); ``workload_keyset_digest`` equal to the attested one; the receipt id, method, endpoint and model
+   equal to the request's; ``served_at`` within ``SERVED_AT_SKEW`` of the request; the ``request.received`` and
+   ``response.returned`` body hashes equal to the SHA-256 of the exact bytes sent and received (a stream: the raw
+   bytes as they arrived, hashed incrementally); exactly one ``upstream.verified`` event with ``required: true``,
+   ``result: "verified"`` and a SHA-256 ``session_id``.
+
+What it does NOT check, and says so in every recorded outcome:
+
+- The TDX quote's signature and its Intel collateral (DCAP), the gateway's measurements (MRTD/RTMRs), its app id
+  and the compose allow-list on Base. Without them the keyset is bound to the nonce by bytes only, not by a
+  verified quote. The success outcome is therefore ``receipt_verified_quote_unverified``, never "verified".
+- The upstream session (``GET /v1/aci/sessions/{id}``): the model machine's evidence is RedPill's gateway's
+  statement (``upstream.verified``), not re-verified here.
+
+Modes (``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, default off, the same truthy values as ``KUBETEE_BREAKER_ENFORCE``):
+
+- Observe (default): requests and responses pass unchanged and undelayed. The response body is hashed as it
+  passes; the receipt is fetched in a background task once the body has been read to its end (a non-stream body)
+  or the stream has ended. Every outcome increments a counter and writes one log line with model, outcome and
+  reason only (no prompt, no response text, no key, no receipt body).
+- Enforce: the request asks RedPill for attested serving (``provider.aci_verified: true``). A non-stream answer is
+  held until its receipt verifies; a failure becomes a 502 with ``x-should-retry: false`` and a fixed body. A
+  stream passes its content events at once but withholds the first event that carries a non-null ``usage``, every
+  event after it, and ``[DONE]`` until the receipt verifies; a failure ends the stream with an error instead.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import ssl
+import time
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+import httpx
+
+HOST: Final = "tee.redpill.ai"
+ORIGIN: Final = f"https://{HOST}"
+API_VERSION: Final = "aci/1"
+REPORT_DATA_PURPOSE: Final = "aci.report_data.v1"
+COVERED_PATHS: Final = frozenset({"/v1/chat/completions", "/v1/completions", "/v1/embeddings"})
+GATEWAY_TTL: Final = 300  # seconds an attestation result covers, cut short by the keyset's not_after
+SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
+ATTESTATION_RETRY_AFTER: Final = 30  # a failed attestation fetch is not retried for this long
+RECEIPT_FETCH_DELAYS: Final = (0.0, 0.25, 1.0)  # a receipt can lag the last byte by a moment
+FETCH_TIMEOUT: Final = httpx.Timeout(10.0)
+MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
+DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
+DRAIN_SECONDS: Final = 2.0
+MAX_PENDING: Final = 512  # background verifications in flight; beyond it an outcome is recorded, not run
+TDX_QUOTE_V4: Final = 4
+TDX_TEE_TYPE: Final = 0x81
+TDX_V4_REPORT_DATA: Final = slice(48 + 520, 48 + 584)  # header, then TD report body up to REPORTDATA
+RECEIPT_ID: Final = re.compile(r"rcpt-[0-9a-f]{8,64}")
+SESSION_ID: Final = re.compile(r"[0-9a-f]{64}")
+HEX64: Final = re.compile(r"[0-9a-f]{64}")
+
+ENFORCE_ENV: Final = "KUBETEE_REDPILL_RECEIPTS_ENFORCE"
+
+
+def enforce_from_env() -> bool:
+    return os.environ.get(ENFORCE_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+ENFORCE: bool = enforce_from_env()
+
+# Outcomes: one counter each. Only the first is a pass; it names what was not verified.
+VERIFIED: Final = "receipt_verified_quote_unverified"
+NOT_APPLICABLE: Final = "not_applicable_status"  # RedPill answered an error status: no receipt is expected
+OUTCOMES: Final = (
+    VERIFIED,
+    NOT_APPLICABLE,
+    "not_covered",  # a request the transport cannot capture (sync client)
+    "capture_incomplete",  # the body was not read to its end, or arrived content-encoded
+    "receipt_id_missing",
+    "receipt_fetch_failed",
+    "receipt_malformed",
+    "attestation_failed",
+    "tls_key_not_attested",
+    "keyset_mismatch",
+    "signature_invalid",
+    "receipt_mismatch",  # receipt id, method, endpoint or model differ from the request
+    "served_at_out_of_window",
+    "request_hash_mismatch",
+    "response_hash_mismatch",
+    "upstream_not_required",
+    "upstream_not_verified",
+    "verifier_backlog",
+    "verifier_error",
+)
+QUOTE_NOT_VERIFIED: Final = "receipt and keyset binding checked; TDX quote signature and measurements not verified"
+
+_log: Final = logging.getLogger("kubetee.redpill_receipts")
+_counts: Final[Counter[str]] = Counter()
+
+
+class Rejected(Exception):
+    """A check failed. ``outcome`` is one of ``OUTCOMES``; ``reason`` is fixed text, never request content."""
+
+    def __init__(self, outcome: str, reason: str) -> None:
+        super().__init__(f"{outcome}: {reason}")
+        self.outcome = outcome
+        self.reason = reason
+
+
+# --- metrics and the log line -------------------------------------------------------------------------------
+
+def _prometheus_counter() -> Any:
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PromCounter
+    except ImportError:
+        return None
+    name = "kubetee_redpill_receipt_outcomes"
+    existing = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{name}_total")
+    if existing is not None:
+        return existing
+    return PromCounter(name, "RedPill receipt verification outcomes (observe or enforce).", ("model", "outcome"))
+
+
+_prometheus: Final = _prometheus_counter()
+
+
+def record(model: str | None, outcome: str, reason: str) -> None:
+    """Count the outcome and write one line: model, outcome and reason only."""
+    if outcome not in OUTCOMES:
+        outcome, reason = "verifier_error", "unknown outcome"
+    _counts[outcome] += 1
+    label = model if isinstance(model, str) and len(model) <= 128 else "unknown"
+    if _prometheus is not None:
+        try:
+            _prometheus.labels(model=label, outcome=outcome).inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+    level = logging.INFO if outcome in (VERIFIED, NOT_APPLICABLE) else logging.WARNING
+    _log.log(level, "redpill receipt: model=%s outcome=%s reason=%s mode=%s",
+             label, outcome, reason, "enforce" if ENFORCE else "observe")
+
+
+def outcome_counts() -> dict[str, int]:
+    return dict(_counts)
+
+
+# --- strict JSON and RFC 8785 ---------------------------------------------------------------------------------
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate member")
+        result[key] = value
+    return result
+
+
+def _no_constant(_: str) -> Any:
+    raise ValueError("NaN or Infinity")
+
+
+def parse_json(body: bytes) -> Any:
+    """Strict JSON: UTF-8, no duplicate members, no NaN/Infinity."""
+    return json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+
+
+_MAX_SAFE_INTEGER: Final = (1 << 53) - 1
+_SHORT_ESCAPES: Final = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _jcs_string(text: str) -> str:
+    out = ['"']
+    for char in text:
+        if char in _SHORT_ESCAPES:
+            out.append(_SHORT_ESCAPES[char])
+        elif ord(char) < 0x20:
+            out.append(f"\\u{ord(char):04x}")
+        else:
+            out.append(char)
+    out.append('"')
+    return "".join(out)
+
+
+def _jcs(value: Any, out: list[str]) -> None:
+    if value is None:
+        out.append("null")
+    elif value is True:
+        out.append("true")
+    elif value is False:
+        out.append("false")
+    elif isinstance(value, int):
+        if abs(value) > _MAX_SAFE_INTEGER:
+            raise ValueError("integer outside the JavaScript safe range")
+        out.append(str(value))
+    elif isinstance(value, float):
+        # ACI documents hold integers only; a fraction would need ECMAScript number formatting.
+        raise ValueError("non-integer number")
+    elif isinstance(value, str):
+        out.append(_jcs_string(value))
+    elif isinstance(value, list):
+        out.append("[")
+        for index, item in enumerate(value):
+            if index:
+                out.append(",")
+            _jcs(item, out)
+        out.append("]")
+    elif isinstance(value, dict):
+        out.append("{")
+        for index, key in enumerate(sorted(value, key=lambda name: name.encode("utf-16-be"))):
+            if index:
+                out.append(",")
+            out.append(_jcs_string(key))
+            out.append(":")
+            _jcs(value[key], out)
+        out.append("}")
+    else:
+        raise ValueError(f"cannot canonicalize {type(value).__name__}")
+
+
+def jcs(value: Any) -> bytes:
+    """RFC 8785 canonical JSON of a parsed document (integers only)."""
+    out: list[str] = []
+    _jcs(value, out)
+    return "".join(out).encode("utf-8")  # a lone surrogate raises: not valid JSON text either
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# --- gateway attestation --------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class GatewayAttestation:
+    keyset_digest: str
+    receipt_keys: dict[str, bytes]  # key_id -> raw Ed25519 public key
+    tls_spki_sha256: frozenset[str]  # for HOST
+    not_after: int
+    attested_at: float
+    valid_until: float
+    quote_verified: bool = False  # TDX quote signature, collateral and measurements: not checked here
+
+
+def report_data(keyset_digest: str, nonce_hex: str) -> bytes:
+    statement = (
+        f'{{"keyset_digest":"{keyset_digest}","nonce":"{nonce_hex}","purpose":"{REPORT_DATA_PURPOSE}"}}'
+    )
+    return hashlib.sha256(statement.encode("utf-8")).digest() + bytes(32)
+
+
+def quote_report_data(quote_hex: str) -> bytes:
+    """REPORTDATA read from a TDX v4 quote's TD report body. The quote's signature is not checked."""
+    try:
+        raw = bytes.fromhex(quote_hex)
+    except (TypeError, ValueError) as error:
+        raise Rejected("attestation_failed", "quote is not hex") from error
+    if len(raw) < TDX_V4_REPORT_DATA.stop:
+        raise Rejected("attestation_failed", "quote too short")
+    if int.from_bytes(raw[0:2], "little") != TDX_QUOTE_V4 or int.from_bytes(raw[4:8], "little") != TDX_TEE_TYPE:
+        raise Rejected("attestation_failed", "quote is not a TDX v4 quote")
+    return raw[TDX_V4_REPORT_DATA]
+
+
+def _hex_field(value: object, size: int, what: str) -> bytes:
+    if not isinstance(value, str) or len(value) != 2 * size:
+        raise Rejected("attestation_failed", f"{what} is not {size} hex bytes")
+    try:
+        return bytes.fromhex(value)
+    except ValueError as error:
+        raise Rejected("attestation_failed", f"{what} is not {size} hex bytes") from error
+
+
+def verify_attestation(body: bytes, nonce_hex: str, now: float) -> GatewayAttestation:
+    """The keyset the quote's REPORTDATA binds to our nonce, and the TLS keys it lists for ``HOST``."""
+    if not HEX64.fullmatch(nonce_hex):
+        raise Rejected("attestation_failed", "nonce is not 32 hex bytes")
+    try:
+        document = parse_json(body)
+        attestation = document["attestation"]
+        keyset = attestation["workload_keyset"]
+        evidence = attestation["evidence"]
+        if not isinstance(keyset, dict) or not isinstance(evidence, dict):
+            raise TypeError("keyset or evidence is not an object")
+        digest = "sha256:" + sha256_hex(jcs(keyset))
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as error:
+        raise Rejected("attestation_failed", "attestation document malformed") from error
+    if document.get("api_version") != API_VERSION:
+        raise Rejected("attestation_failed", "api_version is not aci/1")
+    if attestation.get("tee_type") != "tdx":
+        raise Rejected("attestation_failed", "tee_type is not tdx")
+    if document.get("workload_keyset_digest") != digest:
+        raise Rejected("attestation_failed", "served keyset digest differs from the keyset")
+    expected = report_data(digest, nonce_hex)
+    if (
+        str(attestation.get("report_data", "")).lower() != expected[:32].hex()
+        or str(evidence.get("quote_report_data", "")).lower() != expected.hex()
+    ):
+        raise Rejected("attestation_failed", "report_data does not bind the keyset and nonce")
+    if quote_report_data(str(evidence.get("quote", ""))) != expected:
+        raise Rejected("attestation_failed", "quote REPORTDATA does not bind the keyset and nonce")
+    not_after = keyset.get("not_after")
+    if isinstance(not_after, bool) or not isinstance(not_after, int) or not_after <= now:
+        raise Rejected("attestation_failed", "keyset expired or has no not_after")
+    receipt_keys: dict[str, bytes] = {}
+    for key in keyset.get("receipt_signing_keys") or []:
+        if not isinstance(key, dict) or key.get("algo") != "ed25519" or not isinstance(key.get("key_id"), str):
+            raise Rejected("attestation_failed", "receipt key is not an ed25519 key with a key_id")
+        receipt_keys[key["key_id"]] = _hex_field(key.get("public_key"), 32, "receipt public_key")
+    if not receipt_keys:
+        raise Rejected("attestation_failed", "keyset has no receipt key")
+    tls = frozenset(
+        str(key.get("spki_sha256", "")).lower()
+        for key in keyset.get("tls_public_keys") or []
+        if isinstance(key, dict) and key.get("domain") == HOST and HEX64.fullmatch(str(key.get("spki_sha256", "")).lower())
+    )
+    if not tls:
+        raise Rejected("attestation_failed", f"keyset lists no TLS key for {HOST}")
+    return GatewayAttestation(
+        keyset_digest=digest, receipt_keys=receipt_keys, tls_spki_sha256=tls, not_after=not_after,
+        attested_at=now, valid_until=min(now + GATEWAY_TTL, float(not_after)),
+    )
+
+
+# --- receipt --------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Expectation:
+    receipt_id: str
+    endpoint: str
+    model: str | None
+    request_sha256: str
+    response_sha256: str
+    connection_spki_sha256: str | None
+    sent_at: float
+    now: float
+
+
+@dataclass(frozen=True)
+class VerifiedReceipt:
+    session_id: str
+    served_at: int
+
+
+def _ed25519_ok(public_key: bytes, signature: bytes, message: bytes) -> bool:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def _events(receipt: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    log = receipt.get("event_log")
+    if not isinstance(log, list):
+        raise Rejected("receipt_malformed", "event_log is not a list")
+    return [event for event in log if isinstance(event, dict) and event.get("type") == kind]
+
+
+def _body_hash(receipt: dict[str, Any], kind: str, expected_hex: str, outcome: str) -> None:
+    events = _events(receipt, kind)
+    if len(events) != 1:
+        raise Rejected(outcome, f"receipt must have one {kind} event")
+    if events[0].get("body_hash") != f"sha256:{expected_hex}":
+        raise Rejected(outcome, f"{kind} body hash differs from the captured bytes")
+
+
+def verify_receipt(body: bytes, gateway: GatewayAttestation, expected: Expectation) -> VerifiedReceipt:
+    connection = expected.connection_spki_sha256
+    if connection is None:
+        raise Rejected("tls_key_not_attested", "connection TLS key not captured")
+    if connection not in gateway.tls_spki_sha256:
+        raise Rejected("tls_key_not_attested", "connection TLS key is not in the attested keyset")
+    if not gateway.attested_at - GATEWAY_TTL <= expected.sent_at < gateway.valid_until:
+        raise Rejected("attestation_failed", "request sent outside the attestation's validity")
+    try:
+        receipt = parse_json(body)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise Rejected("receipt_malformed", "receipt is not JSON") from error
+    if not isinstance(receipt, dict):
+        raise Rejected("receipt_malformed", "receipt is not an object")
+    signature_hex = receipt.pop("signature", None)
+    if not isinstance(signature_hex, str) or not re.fullmatch(r"[0-9a-f]{128}", signature_hex):
+        raise Rejected("receipt_malformed", "receipt signature is not 64 hex bytes")
+    if receipt.get("workload_keyset_digest") != gateway.keyset_digest:
+        raise Rejected("keyset_mismatch", "receipt names another keyset than the attested one")
+    key_id = receipt.get("key_id")
+    public_key = gateway.receipt_keys.get(key_id) if isinstance(key_id, str) else None
+    if public_key is None:
+        raise Rejected("signature_invalid", "receipt key is not in the attested keyset")
+    try:
+        signed = jcs(receipt)
+    except (ValueError, UnicodeEncodeError) as error:
+        raise Rejected("receipt_malformed", "receipt cannot be canonicalized") from error
+    if not _ed25519_ok(public_key, bytes.fromhex(signature_hex), signed):
+        raise Rejected("signature_invalid", "receipt signature does not verify")
+    if receipt.get("api_version") != API_VERSION:
+        raise Rejected("receipt_mismatch", "receipt api_version is not aci/1")
+    if receipt.get("receipt_id") != expected.receipt_id:
+        raise Rejected("receipt_mismatch", "receipt id differs from the response header")
+    if receipt.get("method") != "POST" or receipt.get("endpoint") != expected.endpoint:
+        raise Rejected("receipt_mismatch", "receipt method or endpoint differs from the request")
+    if expected.model is not None and receipt.get("model") != expected.model:
+        raise Rejected("receipt_mismatch", "receipt model differs from the request")
+    served_at = receipt.get("served_at")
+    if isinstance(served_at, bool) or not isinstance(served_at, int):
+        raise Rejected("receipt_malformed", "served_at is not an integer")
+    if not expected.sent_at - SERVED_AT_SKEW <= served_at <= expected.now + SERVED_AT_SKEW:
+        raise Rejected("served_at_out_of_window", "served_at is not near the request time")
+    if served_at >= gateway.not_after:
+        raise Rejected("served_at_out_of_window", "served_at is past the keyset's not_after")
+    _body_hash(receipt, "request.received", expected.request_sha256, "request_hash_mismatch")
+    _body_hash(receipt, "response.returned", expected.response_sha256, "response_hash_mismatch")
+    upstream = _events(receipt, "upstream.verified")
+    if len(upstream) != 1:
+        raise Rejected("upstream_not_verified", "receipt must have one upstream.verified event")
+    if upstream[0].get("required") is not True:
+        raise Rejected("upstream_not_required", "upstream.verified is not required")
+    if upstream[0].get("result") != "verified":
+        raise Rejected("upstream_not_verified", "upstream.verified result is not verified")
+    session_id = upstream[0].get("session_id")
+    if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
+        raise Rejected("upstream_not_verified", "upstream.verified session_id is not a SHA-256 digest")
+    return VerifiedReceipt(session_id=session_id, served_at=served_at)
+
+
+# --- fetching (public attestation; the receipt with the row's own key) ----------------------------------------
+
+def _ssl_context() -> ssl.SSLContext:
+    import certifi
+    context = ssl.create_default_context(cafile=certifi.where())
+    context.minimum_version = ssl.TLSVersion.TLSv1_3  # tee.redpill.ai serves TLS 1.3 (checked 2026-12-17)
+    return context
+
+
+async def _get(path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+    async with httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(verify=_ssl_context()), timeout=FETCH_TIMEOUT,
+        base_url=ORIGIN, follow_redirects=False,
+    ) as client, client.stream("GET", path, headers=headers) as response:
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > MAX_DOCUMENT_BYTES:
+                raise httpx.ReadError("document larger than the limit")
+            chunks.append(chunk)
+        return response.status_code, b"".join(chunks)
+
+
+async def fetch_attestation(nonce_hex: str) -> bytes:
+    try:
+        status, body = await _get(f"/v1/aci/attestation?nonce={nonce_hex}")
+    except httpx.HTTPError as error:
+        raise Rejected("attestation_failed", f"attestation fetch failed ({type(error).__name__})") from error
+    if status != 200:
+        raise Rejected("attestation_failed", f"attestation fetch status {status}")
+    return body
+
+
+async def fetch_receipt(receipt_id: str, api_key: str) -> bytes:
+    status = 0
+    for delay in RECEIPT_FETCH_DELAYS:
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            status, body = await _get(f"/v1/aci/receipts/{receipt_id}", {"Authorization": f"Bearer {api_key}"})
+        except httpx.HTTPError as error:
+            raise Rejected("receipt_fetch_failed", f"receipt fetch failed ({type(error).__name__})") from error
+        if status == 200:
+            return body
+        if status != 404:
+            break
+    raise Rejected("receipt_fetch_failed", f"receipt fetch status {status}")
+
+
+class AttestationCache:
+    """One verified gateway attestation, reused until ``valid_until``; a failure is retried after a pause."""
+
+    def __init__(self, fetch: Callable[[str], Awaitable[bytes]] = fetch_attestation,
+                 clock: Callable[[], float] = time.time) -> None:
+        self._fetch = fetch
+        self._clock = clock
+        self._value: GatewayAttestation | None = None
+        self._failure: Rejected | None = None
+        self._retry_at = 0.0
+        self._lock: asyncio.Lock | None = None
+
+    def clear(self) -> None:
+        self._value, self._failure, self._retry_at = None, None, 0.0
+
+    async def get(self) -> GatewayAttestation:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            now = self._clock()
+            if self._value is not None and now < self._value.valid_until:
+                return self._value
+            if self._failure is not None and now < self._retry_at:
+                raise self._failure
+            nonce = secrets.token_hex(32)
+            try:
+                value = verify_attestation(await self._fetch(nonce), nonce, now)
+            except Rejected as rejected:
+                self._value, self._failure, self._retry_at = None, rejected, now + ATTESTATION_RETRY_AFTER
+                raise
+            self._value, self._failure = value, None
+            return value
+
+
+ATTESTATIONS: Final = AttestationCache()
+
+
+# --- capture --------------------------------------------------------------------------------------------------
+
+@dataclass
+class Capture:
+    endpoint: str
+    model: str | None
+    stream: bool
+    request_sha256: str
+    sent_at: float
+    status: int | None = None
+    receipt_id: str | None = None
+    connection_spki_sha256: str | None = None
+    content_encoding: str | None = None
+    completed: bool = False
+    _hasher: Any = field(default_factory=hashlib.sha256)
+
+    def update(self, chunk: bytes) -> None:
+        self._hasher.update(chunk)
+
+    @property
+    def response_sha256(self) -> str:
+        return self._hasher.hexdigest()
+
+
+def peer_spki_sha256(response: httpx.Response) -> str | None:
+    """SHA-256 of the TLS peer certificate's SubjectPublicKeyInfo, from the connection the response came on."""
+    stream = response.extensions.get("network_stream")
+    get_extra = getattr(stream, "get_extra_info", None)
+    ssl_object = get_extra("ssl_object") if callable(get_extra) else None
+    der = ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
+    if not der:
+        return None
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    spki = x509.load_der_x509_certificate(der).public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return sha256_hex(spki)
+
+
+def _request_fields(body: bytes) -> tuple[str | None, bool]:
+    """The upstream model and the stream flag; nothing else of the body is kept."""
+    try:
+        document = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None, False
+    if not isinstance(document, dict):
+        return None, False
+    model = document.get("model")
+    return (model if isinstance(model, str) else None), document.get("stream") is True
+
+
+def with_aci_verified(body: bytes) -> bytes:
+    """Enforce mode: ask RedPill for attested serving only. A body that is not a JSON object is refused."""
+    document = json.loads(body)
+    if not isinstance(document, dict):
+        raise Rejected("verifier_error", "request body is not a JSON object")
+    provider = document.get("provider")
+    if provider is None:
+        provider = {}
+    if not isinstance(provider, dict):
+        raise Rejected("verifier_error", "request provider field is not an object")
+    document["provider"] = {**provider, "aci_verified": True}
+    return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+async def verify_capture(capture: Capture, api_key: str, attestations: AttestationCache | None = None,
+                         receipt_fetch: Callable[[str, str], Awaitable[bytes]] | None = None,
+                         clock: Callable[[], float] = time.time) -> tuple[str, str]:
+    """(outcome, reason) for a captured exchange. Never raises."""
+    try:
+        if capture.status != 200:
+            return NOT_APPLICABLE, f"status {capture.status}"
+        if not capture.completed:
+            return "capture_incomplete", "response body not read to its end"
+        if capture.content_encoding not in (None, "", "identity"):
+            return "capture_incomplete", "response arrived content-encoded"
+        if not capture.receipt_id:
+            return "receipt_id_missing", "no x-receipt-id header"
+        if not RECEIPT_ID.fullmatch(capture.receipt_id):
+            return "receipt_malformed", "x-receipt-id has an unexpected form"
+        gateway = await (attestations or ATTESTATIONS).get()
+        body = await (receipt_fetch or fetch_receipt)(capture.receipt_id, api_key)
+        verify_receipt(body, gateway, Expectation(
+            receipt_id=capture.receipt_id, endpoint=capture.endpoint, model=capture.model,
+            request_sha256=capture.request_sha256, response_sha256=capture.response_sha256,
+            connection_spki_sha256=capture.connection_spki_sha256, sent_at=capture.sent_at, now=clock(),
+        ))
+    except Rejected as rejected:
+        return rejected.outcome, rejected.reason
+    except Exception as error:  # noqa: BLE001 -- observe mode never lets the verifier reach the request
+        return "verifier_error", type(error).__name__
+    return VERIFIED, QUOTE_NOT_VERIFIED
+
+
+# --- background verification (observe) -----------------------------------------------------------------------
+
+_pending: Final[set[asyncio.Task[Any]]] = set()
+
+
+async def _verify_and_record(capture: Capture, api_key: str) -> None:
+    outcome, reason = await verify_capture(capture, api_key)
+    record(capture.model, outcome, reason)
+
+
+def schedule(capture: Capture, api_key: str) -> None:
+    """Verify after the client has its answer; the task is never awaited by the request."""
+    if len(_pending) >= MAX_PENDING:
+        record(capture.model, "verifier_backlog", "too many verifications in flight")
+        return
+    try:
+        task = asyncio.get_running_loop().create_task(_verify_and_record(capture, api_key))
+    except RuntimeError:
+        record(capture.model, "verifier_error", "no running event loop")
+        return
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
+
+
+async def drain() -> None:
+    """Wait for the background verifications in flight (tests, shutdown)."""
+    while _pending:
+        await asyncio.gather(*list(_pending), return_exceptions=True)
+
+
+# --- streams --------------------------------------------------------------------------------------------------
+
+class ObservedStream(httpx.AsyncByteStream):
+    """Passes every chunk on at once; hashes it; schedules verification once the body has ended.
+
+    The OpenAI SDK stops reading a stream at ``[DONE]`` and closes the response without reading to its end, so
+    the body's end has not been seen yet. On close, the rest is read (at most ``DRAIN_BYTES`` within
+    ``DRAIN_SECONDS``): after ``[DONE]`` that is nothing but the end of the body. A consumer that closes in the
+    middle of a generation (a client that went away) leaves more than that, and the capture stays incomplete.
+    """
+
+    def __init__(self, inner: httpx.AsyncByteStream, capture: Capture, on_done: Callable[[Capture], None]) -> None:
+        self._inner = inner
+        self._capture = capture
+        self._on_done = on_done
+        self._iterator: AsyncIterator[bytes] | None = None
+        self._done = False
+
+    def _finish(self) -> None:
+        if not self._done:
+            self._done = True
+            self._on_done(self._capture)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self._iterator = self._inner.__aiter__()
+        async for chunk in self._iterator:
+            self._capture.update(chunk)
+            yield chunk
+        self._capture.completed = True
+        self._finish()
+
+    async def _drain(self) -> None:
+        if self._iterator is None:
+            return
+        read = 0
+        async for chunk in self._iterator:
+            read += len(chunk)
+            if read > DRAIN_BYTES:
+                return
+            self._capture.update(chunk)
+        self._capture.completed = True
+
+    async def aclose(self) -> None:
+        try:
+            if not self._capture.completed and not self._done:
+                try:
+                    await asyncio.wait_for(self._drain(), DRAIN_SECONDS)
+                except Exception:  # noqa: BLE001 -- the capture stays incomplete
+                    pass
+        finally:
+            try:
+                await self._inner.aclose()
+            finally:
+                self._finish()
+
+
+class ReceiptVerificationFailed(httpx.TransportError):
+    """Enforce mode: a stream whose receipt did not verify ends with this instead of its final events."""
+
+
+def _sse_holds(event: bytes) -> bool:
+    """An SSE event to withhold until verification: ``[DONE]``, or a chunk with a non-null ``usage``."""
+    for line in event.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == b"[DONE]":
+            return True
+        try:
+            document = json.loads(payload)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(document, dict) and document.get("usage") is not None:
+            return True
+    return False
+
+
+class EnforcedStream(httpx.AsyncByteStream):
+    """Content events pass at once; the usage event, all after it and ``[DONE]`` wait for the receipt."""
+
+    _SEPARATOR = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+
+    def __init__(self, inner: httpx.AsyncByteStream, capture: Capture,
+                 verify: Callable[[Capture], Awaitable[tuple[str, str]]]) -> None:
+        self._inner = inner
+        self._capture = capture
+        self._verify = verify
+        self._recorded = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        pending = b""
+        held: list[bytes] = []
+        async for chunk in self._inner:
+            self._capture.update(chunk)
+            pending += chunk
+            while (match := self._SEPARATOR.search(pending)) is not None:
+                event, pending = pending[:match.end()], pending[match.end():]
+                if held or _sse_holds(event):
+                    held.append(event)
+                else:
+                    yield event
+        if pending:
+            held.append(pending)
+        self._capture.completed = True
+        outcome, reason = await self._verify(self._capture)
+        self._recorded = True
+        record(self._capture.model, outcome, reason)
+        if outcome != VERIFIED:
+            raise ReceiptVerificationFailed("upstream receipt verification failed")
+        for event in held:
+            yield event
+
+    async def aclose(self) -> None:
+        try:
+            await self._inner.aclose()
+        finally:
+            if not self._recorded:
+                self._recorded = True
+                record(self._capture.model, "capture_incomplete", "stream closed before its end")
+
+
+# --- transports -----------------------------------------------------------------------------------------------
+
+_FAILED_BODY: Final = json.dumps({"error": {
+    "message": "The upstream provider's signed receipt for this response could not be verified.",
+    "type": "upstream_attestation_error", "code": "upstream_receipt_unverified",
+}}).encode()
+
+
+def _refusal(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(502, headers={"content-type": "application/json", "x-should-retry": "false"},
+                          content=_FAILED_BODY, request=request)
+
+
+def _covered(request: httpx.Request) -> bool:
+    return request.method == "POST" and request.url.host == HOST and request.url.path in COVERED_PATHS
+
+
+class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
+    """The RedPill rows' async transport: captures each covered exchange and verifies its receipt."""
+
+    def __init__(self, *args: Any, api_key: str | None = None, enforce: bool | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._api_key = api_key or ""
+        self._enforce = ENFORCE if enforce is None else enforce
+
+    def _verify(self, capture: Capture) -> Awaitable[tuple[str, str]]:
+        return verify_capture(capture, self._api_key)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not _covered(request):
+            return await super().handle_async_request(request)
+        body = await request.aread()
+        if self._enforce:
+            try:
+                body = with_aci_verified(body)
+            except (Rejected, ValueError, UnicodeDecodeError):
+                model, _ = _request_fields(body)
+                record(model, "verifier_error", "request body cannot carry provider.aci_verified")
+                return _refusal(request)
+            headers = httpx.Headers(request.headers)
+            headers.pop("content-length", None)
+            request = httpx.Request(request.method, request.url, headers=headers, content=body,
+                                    extensions=request.extensions)
+        # The receipt hashes the body as RedPill returns it: ask for no content coding.
+        request.headers["Accept-Encoding"] = "identity"
+        model, stream = _request_fields(body)
+        capture = Capture(endpoint=request.url.path, model=model, stream=stream,
+                          request_sha256=sha256_hex(body), sent_at=time.time())
+        response = await super().handle_async_request(request)
+        capture.status = response.status_code
+        capture.receipt_id = response.headers.get("x-receipt-id")
+        capture.content_encoding = response.headers.get("content-encoding")
+        try:
+            capture.connection_spki_sha256 = peer_spki_sha256(response)
+        except Exception:  # noqa: BLE001 -- recorded below as an unattested connection
+            capture.connection_spki_sha256 = None
+        if not self._enforce:
+            response.stream = ObservedStream(response.stream, capture, lambda done: schedule(done, self._api_key))
+            return response
+        if response.status_code != 200:
+            response.stream = ObservedStream(response.stream, capture, lambda done: record(
+                done.model, NOT_APPLICABLE, f"status {done.status}"))
+            return response
+        if stream:
+            response.stream = EnforcedStream(response.stream, capture, self._verify)
+            return response
+        return await self._hold(request, response, capture)
+
+    async def _hold(self, request: httpx.Request, response: httpx.Response, capture: Capture) -> httpx.Response:
+        chunks: list[bytes] = []
+        try:
+            async for chunk in response.stream:
+                capture.update(chunk)
+                chunks.append(chunk)
+            capture.completed = True
+        finally:
+            await response.aclose()
+        outcome, reason = await self._verify(capture)
+        record(capture.model, outcome, reason)
+        if outcome != VERIFIED:
+            return _refusal(request)
+        headers = [(name, value) for name, value in response.headers.multi_items()
+                   if name.lower() not in ("content-length", "transfer-encoding")]
+        return httpx.Response(response.status_code, headers=headers, content=b"".join(chunks),
+                              request=request, extensions={
+                                  key: value for key, value in response.extensions.items()
+                                  if key in ("http_version", "reason_phrase")})
+
+
+class UncoveredSyncTransport(httpx.HTTPTransport):
+    """The RedPill rows' sync transport. The proxy serves through async clients; a sync call is not covered."""
+
+    def __init__(self, *args: Any, enforce: bool | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._enforce = ENFORCE if enforce is None else enforce
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if _covered(request):
+            model, _ = _request_fields(request.read())
+            record(model, "not_covered", "sync client: receipt not captured")
+            if self._enforce:
+                return _refusal(request)
+        return super().handle_request(request)
+
+
+BYPASS_ENV: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
+
+
+def assert_installed(build_client: Callable[..., Any], litellm_params: Any) -> None:
+    """The RedPill client the guard builds uses the capturing transport; with enforce on, nothing bypasses it."""
+    client = build_client(is_async=True, api_base=f"{ORIGIN}/v1", api_key="assert-installed",
+                          litellm_params=litellm_params)
+    try:
+        transport = client._client._transport
+        if not isinstance(transport, ReceiptCapturingTransport):
+            raise RuntimeError("kubetee_redpill_receipts: RedPill async client lacks the receipt transport")
+    finally:
+        asyncio.run(client.close())
+    bypass = os.environ.get(BYPASS_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    if bypass and enforce_from_env():
+        raise RuntimeError(f"kubetee_redpill_receipts: {BYPASS_ENV} routes chat around the receipt transport")
+    if bypass:
+        _log.warning("redpill receipt: %s is set; chat requests bypass receipt capture", BYPASS_ENV)

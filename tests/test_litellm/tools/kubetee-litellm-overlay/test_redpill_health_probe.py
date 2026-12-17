@@ -21,6 +21,7 @@ import httpx
 import pytest
 
 OVERLAY = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay"
+sys.path.insert(0, str(OVERLAY))  # redpill_tee imports its sibling kubetee_redpill_receipts
 
 
 def _load(name: str):

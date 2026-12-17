@@ -1,0 +1,67 @@
+{
+ "source": "tee.redpill.ai, 2026-12-17: receipts from the orchestrator's probe (11:00 EET, receipt bodies only, no request or response content, no key); attestation fetched without a key at 11:29 EET with the nonce below",
+ "nonce": "1a9a4266c977147ef24a0e4c4b13cd223689316c5ab726ba8497396b7a87261e",
+ "tls_spki_sha256": "dd7451eed78f36e8e230047e0e1e91955810f802fea052996fa83add370a00ce",
+ "exchanges": [
+  {
+   "receipt": "moonshotai_kimi-k3.json",
+   "receipt_id": "rcpt-af495670e2589a3dcd942eca",
+   "model": "moonshotai/kimi-k3",
+   "endpoint": "/v1/chat/completions",
+   "stream": false,
+   "request_sha256": "14ff139a65f0d86b3cb54f16330e9222e205fe38c0685e34353dce4798a01af9",
+   "response_sha256": "ca20fbd91d8426cfe468dd16ba5b5214a36b69daf11e9dac125fa13ee5b22f2b",
+   "session_id": "41ceee90fb81121add43c2283da99bf3d75a21fc0939c8595c5500a8e3847b6f"
+  },
+  {
+   "receipt": "moonshotai_kimi-k3.1-pro.json",
+   "receipt_id": "rcpt-3ed9d3ac7fe2789aa094160e",
+   "model": "moonshotai/kimi-k3.1-pro",
+   "endpoint": "/v1/chat/completions",
+   "stream": false,
+   "request_sha256": "bbca45e635edc987dbc510acce0184281694fc34096e6723e3f717a83fccc3a4",
+   "response_sha256": "b2048233c15958f222d12da8f8dc47635931c8cc67d2de0481af381f6df6d439",
+   "session_id": "a309e97b1b2bb8aa48b7cb01e7d2352ef14178e30e3a0ec4318253fc2c7f577d"
+  },
+  {
+   "receipt": "z-ai_glm-5.3.json",
+   "receipt_id": "rcpt-4b33f7cdacf66d20867bd1e3",
+   "model": "z-ai/glm-5.3",
+   "endpoint": "/v1/chat/completions",
+   "stream": false,
+   "request_sha256": "527367ed169535139ef2ed088ba2aa1750cc777cfa913c17efe3419bb465d3c8",
+   "response_sha256": "5e12f72d3ff72ae2a4f1094dac43992ca38f24cac13463ec762a173c41276880",
+   "session_id": "3af82b40dc82eadb002da8eceec81b7d6b179057c99a557282992dc2737db515"
+  },
+  {
+   "receipt": "z-ai_glm-5.3-flash.json",
+   "receipt_id": "rcpt-d2f5fa133e87d4c730993fd4",
+   "model": "z-ai/glm-5.3-flash",
+   "endpoint": "/v1/chat/completions",
+   "stream": false,
+   "request_sha256": "40c3ee8636cfb2b7f1087e99c91acbfbee6dc4a612766dd1ea249a3da297ed88",
+   "response_sha256": "c43cd679711fb3175574869bd301d417ff0cf4d43d4d50bdb0643038103b4f49",
+   "session_id": "b17c26c4dac64af1642392bcab49750fb42e5fb1bc7a383e0782f04705ee7da6"
+  },
+  {
+   "receipt": "z-ai_glm-5.3-flash-stream.json",
+   "receipt_id": "rcpt-58fa2a39bb08862e30ea6e49",
+   "model": "z-ai/glm-5.3-flash",
+   "endpoint": "/v1/chat/completions",
+   "stream": true,
+   "request_sha256": "c3b4ae85c4097859c93d2175d75e70194a605cc79b54a0a5cd6c6ac007ec4c6c",
+   "response_sha256": "e9ac156b99014be227280dc348b468b4a8b3145e254bdf9c461694950885ac3b",
+   "session_id": "b17c26c4dac64af1642392bcab49750fb42e5fb1bc7a383e0782f04705ee7da6"
+  },
+  {
+   "receipt": "all-minilm.json",
+   "receipt_id": "rcpt-b2e8151e4e53619552a45079",
+   "model": "sentence-transformers/all-minilm-l6-v2",
+   "endpoint": "/v1/embeddings",
+   "stream": false,
+   "request_sha256": "23c72590d91ac1d17398ce378a3d56436922a5cf46c1fae31999b60c75dae6d2",
+   "response_sha256": "7ebc5ba1ebbeabad95b29540df9eaf37e2dd7137deb20313ed7d06d47ea1c851",
+   "session_id": "88a5dcad05eadee0b5f93d08d695d11ff1232c7b52e2fd43b68af2c42bd66113"
+  }
+ ]
+}
