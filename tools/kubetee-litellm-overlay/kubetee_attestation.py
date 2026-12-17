@@ -72,6 +72,7 @@
 import asyncio
 import base64
 import binascii
+import contextlib
 import datetime
 import hashlib
 import json
@@ -451,10 +452,15 @@ async def _fetch_backend_evidence(
     params: dict[str, str] = {"role": _BACKEND_ROLE}
     if nonce:
         params["nonce"] = nonce.lower()
-    async with httpx.AsyncClient(**client_kwargs) as client:
-        resp = await client.get(url, params=params)
-        resp.raise_for_status()
-        return json.loads(resp.content)
+    # With KUBETEE_BACKEND_PIN set, the evidence route is the one deliberate exemption from the connection
+    # key check: this fetch is how a backend's pin set is built, it carries no request content, and the
+    # document it returns is judged by what it proves (kubetee_backend_pin.evidence_fetch_exemption).
+    exemption = _BACKEND_PIN.evidence_fetch_exemption() if _BACKEND_PIN is not None else contextlib.nullcontext()
+    with exemption:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.get(url, params=params)
+            resp.raise_for_status()
+            return json.loads(resp.content)
 
 
 async def _backend_evidence(

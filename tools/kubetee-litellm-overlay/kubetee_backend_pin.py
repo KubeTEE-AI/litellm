@@ -10,23 +10,46 @@ epoch:
    bytes (epoch form) or by the nonce that was sent (fresh form);
 3. the statement names the digest of the served keyset (SHA-256 of its canonical JSON), and its epoch window
    holds now;
-4. the measurements of the verified quote pass the gateway's existing role, MRCONFIGID and reference
-   registry checks (``kubetee_attestation._verify_backend_evidence``, unchanged);
+4. the registers of the verified quote pass the gateway's existing measurement checks
+   (``kubetee_attestation._verify_backend_evidence``, unchanged): MRCONFIGID is compared with the values
+   accepted for the backend, and MRTD and RTMR0-3 with an active record of the signed reference registry
+   (or with the five configured register values). With neither a registry record nor all five configured
+   values there is nothing to compare the launch registers with, and the evidence does not verify
+   (``reference_unavailable``). The ``role`` the same function compares is a field of the document, not
+   part of the quote;
 5. the TLS public-key hashes of that keyset become the backend's pin set.
 
 Two checks then use the result:
 
 - the request check, in the router's pre-call step, once per attempt: is there a verified, current result
   for this deployment's backend;
-- the connection check, on the TLS context every such connection is built from: when the handshake
-  completes, and again before application data is written, the SHA-256 of the peer certificate's
-  SubjectPublicKeyInfo is compared with the pin set.
+- the connection check, on connections built from a TLS context created for the east-west CA file (there
+  can be more than one such context; each carries the check): when the handshake completes, and again before application data is written, the
+  SHA-256 of the peer certificate's SubjectPublicKeyInfo is compared with the pin set. A connection that
+  reaches a backend without passing the request check (a health check, a router call kind without a
+  pre-call step) starts the verification itself when one is due.
+
+Not covered by the connection check, and why:
+
+- a deployment whose ``litellm_params`` carry their own ``ssl_verify`` connects on another TLS context;
+  the request check reports it (``ssl_verify_override``) and ``enforce`` refuses it;
+- the gateway's evidence fetches (``kubetee_attestation._fetch_backend_evidence``, inside
+  ``evidence_fetch_exemption``): they are how the pin set is built, they carry no request content, and the
+  document they return is judged by what it proves, not by the connection it came over.
 
 ``report`` records both outcomes and changes nothing: verification runs behind the request, the request is
 never held, altered or refused, and the connection check never raises. ``enforce`` waits (bounded) for a
 first verification, refuses a deployment with no verified result so the router takes the next one, and
-closes a connection whose key is outside the pin set before a request is written to it. A response that is
-already being read is never interrupted by either check.
+closes a connection whose key is outside the pin set before a request is written to it. Neither check acts
+on a read: on HTTP/1.1, where a connection carries one exchange at a time, an answer that is being read is
+read to its end. HTTP/2 is off unless ``litellm.http2`` or ``LITELLM_HTTP2`` turns it on; an HTTP/2
+connection carries several exchanges, and a refused write closes it for all of them.
+
+A result that cannot be renewed for a reason that says nothing against the backend (evidence or collateral
+not reachable, no reference loaded, a document of the epoch that just ended) stays in use until it runs
+out. Evidence that fails a check (quote, policy, REPORTDATA, statement, keyset, measurements) withdraws the
+pin set at once. An answer that holds no TDX quote, and a verification that ends in an unexpected error,
+count as evidence that could not be fetched: the last result stays until it runs out.
 
 Recorded: an in-memory and a Prometheus counter per check, backend host and outcome, and a log line with
 the backend host, the outcome and a fixed-text reason. Never a prompt, a response, a key or evidence.
@@ -36,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import contextvars
 import datetime
 import functools
@@ -45,8 +69,10 @@ import logging
 import os
 import re
 import ssl
+import sys
 import time
 import weakref
+from collections.abc import Iterator
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -64,6 +90,7 @@ EVIDENCE_OUTCOMES: Final = (
     "quote_invalid",
     "tcb_policy",
     "td_debug",
+    "td_attributes",
     "collateral_expired",
     "collateral_unavailable",
     "report_data_mismatch",
@@ -73,6 +100,7 @@ EVIDENCE_OUTCOMES: Final = (
     "nonce_mismatch",
     "epoch_stale",
     "measurement_mismatch",
+    "reference_unavailable",  # no registry record and not all five register values to compare the quote with
 )
 # Connection outcomes.
 KEY_PINNED: Final = "key_pinned"
@@ -80,15 +108,19 @@ KEY_MISMATCH: Final = "key_mismatch"
 KEY_UNVERIFIED: Final = "key_unverified"  # no verified pin set when the connection was checked
 NO_PEER_CERTIFICATE: Final = "no_peer_certificate"
 CONNECTION_OUTCOMES: Final = (KEY_PINNED, KEY_MISMATCH, KEY_UNVERIFIED, NO_PEER_CERTIFICATE)
-REQUEST_OUTCOMES: Final = (*EVIDENCE_OUTCOMES, PENDING, KEY_MISMATCH, "check_failed")
-# Outcomes that say nothing against the backend: the last verified result stays in use until it runs out.
-_UNAVAILABLE: Final = frozenset({"evidence_unavailable", "collateral_unavailable"})
+SSL_VERIFY_OVERRIDE: Final = "ssl_verify_override"  # the deployment names its own TLS trust: not on the checked context
+REQUEST_OUTCOMES: Final = (*EVIDENCE_OUTCOMES, PENDING, KEY_MISMATCH, SSL_VERIFY_OVERRIDE, "check_failed")
+# Outcomes that say nothing against the backend: the last verified result stays in use until it runs out,
+# and none of them ever creates a pin set.
+_UNAVAILABLE: Final = frozenset({"evidence_unavailable", "collateral_unavailable", "reference_unavailable", "epoch_stale"})
+_LAUNCH_REGISTERS: Final = ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")
 
 EPOCH_GRACE_S: Final = 300.0  # a verified result is used this long past its epoch, while a refresh is tried
 EPOCH_MAX_S: Final = 900.0  # an epoch window longer than this is refused
 CLOCK_SKEW_S: Final = 60.0
 FRESH_MAX_AGE_S: Final = 120.0  # a nonce-bound statement older than this is refused
 RETRY_S: Final = 30.0  # a failed verification is not repeated for this long
+EPOCH_RETRY_S: Final = 5.0  # ... except around an epoch change, where the next document is seconds away
 VERIFY_TIMEOUT_S: Final = 20.0  # one fetch and verification
 ENFORCE_WAIT_S: Final = 10.0  # the longest ``enforce`` holds a request for a first verification
 REFUSED_STATUS: Final = 403  # the router retries the request on another deployment and skips this one
@@ -255,7 +287,9 @@ class Verified:
     fresh: bool
     keyset_digest: str
     tcb: dict[str, Any] = field(default_factory=dict)
-    reference: str = "registry"  # "registry" when a signed reference record matched, else "fallback"
+    # What the launch registers were compared with: "registry" (a record of the signed registry),
+    # "registry-unsigned" (a record, with no registry key configured) or "configured" (the five values).
+    reference: str = "registry"
 
 
 class _DuplicateKey(ValueError):
@@ -416,8 +450,8 @@ async def verify_evidence(
         if valid_until is None:
             raise Rejected("statement_invalid", "the epoch statement names no end")
         if valid_until - issued_at > EPOCH_MAX_S or valid_until < issued_at:
-            raise Rejected("epoch_stale", "the epoch window is longer than accepted")
-        if valid_until <= at:
+            raise Rejected("statement_invalid", "the epoch window is not one the gateway accepts")
+        if valid_until + CLOCK_SKEW_S <= at:
             raise Rejected("epoch_stale", "the epoch has ended")
     elif at - issued_at > FRESH_MAX_AGE_S:
         raise Rejected("epoch_stale", "the nonce-bound statement is older than accepted")
@@ -434,10 +468,21 @@ async def verify_evidence(
         "api_base": evidence.get("api_base"),
         "epoch": {"id": str(statement.get("epoch_id") or ""), "valid_until": ""},
     }
-    trips, _gaps = attestation._verify_backend_evidence(measured, registry)  # noqa: SLF001 -- reused, not copied
+    # The reference the reused function compares MRTD and RTMR0-3 with: the registry it is given (or the
+    # one the gateway holds), else the five configured values. It compares a register only where a
+    # reference names one, so with no record and not all five values it would pass any launch
+    # measurement: that is no verification, and it is refused here as its own outcome.
+    reference: Final = registry if registry is not None else attestation._registry_cache  # noqa: SLF001 -- as the function reads it
+    records: Final = attestation._registry_records(reference) if reference else []  # noqa: SLF001 -- reused
+    trips, _gaps = attestation._verify_backend_evidence(measured, reference)  # noqa: SLF001 -- reused, not copied
     if trips:
         raise Rejected("measurement_mismatch", str(trips[0]).split(":", 1)[0][:48])
-    records: Final = attestation._registry_records(registry) if registry else []  # noqa: SLF001 -- see above
+    if records:
+        compared_with = "registry" if attestation._REGISTRY_PUBLIC_KEY_B64 else "registry-unsigned"  # noqa: SLF001
+    elif all(attestation._EXPECTED_BACKEND.get(name) for name in _LAUNCH_REGISTERS):  # noqa: SLF001 -- its settings
+        compared_with = "configured"
+    else:
+        raise Rejected("reference_unavailable", "no reference for the launch measurements is loaded")
     return Verified(
         pins=pins,
         epoch_id=str(statement.get("epoch_id") or ""),
@@ -446,7 +491,7 @@ async def verify_evidence(
         fresh=nonce is not None,
         keyset_digest=digest,
         tcb=quote.tcb(),
-        reference="registry" if records else "fallback",
+        reference=compared_with,
     )
 
 
@@ -467,6 +512,8 @@ class _Backend:
     generation: int = 0  # changes whenever the pin set or its standing changes
     task: asyncio.Task[None] | None = None
     verify_s: float = 0.0  # how long the last verification took
+    reference: str = ""  # what the launch registers of the current result were compared with
+    looked_up_at: float | None = None  # the last search of the deployment list for this host
     connections: weakref.WeakSet[Any] = field(default_factory=weakref.WeakSet)
 
     def standing(self, now: float) -> tuple[str, str]:
@@ -477,18 +524,47 @@ class _Backend:
             return "epoch_stale", "the verified result ran out and no newer one verified"
         return self.outcome, self.reason
 
+    def key_mismatch(self) -> bool:
+        """A connection presented a key outside the pin set since that pin set was verified."""
+        return self.mismatch_at is not None and self.mismatch_at >= self.pinned_at
+
     def verification_due(self, now: float) -> bool:
         if self.task is not None and not self.task.done():
             return False
         if self.attempted_at is None:
             return True
+        since: Final = now - self.attempted_at
         if self.outcome == VERIFIED:
-            return now >= self.refresh_at
-        return now - self.attempted_at >= RETRY_S
+            # At the epoch end; or earlier when a connection presented another key, since the backend
+            # may have a new keyset (a restart): then after the usual pause between attempts.
+            return now >= self.refresh_at or (self.key_mismatch() and since >= RETRY_S)
+        if self.outcome == "epoch_stale":
+            return since >= EPOCH_RETRY_S  # the backend's next epoch document is seconds away
+        return since >= RETRY_S
 
 
 _BACKENDS: Final[dict[str, _Backend]] = {}
-_BOOTSTRAP: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar("kubetee_backend_pin_bootstrap", default=False)
+_OWN_TRUST_REASON: Final = "the deployment sets ssl_verify; the checked TLS context is the gateway's own"
+_EVIDENCE_FETCH: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar("kubetee_backend_pin_evidence_fetch", default=False)
+
+
+@contextlib.contextmanager
+def evidence_fetch_exemption() -> Iterator[None]:
+    """The one deliberate exemption from the connection check: the gateway's backend evidence fetch.
+
+    A TLS context created inside it is not attached. ``kubetee_attestation._fetch_backend_evidence`` builds
+    its client inside it, for every evidence fetch (this module's, the one for a client's nonce, the epoch
+    one). The fetch is how a backend's pin set is built, so it has to reach a backend that has none yet; it
+    sends a role and a nonce and no request content; and the document it returns is trusted for what it
+    proves (the quote, the statement REPORTDATA binds, the keyset the statement names), not for the
+    connection it came over. Nothing else uses it: every other connection built from the east-west context
+    is checked.
+    """
+    token: Final = _EVIDENCE_FETCH.set(True)
+    try:
+        yield
+    finally:
+        _EVIDENCE_FETCH.reset(token)
 
 
 def _backend(host: str, api_base: str | None = None) -> _Backend:
@@ -524,11 +600,13 @@ def _apply(state: _Backend, verified: Verified | None, outcome: str, reason: str
         end: Final = verified.valid_until if verified.valid_until is not None else now
         state.pins = verified.pins
         state.usable_until = end + EPOCH_GRACE_S
-        state.refresh_at = max(now + 1.0, end)
+        state.refresh_at = max(now + EPOCH_RETRY_S, end)
         state.pinned_at = now
+        state.reference = verified.reference
     elif outcome not in _UNAVAILABLE:
-        state.pins = frozenset()  # the backend answered and did not verify: its last result is withdrawn
+        state.pins = frozenset()  # the evidence failed a check: the last result is withdrawn
         state.usable_until = 0.0
+        state.reference = ""
     state.outcome = outcome
     state.reason = reason
     if before != (state.pins, state.standing(now)[0]):
@@ -539,11 +617,8 @@ def _apply(state: _Backend, verified: Verified | None, outcome: str, reason: str
 async def _fetch_evidence(api_base: str) -> dict[str, Any]:
     """The backend's epoch evidence, normalized, over the gateway's existing evidence client."""
     attestation: Final = _attestation()
-    token: Final = _BOOTSTRAP.set(True)  # this fetch is what the pin set is built from: it is not pinned itself
-    try:
+    with evidence_fetch_exemption():
         raw = await attestation._fetch_backend_evidence(attestation._backend_attest_url(api_base))  # noqa: SLF001
-    finally:
-        _BOOTSTRAP.reset(token)
     evidence: Final = attestation._normalize_backend_evidence(raw, api_base)  # noqa: SLF001 -- reused, not copied
     if evidence is None:
         raise Rejected("evidence_unavailable", "the evidence holds no TDX quote")
@@ -566,6 +641,8 @@ async def _verify_backend(state: _Backend) -> None:
     verified: Verified | None = None
     outcome, reason = VERIFIED, ""
     try:
+        if not state.api_base:
+            state.api_base = _deployment_api_base(state)
         if not state.api_base:
             raise Rejected("evidence_unavailable", "no deployment names this backend")
         verified = await asyncio.wait_for(_fetch_and_verify(state.api_base), VERIFY_TIMEOUT_S)
@@ -598,9 +675,25 @@ def _start_verification(state: _Backend) -> asyncio.Task[None] | None:
     return state.task
 
 
+def _refresh(state: _Backend, now: float) -> None:
+    """Start a verification from the connection path when one is due (callers outside the request check)."""
+    if state.verification_due(now):
+        _start_verification(state)
+
+
 # --- the request check ---------------------------------------------------------------------------------------
 
-def _deployment_backend(deployment: Any) -> tuple[str, str] | None:
+def _east_west_ca() -> str | None:
+    """The CA file whose TLS context carries the connection check (sitecustomize's keying)."""
+    return getattr(sys.modules.get("sitecustomize"), "_CA", None)
+
+
+def _deployment_backend(deployment: Any) -> tuple[str, str, bool] | None:
+    """(backend host, api_base, own TLS trust) for a deployment of an own backend, else None.
+
+    The third value is True when the deployment's ``litellm_params`` carry an ``ssl_verify`` other than the
+    east-west CA file: its connections are then built from another TLS context than the checked one.
+    """
     params: Final = deployment.get("litellm_params") if isinstance(deployment, dict) else None
     api_base: Final = params.get("api_base") if isinstance(params, dict) else None
     if not isinstance(api_base, str) or not api_base:
@@ -608,12 +701,34 @@ def _deployment_backend(deployment: Any) -> tuple[str, str] | None:
     host: Final = _attestation()._backend_host(api_base)  # noqa: SLF001 -- the gateway's own host rule
     if not host or not own_backend(host):
         return None
-    return host.lower(), api_base
+    trust: Final = params.get("ssl_verify") if isinstance(params, dict) else None
+    return host.lower(), api_base, trust is not None and trust != _east_west_ca()
+
+
+def _deployment_api_base(state: _Backend) -> str | None:
+    """The api_base the running router's deployment list names for this backend host, if any.
+
+    A connection knows its server name and nothing of the deployment; this is how a verification that a
+    connection starts finds the evidence route. Searched at most once per RETRY_S per backend.
+    """
+    now: Final = time.monotonic()
+    if state.looked_up_at is not None and now - state.looked_up_at < RETRY_S:
+        return None
+    state.looked_up_at = now
+    try:
+        router = getattr(sys.modules.get("litellm.proxy.proxy_server"), "llm_router", None)
+        for row in (getattr(router, "model_list", None) or ()) if router is not None else ():
+            target = _deployment_backend(row)
+            if target is not None and target[0] == state.host:
+                return target[1]
+    except Exception:  # noqa: BLE001 -- no readable deployment list: the backend stays unverified
+        _log.exception("kubetee backend pin: deployment list not readable")
+    return None
 
 
 def _request_outcome(state: _Backend, now: float) -> tuple[str, str]:
     outcome, reason = state.standing(now)
-    if outcome == VERIFIED and state.mismatch_at is not None and state.mismatch_at >= state.pinned_at:
+    if outcome == VERIFIED and state.key_mismatch():
         return KEY_MISMATCH, "a connection presented a key outside the verified keyset"
     return outcome, reason
 
@@ -630,7 +745,8 @@ async def check_deployment(deployment: Any) -> None:
 
     ``report``: start a verification when one is due, record where the backend stands, return at once.
     ``enforce``: also wait (bounded) for a first verification and raise BackendNotVerified when the backend
-    has no verified, current result.
+    has no verified, current result, or when the deployment names its own ``ssl_verify`` (its connections
+    would not be built from the checked TLS context).
     """
     current: Final = _MODE
     if current == "off":
@@ -643,13 +759,16 @@ async def check_deployment(deployment: Any) -> None:
         return
     if target is None:
         return
-    host, api_base = target
+    host, api_base, own_trust = target
     try:
         state: Final = _backend(host, api_base)
         now: Final = _now()
         task: Final = _start_verification(state) if state.verification_due(now) else state.task
         outcome, reason = _request_outcome(state, now)
-        if current == "enforce" and outcome != VERIFIED and task is not None and not task.done():
+        if own_trust:
+            outcome, reason = SSL_VERIFY_OVERRIDE, _OWN_TRUST_REASON
+            _timed(started)
+        elif current == "enforce" and outcome != VERIFIED and task is not None and not task.done():
             _timed(started)  # the wait below is the evidence fetch, not the check
             try:
                 await asyncio.wait_for(asyncio.shield(task), ENFORCE_WAIT_S)
@@ -681,9 +800,11 @@ def check_deployment_sync(deployment: Any) -> None:
         return
     if target is None:
         return
-    host, api_base = target
+    host, api_base, own_trust = target
     try:
         outcome, reason = _request_outcome(_backend(host, api_base), _now())
+        if own_trust:
+            outcome, reason = SSL_VERIFY_OVERRIDE, _OWN_TRUST_REASON
         record("request", host, outcome, reason)
     except Exception:  # noqa: BLE001 -- see check_deployment
         _log.exception("kubetee backend pin: request check failed")
@@ -774,8 +895,10 @@ def _judge(connection: Any, state: _Backend, when: str) -> None:
         record("connection", state.host, outcome, f"{reason or '-'} at {when}")
     if outcome == KEY_MISMATCH:
         state.mismatch_at = now
-        if state.verification_due(now) or (state.attempted_at is not None and now - state.attempted_at >= RETRY_S):
-            _start_verification(state)  # the backend may have a new keyset
+    if outcome in (KEY_MISMATCH, KEY_UNVERIFIED):
+        # The backend may have a new keyset, or this connection did not come through the request check
+        # (a health check, a call kind without a pre-call step): the verification starts here when due.
+        _refresh(state, now)
     if _MODE == "enforce" and outcome != KEY_PINNED:
         raise BackendKeyRefused(1, f"backend {state.host}: {outcome}")
 
@@ -797,12 +920,16 @@ def _after_handshake(connection: Any) -> None:
 
 def _before_write(connection: Any) -> None:
     values: Final = connection.__dict__
-    state: Final = values.get("_kubetee_pin_state")
+    if "_kubetee_pin_state" not in values:
+        raise RuntimeError("a write on a connection the handshake check never judged")
+    state: Final = values["_kubetee_pin_state"]
     if state is None:
         return
-    if values.get("_kubetee_pin_generation") == state.generation and (
-        values.get("_kubetee_pin_until", 0.0) == 0.0 or _now() <= values["_kubetee_pin_until"]
-    ):
+    now: Final = _now()
+    until: Final = values.get("_kubetee_pin_until", 0.0)
+    if values.get("_kubetee_pin_generation") == state.generation and (until == 0.0 or now <= until):
+        if now >= state.refresh_at:
+            _refresh(state, now)  # keeps the result current for a backend only such connections reach
         if _MODE == "enforce" and values["_kubetee_pin_outcome"] != KEY_PINNED:
             raise BackendKeyRefused(1, f"backend {state.host}: {values['_kubetee_pin_outcome']}")
         return
@@ -819,6 +946,7 @@ def _checked(check: Any, connection: Any) -> None:
     except Exception:  # noqa: BLE001 -- the check failed, not the connection
         _log.exception("kubetee backend pin: connection check failed")
         if _MODE != "enforce":
+            connection.__dict__.setdefault("_kubetee_pin_state", None)  # report: this connection is left alone
             return
         try:
             own = own_backend(connection.server_hostname)
@@ -828,6 +956,11 @@ def _checked(check: Any, connection: Any) -> None:
             raise BackendKeyRefused(1, "the connection check failed") from None
 
 
+# A write can be the first call on a connection (the handshake left to OpenSSL inside the first write). The
+# classes below then complete the handshake first, through their own ``do_handshake``, so the handshake
+# check has judged the peer before any application data is written. A handshake that is not finished
+# raises what the write itself would have raised (for example ``ssl.SSLWantReadError``).
+
 class PinnedSSLObject(ssl.SSLObject):
     """The TLS object asyncio and uvloop connections use, with the key check after the handshake and before a write."""
 
@@ -836,6 +969,8 @@ class PinnedSSLObject(ssl.SSLObject):
         _checked(_after_handshake, self)
 
     def write(self, data: Any) -> int:
+        if "_kubetee_pin_state" not in self.__dict__:
+            self.do_handshake()
         _checked(_before_write, self)
         return super().write(data)
 
@@ -848,17 +983,24 @@ class PinnedSSLSocket(ssl.SSLSocket):
         _checked(_after_handshake, self)
 
     def send(self, data: Any, flags: int = 0) -> int:
+        if "_kubetee_pin_state" not in self.__dict__:
+            self.do_handshake()
         _checked(_before_write, self)
         return super().send(data, flags)
 
     def write(self, data: Any) -> int:
+        if "_kubetee_pin_state" not in self.__dict__:
+            self.do_handshake()
         _checked(_before_write, self)
         return super().write(data)
 
 
 def attach(context: ssl.SSLContext) -> ssl.SSLContext:
-    """Make connections built from this context run the key check. Called for the east-west context only."""
-    if _MODE == "off" or _BOOTSTRAP.get():
+    """Make connections built from this context run the key check. Called for the east-west context only.
+
+    Not inside ``evidence_fetch_exemption`` (this module's own evidence fetch), and not when the mode is off.
+    """
+    if _MODE == "off" or _EVIDENCE_FETCH.get():
         return context
     context.sslobject_class = PinnedSSLObject
     context.sslsocket_class = PinnedSSLSocket
@@ -889,6 +1031,7 @@ def standing(host: str) -> dict[str, Any]:
         "outcome": outcome,
         "reason": reason,
         "pins": len(state.pins),
+        "reference": state.reference,
         "usable_until": state.usable_until,
         "refresh_at": state.refresh_at,
         "verify_s": state.verify_s,
@@ -910,7 +1053,8 @@ def set_rejected(host: str, outcome: str, reason: str = "", api_base: str | None
 def assert_from_env() -> str:
     """Raise unless the setting is readable and, when it is not ``off``, everything it needs is in place.
 
-    Run by kubetee-entrypoint.sh before LiteLLM starts. Returns a one-line summary.
+    Run by kubetee-entrypoint.sh before LiteLLM starts, after the east-west material is in place. Returns a
+    one-line summary.
     """
     current: Final = parse_mode(os.environ.get(MODE_ENV))
     if current == "off":
@@ -919,20 +1063,30 @@ def assert_from_env() -> str:
     version: Final = quotes.assert_library()
     policy: Final = quotes.policy_from_env()
     url: Final = quotes.collateral_url()
+    attestation: Final = _attestation()
+    if getattr(attestation, "_BACKEND_PIN", None) is not sys.modules[__name__]:
+        raise RuntimeError("the router pre-call step does not run the backend check")
+    signed: Final = bool(attestation._REGISTRY_PUBLIC_KEY_B64)  # noqa: SLF001 -- the gateway's registry key setting
+    if current == "enforce" and not signed:
+        raise RuntimeError(
+            "enforce needs KUBETEE_REGISTRY_PUBLIC_KEY: without it the reference registry's signature is not checked"
+        )
+    # The connection check, through the call the gateway's HTTP clients make for the east-west CA file.
+    if _MODE != current:
+        raise RuntimeError("the module read another mode than the environment names")
     if getattr(ssl.create_default_context, "__module__", "") != "sitecustomize":
         raise RuntimeError("the east-west TLS context hook is not installed; connections would not be checked")
-    import sys
-
-    if getattr(_attestation(), "_BACKEND_PIN", None) is not sys.modules[__name__]:
-        raise RuntimeError("the router pre-call step does not run the backend check")
-    probe: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    token: Final = _BOOTSTRAP.set(False)
-    try:
-        if _MODE != current or not attached(attach(probe)):
-            raise RuntimeError("the connection key check did not attach")
-    finally:
-        _BOOTSTRAP.reset(token)
+    ca: Final = _east_west_ca()
+    if not ca or not os.path.isfile(ca):
+        raise RuntimeError("the east-west CA file is not in place; no connection to a backend could be checked")
+    if _EVIDENCE_FETCH.get():
+        raise RuntimeError("the evidence fetch exemption is active outside an evidence fetch")
+    if not attached(ssl.create_default_context(cafile=ca)):
+        raise RuntimeError("the connection key check did not attach to the east-west TLS context")
+    if attached(ssl.create_default_context()):
+        raise RuntimeError("the connection key check attached to a TLS context other than the east-west one")
     return (
         f"{MODE_ENV}={current}; {quotes.LIBRARY} {version}; collateral {url}; "
-        f"TCB policy {json.dumps(policy.describe(), separators=(',', ':'), sort_keys=True)}"
+        f"TCB policy {json.dumps(policy.describe(), separators=(',', ':'), sort_keys=True)}; "
+        f"reference registry signature {'checked' if signed else 'not checked (no key configured)'}"
     )

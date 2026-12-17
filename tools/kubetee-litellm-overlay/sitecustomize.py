@@ -22,9 +22,10 @@ _KEY = os.path.join(_EW_DIR, "tls.key")
 
 # Opt-in backend evidence verification and connection key pinning
 # (kubetee_backend_pin, KUBETEE_BACKEND_PIN=report|enforce). Only a gateway with
-# the variable set loads it. The check attaches to the east-west context and to
-# no other, on the same keying as the client identity below; the module decides
-# per connection whether the peer is one of KubeTEE's own backends.
+# the variable set loads it. The check attaches to every context created for
+# the east-west CA file and to no other, on the same keying as the client
+# identity below; the module decides per connection whether the peer is one of
+# KubeTEE's own backends.
 # kubetee-entrypoint.sh asserts the setting and the attachment.
 _backend_pin = None
 if os.environ.get("KUBETEE_BACKEND_PIN") is not None:

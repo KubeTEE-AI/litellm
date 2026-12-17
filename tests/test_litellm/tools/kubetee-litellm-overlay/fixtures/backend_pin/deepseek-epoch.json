@@ -1,5 +1,5 @@
 {
- "_about": "Backend evidence as the staging gateway returned it to a client (X-KubeTEE-Backend-Evidence), 2026-12-17. Public material only: the TDX quote, the statement and keyset it binds, and the role.",
+ "_about": "Backend evidence as the staging gateway returned it to a client (X-KubeTEE-Backend-Evidence), 2026-12-17. The file holds the TDX quote, the statement and keyset it binds, the role, and the backend's api_base (a hostname under the public inference domain); no key material, no request content.",
  "api_base": "https://dsv41-flash.na-us-dallas-132.inference.kubetee.ai:443/v1",
  "evidence": {
   "epoch": {

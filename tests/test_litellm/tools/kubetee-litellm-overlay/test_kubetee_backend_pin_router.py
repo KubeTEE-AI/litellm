@@ -356,6 +356,75 @@ async def test_enforce_holds_the_first_request_only_for_the_verification(gateway
     assert counts("request", HOST_A) == {"verified": 1} and counts("connection", HOST_A) == {"key_pinned": 1}
 
 
+async def test_enforce_does_not_use_a_row_that_sets_its_own_ssl_verify(gateway):
+    """Such a row would connect on another TLS context than the checked one: the router takes the other row."""
+    pin.set_mode("enforce")
+    own_trust = row(KIMI, "kimi-a", gateway.a, "hosted_vllm/served-model")
+    own_trust["litellm_params"]["ssl_verify"] = False
+    router = gateway.router(own_trust, row(KIMI, "kimi-b", gateway.b, "hosted_vllm/served-model"))
+
+    for _ in range(8):
+        assert await chat(router) == support.REPLY + "b"
+
+    assert gateway.a.posts == 0 and counts("connection", HOST_A) == {}
+    assert set(counts("request", HOST_A)) == {"ssl_verify_override"}
+
+
+# ------------------------------------------------ a backend reached without the router pre-call step (health check)
+
+
+def health_check_of(backend: support.Backend) -> dict:
+    return {"model": "openai/served-model", "api_base": backend.api_base, "api_key": "sk-unit-test-backend"}
+
+
+def gated_verification(gateway, monkeypatch) -> asyncio.Event:
+    """The verification of HOST_A finishes when the returned event is set, as a real one takes its time."""
+    release = asyncio.Event()
+
+    async def fetch_and_verify(api_base: str) -> pin.Verified:
+        gateway.verifications += 1
+        await release.wait()
+        return verdict({gateway.a.key_hash})
+
+    monkeypatch.setattr(pin, "_fetch_and_verify", fetch_and_verify)
+    return release
+
+
+async def test_report_a_health_check_of_a_backend_nothing_verified_yet_starts_the_verification(gateway, monkeypatch):
+    """The proxy's health checks call the provider directly, with no router pre-call step. The connection
+    check starts the verification for the backend the connection reaches, from the deployment list."""
+    release = gated_verification(gateway, monkeypatch)
+    gateway.router(row(KIMI, "kimi-a", gateway.a))
+
+    first = await litellm.ahealth_check(health_check_of(gateway.a), mode="chat", prompt="ping")
+    assert "error" not in first and gateway.a.posts == 1, "report changes nothing for the health check"
+    assert counts("connection", HOST_A) == {"key_unverified": 1} and counts("request", HOST_A) == {}
+    assert gateway.verifications == 1
+
+    release.set()
+    await asyncio.wait({pin._BACKENDS[HOST_A].task}, timeout=5)
+    assert counts("evidence", HOST_A) == {"verified": 1}
+    litellm.in_memory_llm_clients_cache.flush_cache()  # a new connection for the next check
+    await litellm.ahealth_check(health_check_of(gateway.a), mode="chat", prompt="ping")
+    assert counts("connection", HOST_A).get("key_pinned") == 1 and gateway.a.posts == 2
+
+
+async def test_enforce_a_health_check_of_a_backend_nothing_verified_yet_fails_until_it_is_verified(gateway, monkeypatch):
+    release = gated_verification(gateway, monkeypatch)
+    pin.set_mode("enforce")
+    gateway.router(row(KIMI, "kimi-a", gateway.a))
+
+    first = await litellm.ahealth_check(health_check_of(gateway.a), mode="chat", prompt="ping")
+    assert "error" in first and gateway.a.posts == 0, "no request is written to a backend that is not verified"
+    assert gateway.verifications == 1, "the refused connection started the verification, once"
+
+    release.set()
+    await asyncio.wait({pin._BACKENDS[HOST_A].task}, timeout=5)
+    second = await litellm.ahealth_check(health_check_of(gateway.a), mode="chat", prompt="ping")
+    assert "error" not in second and gateway.a.posts == 1
+    assert counts("connection", HOST_A).get("key_pinned") == 1
+
+
 # --------------------------------------------------------------------- two rows of one model, a running stream
 
 

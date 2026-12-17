@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -81,7 +82,13 @@ async def test_epoch_evidence_verifies_and_yields_the_keyset_pins(name, world):
     assert verified.epoch_id == doc["evidence"]["epoch"]["id"]
     assert verified.valid_until is not None and 0 < verified.valid_until - clock.now <= 300
     assert verified.keyset_digest == doc["evidence"]["keyset_digest"]
-    assert verified.tcb["tcb_status"] == "UpToDate" and verified.reference == "registry"
+    assert verified.tcb["tcb_status"] == "UpToDate"
+    assert verified.reference == "registry-unsigned", "a registry record matched; no registry key is configured here"
+
+
+async def test_the_result_says_what_the_launch_registers_were_compared_with(monkeypatch):
+    monkeypatch.setattr(att, "_REGISTRY_PUBLIC_KEY_B64", "configured-key")
+    assert (await pin.verify_evidence(support.evidence("kimi-epoch"), registry=REGISTRY)).reference == "registry"
 
 
 async def test_fresh_evidence_verifies_with_the_nonce_that_was_sent(world):
@@ -154,15 +161,31 @@ async def test_the_nonce_must_be_the_one_that_was_sent(world):
     assert (await rejected(support.evidence("kimi-epoch"), nonce=NONCE)).outcome == "nonce_mismatch"
 
 
+EPOCH_END = KIMI_AT + 240  # the epoch of the kimi fixture ends 240 s after its capture time
+
+
 async def test_a_stale_epoch_is_refused(world):
     clock, _ = world
-    clock.now = KIMI_AT + 600  # the epoch ended 240 s after the capture time
+    clock.now = KIMI_AT + 600
     refusal = await rejected(support.evidence("kimi-epoch"))
     assert (refusal.outcome, refusal.reason) == ("epoch_stale", "the epoch has ended")
     clock.now = KIMI_AT - 600
     assert (await rejected(support.evidence("kimi-epoch"))).reason == "the statement is issued in the future"
     clock.now = support.fixture("kimi-fresh")["verify_at"] + pin.FRESH_MAX_AGE_S + 60
     assert (await rejected(support.evidence("kimi-fresh"), nonce=NONCE)).outcome == "epoch_stale"
+
+
+async def test_a_document_of_the_epoch_that_just_ended_is_accepted_within_the_clock_allowance(world):
+    """The backend's clock and the gateway's differ by seconds: at the epoch end the backend may still serve
+    the document of the epoch that just ended. It is accepted for the clock allowance and no longer."""
+    clock, _ = world
+    clock.now = EPOCH_END + 0.5
+    verified = await pin.verify_evidence(support.evidence("kimi-epoch"), registry=REGISTRY)
+    assert verified.valid_until == EPOCH_END
+    clock.now = EPOCH_END + pin.CLOCK_SKEW_S - 1
+    await pin.verify_evidence(support.evidence("kimi-epoch"), registry=REGISTRY)
+    clock.now = EPOCH_END + pin.CLOCK_SKEW_S
+    assert (await rejected(support.evidence("kimi-epoch"))).outcome == "epoch_stale"
 
 
 async def test_measurements_outside_the_accepted_set_are_refused(monkeypatch):
@@ -190,9 +213,41 @@ async def test_claims_served_beside_the_quote_are_not_what_is_measured(monkeypat
     assert (await rejected(document)).outcome == "measurement_mismatch"
 
 
-async def test_without_a_registry_the_gateways_fallback_references_apply():
-    verified = await pin.verify_evidence(support.evidence("kimi-epoch"), registry=None)
-    assert verified.reference == "fallback"
+@pytest.mark.parametrize("registry", [None, {}, {"records": []}, {"records": ["not a record"]}])
+async def test_without_a_reference_for_the_launch_registers_nothing_verifies(registry, monkeypatch):
+    """No registry record and not all five register values configured: there is nothing to compare MRTD
+    and RTMR0-3 with, so a genuine quote with the accepted MRCONFIGID still does not verify."""
+    assert att._registry_cache is None
+    refusal = await rejected(support.evidence("kimi-epoch"), registry=registry)
+    assert (refusal.outcome, refusal.reason) == ("reference_unavailable", "no reference for the launch measurements is loaded")
+
+    registers = support.registers("kimi-epoch")
+    partly = {**att._EXPECTED_BACKEND, **{name: registers[name] for name in ("mrtd", "rtmr0", "rtmr1", "rtmr2")}}
+    monkeypatch.setattr(att, "_EXPECTED_BACKEND", partly)
+    assert (await rejected(support.evidence("kimi-epoch"), registry=registry)).outcome == "reference_unavailable"
+
+
+async def test_the_registry_the_gateway_holds_is_the_reference_when_none_is_passed(monkeypatch):
+    monkeypatch.setattr(att, "_registry_cache", REGISTRY)
+    assert (await pin.verify_evidence(support.evidence("kimi-epoch"), registry=None)).reference == "registry-unsigned"
+    monkeypatch.setattr(att, "_registry_cache", support.registry("deepseek-epoch"))
+    assert (await rejected(support.evidence("kimi-epoch"), registry=None)).reason == "registry-no-match"
+
+
+async def test_five_configured_register_values_are_a_reference(monkeypatch):
+    registers = support.registers("kimi-epoch")
+    pinned = {**att._EXPECTED_BACKEND, **{name: registers[name] for name in ("mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3")}}
+    monkeypatch.setattr(att, "_EXPECTED_BACKEND", pinned)
+    assert (await pin.verify_evidence(support.evidence("kimi-epoch"), registry=None)).reference == "configured"
+
+    monkeypatch.setattr(att, "_EXPECTED_BACKEND", {**pinned, "rtmr3": "ee" * 48})
+    refusal = await rejected(support.evidence("kimi-epoch"), registry=None)
+    assert (refusal.outcome, refusal.reason) == ("measurement_mismatch", "rtmr3-drift")
+
+
+async def test_a_measurement_mismatch_is_reported_before_a_missing_reference(monkeypatch):
+    monkeypatch.setattr(att, "_ACCEPTED_MRCONFIGIDS", {KIMI: ("ee" * 48,)})
+    assert (await rejected(support.evidence("kimi-epoch"), registry=None)).outcome == "measurement_mismatch"
 
 
 async def test_the_tcb_policy_setting_decides(monkeypatch):
@@ -249,6 +304,7 @@ class Evidence:
         self.calls = 0
         self.hang = False
         self.fail = False
+        self.registry: dict | None = REGISTRY
         self.attached_during_fetch: bool | None = None
 
         async def fetch(url: str, nonce: str | None = None) -> dict:
@@ -260,8 +316,8 @@ class Evidence:
                 raise ConnectionError("evidence route unreachable")
             return json.loads(json.dumps(self.document))
 
-        async def registry(force: bool = False) -> dict:
-            return REGISTRY
+        async def registry(force: bool = False) -> dict | None:
+            return self.registry
 
         monkeypatch.setattr(att, "_fetch_backend_evidence", fetch)
         monkeypatch.setattr(att, "_load_registry", registry)
@@ -386,6 +442,134 @@ async def test_a_collateral_outage_keeps_the_last_result_and_evidence_that_fails
     await pin.check_deployment(KIMI_ROW)
     await settle()
     assert (pin.standing(KIMI)["outcome"], pin.standing(KIMI)["pins"]) == ("keyset_mismatch", 0)
+
+
+async def test_a_refresh_at_the_epoch_end_keeps_the_result_through_the_grace(monkeypatch, world):
+    """The gateway's clock reaches the epoch end while the backend still serves the document of that epoch,
+    first inside the clock allowance and then past it: the verified result stays in use for the grace,
+    the refresh is tried again within seconds, and nothing is refused meanwhile."""
+    clock, _ = world
+    evidence = Evidence(monkeypatch)
+    pin.set_mode("enforce")
+    await pin.check_deployment(KIMI_ROW)
+    assert evidence.calls == 1
+
+    clock.now = EPOCH_END + 0.5
+    await pin.check_deployment(KIMI_ROW)
+    await settle()
+    assert counts("evidence") == {"verified": 2}, "the document of the epoch that just ended, inside the allowance"
+
+    clock.now = EPOCH_END + pin.CLOCK_SKEW_S + 1
+    await pin.check_deployment(KIMI_ROW)
+    await settle()
+    assert counts("evidence") == {"verified": 2, "epoch_stale": 1}
+    assert pin.standing(KIMI)["pins"] == 1, "a document that is only out of date withdraws nothing"
+    for step in (1, 2, 3):
+        clock.now += pin.EPOCH_RETRY_S + 0.1
+        await pin.check_deployment(KIMI_ROW)  # passes: no BackendNotVerified
+        await settle()
+        assert evidence.calls == 3 + step, "the next document is tried again within seconds"
+    assert set(counts("request")) == {"verified"}
+
+    clock.now = EPOCH_END + pin.EPOCH_GRACE_S + 1
+    with pytest.raises(pin.BackendNotVerified) as refused:
+        await pin.check_deployment(KIMI_ROW)
+    assert refused.value.outcome == "epoch_stale"
+
+
+async def test_a_backend_that_restarts_with_a_new_key_is_verified_again_after_the_retry_pause(monkeypatch, world):
+    """A connection presents a key outside the pin set seconds after a verification (the backend restarted
+    with a new keyset). The next verification is not left to the epoch end: it starts once the pause
+    between attempts has passed, from the request check or from a connection."""
+    clock, _ = world
+    evidence = Evidence(monkeypatch)
+    pin.set_mode("enforce")
+    await pin.check_deployment(KIMI_ROW)
+    state = pin._BACKENDS[KIMI]
+
+    clock.now = KIMI_AT + 5
+    connection = SimpleNamespace(_kubetee_pin_key="ab" * 32)  # what the handshake check stores for that peer
+    with pytest.raises(pin.BackendKeyRefused):
+        pin._judge(connection, state, "handshake")
+    for at in (6, 15, pin.RETRY_S - 1):
+        clock.now = KIMI_AT + at
+        with pytest.raises(pin.BackendNotVerified) as refused:
+            await pin.check_deployment(KIMI_ROW)
+        assert refused.value.outcome == "key_mismatch"
+    assert evidence.calls == 1, "not repeated inside the pause"
+
+    clock.now = KIMI_AT + pin.RETRY_S
+    await pin.check_deployment(KIMI_ROW)  # waits for the new verification and passes
+    assert evidence.calls == 2 and pin.standing(KIMI)["outcome"] == "verified"
+
+    # The same from the connection path: a mismatching handshake after the pause starts the verification.
+    clock.now = KIMI_AT + 2 * pin.RETRY_S + 1
+    with pytest.raises(pin.BackendKeyRefused):
+        pin._judge(SimpleNamespace(_kubetee_pin_key="cd" * 32), state, "handshake")
+    await settle()
+    assert evidence.calls == 3
+
+
+async def test_a_reference_that_is_not_loaded_never_creates_a_pin_set_and_keeps_the_last_result(monkeypatch, world):
+    clock, _ = world
+    evidence = Evidence(monkeypatch)
+    evidence.registry = None
+    pin.set_mode("enforce")
+    with pytest.raises(pin.BackendNotVerified) as refused:
+        await pin.check_deployment(KIMI_ROW)
+    assert refused.value.outcome == "reference_unavailable"
+    assert pin.standing(KIMI)["pins"] == 0 and counts("evidence") == {"reference_unavailable": 1}
+
+    evidence.registry = REGISTRY
+    clock.now += pin.RETRY_S
+    await pin.check_deployment(KIMI_ROW)
+    assert (pin.standing(KIMI)["pins"], pin.standing(KIMI)["reference"]) == (1, "registry-unsigned")
+
+    # The reference is gone at the next refresh: the result verified with it stays until it runs out.
+    evidence.registry = None
+    clock.now = EPOCH_END + 1
+    await pin.check_deployment(KIMI_ROW)
+    await settle()
+    assert counts("evidence") == {"reference_unavailable": 2, "verified": 1}
+    assert pin.standing(KIMI)["outcome"] == "verified"
+    clock.now = EPOCH_END + pin.EPOCH_GRACE_S + 1
+    with pytest.raises(pin.BackendNotVerified):
+        await pin.check_deployment(KIMI_ROW)
+
+
+@pytest.mark.parametrize("trust", [False, "/etc/ssl/another-ca.pem", True])
+async def test_a_deployment_with_its_own_ssl_verify_is_reported_and_refused_in_enforce(monkeypatch, trust):
+    """Such a deployment connects on another TLS context than the one that carries the connection check."""
+    Evidence(monkeypatch)
+    monkeypatch.setattr(pin, "_east_west_ca", lambda: "/run/kubetee-eastwest/ca.pem")
+    row = deployment(support.fixture("kimi-epoch")["api_base"])
+    row["litellm_params"]["ssl_verify"] = trust
+    await pin.check_deployment(row)  # report: recorded, never raised
+    pin.check_deployment_sync(row)
+    await settle()
+    assert counts("request") == {"ssl_verify_override": 2}
+    assert counts("evidence") == {"verified": 1}, "the backend is still verified behind the request"
+
+    pin.set_mode("enforce")
+    for check in (pin.check_deployment_sync,):
+        with pytest.raises(pin.BackendNotVerified) as refused:
+            check(row)
+        assert refused.value.outcome == "ssl_verify_override"
+    with pytest.raises(pin.BackendNotVerified) as refused:
+        await pin.check_deployment(row)
+    assert refused.value.outcome == "ssl_verify_override" and refused.value.status_code == pin.REFUSED_STATUS
+
+
+async def test_ssl_verify_naming_the_east_west_ca_is_the_checked_context(monkeypatch):
+    Evidence(monkeypatch)
+    monkeypatch.setattr(pin, "_east_west_ca", lambda: "/run/kubetee-eastwest/ca.pem")
+    row = deployment(support.fixture("kimi-epoch")["api_base"])
+    row["litellm_params"]["ssl_verify"] = "/run/kubetee-eastwest/ca.pem"
+    pin.set_mode("enforce")
+    await pin.check_deployment(row)
+    row["litellm_params"]["ssl_verify"] = None
+    await pin.check_deployment(row)
+    assert counts("request") == {"verified": 2}
 
 
 async def test_enforce_waits_for_the_first_verification_and_lets_a_verified_backend_through(monkeypatch):
@@ -663,6 +847,162 @@ async def test_a_bug_in_the_connection_check_never_reaches_a_connection_in_repor
     assert server.received == [b"request-1", b"request-3"]
 
 
+UNIT_API = f"https://{UNIT_HOST}:8443/v1"
+
+
+def router_with(monkeypatch, *rows: dict) -> None:
+    """The running router's deployment list, as the proxy module holds it."""
+    proxy = ModuleType("litellm.proxy.proxy_server")
+    proxy.llm_router = SimpleNamespace(model_list=list(rows))
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy)
+
+
+async def test_a_connection_that_passed_no_request_check_starts_the_verification(tls, monkeypatch):
+    """A health check, or a router call kind without a pre-call step, reaches a backend nothing has verified
+    yet. enforce refuses that connection; the verification it starts lets the next one through."""
+    server, context, key_hash = tls
+    router_with(monkeypatch, deployment("https://another.pin-test.inference.kubetee.ai/v1"), deployment(UNIT_API))
+    fetched: list[str] = []
+
+    async def fetch_and_verify(api_base: str) -> pin.Verified:
+        fetched.append(api_base)
+        return verified({key_hash})
+
+    monkeypatch.setattr(pin, "_fetch_and_verify", fetch_and_verify)
+    pin.set_mode("enforce")
+    with pytest.raises(pin.BackendKeyRefused):
+        await exchange(server, context)
+    await settle(UNIT_HOST)
+    assert fetched == [UNIT_API], "the evidence route comes from the deployment that names this host"
+
+    await exchange(server, context, messages=(b"request-2",))
+    assert server.received == [b"request-2"]
+    assert counts("connection", UNIT_HOST) == {"key_unverified": 1, "key_pinned": 1}
+    assert counts("evidence", UNIT_HOST) == {"verified": 1}
+
+
+async def test_a_backend_no_deployment_names_stays_unverified(tls, monkeypatch, world):
+    clock, _ = world
+    server, context, _ = tls
+    router_with(monkeypatch, deployment("https://another.pin-test.inference.kubetee.ai/v1"))
+    for _ in range(3):
+        await exchange(server, context)  # report
+    await settle(UNIT_HOST)
+    assert counts("evidence", UNIT_HOST) == {"evidence_unavailable": 1}, "one attempt per pause, not one per connection"
+    assert pin.standing(UNIT_HOST)["reason"] == "no deployment names this backend"
+    pin.set_mode("enforce")
+    with pytest.raises(pin.BackendKeyRefused):
+        await exchange(server, context)
+
+
+async def test_a_write_on_an_open_connection_renews_the_result_at_the_epoch_end(tls, monkeypatch, world):
+    """A backend that only such connections reach still gets its result renewed once per epoch."""
+    clock, _ = world
+    server, context, key_hash = tls
+    pin.set_verified(UNIT_HOST, verified({key_hash}), api_base=UNIT_API)
+    fetched: list[str] = []
+
+    async def fetch_and_verify(api_base: str) -> pin.Verified:
+        fetched.append(api_base)
+        return pin.Verified(
+            pins=frozenset({key_hash}), epoch_id="next", issued_at=clock.now, valid_until=clock.now + 300, fresh=False,
+            keyset_digest="sha256:" + "00" * 32,
+        )
+
+    monkeypatch.setattr(pin, "_fetch_and_verify", fetch_and_verify)
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port, ssl=context, server_hostname=UNIT_HOST)
+    for message in (b"request-1", b"request-2"):
+        writer.write(message)
+        await writer.drain()
+        await reader.read(100)
+    assert fetched == []
+
+    clock.now = KIMI_AT + 291  # the epoch of that result ended a second ago
+    for message in (b"request-3", b"request-4"):
+        writer.write(message)
+        await writer.drain()
+        await reader.read(100)
+    await settle(UNIT_HOST)
+    writer.close()
+    assert fetched == [UNIT_API]
+    assert len(server.received) == 4 and counts("connection", UNIT_HOST) == {"key_pinned": 1}
+
+
+def test_a_write_that_is_the_first_call_on_a_connection_is_checked_first(tls):
+    """The handshake left to the first write: it is completed and judged before anything is written."""
+    server, context, key_hash = tls
+    pin.set_mode("enforce")  # and no verified keyset: nothing may be written
+    for send in ("sendall", "write"):
+        with socket.create_connection(("127.0.0.1", server.port)) as raw:
+            connection = context.wrap_socket(raw, server_hostname=UNIT_HOST, do_handshake_on_connect=False)
+            with pytest.raises(pin.BackendKeyRefused):
+                getattr(connection, send)(b"request-without-a-handshake-call")
+            connection.close()
+    time.sleep(0.1)
+    assert server.received == []
+    assert counts("connection", UNIT_HOST) == {"key_unverified": 2}
+
+    pin.set_verified(UNIT_HOST, verified({key_hash}))
+    with socket.create_connection(("127.0.0.1", server.port)) as raw:
+        connection = context.wrap_socket(raw, server_hostname=UNIT_HOST, do_handshake_on_connect=False)
+        connection.sendall(b"request-1")
+        assert connection.recv(100) == b"ok:request-1"
+        connection.close()
+    assert server.received == [b"request-1"]
+    assert counts("connection", UNIT_HOST) == {"key_unverified": 2, "key_pinned": 1}
+
+
+def test_a_memory_bio_write_before_the_handshake_raises_what_the_write_itself_would(tls):
+    _, context, _ = tls
+    pin.set_mode("enforce")
+    outgoing = ssl.MemoryBIO()
+    connection = context.wrap_bio(ssl.MemoryBIO(), outgoing, server_hostname=UNIT_HOST)
+    with pytest.raises(ssl.SSLWantReadError):
+        connection.write(b"request-before-the-handshake")
+    assert b"request-before-the-handshake" not in outgoing.read()
+    assert pin.outcome_counts() == {}
+
+
+async def test_every_backend_evidence_fetch_of_the_gateway_is_the_named_exemption(monkeypatch):
+    """``kubetee_attestation._fetch_backend_evidence`` builds its client inside the exemption, whoever calls
+    it (a verification, a client's nonce, the epoch path); without the setting it runs as it always did."""
+    import httpx
+
+    seen: list[bool] = []
+
+    class Client:
+        def __init__(self, **kwargs) -> None:
+            seen.append(pin.attached(pin.attach(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *error) -> None:
+            return None
+
+        async def get(self, url, params=None):
+            return SimpleNamespace(raise_for_status=lambda: None, content=b'{"quote": "00"}')
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    monkeypatch.setattr(att, "_BACKEND_PIN", pin)
+    assert await att._fetch_backend_evidence("https://unit.invalid/attest") == {"quote": "00"}
+    assert await att._fetch_backend_evidence("https://unit.invalid/attest", nonce=NONCE) == {"quote": "00"}
+    assert seen == [False, False]
+    assert pin.attached(pin.attach(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))), "and only inside the fetch"
+
+    monkeypatch.setattr(att, "_BACKEND_PIN", None)
+    assert await att._fetch_backend_evidence("https://unit.invalid/attest") == {"quote": "00"}
+    assert seen == [False, False, True], "without the setting nothing is exempted: nothing is attached anywhere"
+
+
+def test_the_evidence_fetch_exemption_is_scoped_to_its_block(tls):
+    _, context, _ = tls
+    plain = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with pin.evidence_fetch_exemption():
+        assert not pin.attached(pin.attach(plain))
+    assert pin.attached(pin.attach(plain)) and pin.attached(context)
+
+
 async def test_a_host_outside_the_inference_domain_is_not_checked(tls):
     server, context, _ = tls
     pin.set_mode("enforce")
@@ -689,7 +1029,8 @@ def test_blocking_sockets_run_the_same_check(tls):
 
 
 def test_the_check_runs_on_uvloop_connections_too(tls):
-    uvloop = pytest.importorskip("uvloop")
+    import uvloop  # the gateway image serves on uvloop: a missing uvloop is a failure here, not a skip
+
     server, context, key_hash = tls
 
     async def run() -> None:
@@ -707,24 +1048,70 @@ def test_the_check_runs_on_uvloop_connections_too(tls):
     assert counts("connection", UNIT_HOST) == {"key_pinned": 1, "key_mismatch": 1}
 
 
-def test_the_start_up_assertion_needs_the_context_hook(monkeypatch):
-    monkeypatch.setenv(pin.MODE_ENV, "report")
-    with pytest.raises(RuntimeError, match="TLS context hook"):
-        pin.assert_from_env()
+def _hook(monkeypatch, ca: str, attach_to: str = "east-west") -> None:
+    """``ssl.create_default_context`` as sitecustomize replaces it, or a faulty variant of it."""
+    site = ModuleType("sitecustomize")
+    site._CA = ca
+    original = ssl.create_default_context
 
     def hooked(*args, **kwargs):
-        return ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context = original(*args, **kwargs)
+        if attach_to == "every" or (attach_to == "east-west" and kwargs.get("cafile") == ca):
+            pin.attach(context)
+        return context
 
     hooked.__module__ = "sitecustomize"
+    monkeypatch.setitem(sys.modules, "sitecustomize", site)
     monkeypatch.setattr(ssl, "create_default_context", hooked)
+
+
+def test_the_start_up_assertion_builds_the_context_the_way_the_clients_do(monkeypatch, tmp_path):
+    ca = str(support.Authority(tmp_path).ca_file)
+    monkeypatch.setenv(pin.MODE_ENV, "report")
+    monkeypatch.setattr(att, "_BACKEND_PIN", None)
     with pytest.raises(RuntimeError, match="pre-call step"):
         pin.assert_from_env()
     monkeypatch.setattr(att, "_BACKEND_PIN", pin)
+    monkeypatch.setitem(sys.modules, "sitecustomize", ModuleType("sitecustomize"))
+    with pytest.raises(RuntimeError, match="TLS context hook"):
+        pin.assert_from_env()
+
+    _hook(monkeypatch, ca)
     summary = pin.assert_from_env()
     assert summary.startswith("KUBETEE_BACKEND_PIN=report; dcap-qvl 0.7.1; collateral https://api.trustedservices.intel.com; TCB policy {")
+    assert summary.endswith("reference registry signature not checked (no key configured)")
+
     monkeypatch.setenv(tq.POLICY_ENV, '{"allow_status": ["Revoked"]}')
     with pytest.raises(ValueError):
         pin.assert_from_env()
+
+
+@pytest.mark.parametrize(
+    ("attach_to", "ca_present", "message"),
+    [
+        ("nothing", True, "did not attach to the east-west TLS context"),
+        ("every", True, "other than the east-west one"),
+        ("east-west", False, "east-west CA file is not in place"),
+    ],
+)
+def test_the_start_up_assertion_refuses_a_check_that_is_not_where_it_belongs(monkeypatch, tmp_path, attach_to, ca_present, message):
+    ca = str(support.Authority(tmp_path).ca_file) if ca_present else str(tmp_path / "absent" / "ca.pem")
+    monkeypatch.setenv(pin.MODE_ENV, "report")
+    monkeypatch.setattr(att, "_BACKEND_PIN", pin)
+    _hook(monkeypatch, ca, attach_to)
+    with pytest.raises(RuntimeError, match=message):
+        pin.assert_from_env()
+
+
+def test_enforce_does_not_start_without_the_registry_key(monkeypatch, tmp_path):
+    monkeypatch.setenv(pin.MODE_ENV, "enforce")
+    pin.set_mode("enforce")
+    monkeypatch.setattr(att, "_BACKEND_PIN", pin)
+    _hook(monkeypatch, str(support.Authority(tmp_path).ca_file))
+    with pytest.raises(RuntimeError, match="KUBETEE_REGISTRY_PUBLIC_KEY"):
+        pin.assert_from_env()
+    monkeypatch.setattr(att, "_REGISTRY_PUBLIC_KEY_B64", "configured-key")
+    assert pin.assert_from_env().endswith("reference registry signature checked")
 
 
 # ------------------------------------------------------------------------- the entrypoint line, as the image runs it
@@ -746,17 +1133,38 @@ def _run_entrypoint_line(tmp_path, value: str | None, **extra: str) -> subproces
     env["PYTHONPATH"] = os.pathsep.join([str(OVERLAY), os.environ.get("PYTHONPATH", "")])
     env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # The east-west directory as the entrypoint leaves it before this line runs; any CA file serves.
+    env["KUBETEE_EASTWEST_DIR"] = str(tmp_path)
+    if not (tmp_path / "ca.pem").exists() and extra.pop("_east_west_ca", "present") == "present":
+        support.Authority(tmp_path)
+    env.pop("KUBETEE_REGISTRY_PUBLIC_KEY", None)
     if value is not None:
         env[pin.MODE_ENV] = value
     env.update(extra)
     return subprocess.run([sys.executable, "-c", _entrypoint_line()], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
 
 
-@pytest.mark.parametrize("value", ["report", "enforce"])
-def test_the_entrypoint_line_passes_with_the_overlays_own_sitecustomize(tmp_path, value):
-    result = _run_entrypoint_line(tmp_path, value)
+REGISTRY_KEY = base64.urlsafe_b64encode(bytes(32)).decode().rstrip("=")  # a well-formed key value; nothing is verified with it here
+
+
+@pytest.mark.parametrize(("value", "extra"), [("report", {}), ("enforce", {"KUBETEE_REGISTRY_PUBLIC_KEY": REGISTRY_KEY})])
+def test_the_entrypoint_line_passes_with_the_overlays_own_sitecustomize(tmp_path, value, extra):
+    result = _run_entrypoint_line(tmp_path, value, **extra)
     assert result.returncode == 0, result.stderr[-2000:]
     assert f"kubetee: KUBETEE_BACKEND_PIN={value}; dcap-qvl 0.7.1; collateral https://api.trustedservices.intel.com" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("value", "extra", "message"),
+    [
+        ("enforce", {}, "KUBETEE_REGISTRY_PUBLIC_KEY"),
+        ("report", {"_east_west_ca": "absent"}, "east-west CA file is not in place"),
+    ],
+)
+def test_the_entrypoint_line_stops_the_start_when_something_it_needs_is_missing(tmp_path, value, extra, message):
+    result = _run_entrypoint_line(tmp_path, value, **extra)
+    assert result.returncode != 0
+    assert "RuntimeError" in result.stderr and message in result.stderr
 
 
 def test_the_entrypoint_line_passes_when_the_setting_is_off(tmp_path):

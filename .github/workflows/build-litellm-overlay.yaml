@@ -810,9 +810,12 @@ jobs:
           "
           # The quote verification library is the pinned release, in its own target
           # after base site-packages, and the entrypoint's backend pin assertion
-          # passes in report mode with the image's own sitecustomize.
+          # passes in report mode with the image's own sitecustomize, through the
+          # context ssl.create_default_context(cafile=<east-west CA>) returns, and
+          # refuses while that CA file is not in place.
           docker run --rm --network none --entrypoint /app/.venv/bin/python \
             -e KUBETEE_BACKEND_PIN=report \
+            -e KUBETEE_EASTWEST_DIR=/tmp/kubetee-eastwest \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
           import sys
@@ -823,6 +826,17 @@ jobs:
           assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-backend-pin')
           assert Path(dcap_qvl.__file__).resolve().is_relative_to(Path('/opt/kubetee-backend-pin'))
           assert kubetee_tdx_quote.assert_library() == '0.7.1'
+          import shutil
+          import certifi
+          east_west = Path('/tmp/kubetee-eastwest')
+          east_west.mkdir()
+          try:
+              kubetee_backend_pin.assert_from_env()
+          except RuntimeError as refusal:
+              assert 'east-west CA file is not in place' in str(refusal), refusal
+          else:
+              raise SystemExit('the backend pin assertion passed without an east-west CA file')
+          shutil.copy(certifi.where(), east_west / 'ca.pem')  # any CA file: the assertion builds a context from it
           print(kubetee_backend_pin.assert_from_env())
           "
           # The image's own entrypoint patch assertions with btauth/1 on, as staging

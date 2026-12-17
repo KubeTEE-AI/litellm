@@ -298,6 +298,69 @@ async def test_an_outage_with_nothing_cached_is_its_own_outcome_and_is_not_retri
     assert source.calls == 2
 
 
+async def test_the_record_of_failed_fetches_is_bounded():
+    """The cache key is what a quote names before it is verified: the record of failures cannot grow with it."""
+    collateral, source, clock = cache(at=1_797_502_593.0)
+    source.down = True
+    for index in range(tq.COLLATERAL_MAX_ENTRIES * 4):
+        with pytest.raises(tq.QuoteRejected):
+            await collateral.get((f"{index:012x}", "platform"), b"quote")
+    assert len(collateral._failed_at) == tq.COLLATERAL_MAX_ENTRIES
+    assert len(collateral._entries) == 0 and len(collateral._inflight) == 0
+
+
+@pytest.mark.parametrize(
+    ("library_text", "outcome"),
+    [
+        ("Debug mode is enabled", "td_debug"),
+        ("TD profiling is enabled", "td_debug"),
+        ("TD migration is enabled", "td_attributes"),
+        ("SEPT_VE_DISABLE is not enabled", "td_attributes"),
+        ("SERVTD_EXT is enabled", "td_attributes"),
+        ("Reserved bits in TD attributes are set", "td_attributes"),
+        ("Invalid MR service TD", "td_attributes"),
+        ("Failed to parse TD attributes", "td_attributes"),
+        ("Failed to verify quote signature", "quote_invalid"),
+    ],
+)
+def test_a_td_attribute_the_library_refuses_has_its_own_outcome(library_text, outcome):
+    """The library refuses a debug TD itself, with fixed text (dcap-qvl 0.7.1, ``validate_attrs``), after the
+    signature checks: that refusal is reported as what it is, not as an invalid quote."""
+    assert tq._rejection(ValueError(library_text)).outcome == outcome
+
+
+async def test_a_debug_td_the_library_refuses_is_reported_as_one(monkeypatch):
+    doc = fixture("kimi-epoch")
+    collateral, _, _ = cache(at=doc["verify_at"])
+    real = tq.library()
+
+    class Verifier:
+        def verify_with_policy(self, *args):
+            raise ValueError("Debug mode is enabled")
+
+    class Library:
+        QuoteVerifier = Verifier
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    monkeypatch.setattr(tq, "library", lambda: Library())
+    with pytest.raises(tq.QuoteRejected) as refused:
+        await tq.verify(quote_bytes("kimi-epoch"), doc["verify_at"], None, collateral)
+    assert refused.value.outcome == "td_debug"
+
+
+async def test_a_quote_with_the_debug_bit_flipped_fails_its_signature_first():
+    """The attribute cannot be set on a served quote without breaking it: the outcome is an invalid quote."""
+    doc = fixture("kimi-epoch")
+    collateral, _, _ = cache(at=doc["verify_at"])
+    raw = quote_bytes("kimi-epoch")
+    assert raw[48 + 120] & tq.TD_ATTRIBUTE_DEBUG == 0
+    with pytest.raises(tq.QuoteRejected) as refused:
+        await tq.verify(flipped(raw, 48 + 120), doc["verify_at"], None, collateral)
+    assert refused.value.outcome == "quote_invalid"
+
+
 async def test_an_outage_with_cached_collateral_keeps_verifying_until_the_bound():
     doc = fixture("kimi-epoch")
     at = doc["verify_at"]

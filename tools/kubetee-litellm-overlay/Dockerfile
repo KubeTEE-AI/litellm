@@ -127,8 +127,9 @@ COPY backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubet
 # kubetee_backend_pin.py, kubetee_tdx_quote.py: opt-in (KUBETEE_BACKEND_PIN=
 #   report|enforce); the gateway verifies each KubeTEE backend's TDX evidence
 #   against Intel collateral and a stated TCB policy and compares the key of
-#   every connection to that backend with the keyset the evidence binds. report
-#   records only; the entrypoint asserts the setting and the attachment.
+#   connections built from the east-west TLS context to that backend with the
+#   keyset the evidence binds. report records only; the entrypoint asserts the
+#   setting and the attachment.
 COPY kubetee_backend_pin.py kubetee_tdx_quote.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh

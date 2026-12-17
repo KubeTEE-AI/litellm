@@ -34,8 +34,10 @@ if [ -n "${KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS+set}" ]; then
   /app/.venv/bin/python -c 'import kubetee_backend_mrconfigid; kubetee_backend_mrconfigid.assert_from_env()'
 fi
 # An unreadable KUBETEE_BACKEND_PIN, TCB policy or collateral URL, a missing
-# verification library or a connection check that did not attach stops the
+# verification library, a missing east-west CA file, a connection check that
+# did not attach, or enforce without KUBETEE_REGISTRY_PUBLIC_KEY stops the
 # start here: the gateway never serves in a mode other than the one configured.
+# Runs after the east-west material above is in place.
 if [ -n "${KUBETEE_BACKEND_PIN+set}" ]; then
   /app/.venv/bin/python -c 'import kubetee_backend_pin; print("kubetee:", kubetee_backend_pin.assert_from_env())'
 fi

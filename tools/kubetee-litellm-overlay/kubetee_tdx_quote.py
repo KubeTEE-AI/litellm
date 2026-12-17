@@ -6,10 +6,12 @@ cryptography of its own):
 - the quote's ECDSA signature, the QE report and the PCK certificate chain embedded in the quote, up to the
   Intel SGX Root CA the library carries, with the PCK and root CRLs of the collateral;
 - the collateral itself (TCB info and QE identity signatures and issuer chains, validity window);
+- the TD attributes: a TD with the DEBUG attribute, with profiling, with migration or with other attributes
+  the library does not accept is refused (outcomes ``td_debug`` and ``td_attributes``);
 - the TCB policy below.
 
-On top of the library's verdict this module requires a TDX quote (not SGX) and a TD with the DEBUG attribute
-off, and returns the registers and REPORTDATA of the verified quote.
+On top of the library's verdict this module requires a TDX quote (not SGX), states the DEBUG-off requirement
+again on the report the library returned, and returns the registers and REPORTDATA of the verified quote.
 
 TCB policy (``KUBETEE_BACKEND_TCB_POLICY``, a JSON object; every key optional; unknown keys are refused):
 
@@ -274,6 +276,9 @@ class CollateralCache:
             entry = _Collateral(document, library().QuoteCollateralV3.from_json(document), self._clock())
         except Exception:
             self.failures += 1
+            self._failed_at.pop(key, None)
+            while len(self._failed_at) >= COLLATERAL_MAX_ENTRIES:  # the key is what an unverified quote names
+                self._failed_at.pop(next(iter(self._failed_at)))
             self._failed_at[key] = self._clock()
             raise
         self._failed_at.pop(key, None)
@@ -399,11 +404,26 @@ def _library_policy(policy: TcbPolicy, now: int) -> Any:
 def _rejection(error: BaseException) -> QuoteRejected:
     reason: Final = _reason(error)
     lowered: Final = reason.lower()
+    # The library checks the TD attributes itself, after the signatures, and refuses with fixed text.
+    if "debug mode is enabled" in lowered or "td profiling is enabled" in lowered:
+        return QuoteRejected("td_debug", reason)
+    if any(text in lowered for text in _TD_ATTRIBUTE_REFUSALS):
+        return QuoteRejected("td_attributes", reason)
     if "expired" in lowered or "in the future" in lowered:
         return QuoteRejected("collateral_expired", reason)
     if "policy" in lowered or "not in accepted" in lowered or "below minimum" in lowered or "tcb status" in lowered:
         return QuoteRejected("tcb_policy", reason)
     return QuoteRejected("quote_invalid", reason)
+
+
+# The library's other refusals of a TD's attributes (dcap-qvl 0.7.1, verify.rs ``validate_attrs``).
+_TD_ATTRIBUTE_REFUSALS: Final = (
+    "td attributes",
+    "td migration is enabled",
+    "servtd_ext is enabled",
+    "sept_ve_disable is not enabled",
+    "invalid mr service td",
+)
 
 
 def _flag_text(value: Any) -> str | None:
@@ -443,6 +463,8 @@ async def verify(
     report: Final = quote.report
     attributes: Final = bytes(report.td_attributes)
     if attributes[0] & TD_ATTRIBUTE_DEBUG:
+        # The library refuses a debug TD above ("Debug mode is enabled"); this states the requirement here
+        # too, on the report it returned, and does not depend on the library's default.
         raise QuoteRejected("td_debug", "the TD runs with the DEBUG attribute")
     tcb: Final = claims.get("tcb") if isinstance(claims.get("tcb"), dict) else {}
     platform: Final = claims.get("platform") if isinstance(claims.get("platform"), dict) else {}
