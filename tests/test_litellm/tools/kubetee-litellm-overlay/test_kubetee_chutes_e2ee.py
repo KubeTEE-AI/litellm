@@ -9,6 +9,7 @@ libraries. No request leaves the test container.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -735,6 +736,28 @@ async def test_enforce_fails_when_the_evidence_route_does_not_answer_and_asks_on
     assert outcome in evidence.outcome_counts()
 
 
+async def test_enforce_waits_once_per_request_for_an_evidence_route_that_does_not_answer(chutes, monkeypatch):
+    never = asyncio.Event()
+
+    async def hangs(_: str, __: str) -> bytes:
+        await never.wait()
+        return b""
+    waits: list[float] = []
+    real_wait = asyncio.wait
+
+    async def counted(tasks: Any, timeout: float | None = None) -> Any:
+        waits.append(timeout)
+        return await real_wait(tasks, timeout=timeout)
+    monkeypatch.setattr(evidence.asyncio, "wait", counted)
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(fetch=hangs, verify_quote=support.shell_quote_verifier, wait=0.05))
+    response, data = await send(transport(e2ee.ENFORCE))
+    assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
+    assert waits == [0.05] and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
+    assert evidence.outcome_counts() == {"evidence_pending": 3}
+    evidence.ADMISSIONS._chutes[CHUTE_ID].task.cancel()
+    await asyncio.sleep(0)
+
+
 async def test_enforce_skips_an_instance_the_evidence_does_not_name(chutes):
     chutes.evidence_missing = {"instance-0", "instance-1"}
     link = transport(e2ee.ENFORCE)
@@ -1021,6 +1044,7 @@ async def test_the_router_stream_gives_the_same_chunks_as_the_plain_route_with_u
     assert usages and (usages[-1].prompt_tokens, usages[-1].completion_tokens, usages[-1].total_tokens) == (11, 7, 18)
     assert state_of(stream) == "record" and state_of(plain_stream) is None
     assert e2ee.response_headers(stream) == {"X-KubeTEE-Upstream-E2EE": "record"}
+    assert e2ee.outcome_counts() == {"served_unadmitted": 1}  # counted as served although the client stops at [DONE]
 
 
 async def test_a_router_stream_cut_mid_answer_raises_and_is_not_retried_elsewhere(router, chutes, monkeypatch):

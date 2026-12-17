@@ -701,11 +701,13 @@ class DecryptedStream(httpx.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         try:
             async for data in self._upstream.stream:
-                for event in self._decryptor.feed(data):
-                    yield event
+                events = self._decryptor.feed(data)
                 if self._decryptor.done:
-                    # The OpenAI client stops reading at [DONE]: the answer is complete from here.
+                    # The answer is complete from here. Counted before the end marker is handed over: the
+                    # OpenAI client stops reading at [DONE] and closes the response.
                     self._end(self._served, "the encrypted [DONE] arrived")
+                for event in events:
+                    yield event
             if not self._decryptor.done:
                 raise EncryptedStreamFailed("stream_truncated", "the stream ended before the encrypted [DONE]")
         except EncryptedStreamFailed as error:
@@ -758,12 +760,14 @@ class E2EETransport(httpx.AsyncHTTPTransport):
         """A nonce for one instance, and whether that instance key passed its evidence check."""
         enforce: Final = self._mode == ENFORCE
         unadmitted = False
+        wait = enforce  # a request waits for a running evidence check once, not once per instance
         for again in (False, True):
             instances = await self._discovery.instances(chute_id, api_key, again=again)
             candidates = [instance_id for instance_id in instances if instance_id not in turned_away]
             admitted: list[str] = []
             for instance_id in candidates:
-                admission = await self._admissions.check(chute_id, instance_id, instances[instance_id], wait=enforce)
+                admission = await self._admissions.check(chute_id, instance_id, instances[instance_id], wait=wait)
+                wait = False
                 if admission.ok:
                     admitted.append(instance_id)
                 else:
