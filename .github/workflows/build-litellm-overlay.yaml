@@ -440,7 +440,7 @@ jobs:
           grep -qF 'kubetee_backend_mrconfigid.assert_from_env()' kubetee-entrypoint.sh
           # Backend evidence verification and key pinning: copied, attached on the
           # east-west context only, asserted before LiteLLM starts, library hash-pinned.
-          grep -q 'COPY kubetee_backend_pin.py kubetee_tdx_quote.py' Dockerfile
+          grep -q 'COPY --chmod=0644 kubetee_backend_pin.py kubetee_tdx_quote.py' Dockerfile
           grep -q '_backend_pin.attach(ctx)' sitecustomize.py
           grep -qF 'kubetee_backend_pin.assert_from_env()' kubetee-entrypoint.sh
           grep -q '^dcap-qvl==0.7.1 ' backend_pin/requirements.txt

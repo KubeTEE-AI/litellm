@@ -370,6 +370,56 @@ async def test_enforce_does_not_use_a_row_that_sets_its_own_ssl_verify(gateway):
     assert set(counts("request", HOST_A)) == {"ssl_verify_override"}
 
 
+@pytest.mark.parametrize("model", ["hosted_vllm/served-model", "openai/served-model"])
+async def test_enforce_refuses_a_call_whose_parameters_carry_their_own_ssl_verify(gateway, model):
+    """The value arrives with the request and is merged over the row's: the call is refused before a
+    connection is opened, and it is not moved to the other row, which would get the same parameters."""
+    pin.set_mode("enforce")
+    router = gateway.router(row(KIMI, "kimi-a", gateway.a, model), row(KIMI, "kimi-b", gateway.b, model))
+    await warm(gateway, HOST_A, HOST_B)
+    assert await chat(router) in (support.REPLY + "a", support.REPLY + "b")
+    served = (gateway.a.posts, gateway.b.posts)
+
+    with pytest.raises(Exception) as refused:  # noqa: PT011 -- the router wraps it; the text is asserted
+        await router.acompletion(model=KIMI, messages=[{"role": "user", "content": "hello"}], ssl_verify=False)
+    assert "ssl_verify_override" in str(refused.value)
+    assert getattr(refused.value, "status_code", None) == 400
+    assert (gateway.a.posts, gateway.b.posts) == served, "no request reached a backend"
+    refusals = counts("request", HOST_A).get("ssl_verify_override", 0) + counts("request", HOST_B).get("ssl_verify_override", 0)
+    assert refusals == 1, "one refusal: the request is not retried on the other row"
+
+    # Neither row was put aside: both keep serving.
+    for _ in range(80):
+        await chat(router)
+        if gateway.a.posts > served[0] and gateway.b.posts > served[1]:
+            break
+    assert gateway.a.posts > served[0] and gateway.b.posts > served[1], (served, gateway.a.posts, gateway.b.posts)
+
+
+async def test_enforce_refuses_a_stream_whose_parameters_carry_their_own_ssl_verify(gateway):
+    pin.set_mode("enforce")
+    router = gateway.router(row(KIMI, "kimi-a", gateway.a, "hosted_vllm/served-model"))
+    await warm(gateway, HOST_A)
+    with pytest.raises(Exception) as refused:  # noqa: PT011 -- the router wraps it; the text is asserted
+        stream = await router.acompletion(
+            model=KIMI, messages=[{"role": "user", "content": "hello"}], stream=True, ssl_verify="/etc/ssl/cert.pem"
+        )
+        async for _ in stream:
+            pass
+    assert "ssl_verify_override" in str(refused.value) and getattr(refused.value, "status_code", None) == 400
+    assert gateway.a.posts == 0 and counts("connection", HOST_A) == {}, "nothing was sent and no connection opened"
+
+
+async def test_report_records_a_call_whose_parameters_carry_their_own_ssl_verify(gateway):
+    router = gateway.router(row(KIMI, "kimi-a", gateway.a, "hosted_vllm/served-model"), num_retries=0)
+    await warm(gateway, HOST_A)
+    with pytest.raises(Exception) as failed:  # noqa: PT011 -- the provider call fails as it does without the setting
+        await router.acompletion(model=KIMI, messages=[{"role": "user", "content": "hello"}], ssl_verify=False)
+    assert "ssl_verify_override" not in str(failed.value), "report refuses nothing"
+    assert counts("request", HOST_A).get("ssl_verify_override") == 1
+    assert gateway.a.posts == 0 and counts("connection", HOST_A) == {}, "that call ran on another TLS context"
+
+
 # ------------------------------------------------ a backend reached without the router pre-call step (health check)
 
 

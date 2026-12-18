@@ -2756,6 +2756,15 @@ class KubeTEEAttestationLogger(CustomLogger):
             _BACKEND_PIN.check_deployment_sync(deployment)
         return None
 
+    async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
+        """With KUBETEE_BACKEND_PIN set: the merged parameters of this provider call (kubetee_backend_pin.check_call).
+
+        Changes nothing in the call; without the setting it returns at once, like the base class.
+        """
+        if _BACKEND_PIN is not None:
+            _BACKEND_PIN.check_call(kwargs)
+        return None
+
     async def async_post_call_response_headers_hook(
         self,
         data: dict,

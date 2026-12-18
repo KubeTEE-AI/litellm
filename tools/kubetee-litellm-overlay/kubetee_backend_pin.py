@@ -31,8 +31,11 @@ Two checks then use the result:
 
 Not covered by the connection check, and why:
 
-- a deployment whose ``litellm_params`` carry their own ``ssl_verify`` connects on another TLS context;
-  the request check reports it (``ssl_verify_override``) and ``enforce`` refuses it;
+- a call whose parameters carry an ``ssl_verify`` other than the east-west CA file connects on another TLS
+  context. The request check sees it on the deployment and ``check_call`` sees it on the merged parameters
+  of the provider call, whichever side set it (``ssl_verify_override``): ``report`` records it, ``enforce``
+  refuses the deployment (403, the router takes another) or the call (400, no other deployment would
+  differ). ``check_call`` runs for asynchronous calls, which is how the gateway calls a provider;
 - the gateway's evidence fetches (``kubetee_attestation._fetch_backend_evidence``, inside
   ``evidence_fetch_exemption``): they are how the pin set is built, they carry no request content, and the
   document they return is judged by what it proves, not by the connection it came over.
@@ -51,8 +54,33 @@ out. Evidence that fails a check (quote, policy, REPORTDATA, statement, keyset, 
 pin set at once. An answer that holds no TDX quote, and a verification that ends in an unexpected error,
 count as evidence that could not be fetched: the last result stays until it runs out.
 
+The evidence route of a backend is the ``api_base`` of the deployment in use: a row that moves (another
+port) is followed at the next verification. A verification that a connection started takes it from the
+router's deployment list, and tries the next ``api_base`` the list names for the host when a fetch failed.
+
 Recorded: an in-memory and a Prometheus counter per check, backend host and outcome, and a log line with
 the backend host, the outcome and a fixed-text reason. Never a prompt, a response, a key or evidence.
+
+What to settle before ``enforce`` (``report`` gives the numbers):
+
+- Connection settings in a request. ``enforce`` is meant to run with the gateway's refusal of connection
+  settings in a request body (``ssl_verify``, client objects; a separate overlay module) in place: that
+  refusal answers at the door, for every route. ``check_call`` here is the second line, for calls that
+  reach a provider call with such a value.
+- One hostname, several keys. A connection whose key is outside the pin set refuses the backend in the
+  request check until a new verification, which is due RETRY_S (30 s) after the last attempt. Replicas
+  behind one hostname whose keys are not all in the keyset each of them serves would therefore alternate
+  between verified and refused. Gate: no ``key_mismatch`` outcome of the connection check in ``report``.
+- TCB policy. The default accepts ``UpToDate`` only, and a ``tcb_policy`` refusal withdraws the pin set at
+  once. When Intel publishes a TCB recovery, every platform that has not been updated becomes
+  ``OutOfDate`` in the same collateral refresh, so every such backend is refused together. The lever is
+  the policy, set before that day: ``allow_status`` with ``OutOfDate`` and a ``platform_grace_period_s``
+  (the library accepts an out-of-date platform while the date of its TCB level plus the grace period has
+  not passed; the QE has its own). The ``tcb_policy`` evidence outcome is the signal to watch. Changing
+  the policy or the mode is a configuration change of the gateway, not something done at run time.
+- A cold backend. In ``enforce`` a connection that passed no request check (a health check) is refused
+  until the verification it started has finished: the first health check of a backend nothing has
+  verified yet fails.
 """
 from __future__ import annotations
 
@@ -124,6 +152,7 @@ EPOCH_RETRY_S: Final = 5.0  # ... except around an epoch change, where the next 
 VERIFY_TIMEOUT_S: Final = 20.0  # one fetch and verification
 ENFORCE_WAIT_S: Final = 10.0  # the longest ``enforce`` holds a request for a first verification
 REFUSED_STATUS: Final = 403  # the router retries the request on another deployment and skips this one
+CALL_REFUSED_STATUS: Final = 400  # the call's own parameters are refused; no other deployment would differ
 _MAX_BACKENDS: Final = 64
 _LOG_EVERY_S: Final = 60.0
 _METRIC: Final = "kubetee_backend_pin"
@@ -180,6 +209,15 @@ class BackendNotVerified(Exception):
         self.status_code = REFUSED_STATUS
         self.backend = backend
         self.outcome = outcome
+
+
+class CallNotChecked(BackendNotVerified):
+    """``enforce``: the parameters of this call select another TLS context than the checked one. The call's
+    own parameters are at fault, so the status says a bad request: another deployment would get the same."""
+
+    def __init__(self, backend: str, outcome: str) -> None:
+        super().__init__(backend, outcome)
+        self.status_code = CALL_REFUSED_STATUS
 
 
 class BackendKeyRefused(ssl.SSLCertVerificationError):
@@ -513,7 +551,7 @@ class _Backend:
     task: asyncio.Task[None] | None = None
     verify_s: float = 0.0  # how long the last verification took
     reference: str = ""  # what the launch registers of the current result were compared with
-    looked_up_at: float | None = None  # the last search of the deployment list for this host
+    unreachable_api_base: str | None = None  # the api_base whose evidence fetch failed last
     connections: weakref.WeakSet[Any] = field(default_factory=weakref.WeakSet)
 
     def standing(self, now: float) -> tuple[str, str]:
@@ -573,8 +611,8 @@ def _backend(host: str, api_base: str | None = None) -> _Backend:
         if len(_BACKENDS) >= _MAX_BACKENDS:
             _BACKENDS.pop(next(iter(_BACKENDS)))
         state = _BACKENDS[host] = _Backend(host)
-    if api_base and state.api_base is None:
-        state.api_base = api_base
+    if api_base and state.api_base != api_base:
+        state.api_base = api_base  # the deployment in use names the evidence route: a row that moves is followed
     return state
 
 
@@ -640,12 +678,16 @@ async def _verify_backend(state: _Backend) -> None:
     started: Final = time.monotonic()
     verified: Verified | None = None
     outcome, reason = VERIFIED, ""
+    api_base: str | None = state.api_base
     try:
-        if not state.api_base:
-            state.api_base = _deployment_api_base(state)
-        if not state.api_base:
+        if not api_base or api_base == state.unreachable_api_base:
+            # Nothing names the evidence route yet (a connection started this), or the last fetch from it
+            # failed: the deployment list is asked, and the next api_base it names for this host is tried.
+            api_base = _deployment_api_base(state.host, after=api_base) or api_base
+        if not api_base:
             raise Rejected("evidence_unavailable", "no deployment names this backend")
-        verified = await asyncio.wait_for(_fetch_and_verify(state.api_base), VERIFY_TIMEOUT_S)
+        state.api_base = api_base
+        verified = await asyncio.wait_for(_fetch_and_verify(api_base), VERIFY_TIMEOUT_S)
     except Rejected as rejected:
         outcome, reason = rejected.outcome, rejected.reason
     except asyncio.TimeoutError:
@@ -655,6 +697,7 @@ async def _verify_backend(state: _Backend) -> None:
     except Exception as error:  # noqa: BLE001 -- never let a verification failure escape its task
         outcome, reason = "evidence_unavailable", f"verification failed ({type(error).__name__})"
     state.verify_s = time.monotonic() - started
+    state.unreachable_api_base = api_base if outcome == "evidence_unavailable" else None
     _apply(state, verified, outcome, reason, _now())
 
 
@@ -705,25 +748,26 @@ def _deployment_backend(deployment: Any) -> tuple[str, str, bool] | None:
     return host.lower(), api_base, trust is not None and trust != _east_west_ca()
 
 
-def _deployment_api_base(state: _Backend) -> str | None:
-    """The api_base the running router's deployment list names for this backend host, if any.
+def _deployment_api_base(host: str, after: str | None = None) -> str | None:
+    """An api_base the running router's deployment list names for this backend host, if any.
 
     A connection knows its server name and nothing of the deployment; this is how a verification that a
-    connection starts finds the evidence route. Searched at most once per RETRY_S per backend.
+    connection starts finds the evidence route, and how it follows a row that moved. The list can name
+    several for one host: the one after ``after`` is returned (the first when ``after`` is not among them),
+    so a route whose fetch failed is not the only one ever tried.
     """
-    now: Final = time.monotonic()
-    if state.looked_up_at is not None and now - state.looked_up_at < RETRY_S:
-        return None
-    state.looked_up_at = now
+    named: Final[list[str]] = []
     try:
         router = getattr(sys.modules.get("litellm.proxy.proxy_server"), "llm_router", None)
-        for row in (getattr(router, "model_list", None) or ()) if router is not None else ():
+        for row in router.registry().all() if router is not None else ():
             target = _deployment_backend(row)
-            if target is not None and target[0] == state.host:
-                return target[1]
-    except Exception:  # noqa: BLE001 -- no readable deployment list: the backend stays unverified
+            if target is not None and target[0] == host and target[1] not in named:
+                named.append(target[1])
+    except Exception:  # noqa: BLE001 -- no readable deployment list: the backend keeps what it has
         _log.exception("kubetee backend pin: deployment list not readable")
-    return None
+    if not named:
+        return None
+    return named[(named.index(after) + 1) % len(named)] if after in named else named[0]
 
 
 def _request_outcome(state: _Backend, now: float) -> tuple[str, str]:
@@ -813,6 +857,33 @@ def check_deployment_sync(deployment: Any) -> None:
         return
     if current == "enforce" and outcome != VERIFIED:
         raise BackendNotVerified(host, outcome)
+
+
+def check_call(kwargs: Any) -> None:
+    """The parameters of one provider call, after the deployment's and the request's were merged.
+
+    This is the value the HTTP client is built from. An ``ssl_verify`` other than the east-west CA file,
+    on a call to an own backend, builds a TLS context the connection check is not attached to, whichever
+    side it came from: the outcome is ``ssl_verify_override``, recorded in ``report`` and refused in
+    ``enforce`` (CallNotChecked). Run from ``async_pre_call_deployment_hook``, so asynchronous calls only.
+    """
+    current: Final = _MODE
+    if current == "off" or not isinstance(kwargs, dict):
+        return
+    trust: Final = kwargs.get("ssl_verify")
+    if trust is None:
+        return
+    try:
+        api_base = kwargs.get("api_base") or kwargs.get("base_url")
+        host = _attestation()._backend_host(api_base) if isinstance(api_base, str) and api_base else None  # noqa: SLF001
+        if not host or not own_backend(host) or trust == _east_west_ca():
+            return
+    except Exception:  # noqa: BLE001 -- unreadable parameters name no own backend; the check stays out of the way
+        _log.exception("kubetee backend pin: call parameters not readable; call check skipped")
+        return
+    record("request", host.lower(), SSL_VERIFY_OVERRIDE, "the call sets ssl_verify; the checked TLS context is the gateway's own")
+    if current == "enforce":
+        raise CallNotChecked(host.lower(), SSL_VERIFY_OVERRIDE)
 
 
 def observe_fresh(api_base: Any, evidence: Any, nonce: Any) -> None:

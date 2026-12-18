@@ -20,6 +20,8 @@ import sys
 import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Final
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -306,13 +308,16 @@ class Evidence:
         self.fail = False
         self.registry: dict | None = REGISTRY
         self.attached_during_fetch: bool | None = None
+        self.urls: list[str] = []
+        self.dead_ports: set[int] = set()
 
         async def fetch(url: str, nonce: str | None = None) -> dict:
             self.calls += 1
+            self.urls.append(url)
             self.attached_during_fetch = pin.attached(pin.attach(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)))
             if self.hang:
                 await asyncio.sleep(3600)
-            if self.fail:
+            if self.fail or urlsplit(url).port in self.dead_ports:
                 raise ConnectionError("evidence route unreachable")
             return json.loads(json.dumps(self.document))
 
@@ -535,6 +540,124 @@ async def test_a_reference_that_is_not_loaded_never_creates_a_pin_set_and_keeps_
     clock.now = EPOCH_END + pin.EPOCH_GRACE_S + 1
     with pytest.raises(pin.BackendNotVerified):
         await pin.check_deployment(KIMI_ROW)
+
+
+MOVED_API = support.fixture("kimi-epoch")["api_base"].replace(":443/", ":9443/")
+MOVED_ROW = deployment(MOVED_API)
+
+
+async def test_a_row_that_moves_to_another_port_is_followed(monkeypatch, world):
+    """The evidence route is the one the deployment in use names, not the first one ever seen for the host."""
+    clock, _ = world
+    evidence = Evidence(monkeypatch)
+    pin.set_mode("enforce")
+    await pin.check_deployment(KIMI_ROW)
+    assert urlsplit(evidence.urls[-1]).port == 443
+
+    # The backend now listens on 9443 only; the old row is still asked once, then the row moves.
+    evidence.dead_ports = {443}
+    clock.now = EPOCH_END + 1
+    await pin.check_deployment(KIMI_ROW)
+    await settle()
+    assert counts("evidence") == {"verified": 1, "evidence_unavailable": 1}
+
+    clock.now += pin.RETRY_S
+    await pin.check_deployment(MOVED_ROW)
+    await settle()
+    assert urlsplit(evidence.urls[-1]).port == 9443
+    assert counts("evidence") == {"verified": 2, "evidence_unavailable": 1}
+    assert pin.standing(KIMI)["outcome"] == "verified" and set(counts("request")) == {"verified"}
+
+
+async def test_a_backend_that_was_never_verified_is_verified_from_the_row_that_moved(monkeypatch, world):
+    clock, _ = world
+    evidence = Evidence(monkeypatch)
+    evidence.dead_ports = {443}
+    pin.set_mode("enforce")
+    with pytest.raises(pin.BackendNotVerified):
+        await pin.check_deployment(KIMI_ROW)
+    clock.now += pin.RETRY_S
+    await pin.check_deployment(MOVED_ROW)  # passes: the evidence comes from the port the row names now
+    assert [urlsplit(url).port for url in evidence.urls] == [443, 9443]
+
+
+async def test_a_verification_no_request_check_feeds_follows_the_deployment_list(monkeypatch, world):
+    """A backend only connections reach: when the evidence route it has stops answering, the next attempt
+    takes the next api_base the deployment list names for the host; with one row it keeps trying that one."""
+    clock, _ = world
+    evidence = Evidence(monkeypatch)
+    evidence.dead_ports = {443}
+    router_with(monkeypatch, deployment("https://another.pin-test.inference.kubetee.ai/v1"), KIMI_ROW, MOVED_ROW, KIMI_ROW)
+    state = pin._backend(KIMI)
+    pin._refresh(state, clock.now)
+    await settle()
+    assert state.outcome == "evidence_unavailable" and state.api_base == KIMI_ROW["litellm_params"]["api_base"]
+
+    clock.now += pin.RETRY_S
+    pin._refresh(state, clock.now)
+    await settle()
+    assert state.outcome == "verified" and state.api_base == MOVED_API
+    assert [urlsplit(url).port for url in evidence.urls] == [443, 9443]
+
+    # One row only: the same route is tried again, once per pause.
+    pin.reset()
+    router_with(monkeypatch, KIMI_ROW)
+    state = pin._backend(KIMI)
+    for _ in range(3):
+        pin._refresh(state, clock.now)
+        await settle()
+        clock.now += pin.RETRY_S
+    assert [urlsplit(url).port for url in evidence.urls[2:]] == [443, 443, 443]
+
+
+@pytest.mark.parametrize("trust", [False, "false", True, "/etc/ssl/another-ca.pem"])
+async def test_call_parameters_with_their_own_ssl_verify_are_reported_and_refused_in_enforce(monkeypatch, trust):
+    """What the HTTP client is built from is the merged parameters of the call, whichever side set them."""
+    monkeypatch.setattr(pin, "_east_west_ca", lambda: "/run/kubetee-eastwest/ca.pem")
+    call = {"model": "served-model", "api_base": KIMI_ROW["litellm_params"]["api_base"], "ssl_verify": trust}
+    pin.check_call(call)  # report: recorded, never raised
+    assert counts("request") == {"ssl_verify_override": 1}
+
+    monkeypatch.setattr(att, "_BACKEND_PIN", pin)
+    assert await att.kubetee_attestation_logger.async_pre_call_deployment_hook(call, None) is None
+    assert counts("request") == {"ssl_verify_override": 2} and call["ssl_verify"] == trust, "the call is not altered"
+
+    pin.set_mode("enforce")
+    with pytest.raises(pin.CallNotChecked) as refused:
+        await att.kubetee_attestation_logger.async_pre_call_deployment_hook(call, None)
+    assert isinstance(refused.value, pin.BackendNotVerified)
+    assert (refused.value.status_code, refused.value.outcome) == (400, "ssl_verify_override")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"api_base": KIMI_ROW["litellm_params"]["api_base"]},
+        {"api_base": KIMI_ROW["litellm_params"]["api_base"], "ssl_verify": None},
+        {"api_base": KIMI_ROW["litellm_params"]["api_base"], "ssl_verify": "/run/kubetee-eastwest/ca.pem"},
+        {"api_base": "https://tee.redpill.ai/v1", "ssl_verify": False},
+        {"ssl_verify": False},
+        {"api_base": 7, "ssl_verify": False},
+        None,
+    ],
+)
+async def test_call_parameters_that_keep_the_checked_context_pass(monkeypatch, call):
+    monkeypatch.setattr(pin, "_east_west_ca", lambda: "/run/kubetee-eastwest/ca.pem")
+    monkeypatch.setattr(att, "_BACKEND_PIN", pin)
+    pin.set_mode("enforce")
+    assert await att.kubetee_attestation_logger.async_pre_call_deployment_hook(call, None) is None
+    assert pin.outcome_counts() == {}
+
+
+async def test_the_call_check_is_not_run_without_the_setting(monkeypatch):
+    call = {"api_base": KIMI_ROW["litellm_params"]["api_base"], "ssl_verify": False}
+    pin.set_mode("enforce")
+    monkeypatch.setattr(att, "_BACKEND_PIN", None)
+    assert await att.kubetee_attestation_logger.async_pre_call_deployment_hook(call, None) is None
+    pin.set_mode("off")
+    monkeypatch.setattr(att, "_BACKEND_PIN", pin)
+    assert await att.kubetee_attestation_logger.async_pre_call_deployment_hook(call, None) is None
+    assert pin.outcome_counts() == {}
 
 
 @pytest.mark.parametrize("trust", [False, "/etc/ssl/another-ca.pem", True])
@@ -853,7 +976,8 @@ UNIT_API = f"https://{UNIT_HOST}:8443/v1"
 def router_with(monkeypatch, *rows: dict) -> None:
     """The running router's deployment list, as the proxy module holds it."""
     proxy = ModuleType("litellm.proxy.proxy_server")
-    proxy.llm_router = SimpleNamespace(model_list=list(rows))
+    listed = list(rows)
+    proxy.llm_router = SimpleNamespace(registry=lambda: SimpleNamespace(all=lambda: listed))
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy)
 
 
@@ -1141,7 +1265,42 @@ def _run_entrypoint_line(tmp_path, value: str | None, **extra: str) -> subproces
     if value is not None:
         env[pin.MODE_ENV] = value
     env.update(extra)
-    return subprocess.run([sys.executable, "-c", _entrypoint_line()], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+    code: Final = extra.pop("_code", None) or _entrypoint_line()
+    env.pop("_code", None)
+    return subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+
+
+_WITHOUT_THE_SETTING: Final = """
+import os, ssl, sys
+import sitecustomize, kubetee_attestation
+assert sitecustomize.__file__.startswith(os.environ["OVERLAY"]), sitecustomize.__file__
+loaded = sorted(name for name in ("kubetee_backend_pin", "kubetee_tdx_quote", "dcap_qvl") if name in sys.modules)
+assert loaded == [], loaded
+assert sitecustomize._backend_pin is None and kubetee_attestation._BACKEND_PIN is None
+context = ssl.create_default_context(cafile=sitecustomize._CA)
+assert context.sslobject_class is ssl.SSLObject and context.sslsocket_class is ssl.SSLSocket
+print("stock")
+"""
+
+
+def test_a_gateway_that_does_not_set_the_variable_loads_nothing_and_attaches_nothing(tmp_path):
+    """Unset: neither module nor the verification library is imported, the east-west TLS context keeps the
+    stock connection classes, and the two hooks in the attestation module see no pin module."""
+    result = _run_entrypoint_line(tmp_path, None, _code=_WITHOUT_THE_SETTING, OVERLAY=str(OVERLAY))
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.strip().endswith("stock")
+
+
+@pytest.mark.parametrize("value", ["off", ""])
+def test_off_or_empty_imports_the_module_and_attaches_nothing(tmp_path, value):
+    code = _WITHOUT_THE_SETTING.replace(
+        'assert loaded == [], loaded\nassert sitecustomize._backend_pin is None and kubetee_attestation._BACKEND_PIN is None',
+        'assert loaded == ["kubetee_backend_pin"], loaded\nassert sitecustomize._backend_pin.mode() == "off"',
+    )
+    assert code != _WITHOUT_THE_SETTING
+    result = _run_entrypoint_line(tmp_path, value, _code=code, OVERLAY=str(OVERLAY))
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.strip().endswith("stock")
 
 
 REGISTRY_KEY = base64.urlsafe_b64encode(bytes(32)).decode().rstrip("=")  # a well-formed key value; nothing is verified with it here

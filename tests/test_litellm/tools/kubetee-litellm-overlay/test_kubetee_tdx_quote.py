@@ -155,6 +155,36 @@ def test_the_installed_library_is_the_pinned_release():
     assert requirements.count("--hash=sha256:") == 4
 
 
+def _dockerfile_instructions() -> list[str]:
+    """The image's Dockerfile instructions, comments dropped and continuation lines joined."""
+    joined: list[str] = []
+    current = ""
+    for line in (OVERLAY / "Dockerfile").read_text().splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            current += stripped[:-1] + " "
+            continue
+        joined.append(current + stripped)
+        current = ""
+    return joined
+
+
+def test_the_library_is_installed_in_the_one_hash_locked_step_and_leaves_no_cache():
+    """The image stays reproducible: one install step, no uv cache in the layer, file modes set by COPY."""
+    instructions = _dockerfile_instructions()
+    runs = [line for line in instructions if line.startswith("RUN ") and "uv pip install" in line]
+    assert len(runs) == 1, "one install step"
+    assert runs[0].count("--mount=from=") == 1, "one pinned uv image for both installs"
+    own = runs[0][runs[0].index("uv pip install --target /opt/kubetee-backend-pin") :].split("&& uv pip install", 1)[0]
+    for part in (" --no-cache ", "--require-hashes", "--no-deps", "--requirement /tmp/backend-pin-requirements.txt",
+                 "rm -f /tmp/backend-pin-requirements.txt"):
+        assert part in own, part
+    copies = [line for line in instructions if line.startswith("COPY ") and ("backend_pin/" in line or "kubetee_backend_pin.py" in line)]
+    assert len(copies) == 3 and all(line.startswith("COPY --chmod=0644 ") for line in copies), copies
+
+
 # ------------------------------------------------------------------------------------------ live quotes verify
 
 
