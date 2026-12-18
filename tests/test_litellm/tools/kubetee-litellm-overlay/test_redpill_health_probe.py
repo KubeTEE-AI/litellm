@@ -155,6 +155,32 @@ async def test_valid_redpill_chat_row_probe_reaches_tee_endpoint_and_is_healthy(
 
 
 @pytest.mark.asyncio
+async def test_health_probes_are_marked_so_no_receipt_is_fetched(monkeypatch):
+    """The receipt transport passes a probe through untouched (no capture, no receipt fetch), in every mode."""
+    receipts = sys.modules["kubetee_redpill_receipts"]
+    monkeypatch.setenv("REDPILL_API_KEY", "resolved-secret")
+    redpill_tee.apply_redpill_tee_trust()
+    refuse_real_network(monkeypatch)
+    marks: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        marks.append(receipts.PROBE.get())
+        return chat_response()
+
+    original_build = redpill_tee.build_redpill_tee_client
+
+    def build(**kwargs):
+        client = original_build(**kwargs)
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=kwargs["api_base"])
+        return client
+
+    monkeypatch.setattr(redpill_tee, "build_redpill_tee_client", build)
+    healthy, unhealthy, _ = await probe(router_model_list(("qwen/qwen3.8-27b-tee", litellm_params(), model_info())))
+    assert unhealthy == [] and len(healthy) == 1
+    assert marks == [True] and receipts.PROBE.get() is False
+
+
+@pytest.mark.asyncio
 async def test_row_without_mode_is_probed_with_its_tags_too(redpill_network):
     info = {key: value for key, value in model_info().items() if key != "mode"}
     rows = router_model_list(("qwen/qwen3.8-27b-tee", litellm_params(), info))

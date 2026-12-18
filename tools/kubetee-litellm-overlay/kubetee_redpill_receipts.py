@@ -26,7 +26,14 @@ What it does NOT check, and says so in every recorded outcome:
 - The upstream session (``GET /v1/aci/sessions/{id}``): the model machine's evidence is RedPill's gateway's
   statement (``upstream.verified``), not re-verified here.
 
-Modes (``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, default off, the same truthy values as ``KUBETEE_BREAKER_ENFORCE``):
+Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
+``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
+(``assert_from_env``, run by kubetee-entrypoint.sh). Health probes of RedPill rows are never captured and never
+fetch a receipt, in any mode.
+
+- Off: the RedPill rows get the plain transport they had before this module: no capture, no receipt fetch, no
+  header or body change. The switch that stops the receipt fetches (one more request per call on the row's key)
+  without an image rollback.
 
 - Observe (default): requests and responses pass unchanged and undelayed. The response body is hashed as it
   passes; the receipt is fetched in a background task once the body has been read to its end (a non-stream body)
@@ -40,6 +47,8 @@ Modes (``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, default off, the same truthy values
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -60,6 +69,7 @@ ORIGIN: Final = f"https://{HOST}"
 API_VERSION: Final = "aci/1"
 REPORT_DATA_PURPOSE: Final = "aci.report_data.v1"
 COVERED_PATHS: Final = frozenset({"/v1/chat/completions", "/v1/completions", "/v1/embeddings"})
+UNKNOWN_KEYSET_REFRESH: Final = 30.0  # a receipt on an unknown keyset re-attests at most this often
 GATEWAY_TTL: Final = 300  # seconds an attestation result covers, cut short by the keyset's not_after
 MAX_STREAM_SECONDS: Final = 3_600  # the RedPill rows' timeout: the longest a request can run before its receipt
 SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
@@ -81,14 +91,49 @@ SESSION_ID: Final = re.compile(r"[0-9a-f]{64}")
 HEX64: Final = re.compile(r"[0-9a-f]{64}")
 MODEL_LABEL: Final = re.compile(r"[A-Za-z0-9._:/@+-]{1,128}")
 
-ENFORCE_ENV: Final = "KUBETEE_REDPILL_RECEIPTS_ENFORCE"
+MODE_ENV: Final = "KUBETEE_REDPILL_RECEIPTS"
+MODES: Final = ("off", "observe", "enforce")
+DEFAULT_MODE: Final = "observe"
+REMOVED_ENV: Final = "KUBETEE_REDPILL_RECEIPTS_ENFORCE"  # never released; refused at start so it cannot mislead
 
 
-def enforce_from_env() -> bool:
-    return os.environ.get(ENFORCE_ENV, "0").strip().lower() in {"1", "true", "yes", "on"}
+def parse_mode(raw: str | None) -> str:
+    """The mode a setting value names. Unset or empty is ``observe``; anything else must be a mode."""
+    if raw is None or raw == "":
+        return DEFAULT_MODE
+    if raw not in MODES:
+        raise ValueError(f"{MODE_ENV} must be one of {', '.join(MODES)}")
+    return raw
 
 
-ENFORCE: bool = enforce_from_env()
+def _mode_from_env() -> str:
+    try:
+        return parse_mode(os.environ.get(MODE_ENV))
+    except ValueError:
+        return "off"  # kubetee-entrypoint.sh refuses to start the gateway on an unreadable value
+
+
+_MODE: str = _mode_from_env()
+
+
+def mode() -> str:
+    return _MODE
+
+
+def set_mode(value: str) -> None:
+    global _MODE
+    _MODE = parse_mode(value)
+
+
+def assert_from_env() -> str:
+    """Raise unless the setting is readable; run by kubetee-entrypoint.sh before LiteLLM starts."""
+    if os.environ.get(REMOVED_ENV) is not None:
+        raise RuntimeError(f"{REMOVED_ENV} was replaced by {MODE_ENV}=off|observe|enforce; unset it")
+    return f"{MODE_ENV}={parse_mode(os.environ.get(MODE_ENV))}"
+
+
+# Set while a health probe of a RedPill row runs (redpill_tee): the probe passes the transport untouched.
+PROBE: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar("kubetee_redpill_receipts_probe", default=False)
 
 # Outcomes: one counter each. Only the first is a pass; it names what was not verified.
 VERIFIED: Final = "receipt_verified_quote_unverified"
@@ -102,6 +147,8 @@ OUTCOMES: Final = (
     "receipt_id_missing",
     "receipt_fetch_failed",
     "fetch_queue_full",
+    "keyset_unknown",
+    "verifier_shutdown",
     "receipt_malformed",
     "attestation_failed",
     "tls_key_not_attested",
@@ -119,6 +166,21 @@ OUTCOMES: Final = (
 QUOTE_NOT_VERIFIED: Final = "receipt and keyset binding checked; TDX quote signature and measurements not verified"
 
 _log: Final = logging.getLogger("kubetee.redpill_receipts")
+RECEIPT_PATH: Final = "/v1/aci/receipts/"
+
+
+class _HideReceiptRequests(logging.Filter):
+    """httpx logs each request's URL at INFO; a receipt URL carries the receipt id. Drop those lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args if isinstance(record.args, tuple) else ()
+        return not any(isinstance(arg, httpx.URL) and arg.host == HOST and arg.path.startswith(RECEIPT_PATH)
+                       for arg in args)
+
+
+_HIDE_RECEIPT_REQUESTS: Final = _HideReceiptRequests()
+if not any(isinstance(existing, _HideReceiptRequests) for existing in logging.getLogger("httpx").filters):
+    logging.getLogger("httpx").addFilter(_HIDE_RECEIPT_REQUESTS)
 _counts: Final[Counter[str]] = Counter()
 _labels: Final[set[str]] = set()
 MAX_MODEL_LABELS: Final = 64
@@ -172,7 +234,7 @@ def record(model: str | None, outcome: str, reason: str) -> None:
             pass
     level = logging.INFO if outcome in (VERIFIED, NOT_APPLICABLE) else logging.WARNING
     _log.log(level, "redpill receipt: model=%s outcome=%s reason=%s mode=%s",
-             label, outcome, reason, "enforce" if ENFORCE else "observe")
+             label, outcome, reason, _MODE)
 
 
 def outcome_counts() -> dict[str, int]:
@@ -503,9 +565,14 @@ def _close_replaced(old: _Fetcher) -> None:
     # A stopped loop cannot be resumed from inside another running one: its client is dropped unclosed.
 
 
+_closed = False  # set by shutdown(): no new fetch client after the process began to stop
+
+
 def _current() -> _Fetcher:
     """One reused client for the fetches, per event loop (a client's connections belong to one loop)."""
     global _fetcher
+    if _closed:
+        raise Rejected("verifier_shutdown", "the gateway is shutting down")
     loop = asyncio.get_running_loop()
     if _fetcher is None or _fetcher.loop is not loop or _fetcher.client.is_closed:
         if _fetcher is not None and _fetcher.loop is not loop:
@@ -619,37 +686,44 @@ def fetch_failure_counts() -> dict[str, int]:
     return dict(_fetch_failures)
 
 
-async def fetch_receipt(receipt_id: str, api_key: str) -> bytes:
-    """The signed receipt, at most ``FETCH_CONCURRENCY`` fetches at once; a slot not free in time is a queue refusal."""
+@contextlib.asynccontextmanager
+async def _slot() -> AsyncIterator[None]:
+    """One of ``FETCH_CONCURRENCY`` receipt fetch slots, held for one GET; not free in time is a queue refusal."""
     slots = _current().slots
     try:
         await asyncio.wait_for(slots.acquire(), FETCH_QUEUE_SECONDS)
     except asyncio.TimeoutError as error:
         raise Rejected("fetch_queue_full", "no receipt fetch slot free in time") from error
     try:
-        return await _fetch_receipt(receipt_id, api_key)
+        yield
     finally:
         slots.release()
 
 
-async def _fetch_receipt(receipt_id: str, api_key: str) -> bytes:
+async def fetch_receipt(receipt_id: str, api_key: str) -> bytes:
+    """The signed receipt; a 404 (not yet written) is retried after a pause spent outside any fetch slot."""
     status = 0
     for delay in RECEIPT_FETCH_DELAYS:
         if delay:
             await asyncio.sleep(delay)
-        try:
-            status, body = await _get(f"/v1/aci/receipts/{receipt_id}", {"Authorization": f"Bearer {api_key}"})
-        except httpx.PoolTimeout as error:  # not a RedPill failure: our own pool had no connection free
-            raise Rejected("fetch_queue_full", "fetch connection pool exhausted") from error
-        except httpx.HTTPError as error:
-            _fetch_failed(type(error).__name__)
-            raise Rejected("receipt_fetch_failed", f"receipt fetch failed ({type(error).__name__})") from error
+        async with _slot():
+            status, body = await _fetch_once(receipt_id, api_key)
         if status == 200:
             return body
         _fetch_failed(str(status))
         if status != 404:
             break
     raise Rejected("receipt_fetch_failed", f"receipt fetch status {status}")
+
+
+async def _fetch_once(receipt_id: str, api_key: str) -> tuple[int, bytes]:
+    try:
+        return await _get(f"{RECEIPT_PATH}{receipt_id}", {"Authorization": f"Bearer {api_key}"})
+    except httpx.PoolTimeout as error:  # not a RedPill failure: our own pool had no connection free
+        raise Rejected("fetch_queue_full", "fetch connection pool exhausted") from error
+    except httpx.HTTPError as error:
+        _fetch_failed(type(error).__name__)
+        raise Rejected("receipt_fetch_failed", f"receipt fetch failed ({type(error).__name__})") from error
 
 
 class AttestationCache:
@@ -676,27 +750,37 @@ class AttestationCache:
         on. That attestation covers only requests sent before its ``valid_until`` (``verify_receipt``), so the
         receipt's choice of keyset cannot stretch an old keyset past the time it was attested as current.
         """
-        earlier = self._attested.get(digest) if isinstance(digest, str) else None
-        if earlier is not None and not self._clock() < _kept_until(earlier):
-            earlier = None
+        named = digest if isinstance(digest, str) else None
+        earlier = self._retained(named)
         try:
             current = await self.get()
+            if named is not None and named != current.keyset_digest and earlier is None:
+                # A keyset we have not attested: RedPill rotated, or replicas behind tee.redpill.ai serve different
+                # keysets. Attest again (public endpoint, at most once per UNKNOWN_KEYSET_REFRESH seconds).
+                current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
         except Rejected:
             # The refresh failed (counted in get). A keyset we attested earlier still covers a request sent while it
             # was current: verify_receipt holds it to valid_until and not_after, as on the success path.
             if earlier is not None:
                 return earlier
             raise
-        if digest == current.keyset_digest or earlier is None:
+        if named is None or named == current.keyset_digest:
             return current
-        return earlier
+        if earlier is not None:
+            return earlier
+        raise Rejected("keyset_unknown", "receipt names a keyset this gateway has not attested")
 
-    async def get(self) -> GatewayAttestation:
+    def _retained(self, digest: str | None) -> GatewayAttestation | None:
+        earlier = self._attested.get(digest) if digest is not None else None
+        return earlier if earlier is not None and self._clock() < _kept_until(earlier) else None
+
+    async def get(self, refresh_older_than: float | None = None) -> GatewayAttestation:
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
             now = self._clock()
-            if self._value is not None and now < self._value.valid_until:
+            if self._value is not None and now < self._value.valid_until and (
+                    refresh_older_than is None or now - self._value.attested_at < refresh_older_than):
                 return self._value
             if self._failure is not None and now < self._retry_at:
                 raise self._failure
@@ -837,12 +921,19 @@ _pending: Final[set[asyncio.Task[Any]]] = set()
 
 
 async def _verify_and_record(capture: Capture, api_key: str) -> None:
-    outcome, reason = await verify_capture(capture, api_key)
+    try:
+        outcome, reason = await verify_capture(capture, api_key)
+    except asyncio.CancelledError:
+        record(capture.model, "verifier_shutdown", "cancelled at shutdown")
+        raise
     record(capture.model, outcome, reason)
 
 
 def schedule(capture: Capture, api_key: str) -> None:
     """Verify after the client has its answer; the task is never awaited by the request."""
+    if _stopping:
+        record(capture.model, "verifier_shutdown", "the gateway is shutting down")
+        return
     if len(_pending) >= MAX_PENDING:
         record(capture.model, "verifier_backlog", "too many verifications in flight")
         return
@@ -855,10 +946,62 @@ def schedule(capture: Capture, api_key: str) -> None:
     task.add_done_callback(_pending.discard)
 
 
+_closing: Final[set[asyncio.Task[Any]]] = set()  # streams reading their last bytes after the consumer closed them
+_stopping = False
+
+
+def _in_background(work: Callable[[], Awaitable[None]]) -> bool:
+    """Run ``work()`` off the request path; False when it cannot (no loop, or the process is stopping)."""
+    if _stopping:
+        return False
+    try:
+        task = asyncio.get_running_loop().create_task(work())  # type: ignore[arg-type]
+    except RuntimeError:
+        return False
+    _closing.add(task)
+    task.add_done_callback(_closing.discard)
+    return True
+
+
+def _in_flight() -> list[asyncio.Task[Any]]:
+    """Background tasks of the running loop; tasks of a loop that has closed can never finish and are dropped."""
+    loop = asyncio.get_running_loop()
+    for tasks in (_pending, _closing):
+        for task in list(tasks):
+            if task.get_loop() is not loop and task.get_loop().is_closed():
+                tasks.discard(task)
+    return [task for task in _pending | _closing if task.get_loop() is loop and not task.done()]
+
+
 async def drain() -> None:
-    """Wait for the background verifications in flight (tests, shutdown)."""
-    while _pending:
-        await asyncio.gather(*list(_pending), return_exceptions=True)
+    """Wait for the background closes and verifications in flight on this loop (tests, shutdown)."""
+    while tasks := _in_flight():
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+SHUTDOWN_SECONDS: Final = 5.0
+
+
+async def shutdown() -> None:
+    """Process shutdown (the overlay's ASGI lifespan): stop new checks, give those in flight a moment, then cancel
+    the rest (recorded ``verifier_shutdown``) and close the fetch client; no client is opened after this."""
+    global _stopping, _closed
+    _stopping = True
+    try:
+        await asyncio.wait_for(drain(), SHUTDOWN_SECONDS)
+    except asyncio.TimeoutError:
+        left = _in_flight()
+        for task in left:
+            task.cancel()
+        await asyncio.gather(*left, return_exceptions=True)
+    _closed = True
+    await aclose()
+
+
+def _reopen() -> None:
+    """Tests: undo shutdown()."""
+    global _stopping, _closed
+    _stopping = _closed = False
 
 
 # --- streams --------------------------------------------------------------------------------------------------
@@ -872,7 +1015,8 @@ class ObservedStream(httpx.AsyncByteStream):
 
     The OpenAI SDK stops reading a stream at ``[DONE]`` and closes the response without reading its end. Only
     then, or when a non-stream body has delivered its whole ``Content-Length``, does close read what is left (at
-    most ``DRAIN_BYTES`` within ``DRAIN_SECONDS``: after ``[DONE]`` that is just the end of the body). A consumer
+    most ``DRAIN_BYTES`` within ``DRAIN_SECONDS``: after ``[DONE]`` that is just the end of the body), in a
+    background task, so the close returns at once even when RedPill holds the end of the body. A consumer
     that closes in the middle of an answer (a client that went away) gets the connection closed at once, so
     RedPill stops generating, and the capture stays incomplete.
     """
@@ -932,19 +1076,32 @@ class ObservedStream(httpx.AsyncByteStream):
                 return
 
     async def aclose(self) -> None:
+        if (self._iterator is not None and not self._capture.completed and not self._failed
+                and not self._done and self._at_end()):
+            # Only the end of the body is left, and RedPill may hold it a moment: read it off the request path.
+            if not _in_background(self._drain_then_close):
+                await self._drain_then_close()
+            return
+        await self._close_now()
+
+    async def _drain_then_close(self) -> None:
         try:
-            if (self._iterator is not None and not self._capture.completed and not self._failed
-                    and not self._done and self._at_end()):
-                try:
-                    await asyncio.wait_for(self._drain(), DRAIN_SECONDS)
-                except Exception:  # noqa: BLE001 -- _next marked the capture failed
-                    self._failed = True
-                    self._capture.completed = False
+            await asyncio.wait_for(self._drain(), DRAIN_SECONDS)
+        except asyncio.CancelledError:  # shutdown: not complete
+            self._failed = True
+            self._capture.completed = False
+            raise
+        except Exception:  # noqa: BLE001 -- a timeout or a broken read (_next marked it): not complete
+            self._failed = True
+            self._capture.completed = False
         finally:
-            try:
-                await self._inner.aclose()
-            finally:
-                self._finish()
+            await self._close_now()
+
+    async def _close_now(self) -> None:
+        try:
+            await self._inner.aclose()
+        finally:
+            self._finish()
 
 
 class ReceiptVerificationFailed(httpx.TransportError):
@@ -1045,12 +1202,14 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
     def __init__(self, *args: Any, api_key: str | None = None, enforce: bool | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._api_key = api_key or ""
-        self._enforce = ENFORCE if enforce is None else enforce
+        self._enforce = _MODE == "enforce" if enforce is None else enforce
 
     def _verify(self, capture: Capture) -> Awaitable[tuple[str, str]]:
         return verify_capture(capture, self._api_key)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if PROBE.get():  # a health probe: no capture, no receipt fetch, no change, in any mode
+            return await super().handle_async_request(request)
         if not _covered(request):
             if _uncovered_upstream_call(request):
                 record(None, "not_covered", "endpoint without a checked receipt")
@@ -1126,10 +1285,10 @@ class UncoveredSyncTransport(httpx.HTTPTransport):
 
     def __init__(self, *args: Any, enforce: bool | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._enforce = ENFORCE if enforce is None else enforce
+        self._enforce = _MODE == "enforce" if enforce is None else enforce
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if _covered(request):
+        if _covered(request) and not PROBE.get():
             model, _ = _request_fields(request.read())
             record(model, "not_covered", "sync client: receipt not captured")
             if self._enforce:
@@ -1141,17 +1300,18 @@ BYPASS_ENV: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
 
 
 def assert_installed(build_client: Callable[..., Any], litellm_params: Any) -> None:
-    """The RedPill client the guard builds uses the capturing transport; with enforce on, nothing bypasses it."""
+    """The RedPill client the guard builds matches the mode (the capturing transport unless off); with enforce on,
+    nothing bypasses it."""
     client = build_client(is_async=True, api_base=f"{ORIGIN}/v1", api_key="assert-installed",
                           litellm_params=litellm_params)
     try:
-        transport = client._client._transport
-        if not isinstance(transport, ReceiptCapturingTransport):
-            raise RuntimeError("kubetee_redpill_receipts: RedPill async client lacks the receipt transport")
+        capturing = isinstance(client._client._transport, ReceiptCapturingTransport)
+        if capturing != (_MODE != "off"):
+            raise RuntimeError(f"kubetee_redpill_receipts: RedPill client transport does not match {MODE_ENV}={_MODE}")
     finally:
         asyncio.run(client.close())
     bypass = os.environ.get(BYPASS_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
-    if bypass and enforce_from_env():
+    if bypass and _MODE == "enforce":
         raise RuntimeError(f"kubetee_redpill_receipts: {BYPASS_ENV} routes chat around the receipt transport")
     if bypass:
         _log.warning("redpill receipt: %s is set; chat requests bypass receipt capture", BYPASS_ENV)

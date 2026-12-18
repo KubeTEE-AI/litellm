@@ -154,9 +154,9 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
         raise ValueError(upstream.error)
     _check_tee_label(upstream, deployment_tags(litellm_params), model)
     context = ssl.create_default_context(cafile=certifi.where())
-    if upstream is REDPILL:
+    if upstream is REDPILL and kubetee_redpill_receipts.mode() != "off":
         # Captures the exact bytes and the x-receipt-id of each covered exchange and verifies its signed
-        # receipt (kubetee_redpill_receipts: observe mode unless KUBETEE_REDPILL_RECEIPTS_ENFORCE is on).
+        # receipt (kubetee_redpill_receipts, KUBETEE_REDPILL_RECEIPTS=off|observe|enforce, default observe).
         if is_async:
             http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
                 verify=context, api_key=api_key))
@@ -278,9 +278,11 @@ def apply_redpill_probe_tags() -> bool:
             row_tags = info.get("tags")
             tags = tuple(tag for tag in row_tags if isinstance(tag, str)) if isinstance(row_tags, (list, tuple)) else ()
             token = _PROBE_ROW_TAGS.set(tags)
+            probe = kubetee_redpill_receipts.PROBE.set(True)  # a probe fetches no receipt, in any mode
             try:
                 return await original_run(model, *args, **kwargs)
             finally:
+                kubetee_redpill_receipts.PROBE.reset(probe)
                 _PROBE_ROW_TAGS.reset(token)
         guarded_run._kubetee_probe_tags = True
         health_check._run_model_health_check = guarded_run

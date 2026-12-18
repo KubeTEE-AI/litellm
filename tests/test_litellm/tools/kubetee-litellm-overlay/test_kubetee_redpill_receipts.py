@@ -325,7 +325,8 @@ async def test_the_cache_keeps_an_earlier_keyset_only_while_a_stream_sent_under_
     now[0] = real.valid_until + receipts.MAX_STREAM_SECONDS + receipts.SERVED_AT_SKEW
     current = await cache.get()
     assert current.keyset_digest != real.keyset_digest
-    assert await cache.for_keyset(real.keyset_digest) is current
+    with pytest.raises(receipts.Rejected, match="keyset_unknown"):
+        await cache.for_keyset(real.keyset_digest)  # no longer kept: never silently swapped for the current one
     assert real.keyset_digest not in cache._attested
 
 
@@ -831,13 +832,76 @@ def test_peer_spki_is_read_from_the_connection_certificate():
     assert receipts.peer_spki_sha256(httpx.Response(200)) is None
 
 
-def test_enforce_setting_follows_the_breaker_switch_values(monkeypatch):
-    for value, expected in (("1", True), ("on", True), ("TRUE", True), ("0", False), ("", False), ("enforce", False)):
-        monkeypatch.setenv(receipts.ENFORCE_ENV, value)
-        assert receipts.enforce_from_env() is expected
-    monkeypatch.delenv(receipts.ENFORCE_ENV)
-    assert receipts.enforce_from_env() is False
-    assert receipts.ENFORCE is False  # the module default in the test environment
+def test_one_setting_names_the_mode_and_defaults_to_observe(monkeypatch):
+    for value, expected in ((None, "observe"), ("", "observe"), ("off", "off"), ("observe", "observe"),
+                            ("enforce", "enforce")):
+        assert receipts.parse_mode(value) == expected
+    for value in ("1", "on", "OFF", "Enforce", "report", " observe"):
+        with pytest.raises(ValueError, match=receipts.MODE_ENV):
+            receipts.parse_mode(value)
+    assert receipts.mode() == "observe"  # the module default in the test environment
+    monkeypatch.delenv(receipts.MODE_ENV, raising=False)
+    monkeypatch.delenv(receipts.REMOVED_ENV, raising=False)
+    assert receipts.assert_from_env() == "KUBETEE_REDPILL_RECEIPTS=observe"
+    monkeypatch.setenv(receipts.MODE_ENV, "off")
+    assert receipts.assert_from_env() == "KUBETEE_REDPILL_RECEIPTS=off"
+    monkeypatch.setenv(receipts.MODE_ENV, "yes")
+    with pytest.raises(ValueError):
+        receipts.assert_from_env()
+
+
+def test_the_removed_enforce_switch_stops_the_start(monkeypatch):
+    monkeypatch.delenv(receipts.MODE_ENV, raising=False)
+    monkeypatch.setenv(receipts.REMOVED_ENV, "0")
+    with pytest.raises(RuntimeError, match=receipts.MODE_ENV):
+        receipts.assert_from_env()
+
+
+def test_the_entrypoint_checks_the_setting_before_start():
+    entrypoint = (OVERLAY / "kubetee-entrypoint.sh").read_text()
+    check = "import kubetee_redpill_receipts; print(\"kubetee:\", kubetee_redpill_receipts.assert_from_env())"
+    assert check in entrypoint
+    assert entrypoint.index(check) < entrypoint.index("exec /app/docker-entrypoint.sh")
+
+
+def test_off_gives_redpill_rows_the_plain_transport(monkeypatch):
+    """Off: no capture, no fetch, no header or body change: the transport the rows had before this module."""
+    import redpill_tee
+    tags = {"model_info": {"tags": ["origin=redpill", "tee"]}}
+    monkeypatch.setattr(receipts, "_MODE", "off")
+    client = redpill_tee.build_public_upstream_client(is_async=True, api_base=f"{receipts.ORIGIN}/v1",
+                                                      api_key="k", litellm_params=tags)
+    assert type(client._client._transport) is httpx.AsyncHTTPTransport
+    sync = redpill_tee.build_public_upstream_client(is_async=False, api_base=f"{receipts.ORIGIN}/v1",
+                                                    api_key="k", litellm_params=tags)
+    assert type(sync._client._transport) is httpx.HTTPTransport
+    sync.close()
+    asyncio.run(client.close())
+    receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)  # off matches the plain transport
+    monkeypatch.setattr(receipts, "_MODE", "observe")
+    receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)
+
+
+async def test_a_probe_passes_the_transport_untouched(monkeypatch, recorded):
+    sent: list[httpx.Request] = []
+
+    async def answer(_transport: Any, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, content=b'{"ok":true}', headers={"x-receipt-id": "rcpt-0123456789abcdef"})
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    scheduled: list = []
+    monkeypatch.setattr(receipts, "schedule", lambda *args: scheduled.append(args))
+    for enforce in (False, True):
+        token = receipts.PROBE.set(True)
+        try:
+            async with client(enforce=enforce) as http:
+                response = await http.post("/chat/completions", json=CHAT)
+                assert response.json() == {"ok": True}
+        finally:
+            receipts.PROBE.reset(token)
+    assert [json.loads(request.content) for request in sent] == [CHAT, CHAT]  # no provider.aci_verified
+    assert all(request.headers.get("accept-encoding") != "identity" for request in sent)
+    assert scheduled == [] and recorded == []
 
 
 def test_with_aci_verified_keeps_the_body_and_refuses_a_non_object_provider():
@@ -943,6 +1007,7 @@ async def test_close_after_done_reads_the_end_of_the_body(done):
     for _ in chunks:
         await iterator.__anext__()
     await stream.aclose()
+    await receipts.drain()
     assert capture.completed is True and capture.response_sha256 == hashlib.sha256(b"".join(chunks)).hexdigest()
 
 
@@ -995,11 +1060,11 @@ async def test_a_burst_of_receipt_fetches_queues_and_a_full_queue_is_its_own_out
     release = asyncio.Event()
     running: list[int] = []
 
-    async def slow(receipt_id: str, api_key: str) -> bytes:
+    async def slow(path: str, headers: dict | None = None) -> tuple[int, bytes]:
         running.append(1)
         await release.wait()
-        return b"{}"
-    monkeypatch.setattr(receipts, "_fetch_receipt", slow)
+        return 200, b"{}"
+    monkeypatch.setattr(receipts, "_get", slow)
     before = dict(receipts.fetch_failure_counts())
     held = [asyncio.create_task(receipts.fetch_receipt("rcpt-0123456789abcdef01234567", "k")) for _ in range(2)]
     await asyncio.sleep(0)
@@ -1071,7 +1136,10 @@ async def test_asgi_shutdown_closes_the_fetch_client():
             client = receipts._client()
             assert not client.is_closed
         assert client.is_closed and receipts._fetcher is None
+        with pytest.raises(receipts.Rejected, match="shutting down"):
+            receipts._client()  # a check still running cannot open a new client
     finally:
+        receipts._reopen()
         if not was_serving:
             privacy._SERVING.clear()
 
@@ -1119,6 +1187,111 @@ async def test_a_failed_refresh_with_no_retained_keyset_is_attestation_failed():
     outcome, _ = await receipts.verify_capture(recorded_capture(FIRST), "k", cache,
                                                receipt_server(receipt_bytes(FIRST)), clock=lambda: served_at(FIRST) + 1)
     assert outcome == "attestation_failed"
+
+
+async def test_shutdown_cancels_checks_still_running_and_opens_no_client(monkeypatch, recorded):
+    monkeypatch.setattr(receipts, "SHUTDOWN_SECONDS", 0.05)
+    stuck = asyncio.Event()
+
+    async def never(capture: Any, api_key: str, *args: Any, **kwargs: Any) -> tuple[str, str]:
+        await stuck.wait()
+        return receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED
+    monkeypatch.setattr(receipts, "verify_capture", never)
+    capture = receipts.Capture(endpoint="/v1/chat/completions", model="z-ai/glm-5.3", stream=False,
+                               request_sha256="0" * 64, sent_at=time.time())
+    try:
+        receipts.schedule(capture, "k")
+        await receipts.shutdown()
+        assert not receipts._pending and receipts._fetcher is None
+        receipts.schedule(capture, "k")  # after shutdown: recorded, not run
+        assert [outcome for _, outcome, _ in recorded] == ["verifier_shutdown", "verifier_shutdown"]
+        with pytest.raises(receipts.Rejected):
+            receipts._current()
+    finally:
+        receipts._reopen()
+
+
+async def test_a_held_end_of_body_does_not_delay_the_close():
+    """Point 1 (second pass): RedPill holds the chunked end after [DONE]; close returns at once and the end is
+    read in the background."""
+    class HeldEnd(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def __aiter__(self):
+            for chunk in STREAM:
+                yield chunk
+            await asyncio.sleep(0.3)  # the end of the chunked body arrives late
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    finished: list = []
+    inner = HeldEnd()
+    stream, capture = observed(inner, finished)
+    iterator = stream.__aiter__()
+    for _ in STREAM:
+        await iterator.__anext__()
+    started = time.monotonic()
+    await stream.aclose()
+    assert time.monotonic() - started < 0.1 and not inner.closed and finished == []
+    await receipts.drain()
+    assert inner.closed and capture.completed is True and finished == [capture]
+
+
+async def test_a_fetch_slot_is_not_held_through_the_404_pause(monkeypatch):
+    monkeypatch.setattr(receipts, "FETCH_CONCURRENCY", 1)
+    monkeypatch.setattr(receipts, "FETCH_QUEUE_SECONDS", 0.1)
+    monkeypatch.setattr(receipts, "RECEIPT_FETCH_DELAYS", (0, 0.3))
+    await receipts.aclose()
+    answers = {"rcpt-0000000000000001": [404, 200], "rcpt-0000000000000002": [200]}
+
+    async def answer(path: str, headers: dict | None = None) -> tuple[int, bytes]:
+        return answers[path.rsplit("/", 1)[1]].pop(0), b"{}"
+    monkeypatch.setattr(receipts, "_get", answer)
+    first = asyncio.create_task(receipts.fetch_receipt("rcpt-0000000000000001", "k"))
+    await asyncio.sleep(0.05)  # the first fetch got its 404 and sleeps
+    assert await receipts.fetch_receipt("rcpt-0000000000000002", "k") == b"{}"  # its slot is free meanwhile
+    assert await first == b"{}"
+    await receipts.aclose()
+
+
+async def test_a_receipt_on_an_unknown_keyset_re_attests_once_and_is_counted_as_such():
+    """Replicas with different keysets (or a fresh rotation): re-attest at most every UNKNOWN_KEYSET_REFRESH
+    seconds, and record keyset_unknown, never a swing between keyset_mismatch and tls_key_not_attested."""
+    now = [float(served_at(FIRST) - 1)]
+    fetches: list[str] = []
+
+    async def other(nonce: str) -> bytes:
+        fetches.append(nonce)
+        return synthetic_attestation(synthetic_keyset(), nonce)
+
+    cache = receipts.AttestationCache(fetch=other, clock=lambda: now[0])
+    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0] - receipts.UNKNOWN_KEYSET_REFRESH)
+    cache._value = real
+    cache._attested[real.keyset_digest] = real
+    unknown = json.dumps({**json.loads(receipt_bytes(FIRST)), "workload_keyset_digest": "sha256:" + "0" * 64}).encode()
+    for _ in range(2):
+        outcome, _ = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(unknown),
+                                                   clock=lambda: now[0])
+        assert outcome == "keyset_unknown"
+    assert len(fetches) == 1  # the second receipt did not re-attest within UNKNOWN_KEYSET_REFRESH
+    # The original keyset is still retained, so its own receipts keep verifying.
+    outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
+                                            clock=lambda: now[0])
+    assert outcome == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+
+
+async def test_httpx_never_logs_a_receipt_url(caplog):
+    caplog.set_level(logging.INFO, logger="httpx")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"{}")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url=receipts.ORIGIN) as http:
+        await http.get("/v1/aci/receipts/rcpt-0123456789abcdef01234567")
+        await http.get("/v1/aci/attestation?nonce=" + "0" * 64)
+    assert "rcpt-0123456789abcdef01234567" not in caplog.text
+    assert "/v1/aci/attestation" in caplog.text  # other lines pass: the filter is that narrow
 
 
 def test_model_labels_are_capped(monkeypatch, caplog):
@@ -1233,6 +1406,6 @@ def test_assert_installed_refuses_the_bypass_handler_in_enforce(monkeypatch):
     tags = {"model_info": {"tags": ["origin=redpill", "tee"]}}
     monkeypatch.setenv(receipts.BYPASS_ENV, "1")
     receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)  # observe: a warning only
-    monkeypatch.setenv(receipts.ENFORCE_ENV, "1")
+    monkeypatch.setattr(receipts, "_MODE", "enforce")
     with pytest.raises(RuntimeError, match=receipts.BYPASS_ENV):
         receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)

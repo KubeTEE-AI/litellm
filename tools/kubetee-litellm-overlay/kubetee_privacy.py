@@ -2881,11 +2881,11 @@ def install_litellm_logging(module: Any) -> None:
 
 
 async def _close_redpill_receipts() -> None:
-    """Shutdown: close the RedPill receipt fetch client, if that module is loaded."""
+    """Shutdown: stop the RedPill receipt checks and close their fetch client, if that module is loaded."""
     receipts = sys.modules.get("kubetee_redpill_receipts")
     if receipts is not None:
         with contextlib.suppress(Exception):
-            await receipts.aclose()
+            await receipts.shutdown()
 
 
 def install_serving_signal(module: Any) -> None:
