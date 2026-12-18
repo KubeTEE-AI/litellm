@@ -49,9 +49,11 @@ fi
 # One proxy import checks both, and that the gate sits inside btauth/1. The same
 # import checks the video create patches (pricing, repeated input_references)
 # the privacy patches (spend-log rows, redaction, callback payloads), the
-# client error text middleware, and the public-upstream row guards (RedPill,
-# Chutes, sayGM), with a probe row the router must refuse on its build paths.
-/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed()'
+# client error text middleware, the public-upstream row guards (RedPill,
+# Chutes, sayGM), with a probe row the router must refuse on its build paths,
+# and the refusal of connection settings in a request (kubetee_client_tls),
+# with its list of report routes checked on the app.
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app)'
 # An unreadable KUBETEE_REDPILL_RECEIPTS (off|observe|enforce, default observe),
 # or the removed KUBETEE_REDPILL_RECEIPTS_ENFORCE, stops the start here.
 /app/.venv/bin/python -c 'import kubetee_redpill_receipts; print("kubetee:", kubetee_redpill_receipts.assert_from_env())'
