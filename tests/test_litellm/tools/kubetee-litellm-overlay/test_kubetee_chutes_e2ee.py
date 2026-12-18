@@ -1324,7 +1324,11 @@ async def test_enforce_waits_once_per_request_for_an_evidence_route_that_does_no
     monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(fetch=hangs, verify_quote=support.shell_quote_verifier, wait=0.05))
     response, data = await send(transport(e2ee.ENFORCE))
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
-    assert len(waits) == 1 and 0 < waits[0] <= 0.05 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
+    # The request waited once, for the evidence checks. (Each of the three checks, a task of its own, had waited
+    # for the first fetch of the measurement list before it asked its instance.)
+    assert waits.count(evidence.LIST_WAIT) == 3 and chutes.calls["measurements"] == 1
+    by_request = [wait for wait in waits if wait != evidence.LIST_WAIT]
+    assert len(by_request) == 1 and 0 < by_request[0] <= 0.05 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
     assert evidence.outcome_counts() == {}  # a check that has not ended is not an outcome yet
     for state in evidence.ADMISSIONS._states.values():
         state.task.cancel()
