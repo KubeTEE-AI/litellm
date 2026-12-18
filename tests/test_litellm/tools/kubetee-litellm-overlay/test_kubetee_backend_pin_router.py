@@ -72,8 +72,8 @@ class Gateway:
         self.verdicts: dict[str, pin.Verified | pin.Rejected | None] = {}
         self.verifications = 0
 
-    def router(self, *rows: dict, num_retries: int = 3) -> Router:
-        router = Router(model_list=list(rows), num_retries=num_retries, allowed_fails=1000, cooldown_time=0)
+    def router(self, *rows: dict, num_retries: int = 3, **settings: object) -> Router:
+        router = Router(model_list=list(rows), num_retries=num_retries, allowed_fails=1000, cooldown_time=0, **settings)
         proxy_server.llm_router = router
         return router
 
@@ -394,6 +394,45 @@ async def test_enforce_refuses_a_call_whose_parameters_carry_their_own_ssl_verif
         if gateway.a.posts > served[0] and gateway.b.posts > served[1]:
             break
     assert gateway.a.posts > served[0] and gateway.b.posts > served[1], (served, gateway.a.posts, gateway.b.posts)
+
+
+FALLBACK_GROUP = "another-model"
+FALLBACK_ROW = {
+    "model_name": FALLBACK_GROUP,
+    "litellm_params": {"model": "openai/another", "api_key": "unit-test", "mock_response": "served by the fallback group"},
+    "model_info": {"id": "fallback-row"},
+}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"fallbacks": [{KIMI: [FALLBACK_GROUP]}]}, {"default_fallbacks": [FALLBACK_GROUP]}],
+    ids=["fallbacks", "default_fallbacks"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+async def test_the_refusal_of_a_call_is_final_where_the_model_group_has_fallbacks(gateway, settings, stream):
+    """The parameters travel with the request to whatever serves it: the refusal ends the request. It is not
+    retried, and no fallback group gets it."""
+    pin.set_mode("enforce")
+    router = gateway.router(row(KIMI, "kimi-a", gateway.a, "hosted_vllm/served-model"), FALLBACK_ROW, **settings)
+    await warm(gateway, HOST_A)
+
+    with pytest.raises(pin.CallNotChecked) as refused:
+        answer = await router.acompletion(
+            model=KIMI, messages=[{"role": "user", "content": "hello"}], stream=stream, ssl_verify=False
+        )
+        served = [chunk async for chunk in answer] if stream else answer
+        pytest.fail(f"the request was served: {served}")
+    assert (refused.value.status_code, refused.value.outcome) == (400, "ssl_verify_override")
+    assert counts("request", HOST_A).get("ssl_verify_override") == 1, "one attempt, no retry"
+    assert gateway.a.posts == 0
+
+    # The fallback is wired: a request without the parameter, whose backend stops verifying, is handed on.
+    gateway.verdicts[HOST_A] = pin.Rejected("quote_invalid", "unit")
+    pin._BACKENDS.pop(HOST_A)
+    reply = await router.acompletion(model=KIMI, messages=[{"role": "user", "content": "hello"}])
+    assert reply.choices[0].message.content == "served by the fallback group"
+    assert counts("request", HOST_A)["quote_invalid"] >= 1 and gateway.a.posts == 0
 
 
 async def test_enforce_refuses_a_stream_whose_parameters_carry_their_own_ssl_verify(gateway):

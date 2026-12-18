@@ -34,8 +34,10 @@ Not covered by the connection check, and why:
 - a call whose parameters carry an ``ssl_verify`` other than the east-west CA file connects on another TLS
   context. The request check sees it on the deployment and ``check_call`` sees it on the merged parameters
   of the provider call, whichever side set it (``ssl_verify_override``): ``report`` records it, ``enforce``
-  refuses the deployment (403, the router takes another) or the call (400, no other deployment would
-  differ). ``check_call`` runs for asynchronous calls, which is how the gateway calls a provider;
+  refuses the deployment (403, the router takes another) or the call (400). The refusal of a call ends the
+  request: it is raised as the class the router neither retries nor hands to a fallback group, because
+  the parameters travel with the request. ``check_call`` runs for asynchronous calls, which is how the
+  gateway calls a provider;
 - the gateway's evidence fetches (``kubetee_attestation._fetch_backend_evidence``, inside
   ``evidence_fetch_exemption``): they are how the pin set is built, they carry no request content, and the
   document they return is judged by what it proves, not by the connection it came over.
@@ -213,11 +215,46 @@ class BackendNotVerified(Exception):
 
 class CallNotChecked(BackendNotVerified):
     """``enforce``: the parameters of this call select another TLS context than the checked one. The call's
-    own parameters are at fault, so the status says a bad request: another deployment would get the same."""
+    own parameters are at fault, so the status says a bad request: another deployment would get the same.
+
+    ``check_call`` raises it as ``_call_refusal`` builds it, so that the refusal ends the request."""
 
     def __init__(self, backend: str, outcome: str) -> None:
         super().__init__(backend, outcome)
         self.status_code = CALL_REFUSED_STATUS
+
+
+_FINAL_REFUSAL: type[CallNotChecked] | None = None
+
+
+def _call_refusal(backend: str, outcome: str) -> CallNotChecked:
+    """CallNotChecked in the one form the router ends a request on.
+
+    The router hands a failed attempt to the group's retries and then to its fallback groups by the class
+    of the error. A deliberate block (LiteLLM's ``GuardrailRaisedException``) is the class it does neither
+    for, with or without ``fallbacks`` / ``default_fallbacks``: the parameters at fault travel with the
+    request, so every other deployment and group would get them too. LiteLLM is imported here, on the
+    first refusal, because this module loads before it.
+    """
+    global _FINAL_REFUSAL  # noqa: PLW0603 -- built once, on the first refusal
+    if _FINAL_REFUSAL is None:
+        from litellm.exceptions import GuardrailRaisedException
+
+        class _CallRefused(CallNotChecked, GuardrailRaisedException):
+            def __init__(self, backend: str, outcome: str) -> None:
+                GuardrailRaisedException.__init__(
+                    self,
+                    guardrail_name="kubetee-backend-pin",
+                    message=f"backend {backend} is not verified ({outcome})",
+                    should_wrap_with_default_message=False,
+                    status_code=CALL_REFUSED_STATUS,
+                )
+                self.backend = backend
+                self.outcome = outcome
+
+        _CallRefused.__name__ = _CallRefused.__qualname__ = CallNotChecked.__name__
+        _FINAL_REFUSAL = _CallRefused
+    return _FINAL_REFUSAL(backend, outcome)
 
 
 class BackendKeyRefused(ssl.SSLCertVerificationError):
@@ -865,7 +902,8 @@ def check_call(kwargs: Any) -> None:
     This is the value the HTTP client is built from. An ``ssl_verify`` other than the east-west CA file,
     on a call to an own backend, builds a TLS context the connection check is not attached to, whichever
     side it came from: the outcome is ``ssl_verify_override``, recorded in ``report`` and refused in
-    ``enforce`` (CallNotChecked). Run from ``async_pre_call_deployment_hook``, so asynchronous calls only.
+    ``enforce`` (CallNotChecked, which ends the request: no retry, no fallback group). Run from
+    ``async_pre_call_deployment_hook``, so asynchronous calls only.
     """
     current: Final = _MODE
     if current == "off" or not isinstance(kwargs, dict):
@@ -883,7 +921,7 @@ def check_call(kwargs: Any) -> None:
         return
     record("request", host.lower(), SSL_VERIFY_OVERRIDE, "the call sets ssl_verify; the checked TLS context is the gateway's own")
     if current == "enforce":
-        raise CallNotChecked(host.lower(), SSL_VERIFY_OVERRIDE)
+        raise _call_refusal(host.lower(), SSL_VERIFY_OVERRIDE)
 
 
 def observe_fresh(api_base: Any, evidence: Any, nonce: Any) -> None:

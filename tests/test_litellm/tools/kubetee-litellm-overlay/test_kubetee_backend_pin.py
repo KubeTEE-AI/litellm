@@ -627,6 +627,12 @@ async def test_call_parameters_with_their_own_ssl_verify_are_reported_and_refuse
         await att.kubetee_attestation_logger.async_pre_call_deployment_hook(call, None)
     assert isinstance(refused.value, pin.BackendNotVerified)
     assert (refused.value.status_code, refused.value.outcome) == (400, "ssl_verify_override")
+    # The class the router ends a request on: no retry, no fallback group (the router file shows both).
+    from litellm.integrations.custom_guardrail import is_guardrail_intervention
+
+    assert is_guardrail_intervention(refused.value)
+    assert type(refused.value).__name__ == "CallNotChecked"
+    assert str(refused.value) == f"backend {KIMI} is not verified (ssl_verify_override)"
 
 
 @pytest.mark.parametrize(
