@@ -29,7 +29,8 @@ What it does NOT check, and says so in every recorded outcome:
 Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
 ``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
 (``assert_from_env``, run by kubetee-entrypoint.sh). Health probes of RedPill rows are never captured and never
-fetch a receipt, in any mode.
+fetch a receipt, in any mode; a caller's ``/health/test_connection`` is untouched in observe and checked in
+enforce, because its answer is returned to the caller.
 
 - Off: the RedPill rows get the plain transport they had before this module: no capture, no receipt fetch, no
   header or body change. The switch that stops the receipt fetches (one more request per call on the row's key)
@@ -132,8 +133,18 @@ def assert_from_env() -> str:
     return f"{MODE_ENV}={parse_mode(os.environ.get(MODE_ENV))}"
 
 
-# Set while a health probe of a RedPill row runs (redpill_tee): the probe passes the transport untouched.
-PROBE: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar("kubetee_redpill_receipts_probe", default=False)
+# Set while a health call on a RedPill row runs (redpill_tee). SERVER_PROBE: the background health probe, whose
+# answer never reaches a client: it passes the transport untouched in every mode. CALLER_PROBE: a caller's
+# /health/test_connection, whose answer is returned to that caller: untouched in observe only; in enforce it is
+# checked like any request (provider.aci_verified, receipt verified, uncovered calls refused).
+SERVER_PROBE: Final = "server"
+CALLER_PROBE: Final = "caller"
+PROBE: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar("kubetee_redpill_receipts_probe", default=None)
+
+
+def _passes_as_probe(enforce: bool) -> bool:
+    kind = PROBE.get()
+    return kind == SERVER_PROBE or (kind == CALLER_PROBE and not enforce)
 
 # Outcomes: one counter each. Only the first is a pass; it names what was not verified.
 VERIFIED: Final = "receipt_verified_quote_unverified"
@@ -1211,7 +1222,7 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
         return verify_capture(capture, self._api_key)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        if PROBE.get():  # a health probe: no capture, no receipt fetch, no change, in any mode
+        if _passes_as_probe(self._enforce):  # a health call: no capture, no receipt fetch, no change
             return await super().handle_async_request(request)
         if not _covered(request):
             if _uncovered_upstream_call(request):
@@ -1291,7 +1302,7 @@ class UncoveredSyncTransport(httpx.HTTPTransport):
         self._enforce = _MODE == "enforce" if enforce is None else enforce
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if _covered(request) and not PROBE.get():
+        if _covered(request) and not _passes_as_probe(self._enforce):
             model, _ = _request_fields(request.read())
             record(model, "not_covered", "sync client: receipt not captured")
             if self._enforce:

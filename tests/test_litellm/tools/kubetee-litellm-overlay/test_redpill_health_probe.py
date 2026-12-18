@@ -177,7 +177,7 @@ async def test_health_probes_are_marked_so_no_receipt_is_fetched(monkeypatch):
     monkeypatch.setattr(redpill_tee, "build_redpill_tee_client", build)
     healthy, unhealthy, _ = await probe(router_model_list(("qwen/qwen3.8-27b-tee", litellm_params(), model_info())))
     assert unhealthy == [] and len(healthy) == 1
-    assert marks == [True] and receipts.PROBE.get() is False
+    assert marks == [receipts.SERVER_PROBE] and receipts.PROBE.get() is None
 
 
 @pytest.mark.asyncio
@@ -241,7 +241,7 @@ async def test_test_connection_calls_are_marked_as_probes_too(redpill_network, m
         model_params={"model": "openai/qwen/qwen3.8-27b", "api_base": redpill_tee.TEE_API_BASE, "api_key": "k"},
         mode="chat",
     )
-    assert marks == [True] and receipts.PROBE.get() is False
+    assert marks == [receipts.CALLER_PROBE] and receipts.PROBE.get() is None
 
 
 def probe_rows_bypassing_registration(*deployments):

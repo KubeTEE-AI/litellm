@@ -278,7 +278,8 @@ def apply_redpill_probe_tags() -> bool:
             row_tags = info.get("tags")
             tags = tuple(tag for tag in row_tags if isinstance(tag, str)) if isinstance(row_tags, (list, tuple)) else ()
             token = _PROBE_ROW_TAGS.set(tags)
-            probe = kubetee_redpill_receipts.PROBE.set(True)  # a probe fetches no receipt, in any mode
+            # The server's own probe: its answer never reaches a client, so it fetches no receipt in any mode.
+            probe = kubetee_redpill_receipts.PROBE.set(kubetee_redpill_receipts.SERVER_PROBE)
             try:
                 return await original_run(model, *args, **kwargs)
             finally:
@@ -294,9 +295,10 @@ def apply_redpill_probe_tags() -> bool:
             if tags is not None:
                 info = model_params.get("model_info")
                 model_params = {**model_params, "model_info": {**(info if isinstance(info, Mapping) else {}), "tags": list(tags)}}
-            # Every health call (the background probe and /health/test_connection both call litellm.ahealth_check)
-            # is a probe: no receipt capture or fetch, in any mode.
-            probe = kubetee_redpill_receipts.PROBE.set(True)
+            # Outside the background probe this is a caller's /health/test_connection: its answer goes back to the
+            # caller, so it skips the receipt check in observe only (kubetee_redpill_receipts.CALLER_PROBE).
+            kind = kubetee_redpill_receipts.PROBE.get() or kubetee_redpill_receipts.CALLER_PROBE
+            probe = kubetee_redpill_receipts.PROBE.set(kind)
             try:
                 return await original_check(model_params, *args, **kwargs)
             finally:

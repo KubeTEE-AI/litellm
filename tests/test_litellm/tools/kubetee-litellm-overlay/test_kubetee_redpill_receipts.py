@@ -892,7 +892,7 @@ async def test_a_probe_passes_the_transport_untouched(monkeypatch, recorded):
     scheduled: list = []
     monkeypatch.setattr(receipts, "schedule", lambda *args: scheduled.append(args))
     for enforce in (False, True):
-        token = receipts.PROBE.set(True)
+        token = receipts.PROBE.set(receipts.SERVER_PROBE)
         try:
             async with client(enforce=enforce) as http:
                 response = await http.post("/chat/completions", json=CHAT)
@@ -902,6 +902,35 @@ async def test_a_probe_passes_the_transport_untouched(monkeypatch, recorded):
     assert [json.loads(request.content) for request in sent] == [CHAT, CHAT]  # no provider.aci_verified
     assert all(request.headers.get("accept-encoding") != "identity" for request in sent)
     assert scheduled == [] and recorded == []
+
+
+async def test_a_caller_test_connection_is_checked_in_enforce(monkeypatch, recorded):
+    """A caller's /health/test_connection gets its answer back: untouched in observe, verified in enforce."""
+    sent: list[httpx.Request] = []
+
+    async def answer(_transport: Any, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, content=b'{"ok":true}', headers={"x-receipt-id": "rcpt-0123456789abcdef"})
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+    scheduled: list = []
+    monkeypatch.setattr(receipts, "schedule", lambda *args: scheduled.append(args))
+
+    async def failed(*_: Any, **__: Any) -> tuple[str, str]:
+        return "signature_invalid", "test"
+    monkeypatch.setattr(receipts, "verify_capture", failed)
+    token = receipts.PROBE.set(receipts.CALLER_PROBE)
+    try:
+        async with client(enforce=False) as http:
+            assert (await http.post("/chat/completions", json=CHAT)).json() == {"ok": True}
+        async with client(enforce=True) as http:
+            refused = await http.post("/chat/completions", json=CHAT)
+            uncovered = await http.get("/aci/sessions/" + "ab" * 32)
+    finally:
+        receipts.PROBE.reset(token)
+    assert json.loads(sent[0].content) == CHAT and scheduled == []
+    assert json.loads(sent[1].content)["provider"] == {"aci_verified": True}
+    assert refused.status_code == 502 and uncovered.status_code == 502 and len(sent) == 2
+    assert [outcome for _, outcome, _ in recorded] == ["signature_invalid", "not_covered"]
 
 
 def test_with_aci_verified_keeps_the_body_and_refuses_a_non_object_provider():
