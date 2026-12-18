@@ -123,7 +123,7 @@ jobs:
           sudo chown -R $(id -u):$(id -g) . 2>/dev/null || true
 
       - name: Checkout litellm fork
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -132,9 +132,10 @@ jobs:
           python3 tests/test_litellm/ci/test_release_evidence.py
           python3 tests/test_litellm/ci/test_type_check_gate.py
           python3 tests/test_litellm/ci/test_rekor_v2.py
+          python3 tests/test_litellm/ci/test_reproducible_build.py
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@faadad0cce49287aee09b3a48701e75088a2c6ad # v4.0.0
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           # Installer default v3.0.2 rejects sign --bundle. v3.1.6 restores it.
           cosign-release: v3.1.6
@@ -362,7 +363,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py Dockerfile; do
+          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -374,6 +375,7 @@ jobs:
           expected='kubetee_acme.py
           kubetee_attestation.py
           kubetee_backend_mrconfigid.py
+          kubetee_backend_pin.py
           kubetee_binding.py
           kubetee_bootstrap.py
           kubetee_code_guard.py
@@ -397,6 +399,7 @@ jobs:
           kubetee_route_guard.py
           kubetee_skill_download_gate.py
           kubetee_skill_scanner_trust.py
+          kubetee_tdx_quote.py
           kubetee_videos.py
           redpill_tee.py
           sitecustomize.py'
@@ -437,6 +440,13 @@ jobs:
           # The per-backend MRCONFIGID map is copied and checked before LiteLLM starts.
           grep -q 'COPY.*kubetee_backend_mrconfigid' Dockerfile
           grep -qF 'kubetee_backend_mrconfigid.assert_from_env()' kubetee-entrypoint.sh
+          # Backend evidence verification and key pinning: copied, attached on the
+          # east-west context only, asserted before LiteLLM starts, library hash-pinned.
+          grep -q 'COPY --chmod=0644 kubetee_backend_pin.py kubetee_tdx_quote.py' Dockerfile
+          grep -q '_backend_pin.attach(ctx)' sitecustomize.py
+          grep -qF 'kubetee_backend_pin.assert_from_env()' kubetee-entrypoint.sh
+          grep -q '^dcap-qvl==0.7.1 ' backend_pin/requirements.txt
+          grep -q 'uv pip install --target /opt/kubetee-backend-pin' Dockerfile
           # Video create pricing and repeated input_references: copied, installed, asserted.
           grep -q 'COPY.*kubetee_videos' Dockerfile
           grep -q '^kubetee_videos.install_on_import()$' sitecustomize.py
@@ -577,6 +587,12 @@ jobs:
           import kubetee_skill_scanner_trust
           kubetee_skill_scanner_trust.install_on_import()
           kubetee_skill_scanner_trust.assert_installed()
+          # Opt-in lane: importable on the base without its verification library,
+          # off unless KUBETEE_BACKEND_PIN is set, and then not attached anywhere.
+          import kubetee_backend_pin, kubetee_tdx_quote
+          assert kubetee_backend_pin.mode() == 'off' and sitecustomize._backend_pin is None
+          assert kubetee_attestation._BACKEND_PIN is None
+          assert kubetee_tdx_quote.parse_policy(None).allow_status == ('UpToDate',)
           # Both tee-pubkey arms must work — RSA is the live east-west key.
           from cryptography.hazmat.primitives.asymmetric import ec, rsa
           assert kubetee_ear.tee_pubkey_of(ec.generate_private_key(ec.SECP256R1()))['kty'] == 'EC'
@@ -585,25 +601,64 @@ jobs:
           print('overlay modules import OK against base', '${BASE_TAG}')
           "
 
-      - name: Build and push overlay image (publish only from kubetee-prod)
+      - name: Set up Docker Buildx
+        # The buildx client only. build-image.sh creates the builder itself, on
+        # the BuildKit it pins by digest, so CI and a rebuild elsewhere use one
+        # definition.
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver: docker
+          # The client is downloaded in every run and never taken from, or
+          # saved to, the Actions cache.
+          cache-binary: false
+
+      - name: Build the overlay image twice and require one digest
+        # The same commit must give the same image, bit for bit, so that anyone
+        # can rebuild a release and compare (README, "Rebuild a release and
+        # compare its digest"). Two builds, neither with the build cache. The
+        # image is built from the commit, not from the files in the checkout,
+        # so before the second build every overlay file in the checkout gets
+        # an old time: a build that read the checkout would differ here. A
+        # difference stops the run before anything is pushed and names the
+        # layer and the files that differ.
         run: |
-          cd tools/kubetee-litellm-overlay
-          if [ "$PUBLISH" = "true" ]; then
-            OUTPUT="--push"
-          else
-            OUTPUT="--load"
+          set -euo pipefail
+          BUILD=tools/kubetee-litellm-overlay/build-image.sh
+          FIRST="$("$BUILD" oci /tmp/kubetee-image-first.tar)"
+          find tools/kubetee-litellm-overlay -type f -exec touch -d @978307200 {} +
+          SECOND="$("$BUILD" oci /tmp/kubetee-image-second.tar)"
+          echo "first build:  ${FIRST}"
+          echo "second build: ${SECOND} (checkout files set to an old time)"
+          if [ "$FIRST" != "$SECOND" ]; then
+            python3 .github/scripts/kubetee_oci_diff.py \
+              /tmp/kubetee-image-first.tar /tmp/kubetee-image-second.tar || true
+            echo "::error::two builds of this commit gave different images"
+            exit 1
           fi
-          docker buildx build --platform linux/amd64 \
-            --build-arg BASE_TAG=${BASE_TAG} \
-            --build-arg BASE_DIGEST=${DEFAULT_BASE_DIGEST} \
-            --metadata-file /tmp/kubetee-image-metadata.json \
-            -f Dockerfile \
-            -t ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            ${OUTPUT} \
-            .
-          IMAGE_DIGEST="$(python3 -c 'import json; print(json.load(open("/tmp/kubetee-image-metadata.json"))["containerimage.digest"])')"
+          rm -f /tmp/kubetee-image-first.tar /tmp/kubetee-image-second.tar
+          echo "REPRODUCIBLE_DIGEST=${FIRST}" >> "$GITHUB_ENV"
+
+      - name: Build and push overlay image (publish only from kubetee-prod)
+        # The Dockerfile carries the base tag and digest; the module check above
+        # already requires them to equal BASE_TAG and DEFAULT_BASE_DIGEST.
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ]; then
+            MODE=push
+          else
+            MODE=load
+          fi
+          # What is tagged (or loaded for the checks below) is the image the two
+          # builds above agreed on. In push mode the script pushes the manifest
+          # by digest, requires EXPECT_DIGEST, and only then gives that exact
+          # manifest the tag: a build that differs leaves no tag behind and
+          # does not use up the release number.
+          IMAGE_DIGEST="$(EXPECT_DIGEST="$REPRODUCIBLE_DIGEST" METADATA_FILE=/tmp/kubetee-image-metadata.json \
+            tools/kubetee-litellm-overlay/build-image.sh "$MODE" "${REGISTRY}/${IMAGE_NAME}:${TAG}")"
+          test "$IMAGE_DIGEST" = "$REPRODUCIBLE_DIGEST"
           echo "IMAGE_DIGEST=$IMAGE_DIGEST" >> "$GITHUB_ENV"
-          echo "Built ${REGISTRY}/${IMAGE_NAME}:${TAG} (PUBLISH=${PUBLISH})"
+          echo "Built ${REGISTRY}/${IMAGE_NAME}:${TAG} ${IMAGE_DIGEST} (PUBLISH=${PUBLISH})"
 
       - name: Record and sign immutable digest
         if: ${{ env.PUBLISH == 'true' }}
@@ -681,7 +736,7 @@ jobs:
           echo "image=${scan_image}" >> "$GITHUB_OUTPUT"
 
       - name: Install Trivy
-        uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: v0.76.2
           cache: false
@@ -735,7 +790,7 @@ jobs:
             "$@"
 
       - name: Save supply-chain evidence
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v6.0.0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: ${{ steps.resolve-tag.outputs.evidence_name }}
@@ -761,7 +816,7 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_videos, kubetee_privacy, kubetee_error_text; print('verify: import OK')"
+            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_backend_pin, kubetee_tdx_quote, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_videos, kubetee_privacy, kubetee_error_text; print('verify: import OK')"
           # The SDK .pth is global at interpreter startup and must follow base
           # site-packages. Adapter import remains packaging proof, not factory wiring.
           docker run --rm --entrypoint /app/.venv/bin/python \
@@ -793,6 +848,37 @@ jobs:
           for module in (fastapi, httpx, pydantic):
               assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
           print('Gamma SDK 11.3.12, adapter and gateway factory import with base dependency precedence verified')
+          "
+          # The quote verification library is the pinned release, in its own target
+          # after base site-packages, and the entrypoint's backend pin assertion
+          # passes in report mode with the image's own sitecustomize, through the
+          # context ssl.create_default_context(cafile=<east-west CA>) returns, and
+          # refuses while that CA file is not in place.
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            -e KUBETEE_BACKEND_PIN=report \
+            -e KUBETEE_EASTWEST_DIR=/tmp/kubetee-eastwest \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "
+          import sys
+          from pathlib import Path
+          import dcap_qvl
+          import kubetee_backend_pin
+          import kubetee_tdx_quote
+          assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-backend-pin')
+          assert Path(dcap_qvl.__file__).resolve().is_relative_to(Path('/opt/kubetee-backend-pin'))
+          assert kubetee_tdx_quote.assert_library() == '0.7.1'
+          import shutil
+          import certifi
+          east_west = Path('/tmp/kubetee-eastwest')
+          east_west.mkdir()
+          try:
+              kubetee_backend_pin.assert_from_env()
+          except RuntimeError as refusal:
+              assert 'east-west CA file is not in place' in str(refusal), refusal
+          else:
+              raise SystemExit('the backend pin assertion passed without an east-west CA file')
+          shutil.copy(certifi.where(), east_west / 'ca.pem')  # any CA file: the assertion builds a context from it
+          print(kubetee_backend_pin.assert_from_env())
           "
           # The image's own entrypoint patch assertions with btauth/1 on, as staging
           # and production run them: the Gamma import hook must not hide another
@@ -833,6 +919,11 @@ jobs:
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'apk info -e "nodejs-26=26.15.0-r1" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.0-r1 from the base"'
+          # Nothing that differs between two builds is left in the SDK layer: no uv
+          # cache, and no path that several wheels install with different content.
+          docker run --rm --entrypoint sh \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'test ! -e /app/.cache/uv && test ! -e /root/.cache/uv && test ! -e /opt/kubetee-gamma-sdk/docs && echo "no uv cache and no install-order dependent path in the image"'
           test "$(docker image inspect -f '{{.Config.User}}' ${REGISTRY}/${IMAGE_NAME}:${TAG})" = root
           test "$(docker run --rm --entrypoint id ${REGISTRY}/${IMAGE_NAME}:${TAG} -u)" = 0
           echo "image ${REGISTRY}/${IMAGE_NAME}:${TAG} verified"

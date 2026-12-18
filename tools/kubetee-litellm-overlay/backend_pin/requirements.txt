@@ -1,0 +1,10 @@
+# Intel TDX quote verification for kubetee_tdx_quote.py (KUBETEE_BACKEND_PIN).
+# dcap-qvl 0.7.1: https://github.com/Phala-Network/dcap-qvl tag v0.7.1,
+# commit 05c200b752ecb824b73e5b1ae63cc047f1702ab2 (MIT). No Python dependencies.
+# The hashes are the PyPI sha256 of the Linux wheels (glibc and musl, x86_64
+# and aarch64); the source archive is left out so the image never builds it.
+dcap-qvl==0.7.1 \
+    --hash=sha256:0411ae71234f95d779e424a0e21e93f52098e9b95f09f18ea200d495a4c9138e \
+    --hash=sha256:582b1afb1cce7981669d30480dea1528752e8f5de92b23236a08e6342fe5b6bc \
+    --hash=sha256:ab1bfa18ce9e0a9ba7554ccbb1bfb4eccdd420d6769171406e386e32004e2062 \
+    --hash=sha256:0dfb73b1cc92c00c29987b49912a0ed635fc67f4f6219db04832746ff2dddfef
