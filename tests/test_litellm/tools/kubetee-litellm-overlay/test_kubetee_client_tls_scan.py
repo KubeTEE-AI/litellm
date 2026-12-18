@@ -3,9 +3,13 @@
 ``kubetee_client_tls`` refuses the names it lists. This file looks for the ones it does not list:
 it collects every name the pinned base can read from a call (``candidates``), sends each one in a
 request with the refusal taken out, and compares what the backend received with the same request
-without the name. A name that changes the path, a header or the host of the outbound request
-must be one the module refuses, or one listed here with the reason it is left alone. A base
-update that starts to honour another name fails here.
+without the name. A name that changes the path, a header, the host or the deployment of the
+outbound request, or that gets an answer with no request to a backend at all, must be one
+the module refuses, or one listed here with the reason it is left alone. A base update that
+starts to honour another name fails here.
+
+Each name is sent at the root of the request, and inside ``extra_body`` (``PLACEMENTS``). A
+fallback entry needs no scan: the module accepts no key in one but ``model``.
 
 Where the names come from:
 
@@ -18,9 +22,10 @@ Where the names come from:
 - the same reads of the request body (``data``, ``request_data``) in the proxy's request path;
 - the named parameters of the entry functions (``ENTRY_FUNCTIONS``).
 
-What it cannot find: a name that only acts with a value of its own shape (the fallback entries
-and header fields, which have their own tests), and a name that acts only on a provider or a
-deployment setting the rows of this file do not have.
+What it cannot find: a name that only acts with a value of its own shape (the header fields,
+which have their own tests), a name that acts only on a provider or a deployment setting the
+rows of this file do not have, and a name whose effect is not in what leaves the gateway (what
+is logged or billed for a call).
 """
 
 from __future__ import annotations
@@ -148,6 +153,11 @@ THE_REQUEST = {
     *tls.KEYWORD_CONTAINERS,
 }
 REFUSED = {*tls.REFUSED_FIELDS, *tls.SELECTOR_FIELDS, *tls.CALL_ARGUMENT_FIELDS, *tls.HEADER_FIELDS}
+# Where a name is sent, and what the module refuses there beyond ``REFUSED``.
+PLACEMENTS = {
+    "at the root": lambda name, value: {name: value},
+    "in extra_body": lambda name, value: {"extra_body": {name: value}},
+}
 # Names of the refused ones that a plain value shows at these rows: the scan must find them, or it
 # is not looking.
 MUST_BE_FOUND = {
@@ -165,7 +175,8 @@ MUST_BE_FOUND = {
 # Names that change the outbound request and are left alone, with the reason.
 LEFT_ALONE: dict[str, str] = {
     # The client library reports the read timeout of the call in ``x-stainless-read-timeout``.
-    "timeout": "a request parameter; the backend sees it as the read timeout header of the client library",
+    "timeout": "a request parameter, held to a number of seconds in range by the module; the backend sees it "
+    "as the read timeout header of the client library",
     "request_timeout": "the same, under LiteLLM's older name",
     # Parameters of the Anthropic Messages API. LiteLLM serves a Messages request on an ``openai/``
     # deployment through the Responses API, and through chat completions when the request uses a
@@ -173,18 +184,47 @@ LEFT_ALONE: dict[str, str] = {
     "stop_sequences": "a Messages parameter; LiteLLM's own choice of the API that carries it",
     "compaction": "a Messages parameter; LiteLLM's own choice of the API that carries it",
 }
+# Names that change the outbound request from inside ``extra_body`` and are left alone.
+LEFT_ALONE_IN_EXTRA_BODY: dict[str, str] = {}
+# The text the scan sends: the name of a stored credential, and of a deployment no request of
+# the scan names, so a name that selects either one shows.
 STORED = "kt-probe"
 VALUES: tuple[object, ...] = (STORED, True, {STORED: STORED})
 # Headers that follow the body or the client library, not a name of the request.
 VOLATILE = {"content-length", "content-type", "accept", "accept-encoding", "connection", "user-agent"}
 COMBINATIONS = (
-    ("chat", "hosted_vllm-row"),
-    ("chat", "openai-row"),
-    ("chat", "stored-row"),
-    ("responses", "hosted_vllm-row"),
-    ("messages", "openai-row"),
-    ("embeddings", "hosted_vllm-row"),
+    ("at the root", "chat", "hosted_vllm-row"),
+    ("at the root", "chat", "openai-row"),
+    ("at the root", "chat", "stored-row"),
+    ("at the root", "responses", "hosted_vllm-row"),
+    ("at the root", "messages", "openai-row"),
+    ("at the root", "embeddings", "hosted_vllm-row"),
+    ("in extra_body", "chat", "hosted_vllm-row"),
+    ("in extra_body", "chat", "openai-row"),
 )
+
+
+def differs(got: tuple, status: int, usual: tuple) -> bool:
+    """Whether a request left the gateway another way than the same request without the name.
+
+    Nothing sent at all is the base refusing or failing the request before any call, unless the
+    client still got a 200: then something other than a backend answered it.
+    """
+    if got == usual:
+        return False
+    return got != ((), ()) or status == 200
+
+
+def test_an_answer_without_a_backend_call_counts_as_a_change():
+    usual = ((("/v1/chat/completions", "served", ()),), ())
+    assert not differs(usual, 200, usual)
+    assert not differs(((), ()), 400, usual)
+    assert not differs(((), ()), 500, usual)
+    assert differs(((), ()), 200, usual)
+    assert differs(((("/v1/chat/completions", "served-other", ()),), ()), 200, usual)
+    assert differs(((("/v1/completions", "served", ()),), ()), 200, usual)
+    assert differs((usual[0], ("POST http://elsewhere.test/v1/chat/completions",)), 200, usual)
+    assert differs(((), ("POST http://elsewhere.test/v1/chat/completions",)), 502, usual)
 
 
 def test_the_scan_reads_the_places_it_says():
@@ -233,18 +273,23 @@ async def test_no_name_outside_the_refused_ones_changes_what_a_backend_receives(
             ),
         ],
     )
+    # Each deployment serves a model of its own name, so the backend can tell which one called it.
     rows = [
-        cases._row("hosted_vllm-row", "hosted_vllm/served", backend.api_base),
-        cases._row("openai-row", "openai/served", backend.api_base),
+        cases._row("hosted_vllm-row", "hosted_vllm/served-a", backend.api_base),
+        cases._row("openai-row", "openai/served-b", backend.api_base),
         {
             "model_name": "stored-row",
             "litellm_params": {
-                "model": "hosted_vllm/served",
+                "model": "hosted_vllm/served-c",
                 "litellm_credential_name": "row-credential",
                 "num_retries": 0,
             },
             "model_info": {"id": "stored-row"},
         },
+        # No request of the scan names this one: a name that routes to it shows as another model.
+        cases._row(STORED, "hosted_vllm/served-other", backend.api_base),
+        # Nothing listens there: the request below moves to its fallback.
+        cases._row("dead-row", "hosted_vllm/dead", "http://127.0.0.1:9/v1"),
     ]
     monkeypatch.setattr(
         proxy_server, "llm_router", Router(model_list=rows, num_retries=0, allowed_fails=100000, cooldown_time=0)
@@ -288,42 +333,63 @@ async def test_no_name_outside_the_refused_ones_changes_what_a_backend_receives(
         litellm.in_memory_llm_clients_cache.flush_cache()
         backend.hits.clear()
         backend.headers.clear()
+        backend.models.clear()
         elsewhere.clear()
         response = await client.post(path, headers=authorization, json=body)
         await response.aread()
         sent = tuple(
-            (hit, tuple(sorted((name, value) for name, value in headers.items() if name not in VOLATILE)))
-            for hit, headers in zip(list(backend.hits), list(backend.headers))
+            (hit, model, tuple(sorted((name, value) for name, value in headers.items() if name not in VOLATILE)))
+            for hit, model, headers in zip(list(backend.hits), list(backend.models), list(backend.headers))
         )
         return (sent, tuple(sorted(set(elsewhere)))), response.status_code
 
     names = sorted(set().union(*candidates().values()) - set(auth_utils._BANNED_REQUEST_BODY_PARAMS) - THE_REQUEST)
-    changed: dict[str, list[str]] = {}
+    changed: dict[str, dict[str, list[str]]] = {placement: {} for placement in PLACEMENTS}
     requests = 0
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test", timeout=60) as client:
-            for route, row in COMBINATIONS:
+            # The scan sees an answer that no backend sent: the canned answer of a fallback entry.
+            path, make = cases.ROUTES["chat"]
+            usual, status = await received(client, path, {**make("dead-row"), "fallbacks": [{"model": STORED}]})
+            assert status == 200 and [model for _, model, _ in usual[0]] == ["served-other"], (status, usual)
+            canned = {**make("dead-row"), "fallbacks": [{"model": STORED, "mock_response": "canned"}]}
+            got, status = await received(client, path, canned)
+            assert status == 200 and not got[0] and differs(got, status, usual), (status, got)
+            for placement, route, row in COMBINATIONS:
                 path, make = cases.ROUTES[route]
                 usual, status = await received(client, path, make(row))
                 assert status == 200 and usual[0] and not usual[1], (route, row, status, usual)
                 assert (await received(client, path, make(row)))[0] == usual, (route, row)
                 for name in names:
                     for value in VALUES:
-                        got, status = await received(client, path, {**make(row), name: value})
+                        got, status = await received(client, path, {**make(row), **PLACEMENTS[placement](name, value)})
                         requests += 1
-                        if got != usual and got != ((), ()):
-                            headers = {pair for _, sent in got[0] for pair in sent}
-                            headers ^= {pair for _, sent in usual[0] for pair in sent}
-                            changed.setdefault(name, []).append(
-                                f"{route} on {row}, {value!r}: {status}, to the backend {[hit for hit, _ in got[0]]}, "
-                                f"headers that differ {sorted(headers)}, elsewhere {list(got[1])}"
+                        if differs(got, status, usual):
+                            headers = {pair for _, _, sent in got[0] for pair in sent}
+                            headers ^= {pair for _, _, sent in usual[0] for pair in sent}
+                            changed[placement].setdefault(name, []).append(
+                                f"{route} on {row}, {value!r}: {status}, to the backend "
+                                f"{[(hit, model) for hit, model, _ in got[0]]}, headers that differ {sorted(headers)}, "
+                                f"elsewhere {list(got[1])}"
                             )
     finally:
         other.close()
-    print(f"scan: {len(names)} names, {requests} requests, {len(changed)} names change the outbound request")  # noqa: T201
-    for name, where in sorted(changed.items()):
-        print(f"scan: {name}: {where[0]}")  # noqa: T201
-    unexpected = {name: where for name, where in changed.items() if name not in REFUSED and name not in LEFT_ALONE}
+    found = {placement: len(names_) for placement, names_ in changed.items()}
+    print(f"scan: {len(names)} names, {requests} requests, names that change the outbound request: {found}")  # noqa: T201
+    for placement, names_ in changed.items():
+        for name, where in sorted(names_.items()):
+            print(f"scan: {placement}: {name}: {where[0]}")  # noqa: T201
+    at_the_root, in_extra_body = changed["at the root"], changed["in extra_body"]
+    unexpected = {name: where for name, where in at_the_root.items() if name not in REFUSED and name not in LEFT_ALONE}
     assert not unexpected, unexpected
-    assert MUST_BE_FOUND <= set(changed), sorted(MUST_BE_FOUND - set(changed))
-    assert set(LEFT_ALONE) <= set(changed), sorted(set(LEFT_ALONE) - set(changed))
+    assert MUST_BE_FOUND <= set(at_the_root), sorted(MUST_BE_FOUND - set(at_the_root))
+    assert set(LEFT_ALONE) <= set(at_the_root), sorted(set(LEFT_ALONE) - set(at_the_root))
+    unexpected = {
+        name: where
+        for name, where in in_extra_body.items()
+        if name not in REFUSED and not tls.is_control_field(name) and name not in LEFT_ALONE_IN_EXTRA_BODY
+    }
+    assert not unexpected, unexpected
+    assert set(LEFT_ALONE_IN_EXTRA_BODY) <= set(in_extra_body), sorted(
+        set(LEFT_ALONE_IN_EXTRA_BODY) - set(in_extra_body)
+    )

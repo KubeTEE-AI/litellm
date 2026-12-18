@@ -482,6 +482,10 @@ jobs:
           grep -q '^    "provider_specific_header",$' kubetee_client_tls.py
           grep -q '^KEY_FILTER_ROUTES' kubetee_client_tls.py
           grep -q '^PROVIDER_HEADER: Final = "custom-llm-provider"$' kubetee_client_tls.py
+          grep -q '^REFUSED_HEADERS: Final\[frozenset\[str\]\] = frozenset({"x-stainless-raw-response"})$' kubetee_client_tls.py
+          grep -q '^FALLBACK_ENTRY_FIELDS' kubetee_client_tls.py
+          grep -q '^CONTROL_FIELDS_LIST: Final = "_UNTRUSTED_ROOT_CONTROL_FIELDS"$' kubetee_client_tls.py
+          grep -q '^MAX_TIMEOUT_SECONDS: Final = 86400$' kubetee_client_tls.py
           # Chutes E2EE (KUBETEE_CHUTES_E2EE, off by default): both modules are copied, and redpill_tee
           # asserts the setting before the gateway starts. No measurement list ships in the image: the
           # reference values are fetched from Chutes at run time.

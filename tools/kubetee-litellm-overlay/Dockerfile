@@ -155,7 +155,10 @@ COPY --chmod=0644 backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   (deployment_id, azure, litellm_credential_name, ...), custom_llm_provider
 #   or api_key (on every route but the listed report routes that own api_key),
 #   a header in extra_headers/headers outside the allow list (anthropic-beta,
-#   anthropic-version, openai-beta, x-stainless-*), and one that names the
+#   anthropic-version, openai-beta, x-stainless-*) or not written as an
+#   object of text to text, a fallback entry that carries anything but its
+#   model, a name the proxy sets itself (mock_response, ...) in extra_body, a
+#   timeout that is not a number of seconds in range, and one that names the
 #   provider in the custom-llm-provider header or as a path prefix.
 # kubetee_backend_pin.py, kubetee_tdx_quote.py: opt-in (KUBETEE_BACKEND_PIN=
 #   report|enforce); the gateway verifies each KubeTEE backend's TDX evidence
