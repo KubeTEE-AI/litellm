@@ -81,6 +81,33 @@ print(json.dumps(out))
     assert outcome["builtin"] is True
 
 
+def test_a_parsed_module_passes_only_as_the_builtin_guardrail():
+    """From 1.112.9 the guardrail class compiles a module it parsed itself, not the source text."""
+    import ast
+
+    from litellm.proxy.guardrails.guardrail_hooks.custom_code import sandbox
+    from litellm.proxy.guardrails.guardrail_hooks.custom_code.response_rejection_code import (
+        RESPONSE_REJECTION_GUARDRAIL_CODE,
+    )
+
+    original = sandbox.compile_sandboxed
+    try:
+        code_guard.install(sandbox)
+        guarded = sandbox.compile_sandboxed
+        assert guarded(ast.parse(RESPONSE_REJECTION_GUARDRAIL_CODE, filename="<guardrail>", mode="exec")) is not None
+        assert guarded(RESPONSE_REJECTION_GUARDRAIL_CODE) is not None
+        with pytest.raises(SyntaxError, match="disabled"):
+            guarded(ast.parse(ADMIN_CODE, filename="<guardrail>", mode="exec"))
+        changed = ast.parse(RESPONSE_REJECTION_GUARDRAIL_CODE, filename="<guardrail>", mode="exec")
+        changed.body.append(ast.parse("leak = 1").body[0])
+        with pytest.raises(SyntaxError, match="disabled"):
+            guarded(changed)
+        with pytest.raises(SyntaxError, match="disabled"):
+            guarded(ast.Expression(body=ast.Constant(value=1)))
+    finally:
+        sandbox.compile_sandboxed = original
+
+
 def test_install_after_import_rebinds_the_imported_names():
     from litellm.proxy.guardrails import guardrail_endpoints as endpoints
     from litellm.proxy.guardrails.guardrail_hooks.custom_code import custom_code_guardrail, sandbox

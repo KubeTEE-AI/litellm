@@ -85,19 +85,19 @@ env:
   # (block GET /v1/videos list — global store, no per-key scoping),
   # kubetee_attestation.py (client-facing TDX attestation), sitecustomize.py
   # (east-west client cert loading).
-  # Base source: upstream tag v1.112.7. From 1.112 upstream publishes only
+  # Base source: upstream tag v1.112.9. From 1.112 upstream publishes only
   # ghcr.io/berriai/litellm (litellm-database stopped after 1.110.4).
   # The image below is the published multi-architecture index, not an amd64 child.
-  # 1.112.7 accounts ordinary requests through the spend queues unless the
+  # 1.112.9 (as 1.112.7) accounts ordinary requests through the spend queues unless the
   # deployment sets general_settings.use_spend_logs_ledger: true (1.112.2
   # treated an unset value as true). The gateway values set it explicitly.
-  UPSTREAM_COMMIT: db1dbe6e60076fc491e81fdb0c5f04e175915f72
+  UPSTREAM_COMMIT: 14fa57c7a38783bafb3f7a7cfa3793ac39de16dd
   BASE_REPOSITORY: ghcr.io/berriai/litellm
-  DEFAULT_BASE_TAG: 1.112.7
-  # v1.112.7 multi-architecture index verified with BerriAI's cosign key.
-  DEFAULT_BASE_DIGEST: sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478
+  DEFAULT_BASE_TAG: 1.112.9
+  # v1.112.9 multi-architecture index verified with BerriAI's cosign key.
+  DEFAULT_BASE_DIGEST: sha256:ce8b88299038cd2edeead957e7dd93612b3598e6b33b41be98d85f91998f0ff9
   # BerriAI/project-releaser run that signed that index.
-  UPSTREAM_RELEASER_SHA: 78887358abde35212d92d6e2d0b54cc88417cdf5
+  UPSTREAM_RELEASER_SHA: 4a1b2bc6d587ccaca0bc4b4217aeae8f66da7811
 
 jobs:
   build-and-push:
@@ -499,8 +499,8 @@ jobs:
           test ! -e kubetee_chutes_measurements.json
           grep -q '^DEFAULT_MIN_VM_VERSION: Final = "[0-9]*\.[0-9]*\.[0-9]*"' kubetee_chutes_evidence.py
           grep -qF 'kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)' redpill_tee.py
-          test "$BASE_TAG" = "1.112.7" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
-          test "$DEFAULT_BASE_DIGEST" = "sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478"
+          test "$BASE_TAG" = "1.112.9" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
+          test "$DEFAULT_BASE_DIGEST" = "sha256:ce8b88299038cd2edeead957e7dd93612b3598e6b33b41be98d85f91998f0ff9"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
           grep -qxF "FROM ${BASE_REPOSITORY}@\${BASE_DIGEST}" Dockerfile
           grep -qxF 'exec /app/docker-entrypoint.sh "$@"' kubetee-entrypoint.sh
@@ -960,10 +960,10 @@ jobs:
             -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'for p in openssl-4.0=4.0.4-r4 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4 libraries from the base"'
+            -c 'for p in openssl-4.0=4.0.4-r6 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4 libraries from the base"'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'apk info -e "nodejs-26=26.15.0-r1" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.0-r1 from the base"'
+            -c 'apk info -e "nodejs-26=26.15.1-r0" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.1-r0 from the base"'
           # Nothing that differs between two builds is left in the SDK layer: no uv
           # cache, and no path that several wheels install with different content.
           docker run --rm --entrypoint sh \
