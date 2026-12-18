@@ -456,11 +456,15 @@ jobs:
           # Connection settings in a request: copied, installed and asserted on the loaded proxy.
           grep -q 'COPY.*kubetee_client_tls' Dockerfile
           grep -q '^kubetee_client_tls.install_on_import()$' sitecustomize.py
-          grep -qF 'kubetee_client_tls.assert_installed()' kubetee-entrypoint.sh
+          grep -qF 'kubetee_client_tls.assert_installed(_app)' kubetee-entrypoint.sh
           grep -q 'is_request_body_safe' kubetee_client_tls.py
+          grep -q 'pre_db_read_auth_checks' kubetee_client_tls.py
           grep -q '"ssl_verify"' kubetee_client_tls.py
           grep -q '^CALL_ARGUMENT_FIELDS.*"custom_llm_provider", "api_key"' kubetee_client_tls.py
           grep -q '^REFUSED_HEADERS' kubetee_client_tls.py
+          grep -q '^    "provider_specific_header",$' kubetee_client_tls.py
+          grep -q '^KEY_FILTER_ROUTES' kubetee_client_tls.py
+          grep -q '^PROVIDER_HEADER: Final = "custom-llm-provider"$' kubetee_client_tls.py
           test "$BASE_TAG" = "1.112.7" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
           test "$DEFAULT_BASE_DIGEST" = "sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile

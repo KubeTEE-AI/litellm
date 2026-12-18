@@ -1,11 +1,13 @@
-"""Refuse request fields that choose how the gateway connects to a model.
+"""Refuse request parameters that choose how the gateway connects to a model.
 
 LiteLLM hands the root fields of a request body to the provider call as
 keyword arguments, and a fallback entry given as an object the same way. Some
 of those names are LiteLLM's own connection settings rather than model
-parameters. Three groups are refused.
+parameters. How the gateway reaches a model is the gateway's configuration
+(the deployment and ``litellm_settings``), never the caller's choice, so a
+request that carries one of them is answered with a 400 that names it.
 
-Connection settings (``REFUSED_FIELDS``), on every route:
+Refused on every route (``REFUSED_FIELDS``):
 
 - ``ssl_verify`` decides how the outbound connection checks the model
   backend's certificate. ``false`` (or the string ``"false"``) switches the
@@ -21,36 +23,43 @@ Connection settings (``REFUSED_FIELDS``), on every route:
   ``ssl_ecdh_curve`` are LiteLLM's other TLS setting names. The pinned base
   reads them from the gateway's settings only; they are refused with the rest
   so that a base update cannot start honouring them from a request unnoticed.
+- ``provider_specific_header`` carries headers for the outbound call
+  (``{"custom_llm_provider": ..., "extra_headers": {...}}``), merged over the
+  ones the gateway sends. It is a field the proxy fills in itself, from the
+  HTTP headers of a request (``anthropic-beta`` and the like), after
+  authentication; a request body has no use for it.
 
-Call arguments (``CALL_ARGUMENT_FIELDS``), where a request becomes a model call:
+Refused on every route but the ones that own the name:
 
-- ``custom_llm_provider`` replaces the deployment's provider for the call: the
-  same host is then called with another provider's path, headers and
-  credential lookup.
-- ``api_key`` replaces the deployment's key: the model backend receives the
-  caller's value in place of the gateway's.
+- ``api_key`` (``CALL_ARGUMENT_FIELDS``) replaces the deployment's key: the
+  model backend receives the caller's value in place of the gateway's. It is
+  accepted only on ``KEY_FILTER_ROUTES``, LiteLLM's usage and spend reports,
+  where ``api_key`` is the report's own filter and no model is called.
+- ``custom_llm_provider`` (``CALL_ARGUMENT_FIELDS``) replaces the deployment's
+  provider for the call: the same host is then called with another provider's
+  path, headers and credential lookup. One value is accepted:
+  ``custom_llm_provider=litellm_proxy`` on ``/v1/skills``, which selects the
+  gateway's own skill registry and opens no connection.
+- ``Host`` and the credential headers (``REFUSED_HEADERS``) inside
+  ``extra_headers``, ``headers`` and ``default_headers``: a request can add
+  headers to the outbound call, and these names replace the ones the gateway
+  sends. They are refused whether the headers are written as an object or as a
+  list of pairs; other header names are left alone.
 
-Headers (``REFUSED_HEADERS`` inside ``extra_headers``, ``headers`` and
-``default_headers``), where a request becomes a model call: a request can add
-headers to the outbound call, and ``Host`` and the credential headers
-(``Authorization``, ``x-api-key``, ...) there replace the ones the gateway
-sends. Those names are refused, whether the headers are written as an object or
-as a list of pairs; other header names are left alone.
+The rule is "refused unless the route is listed", not "refused where LiteLLM
+classifies the route as inference": LiteLLM's classification reads the path
+text, and a model name with a slash in it (``/engines/org/model/chat/completions``)
+or a provider prefix (``/azure/v1/files``) is enough to fall outside it while
+the same handler runs. A route this module does not know, and a body checked
+without a route (a batch item, a RAG or prompt-test body), are refused.
 
-"Where a request becomes a model call" is every route LiteLLM runs its
-inference checks on (``RouteChecks.runs_inference_checks``: chat, responses,
-messages, embeddings, images, videos, files, batches, pass-through, ...), every
-body checked without a route (a batch item, a RAG or prompt-test body), and a
-fallback entry on any route. On the other routes ``api_key`` and
-``custom_llm_provider`` are parameters of the route itself (the key filter of
-a spend report, the provider of a model lookup) and never reach a model call,
-so they are left alone there. One value is accepted on an inference route:
-``custom_llm_provider=litellm_proxy`` on ``/v1/skills``, which selects the
-gateway's own skill registry and opens no connection.
+Two more places name the provider outside the body, and are refused in the
+request itself (``PROVIDER_HEADER``, ``PROVIDER_PATH_PREFIX``): the
+``custom-llm-provider`` request header, which the file, batch, video,
+container and vector-store-file routes read before the body, and the provider
+written as the first path segment (``/{provider}/v1/files``,
+``/{provider}/v1/batches``).
 
-How the gateway reaches a model is the gateway's configuration (the
-deployment and ``litellm_settings``), never the caller's choice, so a request
-that carries one of these names is answered with a 400 that names the field.
 Upstream's own refused-parameter list (``_BANNED_REQUEST_BODY_PARAMS``) is
 fixed and has no setting that adds names; ``allow_client_side_credentials``
 and ``configurable_clientside_auth_params`` only open that list, and neither
@@ -58,18 +67,20 @@ opens this one.
 
 Where: ``litellm.proxy.auth.auth_utils.is_request_body_safe``, the check
 LiteLLM runs on every request's fields at the start of authentication (and on
-each item of a LiteLLM-executed batch, RAG and prompt-test bodies), before a
-key is looked up, a deployment is chosen or any connection is opened. So the
-refusal is the same for every key, admin keys included, and on every route.
-Checked places, the ones where upstream looks for its own refused names that
-become keyword arguments: the root fields (query-string fields included, where
-LiteLLM merges them), ``extra_body`` and ``litellm_embedding_config``, and
-each fallback entry given as an object. A fallback entry in the
-``router_settings`` of a key or team write is checked too: LiteLLM applies the
-saved settings to every request of that key or team after authentication, so
-the write is where they can be refused. ``metadata``, messages, tool
-definitions and every other nested value are left alone: a tool parameter or
-a metadata tag may be called ``client``.
+each item of a LiteLLM-executed batch, RAG and prompt-test bodies), and
+``pre_db_read_auth_checks``, the function that calls it with the request in
+hand. Both run before a key is looked up, a deployment is chosen or any
+connection is opened, so the refusal is the same for every key, admin keys
+included. Checked places, the ones where upstream looks for its own refused
+names that become keyword arguments: the root fields (query-string and form
+fields included, where LiteLLM merges them), ``extra_body`` and
+``litellm_embedding_config``, and each fallback entry given as an object. A
+fallback entry in the ``router_settings`` of a key or team write is checked
+too: LiteLLM applies the saved settings to every request of that key or team
+after authentication, so the write is where they can be refused. ``metadata``,
+messages, tool definitions and every other nested value are left alone: a tool
+parameter or a metadata tag may be called ``client``, and a model row written
+through ``/model/new`` keeps its key inside ``litellm_params``.
 
 On the request path the refusal is a ``ProxyException`` with status 400, which
 authentication's error mapping returns unchanged (an ``HTTPException`` would
@@ -92,9 +103,10 @@ from typing import Any, Final
 
 AUTH_UTILS_MODULE: Final = "litellm.proxy.auth.auth_utils"
 _CHECK: Final = "is_request_body_safe"
+_REQUEST_CHECK: Final = "pre_db_read_auth_checks"
 _MARKER: Final = "_kubetee_client_tls"
 
-# The connection settings a request may not carry, in the order they are reported.
+# The fields a request may not carry on any route, in the order they are reported.
 REFUSED_FIELDS: Final[tuple[str, ...]] = (
     "ssl_verify",
     "ssl_certificate",
@@ -104,9 +116,10 @@ REFUSED_FIELDS: Final[tuple[str, ...]] = (
     "client",
     "http_client",
     "shared_session",
+    "provider_specific_header",
 )
-# Arguments of the model call that a request may not set: refused where a request becomes a
-# model call (see the module docstring), left alone on the routes that own these names.
+# Arguments of the model call that a request may not set: refused on every route but the ones
+# that own the name (see the module docstring).
 CALL_ARGUMENT_FIELDS: Final[tuple[str, ...]] = ("custom_llm_provider", "api_key")
 # Request fields that add headers to the outbound call, and the header names refused in them
 # (compared in lower case): the target and the credential the gateway sends.
@@ -114,9 +127,47 @@ HEADER_FIELDS: Final[tuple[str, ...]] = ("extra_headers", "headers", "default_he
 REFUSED_HEADERS: Final[frozenset[str]] = frozenset(
     {"host", "authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key"}
 )
-# The one accepted use of a call argument on an inference route: the gateway's own skill registry.
+# The routes where ``api_key`` is the route's own parameter: the key filter of a usage or spend
+# report. Each is a literal path of the pinned base (v1.112.7) whose handler declares ``api_key``
+# and calls no model; ``assert_installed`` checks that on the loaded app, and the overlay tests
+# fail when the base adds a route that declares one of the names and is not classified there.
+_ACTIVITY_OWNERS: Final = ("agent", "customer", "end_user", "organization", "tag", "team", "user")
+_ACTIVITY_VIEWS: Final = (
+    "",
+    "/aggregated",
+    "/aggregated/keys",
+    "/aggregated/model_top_keys",
+    "/aggregated/search",
+    "/export",
+)
+KEY_FILTER_ROUTES: Final[frozenset[str]] = frozenset(
+    {
+        *(f"/{owner}/daily/activity{view}" for owner in _ACTIVITY_OWNERS for view in _ACTIVITY_VIEWS),
+        "/user/daily/activity/aggregated/cache_leakage_keys",
+        "/user/daily/activity/aggregated/users",
+        "/management/v1/customer_members/daily/activity",
+        "/management/v1/customer_organizations/daily/activity",
+        "/management/v1/customer_organizations/daily/activity/aggregated",
+        "/management/v1/customer_teams/daily/activity",
+        "/auto_router/benchmarks",
+        "/global/spend/end_users",
+        "/global/spend/logs",
+        "/global/spend/report",
+        "/key/spend/report",
+        "/model/metrics",
+        "/model/metrics/exceptions",
+        "/model/metrics/slow_responses",
+        "/spend/logs",
+        "/spend/logs/ui",
+        "/spend/logs/v2",
+    }
+)
+# The one accepted provider selector: the gateway's own skill registry.
 SKILLS_ROUTE: Final = "/v1/skills"
 OWN_REGISTRY_PROVIDER: Final = "litellm_proxy"
+# The provider named outside the body: a request header, and the first path segment of a route.
+PROVIDER_HEADER: Final = "custom-llm-provider"
+PROVIDER_PATH_PREFIX: Final = "/{provider}/"
 # Request fields whose value LiteLLM treats as more keyword arguments of the call
 # (upstream's ``_NESTED_CONFIG_KEYS``; the overlay tests fail when that list grows).
 KEYWORD_CONTAINERS: Final[tuple[str, ...]] = ("extra_body", "litellm_embedding_config")
@@ -124,9 +175,10 @@ ERROR_TYPE: Final = "invalid_request_error"
 
 
 def refusal_message(field: str) -> str:
+    """The text of the refusal; ``field`` is the body field, or the header or path part, as written."""
     message = (
         f"{field} is not accepted in a request: how the gateway connects to a model is set by the gateway, "
-        "not by the caller. Remove the field and send the request again."
+        "not by the caller. Remove it and send the request again."
     )
     if field.rsplit(".", 1)[-1] == "api_key":
         return message + " Your gateway key goes in the Authorization header."
@@ -143,8 +195,8 @@ def _refusal_class() -> type[Exception]:
     return ConnectionParameterRefused
 
 
-def _refusal(field: str) -> Exception:
-    return _refusal_class()(message=refusal_message(field), type=ERROR_TYPE, param=field, code=400)
+def _refusal(field: str, described_as: str | None = None) -> Exception:
+    return _refusal_class()(message=refusal_message(described_as or field), type=ERROR_TYPE, param=field, code=400)
 
 
 def _as_mapping(value: object, auth_utils: Any | None = None) -> Mapping[str, object] | None:
@@ -166,20 +218,11 @@ def _as_mapping(value: object, auth_utils: Any | None = None) -> Mapping[str, ob
     return decoded if isinstance(decoded, Mapping) else None
 
 
-def _runs_a_model_call(route: object) -> bool:
-    """Whether a body checked for ``route`` becomes the arguments of a model call.
-
-    No route: a nested body (a batch item, a RAG or prompt-test body), which does. A route LiteLLM
-    cannot classify is treated as one that does.
-    """
-    if not isinstance(route, str):
-        return True
+def _is_model_call_route(route: str) -> bool:
+    """LiteLLM's own classification of ``route``; only ``assert_installed`` reads it, for the listed routes."""
     checks = importlib.import_module("litellm.proxy.auth.route_checks").RouteChecks
     classify = getattr(checks, "runs_inference_checks", None) or checks.is_llm_api_route
-    try:
-        return bool(classify(route=route))
-    except Exception:  # noqa: BLE001  # a classifier that fails must not open the fields
-        return True
+    return bool(classify(route=route))
 
 
 def _is_skills_route(route: object) -> bool:
@@ -210,6 +253,7 @@ def _header_names(value: object, auth_utils: Any) -> Iterator[str]:
 
 
 def _refused_header(fields: Mapping[str, object], auth_utils: Any) -> str | None:
+    """The first refused header name a header field of ``fields`` sets; no route owns these names."""
     for field in HEADER_FIELDS:
         for name in _header_names(fields.get(field), auth_utils):
             if name.strip().lower() in REFUSED_HEADERS:
@@ -217,13 +261,19 @@ def _refused_header(fields: Mapping[str, object], auth_utils: Any) -> str | None
     return None
 
 
-def _first_refused(fields: Mapping[str, object], *, call_arguments: bool, route: object, auth_utils: Any) -> str | None:
-    """The first refused name among ``fields``; ``call_arguments`` says whether they reach a model call."""
+def _first_refused(fields: Mapping[str, object], *, route: object, auth_utils: Any) -> str | None:
+    """The first refused name among ``fields``.
+
+    ``route`` is the route the fields are the root of, or None for anything else (a body checked
+    without a route, a keyword container, a fallback entry): only a route can own a name.
+    """
     name = next((name for name in REFUSED_FIELDS if name in fields), None)
-    if name is not None or not call_arguments:
+    if name is not None:
         return name
     for name in CALL_ARGUMENT_FIELDS:
         if name not in fields:
+            continue
+        if name == "api_key" and isinstance(route, str) and route in KEY_FILTER_ROUTES:
             continue
         if name == "custom_llm_provider" and fields[name] == OWN_REGISTRY_PROVIDER and _is_skills_route(route):
             continue
@@ -234,43 +284,55 @@ def _first_refused(fields: Mapping[str, object], *, call_arguments: bool, route:
 def _places(body: Mapping[str, object], auth_utils: Any) -> Iterator[tuple[str, Mapping[str, object], bool]]:
     """Every mapping of the request whose keys become keyword arguments of a call, with its name.
 
-    The third value is True for a fallback entry: it becomes the arguments of the fallback call
-    on whichever route carries it.
+    The third value is True for the root fields, the only place a route's own parameter is read.
     """
-    yield "", body, False
+    yield "", body, True
     for container in KEYWORD_CONTAINERS:
         nested = _as_mapping(body.get(container), auth_utils)
         if nested is not None:
             yield f"{container}.", nested, False
     for target in auth_utils.iter_request_fallback_targets(body):
         if isinstance(target, Mapping):
-            yield "fallbacks[].", target, True
+            yield "fallbacks[].", target, False
     # A key or team write: the saved settings become every request's router_settings_override.
     saved = _as_mapping(body.get("router_settings"), auth_utils)
     if saved is not None:
         for target in auth_utils.iter_request_fallback_targets({"router_settings_override": saved}):
             if isinstance(target, Mapping):
-                yield "router_settings.fallbacks[].", target, True
+                yield "router_settings.fallbacks[].", target, False
 
 
 def refused_field(body: object, auth_utils: Any | None = None, route: object = None) -> str | None:
     """The first refused field ``body`` carries on ``route``, as the client wrote it, or None.
 
-    Without ``route`` the body is taken as one that becomes a model call.
+    Without ``route``, or on a route this module does not list, no name is the route's own.
     """
     if not isinstance(body, Mapping):
         return None
     module = auth_utils if auth_utils is not None else importlib.import_module(AUTH_UTILS_MODULE)
-    runs_a_model_call = _runs_a_model_call(route)
-    for prefix, fields, is_fallback in _places(body, module):
-        name = _first_refused(
-            fields,
-            call_arguments=is_fallback or runs_a_model_call,
-            route=None if is_fallback else route,
-            auth_utils=module,
-        )
+    for prefix, fields, is_root in _places(body, module):
+        name = _first_refused(fields, route=route if is_root else None, auth_utils=module)
         if name is not None:
             return prefix + name
+    return None
+
+
+def refused_in_request(request: object) -> tuple[str, str] | None:
+    """The provider a request names outside its body, as ``(param, description)``, or None.
+
+    The ``custom-llm-provider`` header on any route, and the first path segment of a route
+    declared as ``/{provider}/...``.
+    """
+    headers = getattr(request, "headers", None)
+    try:
+        if headers is not None and PROVIDER_HEADER in headers:
+            return PROVIDER_HEADER, f"The {PROVIDER_HEADER} header"
+    except TypeError:  # not a header mapping: nothing to read
+        pass
+    scope = getattr(request, "scope", None)
+    template = getattr(scope.get("route"), "path", None) if isinstance(scope, Mapping) else None
+    if isinstance(template, str) and template.startswith(PROVIDER_PATH_PREFIX):
+        return "provider", "A provider in the request path"
     return None
 
 
@@ -287,16 +349,29 @@ def _guard(original: Callable[..., bool], auth_utils: Any) -> Callable[..., bool
     return is_request_body_safe
 
 
+def _guard_request(original: Callable[..., Any]) -> Callable[..., Any]:
+    async def pre_db_read_auth_checks(*args: Any, **kwargs: Any) -> Any:
+        refused = refused_in_request(kwargs["request"] if "request" in kwargs else (args[0] if args else None))
+        if refused is not None:
+            raise _refusal(*refused)
+        return await original(*args, **kwargs)
+
+    setattr(pre_db_read_auth_checks, _MARKER, True)
+    pre_db_read_auth_checks.__wrapped__ = original  # type: ignore[attr-defined]
+    return pre_db_read_auth_checks
+
+
 def install(auth_utils: Any) -> None:
-    """Replace ``auth_utils.is_request_body_safe`` and every name already bound to it."""
-    current = getattr(auth_utils, _CHECK)
-    if getattr(current, _MARKER, False):
-        return
-    guarded = _guard(current, auth_utils)
-    setattr(auth_utils, _CHECK, guarded)
-    for module in list(sys.modules.values()):
-        if module is not auth_utils and getattr(module, _CHECK, None) is current:
-            setattr(module, _CHECK, guarded)
+    """Replace the two checks in ``auth_utils`` and every name already bound to either."""
+    for name, guard in ((_CHECK, lambda check: _guard(check, auth_utils)), (_REQUEST_CHECK, _guard_request)):
+        current = getattr(auth_utils, name)
+        if getattr(current, _MARKER, False):
+            continue
+        guarded = guard(current)
+        setattr(auth_utils, name, guarded)
+        for module in list(sys.modules.values()):
+            if module is not auth_utils and getattr(module, name, None) is current:
+                setattr(module, name, guarded)
 
 
 def install_on_import() -> None:
@@ -305,36 +380,118 @@ def install_on_import() -> None:
     after_import(AUTH_UTILS_MODULE, install)
 
 
-def assert_installed() -> None:
-    """Fail unless every loaded LiteLLM module checks request fields through the refusing function.
+def _model_fields(annotation: object) -> frozenset[str]:
+    """The field names of a request body model, through ``Optional`` and unions."""
+    fields = getattr(annotation, "model_fields", None)
+    names = set(fields) if isinstance(fields, Mapping) else set()
+    for argument in getattr(annotation, "__args__", ()) or ():
+        names |= _model_fields(argument)
+    return frozenset(names)
+
+
+def _declares(route: Any, name: str) -> bool:
+    """Whether the handler of ``route`` declares ``name`` as a query parameter or a body field."""
+    flat = importlib.import_module("fastapi.dependencies.utils").get_flat_dependant(route.dependant)
+    if any(name in (param.name, getattr(param, "alias", None)) for param in flat.query_params):
+        return True
+    return any(name in _model_fields(getattr(param.field_info, "annotation", None)) for param in flat.body_params)
+
+
+def assert_route_list(app: Any) -> None:
+    """Fail unless every listed route is, on ``app``, a report route that owns ``api_key``.
+
+    For each path of ``KEY_FILTER_ROUTES``: the app serves it from a route declared with exactly
+    that path (no wildcard route answers first), the handler declares ``api_key`` itself, and
+    LiteLLM does not classify it as a model call. A base that drops, renames or repurposes one
+    stops the start until the list is read again.
+
+    LiteLLM mounts part of its routes on the first request that needs them; they are all mounted
+    on ``app`` here first, so call this in the process that runs the start checks, not in a
+    serving one.
+    """
+    if not getattr(app.state, _MARKER, False):
+        importlib.import_module("litellm.proxy._lazy_features").register_all_features(app)
+        setattr(app.state, _MARKER, True)
+    full_match = importlib.import_module("starlette.routing").Match.FULL
+    for path in sorted(KEY_FILTER_ROUTES):
+        served = [
+            route
+            for method in ("GET", "POST")
+            for route in app.routes
+            if route.matches({"type": "http", "path": path, "method": method, "root_path": ""})[0] == full_match
+        ][:1]
+        if not served or getattr(served[0], "path", None) != path:
+            raise RuntimeError(f"{path} is listed as a report route that owns api_key, and the app does not serve it")
+        if not _declares(served[0], "api_key"):
+            raise RuntimeError(f"{path} is listed as a report route that owns api_key, and no longer declares it")
+        if _is_model_call_route(path):
+            raise RuntimeError(f"{path} is listed as a report route that owns api_key, and LiteLLM runs a model on it")
+
+
+class _ProbeRequest:
+    """What ``refused_in_request`` reads of a request: its headers and its matched route."""
+
+    def __init__(self, headers: Mapping[str, str], template: str) -> None:
+        self.headers = headers
+        self.scope = {"type": "http", "route": type("Route", (), {"path": template})()}
+
+
+def _refused_before_the_first_await(call: Any, expected: str) -> bool:
+    """Whether the coroutine ``call`` raises the refusal for ``expected`` before it awaits anything."""
+    try:
+        call.send(None)
+    except _refusal_class() as refusal:
+        return str(getattr(refusal, "code", "")) == "400" and getattr(refusal, "param", None) == expected
+    except BaseException:  # noqa: BLE001  # anything else means the request went past the refusal
+        return False
+    finally:
+        call.close()
+    return False
+
+
+def assert_installed(app: Any | None = None) -> None:
+    """Fail unless every loaded LiteLLM module checks requests through the refusing functions.
 
     Run it after the proxy is imported: it reads the modules that are loaded, then calls the
-    check the way authentication does and requires the refusal for a root field, a fallback
-    entry, a call argument on an inference route and a saved fallback entry, so a base whose
-    check no longer sees those places, or no longer tells an inference route from a management
-    route, stops the start.
+    checks the way authentication does and requires the refusal for a root field, a keyword
+    container, a fallback entry, a saved fallback entry, a route LiteLLM does not classify as a
+    model call, a route the module does not know, the provider header and the provider path, so a
+    base whose checks no longer see those places stops the start. With ``app``, the listed report
+    routes are checked on it too (``assert_route_list``).
     """
     auth_utils = importlib.import_module(AUTH_UTILS_MODULE)
     importlib.import_module("litellm.proxy.auth.user_api_key_auth")
     for name, module in list(sys.modules.items()):
         if not name.startswith("litellm"):
             continue
-        check = getattr(module, _CHECK, None)
-        if check is not None and not getattr(check, _MARKER, False):
-            raise RuntimeError(f"connection settings in a request are not refused in {name}")
-    inference, management = "/v1/chat/completions", "/spend/logs"
-    if not _runs_a_model_call(inference) or _runs_a_model_call(management):
-        raise RuntimeError("LiteLLM's route classification no longer tells a model call from a management route")
+        for check_name in (_CHECK, _REQUEST_CHECK):
+            check = getattr(module, check_name, None)
+            if check is not None and not getattr(check, _MARKER, False):
+                raise RuntimeError(f"connection settings in a request are not refused in {name} ({check_name})")
+    chat, report, unknown = "/v1/chat/completions", "/spend/logs", "/kubetee/a-route-the-module-does-not-know"
+    slash_model = "/engines/org/model/chat/completions"
+    header = {"provider_specific_header": {"custom_llm_provider": "probe", "extra_headers": {"Host": "probe"}}}
     for body, route, expected in (
         ({"model": "probe", "ssl_verify": False}, None, "ssl_verify"),
-        ({"model": "probe", "ssl_verify": False}, management, "ssl_verify"),
+        ({"model": "probe", "ssl_verify": False}, report, "ssl_verify"),
         ({"model": "probe", "extra_body": {"ssl_verify": False}}, None, "extra_body.ssl_verify"),
         ({"model": "probe", "fallbacks": [{"model": "probe", "ssl_verify": False}]}, None, "fallbacks[].ssl_verify"),
-        ({"model": "probe", "api_key": "probe"}, inference, "api_key"),
+        ({"model": "probe", **header}, chat, "provider_specific_header"),
+        ({"model": "probe", **header}, report, "provider_specific_header"),
+        ({"model": "probe", "fallbacks": [{"model": "probe", **header}]}, chat, "fallbacks[].provider_specific_header"),
+        ({"model": "probe", "api_key": "probe"}, chat, "api_key"),
         ({"model": "probe", "api_key": "probe"}, None, "api_key"),
-        ({"model": "probe", "custom_llm_provider": "probe"}, inference, "custom_llm_provider"),
-        ({"model": "probe", "fallbacks": [{"model": "probe", "api_key": "probe"}]}, management, "fallbacks[].api_key"),
-        ({"model": "probe", "extra_headers": {"Authorization": "probe"}}, inference, "extra_headers.Authorization"),
+        ({"api_key": "probe"}, slash_model, "api_key"),
+        ({"api_key": "probe"}, unknown, "api_key"),
+        ({"extra_body": {"api_key": "probe"}}, report, "extra_body.api_key"),
+        ({"model": "probe", "custom_llm_provider": "probe"}, chat, "custom_llm_provider"),
+        ({"custom_llm_provider": "probe"}, slash_model, "custom_llm_provider"),
+        ({"custom_llm_provider": "probe"}, report, "custom_llm_provider"),
+        ({"custom_llm_provider": "probe"}, unknown, "custom_llm_provider"),
+        ({"model": "probe", "fallbacks": [{"model": "probe", "api_key": "probe"}]}, report, "fallbacks[].api_key"),
+        ({"model": "probe", "extra_headers": {"Authorization": "probe"}}, chat, "extra_headers.Authorization"),
+        ({"extra_headers": {"Host": "probe"}}, slash_model, "extra_headers.Host"),
+        ({"headers": {"Host": "probe"}}, unknown, "headers.Host"),
         (
             {"router_settings": {"fallbacks": [{"model": "probe", "api_key": "probe"}]}},
             "/key/update",
@@ -349,7 +506,16 @@ def assert_installed() -> None:
             if str(getattr(refusal, "code", "")) == "400" and getattr(refusal, "param", None) == expected:
                 continue
         raise RuntimeError(f"a request that carries {expected} is not refused")
-    # A management route keeps its own api_key parameter (the key filter of a spend report).
+    # A report route keeps its own api_key parameter (the key filter of a spend report).
     auth_utils.is_request_body_safe(
-        request_body={"api_key": "probe"}, general_settings={}, llm_router=None, model="", route=management
+        request_body={"api_key": "probe"}, general_settings={}, llm_router=None, model="", route=report
     )
+    for request, expected in (
+        (_ProbeRequest({PROVIDER_HEADER: "probe"}, "/v1/files"), PROVIDER_HEADER),
+        (_ProbeRequest({}, PROVIDER_PATH_PREFIX + "v1/files"), "provider"),
+    ):
+        call = auth_utils.pre_db_read_auth_checks(request=request, request_data={}, route="/v1/files")
+        if not _refused_before_the_first_await(call, expected):
+            raise RuntimeError(f"a request that names the provider through {expected} is not refused")
+    if app is not None:
+        assert_route_list(app)

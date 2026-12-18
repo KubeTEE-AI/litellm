@@ -8,7 +8,8 @@ as the gateway configures it for its backends.
 
 ``test_without_the_refusal_*`` runs the same requests with the refusal taken out: it records
 which provider prefixes and routes of the pinned base honour a request's ``ssl_verify``, and
-what a request's ``api_key``, ``custom_llm_provider`` and headers do to the call the backend gets.
+what a request's ``api_key``, ``custom_llm_provider``, headers and ``provider_specific_header`` do
+to the call the backend gets, and what the ``custom-llm-provider`` request header does.
 """
 
 from __future__ import annotations
@@ -170,6 +171,9 @@ class Backend:
                 self.end_headers()
                 self.wfile.write(payload)
 
+            do_GET = do_POST
+            do_DELETE = do_POST
+
             def log_message(self, *args: object) -> None:
                 pass
 
@@ -200,15 +204,24 @@ class Gateway:
             return "context(not the gateway's)"
         return repr(value)
 
-    async def post(self, path: str, body: dict, key: str = MASTER_KEY) -> tuple[httpx.Response, list[str], int]:
+    async def post(
+        self, path: str, body: dict, key: str = MASTER_KEY, headers: dict[str, str] | None = None
+    ) -> tuple[httpx.Response, list[str], int]:
         """The response, how each outbound client of the call was built, and how many requests the backend got."""
+        return await self.send("POST", path, key=key, headers=headers, json=body)
+
+    async def send(
+        self, method: str, path: str, key: str = MASTER_KEY, headers: dict[str, str] | None = None, **content: object
+    ) -> tuple[httpx.Response, list[str], int]:
+        """``post`` for any method; ``content`` is httpx's ``json``, ``data`` or ``files``."""
         litellm.in_memory_llm_clients_cache.flush_cache()
         self.backend.hits.clear()
         self.backend.headers.clear()
         transport = httpx.ASGITransport(app=proxy_server.app)
         async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test", timeout=60) as client:
             self.builds.clear()
-            response = await client.post(path, json=body, headers={"Authorization": f"Bearer {key}"})
+            sent = {"Authorization": f"Bearer {key}", **(headers or {})}
+            response = await client.request(method, path, headers=sent, **content)
             await response.aread()
         await asyncio.sleep(0.02)
         return response, sorted(set(self.builds)), len(self.backend.hits)
@@ -233,6 +246,8 @@ def gateway(monkeypatch, tmp_path):
         model_list=[
             *(_row(f"{prefix}-row", f"{prefix}/served", backend.api_base) for prefix in PREFIXES),
             _row("fallback-row", "hosted_vllm/served-fallback", backend.api_base),
+            # A model name with a slash in it, as the gateway's own model names have.
+            _row("org/served", "hosted_vllm/served", backend.api_base),
             # Nothing listens there: the call fails, and the router moves to the request's fallback.
             _row("dead-row", "hosted_vllm/dead", "http://127.0.0.1:9/v1"),
         ],
@@ -266,10 +281,11 @@ def gateway(monkeypatch, tmp_path):
 
 @pytest.fixture
 def without_the_refusal(monkeypatch):
-    """LiteLLM's own check, as the pinned base ships it."""
-    original = auth_utils.is_request_body_safe.__wrapped__
-    monkeypatch.setattr(auth_utils, "is_request_body_safe", original)
-    monkeypatch.setattr(user_api_key_auth, "is_request_body_safe", original)
+    """LiteLLM's own checks, as the pinned base ships them."""
+    for name in ("is_request_body_safe", "pre_db_read_auth_checks"):
+        original = getattr(auth_utils, name).__wrapped__
+        monkeypatch.setattr(auth_utils, name, original)
+        monkeypatch.setattr(user_api_key_auth, name, original)
 
 
 def _chat(model: str) -> dict:
@@ -325,10 +341,10 @@ def _error(response: httpx.Response) -> dict:
     return body["error"]
 
 
-def _assert_refused(response: httpx.Response, field: str) -> None:
+def _assert_refused(response: httpx.Response, field: str, described_as: str | None = None) -> None:
     assert response.status_code == 400, response.text
     error = _error(response)
-    assert error["message"] == tls.refusal_message(field), response.text
+    assert error["message"] == tls.refusal_message(described_as or field), response.text
     assert error["type"] == "invalid_request_error", response.text
     # The Anthropic error envelope of /v1/messages has no param.
     assert error.get("param", field) == field, response.text
@@ -453,7 +469,7 @@ async def test_a_call_argument_is_refused_whatever_its_value(gateway, field, val
 
 
 def test_the_refusal_of_a_key_says_where_the_gateway_key_goes():
-    assert tls.refusal_message("ssl_verify").endswith("Remove the field and send the request again.")
+    assert tls.refusal_message("ssl_verify").endswith("Remove it and send the request again.")
     for field in ("api_key", "fallbacks[].api_key", "extra_body.api_key"):
         assert tls.refusal_message(field).endswith("Your gateway key goes in the Authorization header.")
 
@@ -628,8 +644,9 @@ async def test_without_the_refusal_a_fallback_entry_carries_its_own_headers(gate
     assert hits == 1 and gateway.backend.headers[0].get("host") == "other.test"
 
 
-# --- where the call arguments are refused, and where the names belong to the route ---
+# --- where the names are refused: every route but the ones listed as owning them ---
 
+# Sample routes, by what LiteLLM's own classification says of them (the rule does not rest on it).
 MODEL_CALL_ROUTES = [
     "/v1/chat/completions",
     "/chat/completions",
@@ -646,29 +663,69 @@ MODEL_CALL_ROUTES = [
     "/v1/batches",
     "/v1/rerank",
     "/v1/audio/speech",
+    "/v1/fine_tuning/jobs",
+    "/v1/vector_stores",
+    "/v1/rag/ingest",
+    "/v1beta/agents",
+    "/v1/skills",
     "/utils/model_info",
     "/utils/transform_request",
     "/vertex_ai/v1/projects/p/locations/l/publishers/google/models/m:generateContent",
-    None,  # a body checked without a route: a batch item, a RAG or prompt-test body
 ]
-ROUTES_THAT_OWN_THE_NAMES = [
-    "/spend/logs",
-    "/spend/logs/v2",
-    "/spend/logs/ui",
-    "/global/spend/report",
-    "/global/spend/logs",
-    "/global/spend/end_users",
-    "/key/spend/report",
-    "/model/metrics",
-    "/user/daily/activity",
-    "/team/daily/activity",
-    "/v1/mcp/oauth/authorize",
-    "/vantage/init",
-    "/cloudzero/init",
-    "/vector_store/new",
+# The same handlers, reached by a path LiteLLM classifies as "not inference": a model name, a file
+# or a job id with a slash in it, or a provider written as the first path segment.
+MODEL_CALLS_LITELLM_DOES_NOT_CLASSIFY = [
+    "/engines/org/model/chat/completions",
+    "/engines/org/model/completions",
+    "/engines/org/model/embeddings",
+    "/hosted_vllm/v1/files",
+    "/hosted_vllm/v1/files/file-1",
+    "/hosted_vllm/v1/batches",
+    "/v1/files/org/file-1",
+    "/v1/batches/org/batch-1",
+    "/v1/fine_tuning/jobs/org/job-1",
+    "/v1/evals",
+]
+# Management routes that are not report routes: a root api_key, provider or header is refused there too.
+OTHER_MANAGEMENT_ROUTES = [
     "/key/generate",
     "/key/update",
+    "/key/info",
+    "/team/new",
+    "/user/new",
+    "/model/new",
+    "/model/info",
+    "/credentials",
+    "/health/test_connection",
+    "/vector_store/new",
+    "/vector_store/update",
+    "/subscription_accounts/new",
+    "/cloudzero/init",
+    "/vantage/settings",
+    "/v1/mcp/oauth/authorize",
+    "/config/pass_through_endpoint",
+    "/v1/mcp/server",
+    "/global/spend/keys",
 ]
+# Nobody wrote these: a path the list does not hold, a report route spelled another way, no route.
+UNKNOWN_ROUTES = [
+    "/kubetee/a-route-nobody-wrote",
+    "/spend/logs/",
+    "/SPEND/LOGS",
+    "/spend/logs/v3",
+    "/v1/spend/logs",
+    "//spend/logs",
+    "",
+    None,  # a body checked without a route: a batch item, a RAG or prompt-test body
+]
+REFUSING_ROUTES = [
+    *MODEL_CALL_ROUTES,
+    *MODEL_CALLS_LITELLM_DOES_NOT_CLASSIFY,
+    *OTHER_MANAGEMENT_ROUTES,
+    *UNKNOWN_ROUTES,
+]
+REPORT_ROUTES = sorted(tls.KEY_FILTER_ROUTES)
+HEADER_FIELD = {"provider_specific_header": {"custom_llm_provider": "hosted_vllm", "extra_headers": {"Host": "x"}}}
 
 
 def _check(body: dict, route: str | None) -> bool:
@@ -677,36 +734,72 @@ def _check(body: dict, route: str | None) -> bool:
     )
 
 
-@pytest.mark.parametrize("route", MODEL_CALL_ROUTES)
+@pytest.mark.parametrize("route", REFUSING_ROUTES, ids=repr)
 @pytest.mark.parametrize(
     ("fields", "reported"),
     [
         ({"api_key": "x"}, "api_key"),
         ({"custom_llm_provider": "x"}, "custom_llm_provider"),
         ({"extra_headers": {"Host": "x"}}, "extra_headers.Host"),
+        ({"headers": {"Authorization": "x"}}, "headers.Authorization"),
         ({"extra_body": {"api_key": "x"}}, "extra_body.api_key"),
+        (HEADER_FIELD, "provider_specific_header"),
         ({"ssl_verify": False}, "ssl_verify"),
     ],
-    ids=["key", "provider", "header", "extra_body key", "ssl_verify"],
+    ids=["key", "provider", "header", "credential header", "extra_body key", "provider header field", "ssl_verify"],
 )
-def test_where_a_request_becomes_a_model_call_the_call_arguments_are_refused(route, fields, reported):
+def test_on_every_route_that_is_not_a_report_route_the_names_are_refused(route, fields, reported):
     with pytest.raises(ProxyException) as raised:
         _check({"model": "m", **fields}, route)
     assert (raised.value.code, raised.value.param) == ("400", reported)
 
 
-@pytest.mark.parametrize("route", ROUTES_THAT_OWN_THE_NAMES)
+def test_the_report_routes_are_the_ones_this_file_expects():
+    assert len(REPORT_ROUTES) == 59
+    assert {"/spend/logs", "/spend/logs/ui", "/user/daily/activity", "/global/spend/report"} <= tls.KEY_FILTER_ROUTES
+    # A report route is a literal path: nothing in the list matches more than itself.
+    assert all("{" not in route and route.startswith("/") and not route.endswith("/") for route in REPORT_ROUTES)
+    assert not set(REFUSING_ROUTES) & tls.KEY_FILTER_ROUTES
+
+
+@pytest.mark.parametrize("route", REPORT_ROUTES)
+def test_a_report_route_keeps_its_key_filter(route):
+    """The key filter of a usage or spend report: a parameter of the route, not of a model call."""
+    assert _check({"api_key": "sk-a-key-to-filter-on"}, route) is True
+    assert _check({"api_key": "sk-a-key-to-filter-on", "start_date": "2026-01-01"}, route) is True
+
+
+@pytest.mark.parametrize("route", REPORT_ROUTES)
 @pytest.mark.parametrize(
-    "fields",
-    [{"api_key": "sk-a-key-to-filter-on"}, {"custom_llm_provider": "openai"}, {"headers": {"Authorization": "x"}}],
-    ids=["key", "provider", "headers"],
+    ("fields", "reported"),
+    [
+        ({"custom_llm_provider": "openai"}, "custom_llm_provider"),
+        ({"headers": {"Authorization": "x"}}, "headers.Authorization"),
+        ({"extra_body": {"api_key": "x"}}, "extra_body.api_key"),
+        ({"litellm_embedding_config": {"api_key": "x"}}, "litellm_embedding_config.api_key"),
+        ({"fallbacks": [{"model": "other", "api_key": "x"}]}, "fallbacks[].api_key"),
+        ({"fallbacks": [{"model": "other", "custom_llm_provider": "x"}]}, "fallbacks[].custom_llm_provider"),
+        ({"fallbacks": [{"model": "other", "ssl_verify": False}]}, "fallbacks[].ssl_verify"),
+        (HEADER_FIELD, "provider_specific_header"),
+    ],
+    ids=[
+        "provider",
+        "headers",
+        "extra_body key",
+        "embedding config key",
+        "fallback key",
+        "fallback provider",
+        "fallback ssl_verify",
+        "provider header field",
+    ],
 )
-def test_a_route_that_owns_the_name_keeps_it(route, fields):
-    """The key filter of a spend report, the provider of a store: parameters of the route, not of a model call."""
-    assert _check(fields, route) is True
+def test_a_report_route_owns_nothing_but_its_root_key_filter(route, fields, reported):
+    with pytest.raises(ProxyException) as raised:
+        _check({"api_key": "sk-a-key-to-filter-on", **fields}, route)
+    assert raised.value.param == reported
 
 
-@pytest.mark.parametrize("route", ROUTES_THAT_OWN_THE_NAMES)
+@pytest.mark.parametrize("route", [REPORT_ROUTES[0], "/spend/logs", "/key/update", None], ids=repr)
 @pytest.mark.parametrize("field", tls.REFUSED_FIELDS)
 def test_a_connection_setting_is_refused_on_every_route(route, field):
     with pytest.raises(ProxyException) as raised:
@@ -714,36 +807,20 @@ def test_a_connection_setting_is_refused_on_every_route(route, field):
     assert raised.value.param == field
 
 
-@pytest.mark.parametrize("route", ROUTES_THAT_OWN_THE_NAMES)
-@pytest.mark.parametrize("field", ["api_key", "custom_llm_provider", "ssl_verify"])
-def test_a_fallback_entry_is_checked_on_every_route(route, field):
-    """A fallback entry becomes the arguments of the fallback call, whichever route carries it."""
-    with pytest.raises(ProxyException) as raised:
-        _check({"fallbacks": [{"model": "other", field: "x"}]}, route)
-    assert raised.value.param == f"fallbacks[].{field}"
-
-
-def test_the_route_classification_is_upstreams_own():
+def test_the_rule_does_not_rest_on_upstreams_route_classification(monkeypatch):
+    """LiteLLM reads the path text: one more slash and the same handler is "not inference"."""
     from litellm.proxy.auth.route_checks import RouteChecks
 
     for route in MODEL_CALL_ROUTES:
-        assert tls._runs_a_model_call(route) is True
-        if route is not None:
-            assert RouteChecks.runs_inference_checks(route=route) is True
-    for route in ROUTES_THAT_OWN_THE_NAMES:
-        assert tls._runs_a_model_call(route) is False
-        assert RouteChecks.runs_inference_checks(route=route) is False
-
-
-def test_a_route_that_cannot_be_classified_is_treated_as_a_model_call(monkeypatch):
-    from litellm.proxy.auth.route_checks import RouteChecks
-
-    def fails(route):
-        raise RuntimeError("no classification")
-
-    monkeypatch.setattr(RouteChecks, "runs_inference_checks", staticmethod(fails))
-    assert tls._runs_a_model_call("/spend/logs") is True
-    assert tls.refused_field({"api_key": "x"}, route="/spend/logs") == "api_key"
+        assert RouteChecks.runs_inference_checks(route=route) is True, route
+    for route in MODEL_CALLS_LITELLM_DOES_NOT_CLASSIFY:
+        assert RouteChecks.runs_inference_checks(route=route) is False, route
+    # Whatever the classification answers, or if it fails, the refusal is the same.
+    for answer in (lambda route: False, lambda route: True, lambda route: 1 / 0):
+        monkeypatch.setattr(RouteChecks, "runs_inference_checks", staticmethod(answer))
+        assert tls.refused_field({"api_key": "x"}, route="/v1/chat/completions") == "api_key"
+        assert tls.refused_field({"api_key": "x"}, route="/engines/org/model/chat/completions") == "api_key"
+        assert tls.refused_field({"api_key": "x"}, route="/spend/logs") is None
 
 
 @on_one_loop
@@ -790,6 +867,8 @@ def test_the_gateways_own_skill_registry_can_be_selected(route):
             {"fallbacks": [{"model": "other", "custom_llm_provider": "litellm_proxy"}]},
             "fallbacks[].custom_llm_provider",
         ),
+        ("/v1/skills", {"extra_body": {"custom_llm_provider": "litellm_proxy"}}, "extra_body.custom_llm_provider"),
+        ("/anthropic/v1/skills", {"custom_llm_provider": "litellm_proxy"}, "custom_llm_provider"),
     ],
 )
 def test_nothing_else_is_accepted_through_the_skill_registry_selector(route, fields, reported):
@@ -802,6 +881,319 @@ def test_only_the_skill_routes_take_the_selector():
     assert tls._is_skills_route("/v1/skills") and tls._is_skills_route("/v1/skills/skill_1")
     assert not tls._is_skills_route("/v1/skills-other") and not tls._is_skills_route("/v1/chat/completions")
     assert not tls._is_skills_route(None)
+
+
+# --- a model name with a slash in it: the routes LiteLLM does not classify as inference ---
+
+SLASH_MODEL_ROUTES = {
+    "/engines/org/served/chat/completions": {"messages": [{"role": "user", "content": "hi"}]},
+    "/engines/org/served/completions": {"prompt": "hi"},
+    "/engines/org/served/embeddings": {"input": "hi"},
+    "/openai/deployments/org/served/chat/completions": {"messages": [{"role": "user", "content": "hi"}]},
+}
+
+
+@on_one_loop
+@pytest.mark.parametrize("path", SLASH_MODEL_ROUTES)
+async def test_a_model_name_with_a_slash_is_served(gateway, path):
+    response, _builds, hits = await gateway.post(path, SLASH_MODEL_ROUTES[path])
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("authorization") == f"Bearer {ROW_KEY}"
+
+
+@on_one_loop
+@pytest.mark.parametrize("path", SLASH_MODEL_ROUTES)
+@pytest.mark.parametrize(
+    ("fields", "reported"),
+    [
+        ({"api_key": CALLER_KEY}, "api_key"),
+        ({"custom_llm_provider": "anthropic"}, "custom_llm_provider"),
+        ({"extra_headers": {"Host": "other.test"}}, "extra_headers.Host"),
+        (HEADER_FIELD, "provider_specific_header"),
+        ({"ssl_verify": False}, "ssl_verify"),
+    ],
+    ids=["key", "provider", "header", "provider header field", "ssl_verify"],
+)
+async def test_with_a_slash_in_the_model_name_the_names_are_refused_all_the_same(gateway, path, fields, reported):
+    response, builds, hits = await gateway.post(path, {**SLASH_MODEL_ROUTES[path], **fields})
+    _assert_refused(response, reported)
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+@pytest.mark.parametrize("path", sorted(set(SLASH_MODEL_ROUTES) - {"/openai/deployments/org/served/chat/completions"}))
+async def test_without_the_refusal_a_slash_in_the_model_name_lets_a_request_key_through(
+    gateway, without_the_refusal, path
+):
+    response, _builds, hits = await gateway.post(path, {**SLASH_MODEL_ROUTES[path], "api_key": CALLER_KEY})
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("authorization") == f"Bearer {CALLER_KEY}"
+
+
+# --- provider_specific_header: headers for the outbound call, in a field the proxy fills in itself ---
+
+OUTBOUND = {"Host": "other.test", "x-api-key": CALLER_KEY}
+HEADER_FIELD_SHAPES = {
+    "object": lambda body: {
+        **body,
+        "provider_specific_header": {"custom_llm_provider": "hosted_vllm", "extra_headers": OUTBOUND},
+    },
+    "list": lambda body: {
+        **body,
+        "provider_specific_header": [{"custom_llm_provider": "hosted_vllm,openai", "extra_headers": OUTBOUND}],
+    },
+    "null": lambda body: {**body, "provider_specific_header": None},
+    "extra_body": lambda body: {
+        **body,
+        "extra_body": {"provider_specific_header": {"custom_llm_provider": "hosted_vllm", "extra_headers": OUTBOUND}},
+    },
+    "fallback entry": lambda body: {
+        **body,
+        "fallbacks": [
+            {
+                "model": "fallback-row",
+                "provider_specific_header": {"custom_llm_provider": "hosted_vllm", "extra_headers": OUTBOUND},
+            }
+        ],
+    },
+}
+HEADER_FIELD_REPORTED = {
+    "extra_body": "extra_body.provider_specific_header",
+    "fallback entry": "fallbacks[].provider_specific_header",
+}
+
+
+@on_one_loop
+@pytest.mark.parametrize("shape", HEADER_FIELD_SHAPES)
+@pytest.mark.parametrize(("prefix", "route"), sorted(SERVED))
+async def test_the_provider_header_field_in_a_request_is_refused(gateway, prefix, route, shape):
+    path, make = ROUTES[route]
+    response, builds, hits = await gateway.post(path, HEADER_FIELD_SHAPES[shape](make(f"{prefix}-row")))
+    _assert_refused(response, HEADER_FIELD_REPORTED.get(shape, "provider_specific_header"))
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+@pytest.mark.parametrize("shape", ["object", "list"])
+@pytest.mark.parametrize("route", ["chat", "completions", "responses", "messages"])
+async def test_without_the_refusal_the_provider_header_field_replaces_the_target(
+    gateway, without_the_refusal, route, shape
+):
+    path, make = ROUTES[route]
+    response, _builds, hits = await gateway.post(path, HEADER_FIELD_SHAPES[shape](make("hosted_vllm-row")))
+    assert response.status_code == 200, response.text
+    received = gateway.backend.headers[0]
+    assert hits == 1 and received.get("host") == "other.test" and received.get("x-api-key") == CALLER_KEY
+
+
+@on_one_loop
+async def test_without_the_refusal_a_fallback_entry_carries_the_provider_header_field(gateway, without_the_refusal):
+    body = HEADER_FIELD_SHAPES["fallback entry"](_chat("dead-row"))
+    response, _builds, hits = await gateway.post("/v1/chat/completions", body)
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("host") == "other.test"
+
+
+@on_one_loop
+@pytest.mark.parametrize("prefix", ["openai", "hosted_vllm"])
+@pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+async def test_the_proxy_still_fills_the_field_in_from_the_request_headers(gateway, prefix, route, monkeypatch):
+    """``anthropic-beta`` on the HTTP request: the proxy writes the field itself, after the refusal has run."""
+    from litellm.proxy import litellm_pre_call_utils
+
+    written: list[object] = []
+    original = litellm_pre_call_utils.add_provider_specific_headers_to_request
+
+    def records(data, headers):
+        result = original(data=data, headers=headers)
+        written.append(data.get("provider_specific_header"))
+        return result
+
+    monkeypatch.setattr(litellm_pre_call_utils, "add_provider_specific_headers_to_request", records)
+    path, make = ROUTES[route]
+    sent = {"anthropic-beta": "a-beta-flag", "anthropic-version": "2023-06-01"}
+    response, _builds, hits = await gateway.post(path, make(f"{prefix}-row"), headers=sent)
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("authorization") == f"Bearer {ROW_KEY}"
+    # One entry per group of providers the headers are meant for.
+    entries = written[0] if isinstance(written[0], list) else [written[0]]
+    assert entries and all(entry["extra_headers"] == sent for entry in entries), written
+
+
+# --- the provider named outside the body: a request header, a path segment, the query string ---
+
+PROVIDER_HEADER_ROUTES = [
+    ("GET", "/v1/files"),
+    ("GET", "/v1/files/file-1"),
+    ("GET", "/v1/files/file-1/content"),
+    ("DELETE", "/v1/files/file-1"),
+    ("GET", "/v1/batches"),
+    ("GET", "/v1/batches/batch-1"),
+    ("POST", "/v1/batches/batch-1/cancel"),
+    ("GET", "/v1/videos"),
+    ("GET", "/v1/videos/video-1"),
+    ("GET", "/v1/videos/video-1/content"),
+    ("POST", "/v1/videos/video-1/remix"),
+    ("POST", "/v1/videos/edits"),
+    ("POST", "/v1/videos/extensions"),
+    ("GET", "/v1/containers"),
+    ("GET", "/v1/vector_stores/vs-1/files"),
+    ("POST", "/v1/chat/completions"),
+    ("GET", "/spend/logs"),
+]
+PROVIDER_PATH_ROUTES = [
+    ("GET", "/hosted_vllm/v1/files"),
+    ("GET", "/azure/v1/files/file-1"),
+    ("GET", "/vertex_ai/v1/files/file-1/content"),
+    ("GET", "/openai/v1/batches"),
+    ("GET", "/azure/v1/batches/batch-1"),
+    ("POST", "/azure/v1/batches/batch-1/cancel"),
+]
+
+
+@on_one_loop
+@pytest.mark.parametrize("name", ["custom-llm-provider", "Custom-LLM-Provider"])
+@pytest.mark.parametrize("value", ["anthropic", "hosted_vllm", "litellm_proxy", ""], ids=repr)
+@pytest.mark.parametrize(("method", "path"), PROVIDER_HEADER_ROUTES)
+async def test_the_provider_request_header_is_refused_on_every_route(gateway, method, path, value, name):
+    response, builds, hits = await gateway.send(method, path, headers={name: value})
+    _assert_refused(response, "custom-llm-provider", "The custom-llm-provider header")
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+@pytest.mark.parametrize(("method", "path"), PROVIDER_PATH_ROUTES)
+async def test_a_provider_written_in_the_path_is_refused(gateway, method, path):
+    response, builds, hits = await gateway.send(method, path)
+    _assert_refused(response, "provider", "A provider in the request path")
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+@pytest.mark.parametrize(
+    ("method", "path"), [("GET", "/v1/files"), ("GET", "/v1/batches"), ("GET", "/v1/videos"), ("GET", "/v1/files/f-1")]
+)
+@pytest.mark.parametrize("field", ["custom_llm_provider", "api_key"])
+async def test_the_names_in_the_query_string_of_a_file_batch_or_video_route_are_refused(gateway, method, path, field):
+    response, builds, hits = await gateway.send(method, f"{path}?{field}=anthropic")
+    _assert_refused(response, field)
+    assert builds == [] and hits == 0
+
+
+BATCH_FILE = (
+    b'{"custom_id": "1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "hosted_vllm-row"}}\n'
+)
+
+
+@on_one_loop
+@pytest.mark.parametrize("field", ["api_key", "custom_llm_provider", "ssl_verify"])
+async def test_the_names_in_the_form_of_a_file_upload_are_refused(gateway, field):
+    response, builds, hits = await gateway.send(
+        "POST",
+        "/v1/files",
+        data={"purpose": "batch", field: "x"},
+        files={"file": ("a.jsonl", BATCH_FILE, "application/jsonl")},
+    )
+    _assert_refused(response, field)
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+async def test_without_the_refusal_the_request_header_moves_a_file_call_to_another_provider(
+    gateway, without_the_refusal
+):
+    """With no provider named, the file list goes to a deployment with the gateway's key. The header
+    moves the call to the provider it names: here one the gateway holds no credential for."""
+    response, _, hits = await gateway.send("GET", "/v1/files")
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("authorization") == f"Bearer {ROW_KEY}"
+    for provider in ("anthropic", "vertex_ai"):
+        response, _, hits = await gateway.send("GET", "/v1/files", headers={"custom-llm-provider": provider})
+        assert response.status_code == 500 and hits == 0, response.text
+    response, _, hits = await gateway.send("GET", "/vertex_ai/v1/files")
+    assert response.status_code == 500 and hits == 0, response.text
+    for provider in ("hosted_vllm", "openai"):
+        response, _, hits = await gateway.send("GET", "/v1/files", headers={"custom-llm-provider": provider})
+        assert response.status_code == 200 and hits == 1, response.text
+
+
+@on_one_loop
+async def test_without_the_refusal_a_batch_create_takes_the_key_of_the_request(gateway, without_the_refusal):
+    body = {"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"}
+    _response, _builds, hits = await gateway.post("/v1/batches", {**body, "api_key": CALLER_KEY})
+    assert hits == 1 and gateway.backend.headers[0].get("authorization") == f"Bearer {CALLER_KEY}"
+
+
+@on_one_loop
+@pytest.mark.parametrize(
+    ("path", "body", "reported"),
+    [
+        ("/vector_store/new", {"vector_store_id": "vs-1", "custom_llm_provider": "openai"}, "custom_llm_provider"),
+        ("/cloudzero/init", {"api_key": "x", "connection_id": "c"}, "api_key"),
+        (
+            "/config/pass_through_endpoint",
+            {"path": "/p", "target": "https://other.test", "headers": {"Authorization": "x"}},
+            "headers.Authorization",
+        ),
+    ],
+)
+async def test_a_management_route_that_is_not_a_report_route_refuses_the_names(gateway, path, body, reported):
+    """Settings of integrations the gateway does not run; a model row keeps its key inside ``litellm_params``."""
+    response, _builds, _hits = await gateway.post(path, body)
+    _assert_refused(response, reported)
+
+
+def _request(headers: dict[str, str], template: str | None = None):
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+    }
+    if template is not None:
+        scope["route"] = type("Route", (), {"path": template})()
+    return Request(scope)
+
+
+@pytest.mark.parametrize(
+    ("request_", "found"),
+    [
+        (_request({}), None),
+        (_request({"Authorization": "Bearer x", "anthropic-beta": "b"}, "/v1/files"), None),
+        (_request({"custom-llm-provider": "anthropic"}), ("custom-llm-provider", "The custom-llm-provider header")),
+        (_request({"CUSTOM-LLM-PROVIDER": ""}), ("custom-llm-provider", "The custom-llm-provider header")),
+        (_request({"custom_llm_provider": "anthropic"}), None),
+        (_request({}, "/{provider}/v1/files"), ("provider", "A provider in the request path")),
+        (_request({}, "/{provider}/v1/batches/{batch_id:path}/cancel"), ("provider", "A provider in the request path")),
+        (_request({}, "/v1/{provider}/files"), None),
+        (_request({}, "/public/providers/{provider}"), None),
+        (
+            _request({"custom-llm-provider": "x"}, "/{provider}/v1/files"),
+            ("custom-llm-provider", "The custom-llm-provider header"),
+        ),
+        (None, None),
+        (object(), None),
+    ],
+)
+def test_refused_in_request(request_, found):
+    assert tls.refused_in_request(request_) == found
+
+
+def test_the_request_header_has_one_reader_in_the_pinned_base():
+    """Every route that takes the provider from the header reads it through one function."""
+    from litellm.proxy.common_utils import openai_endpoint_utils
+
+    read = openai_endpoint_utils.get_custom_llm_provider_from_request_headers
+    assert read(_request({tls.PROVIDER_HEADER: "anthropic"})) == "anthropic"
+    package = Path(litellm.__file__).parent
+    readers = sorted(
+        str(source.relative_to(package))
+        for source in (package / "proxy").rglob("*.py")
+        if re.search(r"headers[^\n]*[\"']custom-llm-provider[\"']", source.read_text(encoding="utf-8", errors="ignore"))
+    )
+    assert readers == ["proxy/common_utils/openai_endpoint_utils.py"], readers
 
 
 # --- fallback entries saved on a key or a team ---
@@ -1031,10 +1423,42 @@ def test_upstream_opt_ins_do_not_open_the_refusal():
         ({"model": "m", "extra_headers": {1: "x"}}, None),
         ({"model": "m", "default_headers": {"HOST": "x"}}, "default_headers.HOST"),
         ({"model": "m", "fallbacks": [{"model": "other", "headers": {"api-key": "x"}}]}, "fallbacks[].headers.api-key"),
+        ({"model": "m", "provider_specific_header": None}, "provider_specific_header"),
+        ({"model": "m", "provider_specific_header": [], "api_key": "x"}, "provider_specific_header"),
+        ({"model": "m", "metadata": {"provider_specific_header": {}}}, None),
+        (
+            {"model": "m", "litellm_embedding_config": {"provider_specific_header": {}}},
+            "litellm_embedding_config.provider_specific_header",
+        ),
     ],
 )
 def test_refused_field(body, found):
     assert tls.refused_field(body) == found
+
+
+@pytest.mark.parametrize(
+    ("body", "route", "found"),
+    [
+        ({"api_key": "x"}, "/spend/logs", None),
+        ({"api_key": "x"}, "/spend/logs/", "api_key"),
+        ({"api_key": "x"}, b"/spend/logs", "api_key"),
+        ({"api_key": "x"}, ["/spend/logs"], "api_key"),
+        ({"api_key": "x"}, None, "api_key"),
+        ({"api_key": "x", "ssl_verify": False}, "/spend/logs", "ssl_verify"),
+        ({"api_key": "x", "custom_llm_provider": "litellm_proxy"}, "/spend/logs", "custom_llm_provider"),
+        ({"custom_llm_provider": "litellm_proxy"}, "/v1/skills", None),
+        ({"custom_llm_provider": "litellm_proxy", "api_key": "x"}, "/v1/skills", "api_key"),
+        ({"extra_headers": ["Authorization"]}, "/v1/mcp/server", None),
+        ({"litellm_params": {"api_key": "x", "custom_llm_provider": "openai"}}, "/model/new", None),
+        (
+            {"credential_values": {"api_key": "x"}, "credential_info": {"custom_llm_provider": "x"}},
+            "/credentials",
+            None,
+        ),
+    ],
+)
+def test_refused_field_on_a_route(body, route, found):
+    assert tls.refused_field(body, route=route) == found
 
 
 def test_json_text_is_read_by_upstreams_own_decoder(monkeypatch):
@@ -1070,55 +1494,101 @@ def test_assert_installed_passes_on_the_loaded_proxy():
     tls.assert_installed()
 
 
-def test_assert_installed_fails_when_a_module_holds_the_unguarded_check(monkeypatch):
-    monkeypatch.setattr(user_api_key_auth, "is_request_body_safe", auth_utils.is_request_body_safe.__wrapped__)
-    with pytest.raises(RuntimeError, match=r"not refused in litellm\.proxy\.auth\.user_api_key_auth"):
+@pytest.mark.parametrize("check", ["is_request_body_safe", "pre_db_read_auth_checks"])
+def test_assert_installed_fails_when_a_module_holds_an_unguarded_check(monkeypatch, check):
+    monkeypatch.setattr(user_api_key_auth, check, getattr(auth_utils, check).__wrapped__)
+    with pytest.raises(RuntimeError, match=rf"not refused in litellm\.proxy\.auth\.user_api_key_auth \({check}\)"):
         tls.assert_installed()
 
 
-def test_assert_installed_fails_when_the_check_no_longer_refuses(monkeypatch):
-    def passes(*args, **kwargs):
-        return True
+def _replace_everywhere(monkeypatch, name: str, replacement) -> None:
+    replacement._kubetee_client_tls = True
+    for module in [m for name_, m in list(sys.modules.items()) if name_.startswith("litellm")]:
+        if getattr(module, name, None) is not None:
+            monkeypatch.setattr(module, name, replacement)
 
-    passes._kubetee_client_tls = True
-    for module in [m for name, m in list(sys.modules.items()) if name.startswith("litellm")]:
-        if getattr(module, "is_request_body_safe", None) is not None:
-            monkeypatch.setattr(module, "is_request_body_safe", passes)
+
+def test_assert_installed_fails_when_the_check_no_longer_refuses(monkeypatch):
+    _replace_everywhere(monkeypatch, "is_request_body_safe", lambda *args, **kwargs: True)
     with pytest.raises(RuntimeError, match="a request that carries ssl_verify is not refused"):
         tls.assert_installed()
 
 
 def test_assert_installed_fails_when_the_check_ignores_its_route(monkeypatch):
-    """A check that refuses the call arguments everywhere would break the routes that own the names."""
+    """A check that refuses the key everywhere would break the report routes that own it."""
     guarded = auth_utils.is_request_body_safe
 
     def ignores_route(*args, **kwargs):
         kwargs.pop("route", None)
         return guarded(*args, **kwargs)
 
-    ignores_route._kubetee_client_tls = True
-    for module in [m for name, m in list(sys.modules.items()) if name.startswith("litellm")]:
-        if getattr(module, "is_request_body_safe", None) is not None:
-            monkeypatch.setattr(module, "is_request_body_safe", ignores_route)
+    _replace_everywhere(monkeypatch, "is_request_body_safe", ignores_route)
     with pytest.raises(ProxyException, match="api_key is not accepted in a request"):
         tls.assert_installed()
 
 
-def test_assert_installed_fails_when_routes_are_no_longer_told_apart(monkeypatch):
-    from litellm.proxy.auth.route_checks import RouteChecks
+@pytest.mark.parametrize(
+    ("opened", "reported"),
+    [
+        ("/kubetee/a-route-the-module-does-not-know", "api_key"),
+        ("/engines/org/model/chat/completions", "api_key"),
+        ("/v1/chat/completions", "provider_specific_header"),
+    ],
+)
+def test_assert_installed_fails_when_the_check_opens_a_route(monkeypatch, opened, reported):
+    """A check that lets the names through on one route: the one nobody listed, or a model call."""
+    guarded = auth_utils.is_request_body_safe
 
-    monkeypatch.setattr(RouteChecks, "runs_inference_checks", staticmethod(lambda route: True))
-    with pytest.raises(RuntimeError, match="no longer tells a model call from a management route"):
+    def opens_one_route(*args, **kwargs):
+        if kwargs.get("route") == opened and "fallbacks" not in kwargs["request_body"]:
+            return True
+        return guarded(*args, **kwargs)
+
+    _replace_everywhere(monkeypatch, "is_request_body_safe", opens_one_route)
+    with pytest.raises(RuntimeError, match=f"a request that carries {reported} is not refused"):
         tls.assert_installed()
-    monkeypatch.setattr(RouteChecks, "runs_inference_checks", staticmethod(lambda route: False))
-    with pytest.raises(RuntimeError, match="no longer tells a model call from a management route"):
+
+
+def test_assert_installed_fails_when_the_request_check_no_longer_refuses(monkeypatch):
+    async def passes(*args, **kwargs):
+        return True
+
+    _replace_everywhere(monkeypatch, "pre_db_read_auth_checks", passes)
+    with pytest.raises(RuntimeError, match="names the provider through custom-llm-provider is not refused"):
+        tls.assert_installed()
+
+
+def test_assert_installed_fails_when_the_request_check_refuses_too_late(monkeypatch):
+    """The refusal must come before anything is awaited: the request size, the IP check, the key lookup."""
+    guarded = auth_utils.pre_db_read_auth_checks
+
+    async def awaits_first(*args, **kwargs):
+        await asyncio.sleep(0)
+        return await guarded(*args, **kwargs)
+
+    _replace_everywhere(monkeypatch, "pre_db_read_auth_checks", awaits_first)
+    with pytest.raises(RuntimeError, match="names the provider through custom-llm-provider is not refused"):
+        tls.assert_installed()
+
+
+def test_assert_installed_fails_when_only_the_path_is_let_through(monkeypatch):
+    guarded = auth_utils.pre_db_read_auth_checks
+
+    async def header_only(*args, **kwargs):
+        if tls.PROVIDER_HEADER in kwargs["request"].headers:
+            return await guarded(*args, **kwargs)
+        return True
+
+    _replace_everywhere(monkeypatch, "pre_db_read_auth_checks", header_only)
+    with pytest.raises(RuntimeError, match="names the provider through provider is not refused"):
         tls.assert_installed()
 
 
 def test_install_is_idempotent():
-    guarded = auth_utils.is_request_body_safe
+    guarded = auth_utils.is_request_body_safe, auth_utils.pre_db_read_auth_checks
     tls.install(auth_utils)
-    assert auth_utils.is_request_body_safe is guarded
+    assert (auth_utils.is_request_body_safe, auth_utils.pre_db_read_auth_checks) == guarded
+    assert user_api_key_auth.pre_db_read_auth_checks is auth_utils.pre_db_read_auth_checks
 
 
 def test_two_overlay_modules_can_patch_one_module(tmp_path, monkeypatch):
@@ -1226,3 +1696,151 @@ def test_a_request_key_is_still_what_the_pinned_base_hands_to_the_call():
 
     assert "api_key" in clientside_credential_handler.clientside_credential_keys
     assert {"api_base", "base_url"} <= set(auth_utils._BANNED_REQUEST_BODY_PARAMS)
+
+
+# --- the route list against the loaded app (these tests mount LiteLLM's lazily mounted routes: keep them last) ---
+
+SCOPED_NAMES = ("api_key", "custom_llm_provider", *tls.HEADER_FIELDS, "provider_specific_header")
+# Every other route of the pinned base that declares one of the names as its own parameter. None is
+# listed in the module, so each answers 400 when the name is sent; what the name is there:
+DECLARED_AND_REFUSED = {
+    "api_key": {
+        # the key of a cost-export integration, and of a bring-your-own-key MCP server
+        "/cloudzero/init",
+        "/cloudzero/settings",
+        "/vantage/init",
+        "/vantage/settings",
+        "/v1/mcp/oauth/authorize",
+    },
+    "custom_llm_provider": {
+        # the provider a file, fine-tuning or eval call goes to
+        "/files",
+        "/v1/files",
+        "/{provider}/v1/files",
+        "/fine_tuning/jobs",
+        "/v1/fine_tuning/jobs",
+        "/fine_tuning/jobs/{fine_tuning_job_id:path}",
+        "/v1/fine_tuning/jobs/{fine_tuning_job_id:path}",
+        "/v1/evals",
+        "/v1/evals/{eval_id}",
+        "/v1/evals/{eval_id}/cancel",
+        "/v1/evals/{eval_id}/runs",
+        "/v1/evals/{eval_id}/runs/{run_id}",
+        # the provider of a model lookup, of a stored vector store, of a subscription account
+        "/utils/model_info",
+        "/vector_store/new",
+        "/vector_store/update",
+        "/subscription_accounts/new",
+        # accepted there for the one value litellm_proxy
+        "/v1/skills",
+        "/v1/skills/{skill_id}",
+    },
+    # the headers of a pass-through endpoint: only the refused header names are refused
+    "headers": {"/config/pass_through_endpoint", "/config/pass_through_endpoint/{endpoint_id}"},
+    # a list of header names to forward, which sets no header and is never refused
+    "extra_headers": {
+        "/mcp-rest/test/connection",
+        "/mcp-rest/test/tools/list",
+        "/v1/agents",
+        "/v1/agents/{agent_id}",
+        "/v1/mcp/server",
+        "/v1/mcp/server/oauth/session",
+        "/v1/mcp/server/register",
+    },
+    "default_headers": set(),
+    "provider_specific_header": set(),
+}
+
+
+def _body_fields(annotation: object) -> set[str]:
+    """The root fields of a request body type: a pydantic model, a TypedDict or a dataclass."""
+    import dataclasses
+    import inspect
+
+    names: set[str] = set()
+    if inspect.isclass(annotation):
+        names |= set(getattr(annotation, "model_fields", None) or ())
+        if hasattr(annotation, "__required_keys__"):
+            names |= set(getattr(annotation, "__annotations__", {}))
+            for base in getattr(annotation, "__orig_bases__", ()):
+                names |= _body_fields(base)
+        if dataclasses.is_dataclass(annotation):
+            names |= {field.name for field in dataclasses.fields(annotation)}
+    for argument in getattr(annotation, "__args__", ()) or ():
+        names |= _body_fields(argument)
+    return names
+
+
+def _declared(route) -> set[str]:
+    """The scoped names the handler of ``route`` declares: query and form parameters, body fields."""
+    from fastapi.dependencies.utils import get_flat_dependant
+
+    flat = get_flat_dependant(route.dependant)
+    names = {name for param in (*flat.query_params, *flat.body_params) for name in (param.name, param.alias)}
+    embedded = len(flat.body_params) > 1
+    for param in flat.body_params:
+        if not embedded and not getattr(param.field_info, "embed", False):
+            names |= _body_fields(param.field_info.annotation)
+    return names & set(SCOPED_NAMES)
+
+
+def test_assert_installed_checks_the_route_list_on_the_app():
+    tls.assert_installed(proxy_server.app)
+
+
+def test_every_route_of_the_pinned_base_that_declares_a_name_is_accounted_for():
+    """A base update that adds a route with its own ``api_key`` or provider parameter fails here,
+    until someone decides whether the route is a report route (listed in the module) or not."""
+    from fastapi.routing import APIRoute
+
+    tls.assert_route_list(proxy_server.app)  # mounts every lazily mounted route
+    declared: dict[str, set[str]] = {name: set() for name in SCOPED_NAMES}
+    for route in proxy_server.app.routes:
+        if isinstance(route, APIRoute):
+            for name in _declared(route):
+                declared[name].add(route.path)
+    assert declared["api_key"] == tls.KEY_FILTER_ROUTES | DECLARED_AND_REFUSED["api_key"]
+    for name in SCOPED_NAMES[1:]:
+        assert declared[name] == DECLARED_AND_REFUSED[name], name
+
+
+def test_the_provider_path_routes_are_the_ones_this_file_expects():
+    tls.assert_route_list(proxy_server.app)
+    prefixed = sorted({route.path for route in proxy_server.app.routes if "{provider}" in getattr(route, "path", "")})
+    assert prefixed == [
+        "/{provider}/v1/batches",
+        "/{provider}/v1/batches/{batch_id:path}",
+        "/{provider}/v1/batches/{batch_id:path}/cancel",
+        "/{provider}/v1/files",
+        "/{provider}/v1/files/{file_id:path}",
+        "/{provider}/v1/files/{file_id:path}/content",
+    ]
+    assert all(path.startswith(tls.PROVIDER_PATH_PREFIX) for path in prefixed)
+
+
+def test_the_route_list_check_fails_when_a_listed_route_is_gone(monkeypatch):
+    monkeypatch.setattr(tls, "KEY_FILTER_ROUTES", frozenset({"/spend/logs", "/spend/a-report-that-was-removed"}))
+    with pytest.raises(RuntimeError, match="/spend/a-report-that-was-removed is listed .* does not serve it"):
+        tls.assert_route_list(proxy_server.app)
+
+
+@pytest.mark.parametrize("path", ["/v1/files/file-1", "/engines/org/model/chat/completions", "/azure/v1/files"])
+def test_the_route_list_check_fails_when_a_listed_path_is_answered_by_a_wildcard_route(monkeypatch, path):
+    monkeypatch.setattr(tls, "KEY_FILTER_ROUTES", frozenset({path}))
+    with pytest.raises(RuntimeError, match="does not serve it"):
+        tls.assert_route_list(proxy_server.app)
+
+
+@pytest.mark.parametrize("path", ["/key/info", "/model/info", "/global/spend/keys"])
+def test_the_route_list_check_fails_when_a_listed_route_does_not_declare_the_key(monkeypatch, path):
+    monkeypatch.setattr(tls, "KEY_FILTER_ROUTES", frozenset({path}))
+    with pytest.raises(RuntimeError, match="no longer declares it"):
+        tls.assert_route_list(proxy_server.app)
+
+
+def test_the_route_list_check_fails_when_litellm_runs_a_model_on_a_listed_route(monkeypatch):
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    monkeypatch.setattr(RouteChecks, "runs_inference_checks", staticmethod(lambda route: route == "/spend/logs"))
+    with pytest.raises(RuntimeError, match="/spend/logs is listed .* LiteLLM runs a model on it"):
+        tls.assert_route_list(proxy_server.app)
