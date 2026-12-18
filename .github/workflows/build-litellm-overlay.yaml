@@ -834,10 +834,11 @@ jobs:
               print(m, f.stat().st_size, 'bytes')
           "
           # Chutes E2EE ships off; the wire format runs on the image's own cryptography, and the image
-          # states the minimum VM image version it admits. Run without a network: nothing is fetched.
+          # states the minimum VM image version it admits: not below 1.6.0, the first whose quote names the
+          # workload, with the platform-only setting off. Run without a network: nothing is fetched.
           docker run --rm --network none --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_chutes_e2ee as e2ee, kubetee_chutes_evidence as evidence; assert e2ee.MODE == 'off'; e2ee.self_test(); print('chutes e2ee: off by default, wire self-test OK, minimum VM image', '.'.join(map(str, evidence.minimum_vm_version())))"
+            -c "import kubetee_chutes_e2ee as e2ee, kubetee_chutes_evidence as evidence; assert e2ee.MODE == 'off'; e2ee.self_test(); assert evidence.minimum_vm_version() >= evidence.WORKLOAD_FROM and not evidence.allow_platform_only(); print('chutes e2ee: off by default, wire self-test OK, platform-only off, minimum VM image', '.'.join(map(str, evidence.minimum_vm_version())))"
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'

@@ -60,8 +60,8 @@ INSTANCE = FakeInstance("instance-a")
 def clean(monkeypatch):
     evidence._counts.clear()
     evidence._gpu_counts.clear()
-    monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV, raising=False)
-    monkeypatch.delenv(evidence.TCB_POLICY_ENV, raising=False)
+    for name in (evidence.MIN_VM_VERSION_ENV, evidence.PLATFORM_ONLY_ENV, evidence.LIST_MAX_AGE_ENV, evidence.TCB_POLICY_ENV):
+        monkeypatch.delenv(name, raising=False)
     support.without_quote_module(monkeypatch)
 
 
@@ -109,16 +109,55 @@ class Source:
 
 # --- the minimum VM image version -----------------------------------------------------------------------------
 
-def test_the_minimum_vm_image_defaults_to_the_oldest_listed_and_is_a_setting(monkeypatch):
-    assert evidence.DEFAULT_MIN_VM_VERSION == "1.4.0" and evidence.minimum_vm_version() == (1, 4, 0)
-    assert min(evidence.vm_version(item["version"]) for item in PUBLISHED) == (1, 4, 0)
-    for raw, expected in (("1.6.0", (1, 6, 0)), (" 1.5.0 ", (1, 5, 0)), ("", (1, 4, 0)), ("2.0.10", (2, 0, 10))):
+def test_the_minimum_vm_image_is_1_6_and_a_lower_one_needs_the_platform_only_setting(monkeypatch):
+    assert evidence.DEFAULT_MIN_VM_VERSION == "1.6.0" and evidence.minimum_vm_version() == (1, 6, 0) == evidence.WORKLOAD_FROM
+    assert min(evidence.vm_version(item["version"]) for item in PUBLISHED) == (1, 4, 0)  # Chutes lists older images
+    for raw, expected in (("1.6.0", (1, 6, 0)), (" 1.6.1 ", (1, 6, 1)), ("", (1, 6, 0)), ("2.0.10", (2, 0, 10))):
         monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, raw)
         assert evidence.minimum_vm_version() == expected
     for raw in ("1.6", "latest", "v1.6.0", "1.6.0-rc1", "1.6.0.1", "1,6,0"):
         monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, raw)
         with pytest.raises(ValueError, match=evidence.MIN_VM_VERSION_ENV):
             evidence.minimum_vm_version()
+    # Below 1.6.0 the quote names no chute: such a minimum is not accepted unless the second setting is on.
+    for platform_only in (None, "", "0", "false", " FALSE "):
+        if platform_only is None:
+            monkeypatch.delenv(evidence.PLATFORM_ONLY_ENV, raising=False)
+        else:
+            monkeypatch.setenv(evidence.PLATFORM_ONLY_ENV, platform_only)
+        assert evidence.allow_platform_only() is False
+        for raw in ("1.5.99", "1.5.0", "1.4.0", "0.0.1"):
+            monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, raw)
+            with pytest.raises(ValueError, match=f"below 1.6.0.*{evidence.PLATFORM_ONLY_ENV}=1"):
+                evidence.minimum_vm_version()
+    for platform_only in ("1", "true", " TRUE "):
+        monkeypatch.setenv(evidence.PLATFORM_ONLY_ENV, platform_only)
+        assert evidence.allow_platform_only() is True
+        for raw, expected in (("1.5.0", (1, 5, 0)), ("1.4.0", (1, 4, 0)), ("1.6.0", (1, 6, 0))):
+            monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, raw)
+            assert evidence.minimum_vm_version() == expected
+        monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV)
+        assert evidence.minimum_vm_version() == (1, 6, 0)  # the second setting alone lowers nothing
+    for platform_only in ("yes", "on", "2", "allow", "1.4.0"):
+        monkeypatch.setenv(evidence.PLATFORM_ONLY_ENV, platform_only)
+        with pytest.raises(ValueError, match=f"{evidence.PLATFORM_ONLY_ENV} must be 1 or 0"):
+            evidence.allow_platform_only()
+        monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "1.5.0")
+        with pytest.raises(ValueError, match=evidence.PLATFORM_ONLY_ENV):
+            evidence.minimum_vm_version()
+        monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV)
+
+
+def test_the_age_limit_of_the_measurement_list_is_a_setting_in_whole_seconds(monkeypatch):
+    assert evidence.list_max_age() == evidence.DEFAULT_LIST_MAX_AGE == 900.0
+    assert evidence.MIN_LIST_MAX_AGE == 2 * evidence.REFERENCE_REFETCH  # the fetch limit stays once a minute
+    for raw, expected in (("120", 120.0), (" 3600 ", 3600.0), ("86400", 86400.0), ("", 900.0)):
+        monkeypatch.setenv(evidence.LIST_MAX_AGE_ENV, raw)
+        assert evidence.list_max_age() == expected
+    for raw in ("119", "0", "86401", "999999", "15m", "900.5", "-900", "1e3", "never"):
+        monkeypatch.setenv(evidence.LIST_MAX_AGE_ENV, raw)
+        with pytest.raises(ValueError, match=evidence.LIST_MAX_AGE_ENV):
+            evidence.list_max_age()
 
 
 def test_a_published_version_is_read_as_three_numbers_ignoring_a_suffix():
@@ -178,14 +217,20 @@ def test_one_register_set_listed_for_two_vm_images_is_taken_for_neither():
     assert listed.match(*_split(support.registers(entry))) == evidence.Reference("1.6.0", (1, 6, 0), 8, None, ("b300", "h200"))
 
 
-async def test_the_list_is_fetched_on_first_use_and_then_only_when_a_quote_matches_no_entry():
+async def idle(listed: evidence.PublishedList) -> None:
+    """Let a fetch that a use started in the background end."""
+    if listed._task is not None:
+        await asyncio.wait({listed._task})
+
+
+async def test_the_list_is_fetched_on_first_use_and_again_when_a_quote_matches_no_entry():
     source, clock = Source(PUBLISHED[:6]), Clock()
     listed = evidence.PublishedList(fetch=source, clock=clock)
     assert source.calls == 0  # nothing is fetched until a quote is judged
     for _ in range(50):
         assert (await listed.match(*_split(REGISTERS))).version == "1.5.0"
-    clock.advance(30 * 86400)
-    assert (await listed.match(*_split(REGISTERS_16))).version == "1.6.0" and source.calls == 1  # no refetch by age
+    clock.advance(evidence.DEFAULT_LIST_MAX_AGE / 2)
+    assert (await listed.match(*_split(REGISTERS_16))).version == "1.6.0" and source.calls == 1  # up to half its age limit
     # A quote that matches no entry fetches the list again: an image published since is then known.
     newer = support.registers(PUBLISHED[8])
     source.body = PUBLISHED
@@ -200,7 +245,75 @@ async def test_the_list_is_fetched_on_first_use_and_then_only_when_a_quote_match
     clock.advance(evidence.REFERENCE_REFETCH + 1)
     with pytest.raises(evidence.Rejected):
         await listed.match(*unknown)
-    assert source.calls == 3 and listed.fetches == 3
+    assert source.calls == 3 and listed.fetches == 3 and listed.serial == 3
+
+
+async def test_the_list_is_fetched_again_ahead_of_its_age_limit_and_is_not_used_past_it(monkeypatch):
+    source, clock = Source(PUBLISHED[:6]), Clock()
+    listed = evidence.PublishedList(fetch=source, clock=clock)
+    limit = evidence.DEFAULT_LIST_MAX_AGE
+    first = await listed.current()
+    assert (source.calls, listed.serial, listed.fresh) == (1, 1, True)
+    # From half the limit a use starts a fetch and does not wait for it: it is answered from the copy held.
+    source.body, source.gate = PUBLISHED, asyncio.Event()
+    clock.advance(limit / 2 + 1)
+    for _ in range(5):
+        assert await listed.current() is first
+    await asyncio.sleep(0)
+    assert source.calls == 2 and listed.serial == 1  # one fetch, still running
+    source.gate.set()
+    await idle(listed)
+    second = await listed.current()
+    assert second is not first and len(second) == 10 and (source.calls, listed.serial) == (2, 2)
+    # A fetch ahead of the limit that fails changes nothing: the copy held serves while it is within the limit,
+    source.gate, source.failure = None, httpx.ConnectError("no route")
+    clock.advance(limit / 2 + 1)
+    for _ in range(5):
+        assert await listed.current() is second
+        await idle(listed)
+    assert source.calls == 3  # ... and the fetch is tried again once a minute at most,
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    assert await listed.current() is second
+    await idle(listed)
+    assert source.calls == 4 and listed.fresh
+    # ... and past the limit the copy held is not used: nothing is matched against it.
+    clock.advance(limit / 2)
+    assert not listed.fresh
+    for use in (listed.current, listed.ensure, lambda: listed.match(*_split(REGISTERS_16))):
+        with pytest.raises(evidence.Rejected) as raised:
+            await use()
+        assert (raised.value.outcome, raised.value.reason) == ("measurements_unavailable", "ConnectError")
+    assert source.calls == 5 and listed.serial == 2  # one more try, by the use that needed it
+    source.failure = None
+    with pytest.raises(evidence.Rejected):
+        await listed.current()  # not again within the minute
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    assert len(await listed.current()) == 10 and (source.calls, listed.serial, listed.fresh) == (6, 3, True)
+    # The limit is the setting; one that does not parse leaves nothing in force.
+    monkeypatch.setenv(evidence.LIST_MAX_AGE_ENV, "120")
+    clock.advance(59)
+    assert listed.fresh and source.calls == 6
+    clock.advance(62)
+    assert not listed.fresh
+    monkeypatch.setenv(evidence.LIST_MAX_AGE_ENV, "soon")
+    assert not listed.in_force(clock())
+    with pytest.raises(evidence.Rejected) as raised:
+        await listed.current()
+    assert raised.value.outcome == "measurements_unavailable"
+
+
+async def test_a_use_that_is_cancelled_does_not_stop_the_fetch_others_wait_for():
+    source = Source(PUBLISHED)
+    source.gate = asyncio.Event()
+    listed = evidence.PublishedList(fetch=source)
+    first, second = asyncio.create_task(listed.current()), asyncio.create_task(listed.current())
+    await asyncio.sleep(0.01)
+    first.cancel()
+    await asyncio.sleep(0.01)
+    source.gate.set()
+    assert len(await second) == 10 and source.calls == 1
+    with pytest.raises(asyncio.CancelledError):
+        await first
 
 
 @pytest.mark.parametrize("failure", [
@@ -819,7 +932,7 @@ class Evidence:
         self.missing: set[str] = set()
         self.failure: evidence.Rejected | None = None
         self.gates: dict[str, asyncio.Event] = {}
-        self.vm_16 = False
+        self.vm_16 = True  # False: VM image 1.5.0, whose quote binds no workload
         self.running = self.most_running = 0
 
     @property
@@ -854,7 +967,9 @@ class Evidence:
 
 
 def admissions_for(source: Any, clock: Clock | None = None, **changes: Any) -> evidence.Admissions:
-    settings = {"fetch": source, "verify_quote": support.shell_quote_verifier, "listed": support.references(),
+    """Admissions over this evidence route. With a clock, the measurement list runs on the same one."""
+    listed = support.references() if clock is None else evidence.PublishedList(fetch=Source(PUBLISHED), clock=clock)
+    settings = {"fetch": source, "verify_quote": support.shell_quote_verifier, "listed": listed,
                 "digests": support.digests(), "wait": 5.0, **changes}
     if clock is not None:
         settings["clock"] = clock
@@ -881,12 +996,12 @@ async def settle(admissions: evidence.Admissions) -> None:
 async def test_an_instance_key_is_admitted_from_its_own_evidence_with_a_fresh_nonce(chute):
     source, _, admissions = chute
     first = await admit(admissions, source.instances[0])
-    assert first == evidence.Admission(True, "admitted", "VM image 1.5.0")
+    assert first == evidence.Admission(True, "admitted", "VM image 1.6.0")
     assert source.asked == [("instance-0", source.nonces[0], API_KEY)] and evidence.HEX64.fullmatch(source.nonces[0])
     assert all([(await admit(admissions, instance)).ok for instance in source.instances])
     # One request per instance, each with a nonce of its own, and never the whole chute's evidence.
     assert source.ids() == ["instance-0", "instance-1", "instance-2"] and len(set(source.nonces)) == 3
-    assert admissions.listed.fetches == 1 and admissions.digests.fetches == 0
+    assert admissions.listed.fetches == 1 and admissions.digests.fetches == 1  # each list once, for all three
 
 
 async def test_an_admitted_instance_is_never_asked_for_evidence_again(chute):
@@ -900,8 +1015,11 @@ async def test_an_admitted_instance_is_never_asked_for_evidence_again(chute):
         for _ in range(20):
             for wait in (True, False):
                 assert all([(await admit(admissions, instance, wait=wait)).ok for instance in source.instances])
+            await idle(admissions.listed)
     await settle(admissions)
-    assert len(source.asked) == 3 and admissions.listed.fetches == 1
+    # The measurement list was read again as it aged (the instances' measurement is still on it); no guest was
+    # asked for a second quote.
+    assert len(source.asked) == 3 and admissions.listed.fetches == 6 and admissions.digests.fetches == 1
     assert evidence.outcome_counts() == {"admitted": 3}  # one result per instance, counted once
 
 
@@ -910,10 +1028,10 @@ async def test_an_instance_that_comes_back_with_another_key_is_checked_as_new(ch
     assert (await admit(admissions, source.instances[0])).ok
     impostor = FakeInstance(source.instances[0].instance_id)  # the same instance id, another key
     admission = await admit(admissions, impostor)
-    assert (admission.ok, admission.outcome) == (False, "report_data_key_mismatch")
+    assert (admission.ok, admission.outcome) == (False, "report_data_binding_mismatch")
     assert source.ids() == ["instance-0", "instance-0"]  # the key that was verified did not vouch for the new one
     assert (await admit(admissions, source.instances[0])).ok and len(source.asked) == 2
-    assert evidence.outcome_counts() == {"report_data_key_mismatch": 1, "admitted": 1}
+    assert evidence.outcome_counts() == {"report_data_binding_mismatch": 1, "admitted": 1}
 
 
 @pytest.mark.parametrize(("changes", "expected"), [
@@ -921,8 +1039,8 @@ async def test_an_instance_that_comes_back_with_another_key_is_checked_as_new(ch
     ({"registers": ("00" * 48, *REGISTERS[1:])}, "measurement_not_listed"),
     ({"body_nonce": "cd" * 32}, "nonce_mismatch"),
     ({"tee_type": "snp"}, "tee_type_unsupported"),
-    ({"shown_workload": WORKLOAD}, "workload_unexpected"),
-    ({"registers": REGISTERS_16}, "workload_missing"),
+    ({"workload": None}, "workload_missing"),
+    ({"registers": REGISTERS, "workload": None}, "vm_version_below_minimum"),  # VM image 1.5.0, which Chutes lists
 ])
 async def test_one_failing_row_refuses_that_instance_and_no_other(chute, changes, expected):
     source, _, admissions = chute
@@ -951,7 +1069,6 @@ async def test_a_quote_the_real_quote_module_refuses_admits_nothing(monkeypatch)
 
 async def test_vm_image_1_6_instances_are_admitted_with_their_workload(chute):
     source, _, admissions = chute
-    source.vm_16 = True
     assert await admit(admissions, source.instances[0]) == evidence.Admission(True, "admitted", "VM image 1.6.0")
     assert (await admit(admissions, source.instances[1])).ok
     assert admissions.digests.fetches == 1 and admissions.listed.fetches == 1  # each list once, for both instances
@@ -966,14 +1083,133 @@ async def test_vm_image_1_6_instances_are_admitted_with_their_workload(chute):
 
 async def test_the_minimum_vm_image_setting_is_read_at_each_check(chute, monkeypatch):
     source, _, admissions = chute
-    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "1.6.0")
+    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "2.0.0")
     assert (await admit(admissions, source.instances[0])).outcome == "vm_version_below_minimum"
-    source.changes["instance-1"] = {"registers": REGISTERS_16, "workload": WORKLOAD}
+    monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV)
     assert (await admit(admissions, source.instances[1])).ok
-    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "newest")
-    admission = await admit(admissions, source.instances[2])
-    assert (admission.outcome, admission.reason) == ("verifier_error", "the minimum VM image version setting does not parse")
-    assert source.ids() == ["instance-0", "instance-1"]  # with a setting that does not parse no evidence is asked for
+    for unaccepted in ("newest", "1.5.0"):  # not a version; below 1.6.0 without the platform-only setting
+        monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, unaccepted)
+        admission = await admit(admissions_for(source), source.instances[2])
+        assert (admission.outcome, admission.reason) == (
+            "verifier_error", "the minimum VM image version setting is not accepted")
+    assert source.ids() == ["instance-0", "instance-1"]  # with a setting that is not accepted no evidence is asked for
+
+
+async def test_an_instance_on_a_vm_image_before_1_6_is_refused_unless_platform_only_is_allowed(chute, monkeypatch, caplog):
+    source, _, admissions = chute
+    source.vm_16 = False  # every instance runs VM image 1.5.0, which Chutes lists and whose quote names no chute
+    refused = await admit(admissions, source.instances[0])
+    assert (refused.ok, refused.outcome, refused.reason) == (False, "vm_version_below_minimum", "VM image 1.5.0 is below the minimum")
+    # The two settings together admit it; each such admission is counted and logged under a name of its own.
+    support.allow_platform_only(monkeypatch)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="kubetee.chutes_evidence"):
+        assert await admit(admissions, source.instances[1]) == evidence.Admission(True, "admitted_platform_only", "VM image 1.5.0")
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [(
+        logging.WARNING,
+        "chutes evidence: instance=instance-1 outcome=admitted_platform_only reason=VM image 1.5.0 gpu=gpu_nonce_bound")]
+    assert (await admit(admissions, source.instances[1])).ok and source.ids() == ["instance-0", "instance-1"]
+    assert admissions.digests.fetches == 0  # such a quote binds no image digest to compare
+    # A workload shown on such a row was not computed by the guest.
+    source.changes["instance-2"] = {"shown_workload": WORKLOAD}
+    assert (await admit(admissions, source.instances[2])).outcome == "workload_unexpected"
+    # An instance on 1.6.0 is admitted as before under the same settings, and counted as such.
+    source.vm_16, source.changes = True, {}
+    assert await admit(admissions_for(source), source.instances[2]) == evidence.Admission(True, "admitted", "VM image 1.6.0")
+    assert evidence.outcome_counts() == {"vm_version_below_minimum": 1, "admitted_platform_only": 1,
+                                         "workload_unexpected": 1, "admitted": 1}
+    # Without the second setting the lower minimum is not accepted, and nothing is admitted under it.
+    monkeypatch.delenv(evidence.PLATFORM_ONLY_ENV)
+    asked = len(source.asked)
+    assert (await admit(admissions_for(source), source.instances[0])).outcome == "verifier_error" and len(source.asked) == asked
+
+
+def withdrawing(source: Any, clock: Clock, **changes: Any) -> tuple[Source, evidence.Admissions]:
+    published = Source(PUBLISHED)
+    return published, admissions_for(source, clock, listed=evidence.PublishedList(fetch=published, clock=clock), **changes)
+
+
+WITHOUT_16 = [entry for entry in PUBLISHED if entry is not support.REFERENCE_16]
+OTHER_16 = support.registers(PUBLISHED[7])  # another host class on VM image 1.6.0, without NVSwitches
+
+
+async def test_an_admitted_instance_whose_measurement_leaves_the_list_is_dropped_and_checked_as_new():
+    source, clock = Evidence(), Clock(support.time_now())
+    published, admissions = withdrawing(source, clock)
+    source.changes["instance-2"] = {"registers": OTHER_16}
+    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
+    assert (len(source.asked), published.calls) == (3, 1)
+    published.body = WITHOUT_16  # Chutes withdraws the image two of the instances run
+    clock.advance(evidence.DEFAULT_LIST_MAX_AGE / 2)
+    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
+    assert published.calls == 1  # nothing has been fetched since: the list held is the one in force
+    # The next use past half the age limit fetches the list; from then on the two are not admitted.
+    clock.advance(2)
+    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
+    await idle(admissions.listed)
+    assert published.calls == 2
+    outcomes = [(await admit(admissions, instance)).outcome for instance in source.instances]
+    assert outcomes == ["measurement_not_listed", "measurement_not_listed", "admitted"]
+    # Each was dropped, then asked for evidence again as a new instance, and its quote matched nothing.
+    assert source.ids() == ["instance-0", "instance-1", "instance-2", "instance-0", "instance-1"]
+    assert evidence.outcome_counts() == {"admitted": 3, "measurement_withdrawn": 2, "measurement_not_listed": 2}
+    for wait in (True, False):
+        assert [(await admit(admissions, instance, wait=wait)).ok for instance in source.instances] == [False, False, True]
+    assert len(source.asked) == 5 and published.calls == 2
+    # Listed again, they pass a new evidence check after their retry delay.
+    published.body = PUBLISHED
+    clock.advance(evidence.RETRY_FIRST + 1)
+    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
+    assert len(source.asked) == 7 and evidence.outcome_counts()["admitted"] == 5
+
+
+async def test_an_admitted_instance_whose_vm_image_falls_below_the_minimum_is_dropped(monkeypatch):
+    source, clock = Evidence(), Clock(support.time_now())
+    published, admissions = withdrawing(source, clock)
+    assert (await admit(admissions, source.instances[0])).ok
+    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "1.6.1")
+    assert (await admit(admissions, source.instances[0])).ok  # held to the list in force, not to the setting alone
+    clock.advance(evidence.DEFAULT_LIST_MAX_AGE + 1)
+    assert (await admit(admissions, source.instances[0])).outcome == "vm_version_below_minimum"
+    assert evidence.outcome_counts() == {"admitted": 1, "measurement_withdrawn": 1, "vm_version_below_minimum": 1}
+
+
+async def test_without_a_list_within_the_age_limit_nothing_is_admitted_and_admitted_instances_do_not_count():
+    source, clock = Evidence(instances=4), Clock(support.time_now())
+    published, admissions = withdrawing(source, clock)
+    known, new = source.instances[:3], source.instances[3]
+    assert all([(await admit(admissions, instance)).ok for instance in known])
+    published.failure = httpx.ConnectError("no route")
+    limit = evidence.DEFAULT_LIST_MAX_AGE
+    # A fetch ahead of the limit that fails: the list held is still in force.
+    clock.advance(limit / 2 + 1)
+    assert all([(await admit(admissions, instance)).ok for instance in known])
+    await idle(admissions.listed)
+    assert published.calls == 2
+    # Past the limit, with the fetch still failing: admitted instances do not count, and no new one is admitted.
+    clock.advance(limit / 2)
+    for instance in known:
+        admission = await admit(admissions, instance)
+        assert (admission.ok, admission.outcome) == (False, "measurements_unavailable")
+    refused = await admit(admissions, new)
+    assert (refused.ok, refused.outcome, refused.reason) == (False, "measurements_unavailable", "ConnectError")
+    assert len(source.asked) == 3 and published.calls == 3  # no guest was asked; one fetch within the minute
+    # A use that does not wait for checks does not wait for the list either: it starts the fetch and answers.
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    published.gate = asyncio.Event()
+    answers = await asyncio.wait_for(asyncio.gather(*(admit(admissions, instance, wait=False) for instance in known)), 1)
+    assert [answer.outcome for answer in answers] == ["measurements_unavailable"] * 3
+    await asyncio.sleep(0)
+    assert published.calls == 4
+    # Once the list is fetched, the same admissions count again without a new evidence request.
+    published.failure = None
+    published.gate.set()
+    await idle(admissions.listed)
+    assert all([(await admit(admissions, instance, wait=False)).ok for instance in known])
+    assert len(source.asked) == 3
+    clock.advance(evidence.RETRY_FIRST + 1)
+    assert (await admit(admissions, new)).ok and source.ids()[3:] == ["instance-3"]
+    assert evidence.outcome_counts() == {"admitted": 4, "measurements_unavailable": 1}
 
 
 async def test_a_list_that_cannot_be_fetched_admits_no_instance_and_asks_none_for_evidence():
@@ -1129,9 +1365,10 @@ async def test_one_log_line_per_instance_and_outcome_with_nothing_but_id_outcome
     lines = [record.getMessage() for record in caplog.records]
     assert lines[0] == "chutes evidence: measurement list fetched: entries=10 unreadable=0"  # once, at the first check
     assert sorted(lines[1:]) == sorted([
-        "chutes evidence: instance=instance-0 outcome=admitted reason=VM image 1.5.0 gpu=gpu_nonce_bound",
+        "chutes evidence: image digest list fetched: chutes=1",
+        "chutes evidence: instance=instance-0 outcome=admitted reason=VM image 1.6.0 gpu=gpu_nonce_bound",
         "chutes evidence: instance=instance-1 outcome=measurement_not_listed reason=MRTD and RTMRs are not in the published measurement list gpu=gpu_not_checked",
-        "chutes evidence: instance=instance-2 outcome=admitted reason=VM image 1.5.0 gpu=gpu_arch_mismatch",
+        "chutes evidence: instance=instance-2 outcome=admitted reason=VM image 1.6.0 gpu=gpu_arch_mismatch",
     ])
     assert evidence.outcome_counts() == {"admitted": 2, "measurement_not_listed": 1}
     assert evidence.gpu_outcome_counts() == {"gpu_nonce_bound": 1, "gpu_not_checked": 1, "gpu_arch_mismatch": 1}
@@ -1239,16 +1476,19 @@ async def test_the_published_lists_are_fetched_from_chutes_api_without_a_key(net
 
 
 @pytest.mark.parametrize("vm_16", [False, True])
-async def test_the_whole_check_over_the_wire(network, vm_16):
+async def test_the_whole_check_over_the_wire(network, vm_16, monkeypatch):
     """Evidence, the measurement list and (on 1.6.0) the image digests, each fetched as the module fetches them."""
     network.vm_16 = vm_16
+    if not vm_16:
+        support.allow_platform_only(monkeypatch)
     admissions = evidence.Admissions(verify_quote=support.shell_quote_verifier, wait=5.0)
     assert network.requests == []  # constructing it fetches nothing
     for instance in network.instances:
         listed = evidence.Instance(CHUTE_ID, instance.instance_id, instance.e2e_pubkey,
                                    network.config_ids[instance.instance_id], network.chute_version)
         admission = await admissions.check(listed, api_key=API_KEY, wait=True)
-        assert admission == evidence.Admission(True, "admitted", "VM image 1.6.0" if vm_16 else "VM image 1.5.0")
+        assert admission == (evidence.Admission(True, "admitted", "VM image 1.6.0") if vm_16 else
+                             evidence.Admission(True, "admitted_platform_only", "VM image 1.5.0"))
     assert network.calls == {"models": 0, "discovery": 0, "invoke": 0, "evidence": 3, "plain": 0, "measurements": 1,
                              "digests": 1 if vm_16 else 0, "chute_evidence": 0}
     # The list comes first: a guest is asked for a quote only once it can be judged.

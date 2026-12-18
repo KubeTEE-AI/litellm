@@ -36,7 +36,9 @@ from cryptography.x509.oid import NameOID
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chutes_e2ee_support as support  # noqa: E402
-from chutes_e2ee_support import API_KEY, CHUTE_ID, EVENTS, MODEL, REGISTERS, Clock, FakeChutes, FakeInstance  # noqa: E402
+from chutes_e2ee_support import (  # noqa: E402
+    API_KEY, CHUTE_ID, EVENTS, MODEL, PUBLISHED, REGISTERS, Clock, FakeChutes, FakeInstance,
+)
 
 import kubetee_chutes_e2ee as e2ee  # noqa: E402
 
@@ -55,7 +57,8 @@ def chutes(monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", lambda _transport, request: fake(request))
     monkeypatch.delenv(e2ee.MODE_ENV, raising=False)
     monkeypatch.delenv(e2ee.BYPASS_ENV, raising=False)
-    monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV, raising=False)
+    for name in (evidence.MIN_VM_VERSION_ENV, evidence.PLATFORM_ONLY_ENV, evidence.LIST_MAX_AGE_ENV):
+        monkeypatch.delenv(name, raising=False)
     # The shared quote module arrives with another change: by default a test runs as in a tree without it, and
     # the quote is read, not verified. Tests of the real module say so (support.with_real_quote_module).
     support.without_quote_module(monkeypatch)
@@ -671,6 +674,51 @@ async def test_a_large_answer_is_opened_off_the_event_loop_and_served(chutes, mo
     await checked()
 
 
+async def test_a_large_stream_chunk_is_decrypted_off_the_event_loop_and_served(chutes, monkeypatch):
+    in_thread: list[tuple[str, int]] = []
+    to_thread = asyncio.to_thread
+
+    async def spy(function: Any, *args: Any) -> Any:
+        in_thread.append((function.__name__, len(args[0])))
+        return await to_thread(function, *args)
+    monkeypatch.setattr(e2ee.asyncio, "to_thread", spy)
+    large = secrets.token_urlsafe(e2ee.OFF_LOOP_FROM)  # one chunk whose relay event is past the threshold
+    chutes.events = [support.chunk({"role": "assistant", "content": ""}, support.usage(0)),
+                     support.chunk({"content": large}, support.usage(1)),
+                     support.chunk({"content": "-END"}, support.usage(2)),
+                     support.chunk({}, support.usage(3), finish="stop"), "data: [DONE]", "\n\n"]
+    response, data = await send(transport(), {**BODY, "stream": True})
+    assert response.status_code == 200 and data == "".join(chutes.events).encode()
+    # Only the event of the large chunk went to a worker thread; the small ones were handled in place.
+    assert [name for name, _ in in_thread] == ["_event"] and in_thread[0][1] >= e2ee.OFF_LOOP_FROM
+    assert e2ee.outcome_counts() == {"served_unadmitted": 1}
+    await checked()
+
+
+async def test_the_stream_decryptor_gives_the_same_events_in_place_and_off_the_loop():
+    response_key = e2ee.new_response_key()
+    public = base64.b64encode(response_key.public_key().public_bytes_raw()).decode()
+    events = [support.chunk({"content": "z" * e2ee.OFF_LOOP_FROM}, support.usage(1)),
+              support.chunk({"content": "tail"}, support.usage(2)), "data: [DONE]", "\n\n"]
+    lines = b"".join(FakeInstance.stream(events, public))
+    for size in (97, 65536, len(lines)):
+        in_place, off_loop = e2ee.StreamDecryptor(response_key), e2ee.StreamDecryptor(response_key)
+        first: list[bytes] = []
+        second: list[bytes] = []
+        for piece in support.pieces(lines, size):
+            first += in_place.feed(piece)
+            second += await off_loop.feed_off_loop(piece)
+        assert first == second and b"".join(first) == "".join(events[:3]).encode() + b"\n\n"
+        assert in_place.done and off_loop.done
+    # A relay event past the size limit is refused before its line end arrives, on both paths.
+    for feed in (e2ee.StreamDecryptor(response_key).feed, e2ee.StreamDecryptor(response_key).feed_off_loop):
+        with pytest.raises(e2ee.EncryptedStreamFailed) as raised:
+            result = feed(b"data: " + b"x" * (e2ee.MAX_EVENT_BYTES + 1))
+            if asyncio.iscoroutine(result):
+                await result
+        assert raised.value.outcome == "stream_error" and "larger than the limit" in raised.value.reason
+
+
 def test_an_answer_is_opened_within_the_limit_it_is_given():
     response_key = e2ee.new_response_key()
     public = base64.b64encode(response_key.public_key().public_bytes_raw()).decode()
@@ -984,9 +1032,9 @@ async def test_record_serves_at_once_and_counts_the_evidence_check(chutes, caplo
     # One evidence request per instance, each with a nonce of its own and the row's key; none is repeated.
     assert sorted(chutes.evidence_asked) == ["instance-0", "instance-1", "instance-2"]
     assert len(set(chutes.evidence_nonces)) == 3 and all(evidence.HEX64.fullmatch(nonce) for nonce in chutes.evidence_nonces)
-    assert chutes.calls["measurements"] == 1 and chutes.calls["digests"] == 0 and chutes.calls["chute_evidence"] == 0
+    assert chutes.calls["measurements"] == 1 and chutes.calls["digests"] == 1 and chutes.calls["chute_evidence"] == 0
     assert evidence.outcome_counts() == {"admitted": 3}
-    assert "outcome=admitted reason=VM image 1.5.0" in caplog.text and "gpu=gpu_nonce_bound" in caplog.text
+    assert "outcome=admitted reason=VM image 1.6.0" in caplog.text and "gpu=gpu_nonce_bound" in caplog.text
 
 
 async def test_record_serves_over_the_encrypted_route_when_every_evidence_check_fails(chutes, caplog):
@@ -1095,11 +1143,76 @@ async def test_enforce_refuses_a_1_6_instance_whose_workload_is_not_the_one_list
     assert evidence.outcome_counts() == {outcome: 3} and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
 
 
-async def test_enforce_refuses_an_image_below_the_minimum_setting(chutes, monkeypatch):
-    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "1.6.0")
-    response, data = await send(transport(e2ee.ENFORCE))  # the instances run 1.5.0, which Chutes lists
+async def test_enforce_refuses_instances_on_a_vm_image_before_1_6_unless_platform_only_is_allowed(chutes, monkeypatch):
+    chutes.vm_16 = False  # the instances run 1.5.0, which Chutes lists and whose quote names no chute
+    response, data = await send(transport(e2ee.ENFORCE))
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
     assert evidence.outcome_counts() == {"vm_version_below_minimum": 3} and chutes.calls["invoke"] == 0
+    # A lower minimum alone is not accepted: nothing is admitted and no guest is asked for a quote.
+    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "1.4.0")
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(verify_quote=support.shell_quote_verifier))
+    response, data = await send(transport(e2ee.ENFORCE))
+    assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
+    assert evidence.outcome_counts() == {"vm_version_below_minimum": 3, "verifier_error": 3}
+    assert chutes.calls["evidence"] == 3 and chutes.calls["invoke"] == 0
+    # With the platform-only setting as well they are served, and each admission is counted under its own name.
+    support.allow_platform_only(monkeypatch)
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(verify_quote=support.shell_quote_verifier))
+    for _ in range(4):
+        assert (await send(transport(e2ee.ENFORCE)))[0].status_code == 200
+    await checked()
+    assert evidence.outcome_counts()["admitted_platform_only"] == 3 and "admitted" not in evidence.outcome_counts()
+    assert e2ee.outcome_counts()["served"] == 4 and chutes.calls["digests"] == 0
+
+
+async def test_enforce_stops_using_an_instance_whose_measurement_chutes_withdraws(chutes, monkeypatch):
+    clock = Clock()
+    admissions = evidence.Admissions(verify_quote=support.shell_quote_verifier,
+                                     listed=evidence.PublishedList(clock=clock))
+    monkeypatch.setattr(evidence, "ADMISSIONS", admissions)
+    chutes.evidence_rows = {"instance-2": {"registers": support.registers(PUBLISHED[7])}}  # another 1.6.0 host class
+    link = transport(e2ee.ENFORCE, discovery=e2ee.Discovery(clock=clock))
+    for _ in range(12):
+        assert (await send(link))[0].status_code == 200
+    await checked()
+    assert set(chutes.invoked) == {"instance-0", "instance-1", "instance-2"} and chutes.calls["measurements"] == 1
+    # Chutes withdraws the image two of the three run. Once the list has been read again, at the latest one age
+    # limit later, those two get no request: they were dropped and their new evidence matches nothing.
+    chutes.measurements = [entry for entry in PUBLISHED if entry is not support.REFERENCE_16]
+    clock.advance(evidence.DEFAULT_LIST_MAX_AGE + 1)
+    del chutes.invoked[:]
+    for _ in range(8):  # one discovery answer carries ten nonces per instance
+        assert (await send(link))[0].status_code == 200
+    assert set(chutes.invoked) == {"instance-2"} and chutes.calls["measurements"] == 2
+    await checked()  # the new checks of the two ran behind the requests, which the third instance served
+    assert evidence.outcome_counts() == {"admitted": 3, "measurement_withdrawn": 2, "measurement_not_listed": 2}
+    assert chutes.calls["evidence"] == 5 and e2ee.outcome_counts() == {"served": 20}
+    # When the list cannot be read at all past the limit, nothing is served: an admission does not outlive it.
+    chutes.measurements_status = 503
+    clock.advance(evidence.DEFAULT_LIST_MAX_AGE + 1)
+    response, data = await send(link)
+    assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
+    assert chutes.calls["evidence"] == 5  # and no guest is asked for a quote that could not be judged
+    chutes.measurements_status = 200
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    assert (await send(link))[0].status_code == 200 and chutes.invoked[-1] == "instance-2"
+
+
+async def test_record_does_not_wait_for_the_measurement_list(chutes, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(
+        verify_quote=support.shell_quote_verifier, listed=evidence.PublishedList(clock=clock)))
+    link = transport(e2ee.RECORD)
+    await send(link)
+    await checked()
+    assert (await send(link))[0].status_code == 200 and e2ee.outcome_counts() == {"served_unadmitted": 1, "served": 1}
+    # Past the age limit the list is fetched in the background: the request that finds it old is served at once
+    # and counted as not admitted; the next one finds the list read and the same admissions in force.
+    clock.advance(evidence.DEFAULT_LIST_MAX_AGE + 1)
+    assert (await send(link))[0].status_code == 200 and e2ee.outcome_counts() == {"served_unadmitted": 2, "served": 1}
+    await asyncio.wait({evidence.ADMISSIONS.listed._task})
+    assert (await send(link))[0].status_code == 200 and e2ee.outcome_counts() == {"served_unadmitted": 2, "served": 2}
+    assert chutes.calls["measurements"] == 2 and chutes.calls["evidence"] == 3
 
 
 @pytest.mark.parametrize("failure", [503, "not json", "empty"])
@@ -1126,7 +1239,7 @@ async def test_enforce_never_encrypts_to_a_key_that_is_not_the_one_in_the_quote(
     for _ in range(20):
         assert (await send(link))[0].status_code == 200
     assert set(chutes.invoked) == {"instance-0", "instance-2"}
-    assert evidence.outcome_counts()["report_data_key_mismatch"] == 1
+    assert evidence.outcome_counts()["report_data_binding_mismatch"] == 1
     # When discovery names only that instance, the request fails.
     chutes.discovery_sample = [chutes.by_id("instance-1")]
     response, data = await send(transport(e2ee.ENFORCE, discovery=e2ee.Discovery()))
@@ -1464,7 +1577,36 @@ def test_the_start_check_matches_the_setting(monkeypatch, caplog):
         e2ee.assert_installed(build)
     monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "1.6.0")
     e2ee.assert_installed(build)
+    # A minimum below 1.6.0 admits instances whose quote names no chute: the gateway does not start with it
+    # unless the platform-only setting is on as well, and then says so at start.
+    for below in ("1.5.0", "1.4.0"):
+        monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, below)
+        with pytest.raises(RuntimeError, match="KUBETEE_CHUTES_MIN_VM_VERSION is below 1.6.0.*KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY=1"):
+            e2ee.assert_installed(build)
+    caplog.clear()
+    monkeypatch.setenv(evidence.PLATFORM_ONLY_ENV, "1")
+    with caplog.at_level(logging.WARNING, logger="kubetee.chutes_e2ee"):
+        e2ee.assert_installed(build)
+    assert ("KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY is on: an instance on a VM image from 1.4.0 and below 1.6.0, whose "
+            "quote names no chute, is admitted as platform-only") in caplog.text
+    monkeypatch.setenv(evidence.PLATFORM_ONLY_ENV, "yes")
+    with pytest.raises(RuntimeError, match="KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY must be 1 or 0"):
+        e2ee.assert_installed(build)
     monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV)
+    with pytest.raises(RuntimeError, match="KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY must be 1 or 0"):
+        e2ee.assert_installed(build)  # also with the default minimum: a setting that does not parse is not ignored
+    monkeypatch.delenv(evidence.PLATFORM_ONLY_ENV)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="kubetee.chutes_e2ee"):
+        e2ee.assert_installed(build)
+    assert "platform-only" not in caplog.text  # off by default
+    # The age limit of the measurement list.
+    monkeypatch.setenv(evidence.LIST_MAX_AGE_ENV, "30")
+    with pytest.raises(RuntimeError, match="KUBETEE_CHUTES_MEASUREMENTS_MAX_AGE_SECONDS must be whole seconds from 120 to 86400"):
+        e2ee.assert_installed(build)
+    monkeypatch.setenv(evidence.LIST_MAX_AGE_ENV, "300")
+    e2ee.assert_installed(build)
+    monkeypatch.delenv(evidence.LIST_MAX_AGE_ENV)
     monkeypatch.setenv(e2ee.BYPASS_ENV, "true")
     with pytest.raises(RuntimeError, match=e2ee.BYPASS_ENV):
         e2ee.assert_installed(build)

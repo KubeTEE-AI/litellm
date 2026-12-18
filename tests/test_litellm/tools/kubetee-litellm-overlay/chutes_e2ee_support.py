@@ -99,6 +99,12 @@ REGISTERS_16 = registers(REFERENCE_16)
 WORKLOAD = {"image_digest": IMAGE_DIGEST, "chute_id": CHUTE_ID, "config_id": CONFIG_ID}
 
 
+def allow_platform_only(monkeypatch: pytest.MonkeyPatch, minimum: str = "1.4.0") -> None:
+    """The two settings that together admit instances on a VM image before 1.6.0, whose quote names no chute."""
+    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, minimum)
+    monkeypatch.setenv(evidence.PLATFORM_ONLY_ENV, "1")
+
+
 def references(entries: list[dict[str, Any]] | None = None) -> evidence.PublishedList:
     """A published list that answers with these entries (the fixture's when none are given) and counts its fetches."""
     async def fetch() -> bytes:
@@ -371,7 +377,7 @@ class FakeChutes:
         self.evidence_gate: Any = None  # an asyncio.Event the evidence route waits for
         self.config_ids = {instance.instance_id: f"launch-config-{index}" for index, instance in enumerate(self.instances)}
         self.chute_version: str | None = CHUTE_VERSION
-        self.vm_16 = False  # True: every instance runs VM image 1.6.0 and its quote binds its workload
+        self.vm_16 = True  # every instance runs VM image 1.6.0 and its quote binds its workload; False: 1.5.0
         self.measurements: Any = PUBLISHED  # the answer of GET /servers/tdx/measurements
         self.measurements_status = 200
         self.published_digests: dict[str, dict[str, str]] = {CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST}}

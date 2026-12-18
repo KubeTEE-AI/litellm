@@ -15,6 +15,17 @@ One setting, ``KUBETEE_CHUTES_E2EE``, three states:
 - ``enforce``: the same, and a request is only ever encrypted to an instance key whose evidence check passed.
   With no such key the request fails.
 
+The evidence check has three settings of its own, read in ``record`` and ``enforce`` and checked at start
+(``kubetee_chutes_evidence`` says what each one means):
+
+- ``KUBETEE_CHUTES_MIN_VM_VERSION`` (default 1.6.0): the lowest Chutes VM image admitted. A value below 1.6.0
+  refuses the start unless the next setting is on.
+- ``KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY`` (default off): admit instances on a VM image below 1.6.0, whose quote
+  names no chute. Logged at start; each such admission is counted as ``admitted_platform_only``.
+- ``KUBETEE_CHUTES_MEASUREMENTS_MAX_AGE_SECONDS`` (default 900): how old Chutes' measurement list may be when
+  an instance is admitted, and how long an admission counts without a newer list that still has its
+  measurement.
+
 **``record`` is not a passive mode.** Only the evidence check is recorded without deciding; the transport is
 switched exactly as in ``enforce``. Turning ``record`` on changes, for every Chutes row tagged ``tee``:
 
@@ -47,8 +58,8 @@ The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/route
    (``config_id``), the chute version it runs (``version``) and ten single-use nonces bound to that instance,
    valid ``nonce_expires_in`` seconds (60). Instances and nonces are kept until they expire; a nonce is taken
    from the pool when it is chosen and never used twice. Discovery is called again only when no usable nonce
-   is left. The evidence check verifies each (instance, key) once and keeps the result: an instance that
-   comes back with another key is checked as new.
+   is left. The evidence check asks each (instance, key) for evidence once and keeps the result for as long
+   as its measurement is on Chutes' list: an instance that comes back with another key is checked as new.
 3. Request: the JSON body as the OpenAI client wrote it, plus ``e2e_response_pk`` (base64 of a fresh ML-KEM-768
    public key for this request), gzip-compressed, then
    ``mlkem_ct(1088) || nonce(12) || ChaCha20-Poly1305(key, nonce, gzip)`` with
@@ -170,8 +181,8 @@ MAX_PLAIN_BYTES: Final = 64 * 1024 * 1024
 MAX_EVENT_BYTES: Final = 8 * 1024 * 1024
 MAX_STREAM_CHUNKS: Final = 1_000_000  # encrypted chunks of one stream; each chunk's nonce is kept until it ends
 FAST_GZIP_FROM: Final = 64 * 1024  # request JSON of this size or more is compressed at level 1
-# A request body or an encrypted answer of this size or more is parsed, compressed and encrypted or decrypted
-# in a worker thread, so megabytes of JSON do not hold the event loop. Below it the work is done in place: a
+# A request body, an encrypted answer or one relay event of a stream of this size or more is parsed,
+# compressed and encrypted or decrypted in a worker thread, so megabytes of JSON do not hold the event loop. Below it the work is done in place: a
 # thread hop per request would tie small requests to whatever else occupies the default executor.
 OFF_LOOP_FROM: Final = 256 * 1024
 # What a small encrypted answer may inflate to while it is opened on the event loop. Compression can hide a
@@ -424,22 +435,45 @@ class StreamDecryptor:
     def __init__(self, response_key: Any) -> None:
         self._response_key: Final = response_key
         self._key: bytes | None = None
-        self._pending = b""
+        self._pending: Final = bytearray()  # relay bytes that have not reached their line end yet
         self._text = ""  # decrypted text that has not reached its line end yet
         self._nonces: Final[set[bytes]] = set()
         self.done = False
 
-    def feed(self, data: bytes) -> list[bytes]:
-        self._pending += data
-        out: list[bytes] = []
-        while True:
-            line, newline, rest = self._pending.partition(b"\n")
-            if not newline:
-                break
-            self._pending = rest
-            self._event(line, out)
+    def _lines(self, data: bytes) -> list[bytes]:
+        """The relay lines that ``data`` completes. Only new bytes are searched for a line end."""
+        self._pending.extend(data)
+        if b"\n" not in data:
+            return []
+        *lines, rest = bytes(self._pending).split(b"\n")
+        self._pending[:] = rest
+        return lines
+
+    def _within_limit(self) -> None:
         if len(self._pending) > MAX_EVENT_BYTES:
             raise EncryptedStreamFailed("stream_error", "a relay event is larger than the limit")
+
+    def feed(self, data: bytes) -> list[bytes]:
+        out: list[bytes] = []
+        for line in self._lines(data):
+            self._event(line, out)
+        self._within_limit()
+        return out
+
+    async def feed_off_loop(self, data: bytes) -> list[bytes]:
+        """``feed``, with every relay event of ``OFF_LOOP_FROM`` bytes or more handled in a worker thread.
+
+        Parsing such an event, decoding and decrypting its chunk and splitting the text would hold the event
+        loop for all other requests. One stream's events are handled one after the other, so the thread is the
+        only one that touches this object while it runs.
+        """
+        out: list[bytes] = []
+        for line in self._lines(data):
+            if len(line) >= OFF_LOOP_FROM:
+                await asyncio.to_thread(self._event, line, out)
+            else:
+                self._event(line, out)
+        self._within_limit()
         return out
 
     def _event(self, line: bytes, out: list[bytes]) -> None:
@@ -855,7 +889,7 @@ class DecryptedStream(httpx.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         try:
             async for data in self._upstream.stream:
-                events = self._decryptor.feed(data)
+                events = await self._decryptor.feed_off_loop(data)
                 if self._decryptor.done:
                     # The answer is complete from here. Counted before the end marker is handed over: the
                     # OpenAI client stops reading at [DONE] and closes the response.
@@ -1237,9 +1271,14 @@ def assert_installed(build_client: Callable[..., Any]) -> None:
     assert_guards()
     self_test()
     try:
-        evidence.minimum_vm_version()  # the published lists are fetched at run time, not here
+        minimum = evidence.minimum_vm_version()  # the published lists are fetched at run time, not here
+        evidence.list_max_age()
+        platform_only = evidence.allow_platform_only()
     except ValueError as error:
         raise RuntimeError(f"kubetee_chutes_e2ee: {error}") from error
+    if platform_only:
+        _log.warning("chutes e2ee: %s is on: an instance on a VM image from %s and below 1.6.0, whose quote names "
+                     "no chute, is admitted as platform-only", evidence.PLATFORM_ONLY_ENV, ".".join(map(str, minimum)))
     if not evidence.quote_verifier_available():
         if mode == ENFORCE:
             raise RuntimeError("kubetee_chutes_e2ee: enforce needs the shared TDX quote module (kubetee_tdx_quote)")

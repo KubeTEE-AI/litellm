@@ -11,16 +11,24 @@ Where the reference values come from. The measurement list (``GET /servers/tdx/m
 digests (``GET /chutes/image_digests``) are fetched from ``api.chutes.ai`` at run time, over TLS 1.3 with the
 public CA roots. They are Chutes' statement of what it has released; they are trusted from Chutes' API and are
 **not** part of what the gateway image measures. What the gateway image does fix is the minimum VM image
-version it accepts (``KUBETEE_CHUTES_MIN_VM_VERSION``, default ``DEFAULT_MIN_VM_VERSION``), so an image below
-it is refused even while Chutes lists it.
+version it accepts (``KUBETEE_CHUTES_MIN_VM_VERSION``, default ``DEFAULT_MIN_VM_VERSION``, 1.6.0), so an
+image below it is refused even while Chutes lists it.
+
+The minimum is 1.6.0 because that is the first VM image whose quote names the workload. Below it the quote
+names no chute, and only discovery says which chute an instance serves; Chutes' own ``verify_chute.py``
+accepts such an instance ("platform-only") only with ``--allow-platform-only``. Here a minimum below 1.6.0
+is refused at start unless ``KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY=1`` is also set. That setting is off by
+default, is logged at start, and each instance admitted under it is counted and logged as
+``admitted_platform_only``. With the defaults an instance not yet upgraded to 1.6.0 is refused
+(``vm_version_below_minimum``).
 
 What a pass states: a TDX guest whose launch measurements are on Chutes' list, at or above the minimum VM
 image version, produced a quote over the gateway's nonce and this key, and signed the evidence with a key the
-same quote binds. On VM image 1.6.0 or later the same quote also binds the pod's workload: the chute asked
-for, the launch config discovery lists for the instance, and the registry digest of the container image,
-which equals the one Chutes publishes for the instance's chute version. What it does not state: what that
-container image does (Chutes' images are not reproducible and a chute's code is delivered at start), and,
-below 1.6.0, which chute or model the guest serves at all.
+same quote binds; and the same quote binds the pod's workload: the chute asked for, the launch config
+discovery lists for the instance, and the registry digest of the container image, which equals the one Chutes
+publishes for the instance's chute version. What it does not state: what that container image does (Chutes'
+images are not reproducible and a chute's code is delivered at start). A platform-only admission states the
+first sentence only, not which chute or model the guest serves.
 
 What is checked, per instance, on the answer of
 ``GET https://api.chutes.ai/instances/{instance_id}/evidence?nonce=<64 hex>`` (with the row's key, as discovery
@@ -37,14 +45,17 @@ is; a fresh nonce of the gateway's own):
    ``KUBETEE_CHUTES_TCB_POLICY`` the status must be ``UpToDate`` with no Intel advisory.
 5. REPORTDATA binds the evidence signing key: bytes 32..64 equal the SHA-256 of the certificate's DER
    ``SubjectPublicKeyInfo``.
-6. MRTD and RTMR0..RTMR3 equal one entry of the published list. The list is kept in memory and fetched again
-   at most once per ``REFERENCE_REFETCH`` seconds, and only when a quote matches no entry of the copy held. A
-   list that cannot be fetched, or does not parse, admits nothing.
+6. MRTD and RTMR0..RTMR3 equal one entry of the published list, in a copy no older than
+   ``KUBETEE_CHUTES_MEASUREMENTS_MAX_AGE_SECONDS`` (default 900). The list is kept in memory and fetched again
+   when the copy reaches that age, ahead of it (from half of it) while requests come in, and when a quote
+   matches no entry of the copy held; in every case at most once per ``REFERENCE_REFETCH`` seconds. A list
+   that cannot be fetched, or does not parse, admits nothing once the copy held has reached the limit.
 7. The matched entry's VM image version is at or above the minimum. The version is taken from the matched
    entry, which the hardware signed for, never from the shape of the evidence.
 8. REPORTDATA bytes 0..32. With ``n = SHA-256(UTF-8(nonce hex + e2e_pubkey base64))``, the key exactly as
    discovery returned it:
-   - VM image below 1.6.0: the bytes equal ``n``, and the row carries no ``workload``.
+   - VM image below 1.6.0 (platform-only, admitted only with the setting above): the bytes equal ``n``, and
+     the row carries no ``workload``.
    - VM image 1.6.0 or later: the row carries ``workload``, and the bytes equal
      ``SHA-256(n || d || c || k || g || s)`` with ``d`` the 32 bytes of ``workload.image_digest``,
      ``c = SHA-256(workload.chute_id)``, ``k = SHA-256(workload.config_id)``,
@@ -60,12 +71,25 @@ Supplemental, recorded and never part of the decision: the GPU evidence (count w
 ``n``). The GPU's and the NVSwitch's own signatures, certificate chains and reference measurements are not
 verified here.
 
-An instance is verified once. Its key is created inside the guest at start and does not change, so an
-admission of (instance, key) is kept for the life of the process (the least recently used leave beyond
-``MAX_INSTANCES``) and its evidence is never requested again: each evidence request makes the guest produce a
-fresh quote. An instance that comes back with another key is checked as new. A failed check is repeated on a
-later use, with a growing delay. Evidence requests are bounded per process (``EVIDENCE_PER_MINUTE``,
-``EVIDENCE_CONCURRENCY``) and stop for the stated delay when Chutes rate-limits them.
+An instance's evidence is requested once. Its key is created inside the guest at start and does not change,
+so an admission of (instance, key) is kept (the least recently used leave beyond ``MAX_INSTANCES``) and its
+evidence is not requested again: each evidence request makes the guest produce a fresh quote. An instance that
+comes back with another key is checked as new. A failed check is repeated on a later use, with a growing
+delay. Evidence requests are bounded per process (``EVIDENCE_PER_MINUTE``, ``EVIDENCE_CONCURRENCY``) and stop
+for the stated delay when Chutes rate-limits them.
+
+A use that waits for evidence checks (``enforce``) also waits for a list that is due, up to ``LIST_WAIT``; a
+use that does not (``record``) starts the fetch and is answered from what is held, so the request that finds
+the list past its limit is counted as not admitted and the next one is not.
+
+An admission lasts only while its measurement is published. Every admitted instance is held to each
+measurement list fetched after its admission, without a new evidence request: if its MRTD and RTMRs are no
+longer listed, or the entry is now below the minimum, the admission is dropped (``measurement_withdrawn``) and
+the instance must pass a new evidence check, which a withdrawn measurement fails. And an admission counts
+only while the list it was last held to is within the age limit: if no newer list can be fetched, admitted
+instances answer ``measurements_unavailable`` from that age on, and count again, without new evidence, as soon
+as a list is fetched that still has their measurement. So an image Chutes withdraws stops being used within
+one age limit of requests, and an outage of the list stops admissions rather than extending them.
 
 Log lines and metrics hold an instance id, an outcome and a fixed reason. Never a prompt, an answer, a key or
 an evidence body.
@@ -124,8 +148,14 @@ DIGESTS_PAGE: Final = 1000
 MAX_DIGEST_PAGES: Final = 8
 MAX_DIGESTS_BYTES: Final = 8 * 1024 * 1024  # one page
 REFERENCE_REFETCH: Final = 60.0  # a published list is fetched again at most this often
+LIST_MAX_AGE_ENV: Final = "KUBETEE_CHUTES_MEASUREMENTS_MAX_AGE_SECONDS"
+DEFAULT_LIST_MAX_AGE: Final = 900.0  # an instance is admitted, and stays admitted, on a list no older than this
+MIN_LIST_MAX_AGE: Final = 2 * REFERENCE_REFETCH  # room for the fetch ahead of the limit and one more
+MAX_LIST_MAX_AGE: Final = 86400.0
+LIST_WAIT: Final = 30.0  # the longest one use waits for a fetch of the measurement list; the fetch itself goes on
 MIN_VM_VERSION_ENV: Final = "KUBETEE_CHUTES_MIN_VM_VERSION"
-DEFAULT_MIN_VM_VERSION: Final = "1.4.0"  # the oldest VM image Chutes lists on 2026-12-18
+DEFAULT_MIN_VM_VERSION: Final = "1.6.0"  # the first VM image whose quote names the chute and its container image
+PLATFORM_ONLY_ENV: Final = "KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY"  # off: no minimum below WORKLOAD_FROM is accepted
 WORKLOAD_FROM: Final = (1, 6, 0)  # from this VM image the quote binds the workload
 TCB_POLICY_ENV: Final = "KUBETEE_CHUTES_TCB_POLICY"  # same JSON object as kubetee_tdx_quote's policy; unset: its default
 
@@ -142,9 +172,11 @@ GPU_ARCH: Final = {"h100": "HOPPER", "h200": "HOPPER", "h20": "HOPPER",
 SPDM_GET_MEASUREMENTS: Final = b"\x11\xe0"  # SPDM 1.1 GET_MEASUREMENTS; the 32-byte nonce follows two parameters
 
 ADMITTED: Final = "admitted"
+ADMITTED_PLATFORM_ONLY: Final = "admitted_platform_only"  # on a VM image below 1.6.0: the quote names no chute
 PENDING: Final = "evidence_pending"
 OUTCOMES: Final = (
     ADMITTED,
+    ADMITTED_PLATFORM_ONLY,
     PENDING,  # no result for this instance yet (a check is running, or may not start yet)
     "evidence_fetch_failed",
     "evidence_rate_limited",
@@ -165,7 +197,8 @@ OUTCOMES: Final = (
     "report_data_key_mismatch",  # below VM image 1.6.0: REPORTDATA is not the nonce and this key
     "report_data_binding_mismatch",  # from 1.6.0: REPORTDATA is not the nonce, this key, the workload and the evidence
     "measurement_not_listed",
-    "measurements_unavailable",  # the published list could not be fetched or does not parse
+    "measurements_unavailable",  # no published list within the age limit: not fetched, or it does not parse
+    "measurement_withdrawn",  # an admitted instance whose measurement is no longer on the published list
     "vm_version_below_minimum",
     "workload_missing",  # VM image 1.6.0 or later without a workload
     "workload_unexpected",  # a workload on a VM image that binds none
@@ -241,7 +274,7 @@ def record(instance_id: str, outcome: str, reason: str, gpu: str = "gpu_not_chec
             except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
                 pass
     instance = instance_id if INSTANCE_ID.fullmatch(instance_id) else "-"
-    level = logging.INFO if outcome in (ADMITTED, PENDING) else logging.WARNING
+    level = logging.INFO if outcome in (ADMITTED, PENDING) else logging.WARNING  # platform-only: a warning
     _log.log(level, "chutes evidence: instance=%s outcome=%s reason=%s gpu=%s", instance, outcome, _text(reason), gpu)
 
 
@@ -309,13 +342,41 @@ def vm_version(text: object) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
 
 
+def allow_platform_only() -> bool:
+    """Whether instances on a VM image below 1.6.0 may be admitted. Off unless the setting says ``1`` or ``true``."""
+    raw: Final = (os.environ.get(PLATFORM_ONLY_ENV) or "").strip().lower()
+    if raw in ("", "0", "false"):
+        return False
+    if raw in ("1", "true"):
+        return True
+    raise ValueError(f"{PLATFORM_ONLY_ENV} must be 1 or 0")
+
+
 def minimum_vm_version() -> tuple[int, int, int]:
-    """The lowest VM image version admitted: the setting, else the default. Raises ValueError on a bad setting."""
+    """The lowest VM image version admitted: the setting, else the default. Raises ValueError on a bad setting.
+
+    A value below 1.6.0 is a bad setting unless ``KUBETEE_CHUTES_ALLOW_PLATFORM_ONLY`` is on: the quote of such
+    an instance names no chute, so only discovery says which chute it serves.
+    """
     raw: Final = (os.environ.get(MIN_VM_VERSION_ENV) or "").strip() or DEFAULT_MIN_VM_VERSION
     match: Final = _MIN_VERSION.fullmatch(raw)
     if match is None:
         raise ValueError(f"{MIN_VM_VERSION_ENV} is not a version of the form 1.6.0")
-    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+    minimum: Final = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    if minimum < WORKLOAD_FROM and not allow_platform_only():
+        raise ValueError(f"{MIN_VM_VERSION_ENV} is below 1.6.0, where the quote binds no workload; "
+                         f"{PLATFORM_ONLY_ENV}=1 is needed to admit such instances")
+    return minimum
+
+
+def list_max_age() -> float:
+    """Seconds a fetched measurement list may be used: the setting, else the default. ValueError on a bad one."""
+    raw: Final = (os.environ.get(LIST_MAX_AGE_ENV) or "").strip()
+    if raw == "":
+        return DEFAULT_LIST_MAX_AGE
+    if not re.fullmatch(r"\d{1,6}", raw) or not MIN_LIST_MAX_AGE <= int(raw) <= MAX_LIST_MAX_AGE:
+        raise ValueError(f"{LIST_MAX_AGE_ENV} must be whole seconds from {int(MIN_LIST_MAX_AGE)} to {int(MAX_LIST_MAX_AGE)}")
+    return float(raw)
 
 
 # --- the published measurement list ---------------------------------------------------------------------------
@@ -407,66 +468,113 @@ async def fetch_measurements() -> bytes:
 
 
 class PublishedList:
-    """The measurement list, fetched at run time and kept.
+    """The measurement list, fetched at run time and used for at most ``max_age`` seconds.
 
-    Fetched when none is held, and again when a quote matches no entry of the copy held, at most once per
-    ``REFERENCE_REFETCH`` seconds. A fetch that fails admits nothing: the quote that asked for it is refused.
+    Fetched when none is held or the copy held is older than the limit; ahead of the limit, from half of it,
+    while requests come in; and when a quote matches no entry of the copy held. In every case at most once per
+    ``REFERENCE_REFETCH`` seconds, and one fetch at a time. A list that cannot be fetched, or does not parse,
+    replaces nothing: the copy held serves until it reaches the limit, and from then on nothing is admitted.
     """
 
     def __init__(self, fetch: Callable[[], Awaitable[bytes]] = fetch_measurements,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 max_age: Callable[[], float] = list_max_age) -> None:
         self._fetch: Final = fetch
         self._clock: Final = clock
-        self._lock: Final = LoopLock()
+        self._max_age: Final = max_age
         self.clear()
 
     def clear(self) -> None:
         self._held: References | None = None
+        self._fetched_at = float("-inf")
         self._attempted_at = float("-inf")
         self._failure: Rejected | None = None
+        self._task: asyncio.Task[None] | None = None
         self.fetches = 0
+        self.serial = 0  # the number of the copy held: one more with every list fetched
+
+    def in_force(self, fetched_at: float) -> bool:
+        """Whether a list fetched at that time is within the age limit. A limit that does not parse: never."""
+        try:
+            return self._clock() - fetched_at <= self._max_age()
+        except ValueError:
+            return False
+
+    @property
+    def fresh(self) -> bool:
+        return self._held is not None and self.in_force(self._fetched_at)
+
+    def snapshot(self) -> tuple[References | None, int, float]:
+        """The copy held, its number and when it was fetched."""
+        return self._held, self.serial, self._fetched_at
+
+    def refresh(self) -> asyncio.Task[None] | None:
+        """The fetch running on this loop, a new one where one may start, else None."""
+        loop: Final = asyncio.get_running_loop()
+        task: Final = self._task
+        if task is not None and not task.done() and not task.get_loop().is_closed():
+            return task if task.get_loop() is loop else None
+        if self._clock() - self._attempted_at < REFERENCE_REFETCH:
+            return None
+        self._attempted_at = self._clock()
+        self._task = loop.create_task(self._refetch())
+        return self._task
 
     async def _refetch(self) -> None:
-        """One fetch, under the lock. Raises ``Rejected`` when it fails or when one ran too recently."""
-        if self._clock() - self._attempted_at < REFERENCE_REFETCH:
-            if self._held is None or self._failure is not None:
-                failure: Final = self._failure or Rejected("measurements_unavailable", "no measurement list yet")
-                raise Rejected("measurements_unavailable", failure.reason)
-            raise Rejected("measurement_not_listed", "MRTD and RTMRs are not in the published measurement list")
-        self._attempted_at = self._clock()
+        """One fetch. It does not raise: a failure is kept for those who asked."""
         self.fetches += 1
         try:
-            self._held = References.parse(await self._fetch())
+            held = References.parse(await self._fetch())
         except Rejected as error:
-            self._failure = error
-            raise Rejected("measurements_unavailable", error.reason) from error
+            self._failure = Rejected("measurements_unavailable", error.reason)
         except Exception as error:  # noqa: BLE001 -- a fetch that fails in any way admits nothing
             self._failure = Rejected("measurements_unavailable", type(error).__name__)
-            raise Rejected("measurements_unavailable", type(error).__name__) from error
-        self._failure = None
-        _log.info("chutes evidence: measurement list fetched: entries=%d unreadable=%d", len(self._held), self._held.skipped)
+        else:
+            self._held, self._fetched_at, self._failure = held, self._clock(), None
+            self.serial += 1
+            _log.info("chutes evidence: measurement list fetched: entries=%d unreadable=%d", len(held), held.skipped)
+            return
+        _log.warning("chutes evidence: measurement list not fetched: reason=%s", _text(self._failure.reason))
+
+    async def _refreshed(self) -> None:
+        """Wait for one fetch, where one runs or may start, up to ``LIST_WAIT``.
+
+        The fetch is a task of its own: it goes on when the one waiting gives up or is cancelled.
+        """
+        task: Final = self.refresh()
+        if task is not None:
+            await asyncio.wait({task}, timeout=LIST_WAIT)
+
+    async def current(self) -> References:
+        """The list, no older than the limit. ``measurements_unavailable`` when there is none."""
+        if not self.fresh:
+            await self._refreshed()
+        held: Final = self._held
+        if held is None or not self.in_force(self._fetched_at):
+            raise Rejected("measurements_unavailable", self._failure.reason if self._failure is not None else (
+                "no measurement list yet" if held is None else "the measurement list held is older than the limit"))
+        try:
+            if self._clock() - self._fetched_at > self._max_age() / 2:
+                self.refresh()  # ahead of the limit, so that one failed fetch does not stop admissions
+        except ValueError:
+            pass
+        return held
 
     async def ensure(self) -> None:
         """Hold a list before an instance is asked for evidence: without one its quote could not be judged."""
-        if self._held is not None:
-            return
-        async with self._lock.get():
-            if self._held is None:
-                await self._refetch()
+        await self.current()
 
     async def match(self, mrtd: str, rtmrs: tuple[str, str, str, str]) -> Reference:
-        held: Final = self._held
-        reference = held.match(mrtd, rtmrs) if held is not None else None
-        if reference is not None:
-            return reference
-        async with self._lock.get():
-            if self._held is not None and self._held is not held:  # fetched while this one waited
-                reference = self._held.match(mrtd, rtmrs)
-                if reference is not None:
-                    return reference
-            await self._refetch()
-            reference = self._held.match(mrtd, rtmrs) if self._held is not None else None
+        held: Final = await self.current()
+        reference = held.match(mrtd, rtmrs)
         if reference is None:
+            await self._refreshed()  # the entry may have been published after the copy held was fetched
+            newer: Final = self._held
+            if newer is not None and newer is not held and self.in_force(self._fetched_at):
+                reference = newer.match(mrtd, rtmrs)
+        if reference is None:
+            if self._failure is not None:
+                raise Rejected("measurements_unavailable", self._failure.reason)
             raise Rejected("measurement_not_listed", "MRTD and RTMRs are not in the published measurement list")
         return reference
 
@@ -936,12 +1044,19 @@ class _State:
     task: asyncio.Task[None] | None = None
     retry_at: float = 0.0  # a failed check is not repeated before
     failures: int = 0
+    measurement: tuple[str, tuple[str, str, str, str]] | None = None  # MRTD and RTMRs of the admitted quote
+    serial: int = 0  # the measurement list the admission was last held to
+    listed_at: float = float("-inf")  # when that list was fetched
 
 
 class Admissions:
-    """Per (chute, instance, key): one evidence check, and its result for as long as the process runs.
+    """Per (chute, instance, key): one evidence check, and its result for as long as its measurement is listed.
 
-    An admitted (instance, key) is never checked again: its evidence is not requested a second time.
+    The evidence of an admitted (instance, key) is not requested a second time. Its admission is held to every
+    measurement list fetched after it: while the measurement is on the list, at or above the minimum VM image
+    version, the admission stands; once it is not, the admission is dropped (``measurement_withdrawn``) and the
+    instance is checked as new. An admission counts only while the list it was last held to is within the age
+    limit: when no newer list can be fetched it answers ``measurements_unavailable`` until one is.
     """
 
     def __init__(self, fetch: Fetch = fetch_evidence, verify_quote: QuoteVerifier = shared_quote_verifier,
@@ -984,9 +1099,42 @@ class Admissions:
         self._states[key] = state
         return state
 
+    def _listed_now(self, state: _State, minimum: tuple[int, int, int]) -> bool:
+        """Hold an admission to the list held now; False when its measurement is not on it or is below the minimum."""
+        held, serial, fetched_at = self.listed.snapshot()
+        reference: Final = held.match(*state.measurement) if held is not None and state.measurement is not None else None
+        if reference is None or reference.vm_version < minimum:
+            return False
+        state.serial, state.listed_at = serial, fetched_at
+        return True
+
+    async def _hold_to_list(self, states: Mapping[str, _State], wait: bool) -> None:
+        """Hold the admitted ones to the list in force; drop those whose measurement left it."""
+        admitted: Final = {instance_id: state for instance_id, state in states.items()
+                           if state.admission is not None and state.admission.ok}
+        if not admitted:
+            return
+        if not wait and not self.listed.fresh:
+            self.listed.refresh()  # a request that does not wait for checks does not wait for the list either
+            return
+        try:
+            await self.listed.current()
+            minimum = self._minimum()
+        except (Rejected, ValueError):
+            return  # nothing to hold them to: each one answers for as long as its own list is within the limit
+        serial: Final = self.listed.serial
+        for instance_id, state in admitted.items():
+            if state.serial == serial or self._listed_now(state, minimum):
+                continue
+            state.admission, state.measurement, state.failures, state.retry_at = None, None, 0, 0.0
+            record(instance_id, "measurement_withdrawn", "the measurement is no longer on the published list")
+
     def _result(self, state: _State) -> Admission:
         if state.admission is not None and state.admission.ok:
-            return state.admission
+            if self.listed.in_force(state.listed_at):
+                return state.admission
+            return Admission(False, "measurements_unavailable",
+                             "admitted on a measurement list older than the limit; no newer one could be fetched")
         if state.task is not None and not state.task.done():
             return Admission(False, PENDING, "the evidence check of this instance is running")
         if state.admission is not None:
@@ -996,11 +1144,13 @@ class Admissions:
     async def check_many(self, instances: list[Instance], *, api_key: str = "", wait: bool) -> dict[str, Admission]:
         """The admission of each instance key, by instance id.
 
-        An instance key that passed is answered from memory: its evidence is not asked for again. For every
-        other one a check is started where one may start. ``wait``: with none admitted, hold until the first
-        check passes, every started check has ended, or the limit is reached.
+        An instance key that passed is answered from memory, once held to the measurement list in force: its
+        evidence is not asked for again. For every other one a check is started where one may start. ``wait``:
+        hold for a measurement list that is due, and, with none admitted, until the first check passes, every
+        started check has ended, or the limit is reached.
         """
         states: Final = {instance.instance_id: self._state(instance) for instance in instances}
+        await self._hold_to_list(states, wait)
         tasks: set[asyncio.Task[None]] = set()
         for instance in instances:
             state = states[instance.instance_id]
@@ -1043,14 +1193,17 @@ class Admissions:
     async def _run(self, state: _State, instance: Instance, api_key: str) -> None:
         nonce: Final = secrets.token_hex(32)
         try:
-            reference, gpu = await self._check(instance, nonce, api_key)
+            reference, gpu, state.measurement, minimum = await self._check(instance, nonce, api_key)
+            if not self._listed_now(state, minimum):  # a list fetched while the rest of the check ran
+                raise Rejected("measurement_withdrawn", "the measurement is no longer on the published list")
         except Rejected as error:
             failure = error
         except Exception as error:  # noqa: BLE001 -- a check never raises into a request
             failure = Rejected("verifier_error", type(error).__name__)
         else:
-            state.admission, state.failures = Admission(True, ADMITTED, f"VM image {_text(reference.version, 32)}"), 0
-            record(instance.instance_id, ADMITTED, state.admission.reason, gpu)
+            outcome: Final = ADMITTED if reference.vm_version >= WORKLOAD_FROM else ADMITTED_PLATFORM_ONLY
+            state.admission, state.failures = Admission(True, outcome, f"VM image {_text(reference.version, 32)}"), 0
+            record(instance.instance_id, outcome, state.admission.reason, gpu)
             return
         state.failures += 1
         state.retry_at = self._clock() + min(RETRY_FIRST * 2 ** min(state.failures - 1, 8), RETRY_MAX)
@@ -1059,11 +1212,12 @@ class Admissions:
         state.admission = Admission(False, failure.outcome, failure.reason)
         record(instance.instance_id, failure.outcome, failure.reason)
 
-    async def _check(self, instance: Instance, nonce: str, api_key: str) -> tuple[Reference, str]:
+    async def _check(self, instance: Instance, nonce: str, api_key: str
+                     ) -> tuple[Reference, str, tuple[str, tuple[str, str, str, str]], tuple[int, int, int]]:
         try:
             minimum = self._minimum()
         except ValueError as error:
-            raise Rejected("verifier_error", "the minimum VM image version setting does not parse") from error
+            raise Rejected("verifier_error", "the minimum VM image version setting is not accepted") from error
         await self.listed.ensure()  # no guest is asked for a quote that could not be judged
         row: Final = parse_json(await self._fetch(instance.instance_id, nonce, api_key), "the evidence answer")
         if not isinstance(row, dict):
@@ -1071,7 +1225,8 @@ class Admissions:
         if row.get("instance_id") != instance.instance_id:
             raise Rejected("evidence_missing", "the evidence answer is not for this instance")
         checked: Final = await check_row(row, nonce, self._clock(), self._verify_quote)
-        return await admit_row(row, checked, instance, nonce, self.listed, self.digests, minimum)
+        reference, gpu = await admit_row(row, checked, instance, nonce, self.listed, self.digests, minimum)
+        return reference, gpu, (checked.quote.mrtd, checked.quote.rtmrs), minimum
 
 
 ADMISSIONS: Final = Admissions()
