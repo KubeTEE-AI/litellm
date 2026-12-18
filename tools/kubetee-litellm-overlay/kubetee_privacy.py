@@ -2880,6 +2880,14 @@ def install_litellm_logging(module: Any) -> None:
             asyncio.get_event_loop_policy().get_event_loop().set_exception_handler(None)
 
 
+async def _close_redpill_receipts() -> None:
+    """Shutdown: stop the RedPill receipt checks and close their fetch client, if that module is loaded."""
+    receipts = sys.modules.get("kubetee_redpill_receipts")
+    if receipts is not None:
+        with contextlib.suppress(Exception):
+            await receipts.shutdown()
+
+
 def install_serving_signal(module: Any) -> None:
     """The proxy app marks the process as serving when its ASGI startup completes."""
     router: Final = getattr(getattr(module, "app", None), "router", None)
@@ -2896,7 +2904,10 @@ def install_serving_signal(module: Any) -> None:
         async with original(app) as state:
             _KNOWN.refresh(force=True)
             mark_serving()
-            yield state
+            try:
+                yield state
+            finally:
+                await _close_redpill_receipts()
 
     router.lifespan_context = _marked(lifespan_context)
 

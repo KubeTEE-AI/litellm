@@ -31,6 +31,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
+import kubetee_redpill_receipts
+
 
 @dataclass(frozen=True, slots=True)
 class PublicUpstream:
@@ -153,7 +155,15 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
         raise ValueError(upstream.error)
     _check_tee_label(upstream, deployment_tags(litellm_params), model)
     context = ssl.create_default_context(cafile=certifi.where())
-    if is_async:
+    if upstream is REDPILL and kubetee_redpill_receipts.mode() != "off":
+        # Captures the exact bytes and the x-receipt-id of each covered exchange and verifies its signed
+        # receipt (kubetee_redpill_receipts, KUBETEE_REDPILL_RECEIPTS=off|observe|enforce, default observe).
+        if is_async:
+            http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
+                verify=context, api_key=api_key))
+        else:
+            http = httpx.Client(transport=kubetee_redpill_receipts.UncoveredSyncTransport(verify=context))
+    elif is_async:
         transport = httpx.AsyncHTTPTransport(verify=context)
         http = httpx.AsyncClient(transport=transport)
     else:
@@ -274,9 +284,12 @@ def apply_redpill_probe_tags() -> bool:
             row_tags = info.get("tags")
             tags = tuple(tag for tag in row_tags if isinstance(tag, str)) if isinstance(row_tags, (list, tuple)) else ()
             token = _PROBE_ROW_TAGS.set(tags)
+            # The server's own probe: its answer never reaches a client, so it fetches no receipt in any mode.
+            probe = kubetee_redpill_receipts.PROBE.set(kubetee_redpill_receipts.SERVER_PROBE)
             try:
                 return await original_run(model, *args, **kwargs)
             finally:
+                kubetee_redpill_receipts.PROBE.reset(probe)
                 _PROBE_ROW_TAGS.reset(token)
         guarded_run._kubetee_probe_tags = True
         health_check._run_model_health_check = guarded_run
@@ -288,7 +301,14 @@ def apply_redpill_probe_tags() -> bool:
             if tags is not None:
                 info = model_params.get("model_info")
                 model_params = {**model_params, "model_info": {**(info if isinstance(info, Mapping) else {}), "tags": list(tags)}}
-            return await original_check(model_params, *args, **kwargs)
+            # Outside the background probe this is a caller's /health/test_connection: its answer goes back to the
+            # caller, so it skips the receipt check in observe only (kubetee_redpill_receipts.CALLER_PROBE).
+            kind = kubetee_redpill_receipts.PROBE.get() or kubetee_redpill_receipts.CALLER_PROBE
+            probe = kubetee_redpill_receipts.PROBE.set(kind)
+            try:
+                return await original_check(model_params, *args, **kwargs)
+            finally:
+                kubetee_redpill_receipts.PROBE.reset(probe)
         guarded_check._kubetee_probe_tags = True
         litellm.ahealth_check = guarded_check
     return True
@@ -597,6 +617,9 @@ def assert_installed() -> None:
     if missing:
         raise RuntimeError(f"redpill_tee: guard not installed in pid {os.getpid()}: {', '.join(missing)}")
     _probe_build_paths()
+    kubetee_redpill_receipts.assert_installed(build_public_upstream_client, {
+        "model_info": {"tags": [REDPILL.origin_tag, "tee"]},
+    })
 
 
 def stamp_charged_usage_cost(response: object) -> None:

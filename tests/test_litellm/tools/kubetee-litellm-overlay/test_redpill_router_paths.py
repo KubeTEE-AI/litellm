@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+# redpill_tee imports its sibling kubetee_redpill_receipts.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay"))
 SPEC = importlib.util.spec_from_file_location(
     "redpill_tee",
     Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay/redpill_tee.py",
