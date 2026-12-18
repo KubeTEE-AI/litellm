@@ -287,9 +287,13 @@ jobs:
           "
 
       - name: Run upstream and overlay regression tests
-        timeout-minutes: 15
-        # One container per overlay test file (whole file, no -k), the
-        # upstream unit selections in their own containers, four at a time.
+        # About twice the measured time. The step last ran in 13 minutes
+        # with the longest file in one container, and that file has grown
+        # since; it now runs in four parts, see the script.
+        timeout-minutes: 30
+        # One container per overlay test file (whole file, no -k; the
+        # longest file in parts that must add up to it), the upstream unit
+        # selections in their own containers, four at a time.
         # The same script runs locally: .github/scripts/kubetee-overlay-tests.sh
         run: .github/scripts/kubetee-overlay-tests.sh
 
