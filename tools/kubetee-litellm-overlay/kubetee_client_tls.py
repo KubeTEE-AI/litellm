@@ -315,7 +315,7 @@ def _header_items(value: object, auth_utils: Any) -> Iterator[tuple[object, obje
     for pair in value:
         if isinstance(pair, str) and len(pair) != 2:
             continue
-        if not isinstance(pair, (list, tuple, Mapping)):
+        if not isinstance(pair, (str, list, tuple, Mapping)):
             return None
         parts = tuple(pair)
         pairs.append((parts[0] if parts else None, parts[1] if len(parts) > 1 else None))
