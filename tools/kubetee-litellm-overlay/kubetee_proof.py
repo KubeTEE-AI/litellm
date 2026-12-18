@@ -85,6 +85,64 @@ RECIPE_REQUEST: Final = "sha256(utf8(jcs({messages,model})))"
 MODE_RESPONSE_BOUND: Final = "response-bound"
 MODE_REQUEST_BOUND: Final = "request-bound"
 
+# A request on a route that is neither chat nor a decision route has no
+# recipe (`proof_route`): the chat request recipe over a missing `messages`
+# would sign {messages: null, model}, one digest for every request on the
+# model (images, videos, and any other route). Such a response gets this error
+# and no proof statement or signature; its evidence headers are unchanged.
+PROOF_ERROR_NO_RECIPE: Final = "proof unavailable: no proof recipe for this route"
+
+
+def has_chat_messages(data: Any) -> bool:
+    """True when the request carries a chat `messages` list, the chat recipes' input."""
+    return isinstance(data, Mapping) and isinstance(data.get("messages"), list)
+
+
+ROUTE_CHAT: Final = "chat"
+# Request paths whose proof uses the chat recipes: OpenAI chat completions
+# under every prefix the proxy serves (/v1, none, /engines/{model},
+# /openai/deployments/{model}) and Anthropic /v1/messages.
+_CHAT_PATH_SUFFIXES: Final = ("/chat/completions", "/v1/messages")
+
+
+def _request_path(data: Mapping[str, Any] | None) -> str | None:
+    server_request = data.get("proxy_server_request") if data is not None else None
+    url = server_request.get("url") if isinstance(server_request, Mapping) else None
+    if isinstance(url, str) and url:
+        return urlsplit(url).path.rstrip("/")
+    return None
+
+
+def proof_route(data: Any, response: Any = None) -> str | None:
+    """The proof recipe of a request: `chat`, `systemone`, `decisions`, or None (no recipe).
+
+    The request URL decides, so the answer is the same before and after the
+    call whatever the body holds at that moment: upstream's image endpoint adds
+    `messages` for its pre-call hook and removes it afterwards, and a client
+    can add a `messages` field to any body. A chat path takes the chat recipe
+    only with a chat `messages` list: without one the recipe would sign
+    {messages: null, model}, one digest for every such request. Without a URL
+    (a hook called directly, not through the proxy) the body shape decides, as
+    before: a decision body, else a chat `messages` list.
+    """
+    request = data if isinstance(data, Mapping) else None
+    decision = decision_route(request, response)
+    if decision is not None:
+        return decision
+    path = _request_path(request)
+    if path is not None:
+        return ROUTE_CHAT if path.endswith(_CHAT_PATH_SUFFIXES) and has_chat_messages(request) else None
+    return ROUTE_CHAT if has_chat_messages(request) else None
+
+
+def has_proof_recipe(data: Any, response: Any = None) -> bool:
+    """True when X-KubeTEE-Proof can be answered with a signed proof (`proof_route` names a recipe).
+
+    The one recipe test: the response hook's proof and the pre-call 429's
+    advice both use it, so the advice never promises a proof the route cannot give.
+    """
+    return proof_route(data, response) is not None
+
 
 def _b64(b: bytes) -> str:
     return base64.b64encode(b).decode("ascii")
@@ -512,7 +570,35 @@ class FreshMintLimiter:
         self._last.clear()
 
 
-def rate_limit_headers(limit: int, window_s: float, retry_after: float | None = None) -> dict[str, str]:
+# The X-KubeTEE-Proof: 1 alternative, as the 429 names it. A route with no
+# proof recipe returns the serving backend's last attestation and
+# X-KubeTEE-Proof-Error, never a signed proof, so its advice says so.
+_ALTERNATIVE_HEADER: Final = "send X-KubeTEE-Proof: 1 to get the last evidence now (uncached proof, no rate limit)"
+_ALTERNATIVE_HEADER_NO_RECIPE: Final = (
+    "send X-KubeTEE-Proof: 1 to get the serving backend's most recent attestation now "
+    "(no rate limit; no signed proof on this route)"
+)
+_ALTERNATIVE_MESSAGE: Final = (
+    "For the last attestation + a proof binding this response to the TEE now, "
+    "send header `X-KubeTEE-Proof: 1` (no rate limit)."
+)
+_ALTERNATIVE_MESSAGE_NO_RECIPE: Final = (
+    "For the serving backend's most recent attestation now, send header "
+    "`X-KubeTEE-Proof: 1` (no rate limit; this route has no signed proof)."
+)
+_ALTERNATIVE_EFFECT: Final = (
+    "returns the most recent hardware attestation of the serving pod + a signature binding "
+    "this response and your request to the attested TEE (uncached proof, no rate limit)"
+)
+_ALTERNATIVE_EFFECT_NO_RECIPE: Final = (
+    "returns the most recent hardware attestation of the serving backend (no rate limit); "
+    "this route has no proof recipe, so no signed proof is returned (X-KubeTEE-Proof-Error)"
+)
+
+
+def rate_limit_headers(
+    limit: int, window_s: float, retry_after: float | None = None, *, proof_recipe: bool = True
+) -> dict[str, str]:
     out = {
         "X-KubeTEE-RateLimit-Limit": str(limit),
         "X-KubeTEE-RateLimit-Window": f"{int(window_s)}s",
@@ -520,39 +606,34 @@ def rate_limit_headers(limit: int, window_s: float, retry_after: float | None = 
             "x-kubetee-nonce (fresh mint) is limited to "
             f"{limit} per {int(window_s)}s per key"
         ),
-        "X-KubeTEE-RateLimit-Alternative": (
-            "send X-KubeTEE-Proof: 1 to get the last evidence now "
-            "(uncached proof, no rate limit)"
-        ),
+        "X-KubeTEE-RateLimit-Alternative": _ALTERNATIVE_HEADER if proof_recipe else _ALTERNATIVE_HEADER_NO_RECIPE,
     }
     if retry_after is not None:
         out["Retry-After"] = str(int(round(retry_after)))
     return out
 
 
-def rate_limit_error(limit: int, window_s: float, retry_after: float) -> dict[str, Any]:
+def rate_limit_error(limit: int, window_s: float, retry_after: float, *, proof_recipe: bool = True) -> dict[str, Any]:
     """The self-documenting 429 body. Names the limit AND the workaround in-band
-    so an agent hitting it needs zero external docs to know what to do next."""
+    so an agent hitting it needs zero external docs to know what to do next.
+
+    `proof_recipe` is `has_proof_recipe` for the refused request: on a route
+    with none, the workaround returns evidence only, and the text says so."""
     return {
         "error": {
             "type": "kubetee_evidence_rate_limited",
             "message": (
                 "X-KubeTEE-Nonce (fresh silicon mint) is limited to "
-                f"{limit} per {int(window_s)}s per key. For the last attestation "
-                "+ a proof binding this response to the TEE now, send header "
-                "`X-KubeTEE-Proof: 1` (no rate limit). Retry the fresh mint after "
-                f"{int(round(retry_after))}s."
+                f"{limit} per {int(window_s)}s per key. "
+                + (_ALTERNATIVE_MESSAGE if proof_recipe else _ALTERNATIVE_MESSAGE_NO_RECIPE)
+                + f" Retry the fresh mint after {int(round(retry_after))}s."
             ),
             "limit": f"{limit}/{int(window_s)}s per key",
             "retry_after_seconds": int(round(retry_after)),
             "use_instead": {
                 "header": "X-KubeTEE-Proof",
                 "value": "1",
-                "effect": (
-                    "returns the most recent hardware attestation of the serving "
-                    "pod + a signature binding this response and your request to "
-                    "the attested TEE (uncached proof, no rate limit)"
-                ),
+                "effect": _ALTERNATIVE_EFFECT if proof_recipe else _ALTERNATIVE_EFFECT_NO_RECIPE,
             },
         }
     }

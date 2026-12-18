@@ -576,14 +576,17 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertEqual((sdk_directory / "site-path.pth").read_text(encoding="utf-8"), "/opt/kubetee-gamma-sdk\n")
 
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt", dockerfile)
+        self.assertIn(
+            "COPY --chmod=0644 gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt", dockerfile
+        )
         install = dockerfile.split("uv pip install --target /opt/kubetee-gamma-sdk", 1)[1].split(
-            "COPY gamma_hotkey_sdk/site-path.pth", 1
+            "COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth", 1
         )[0]
         self.assertIn("--require-hashes", install)
         self.assertIn("--no-deps", install)
         self.assertIn(
-            "COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth",
+            "COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth"
+            " /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth",
             dockerfile,
         )
 

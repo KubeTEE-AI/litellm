@@ -16,8 +16,8 @@
 # BASE_REPOSITORY and DEFAULT_BASE_DIGEST come from the workflow env in CI and
 # default to the Dockerfile's pinned base. Test dependencies go to
 # KUBETEE_TEST_DEPS: a fresh /tmp directory in CI, and locally a cache that is
-# reused while uv.lock, pyproject.toml, the Gamma SDK requirements, the base
-# digest and the uv image are unchanged.
+# reused while uv.lock, pyproject.toml, the Gamma SDK and backend pin
+# requirements, the base digest and the uv image are unchanged.
 set -euo pipefail
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -114,6 +114,9 @@ spec() {
         # Real proxy app and router against a local backend; reads the pinned LiteLLM source for header reads.
         test_kubetee_call_id.py)
           NET=off ;;
+        # Real proxy app and router; the failing row dials a closed loopback port.
+        test_kubetee_fresh_mint_refusal.py)
+          NET=off ;;
         # Reads the installed (pinned) LiteLLM source; imports only kubetee_privacy.
         test_kubetee_privacy_callback_inventory.py)
           NET=off ;;
@@ -122,6 +125,10 @@ spec() {
           NET=off ;;
         # Imports the real proxy with the sitecustomize hook (error text middleware).
         test_kubetee_error_text.py)
+          NET=off ;;
+        # Real router and LiteLLM HTTP clients against local TLS backends; quotes verified with the
+        # pinned library against committed collateral. Nothing leaves the container.
+        test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)
           NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;
@@ -172,7 +179,8 @@ install_dependencies() {
   mkdir -p "$DEPS"
   local key
   key="$({ echo "kubetee-overlay-test-deps 1 $BASE $UV_IMAGE"
-           cat uv.lock pyproject.toml tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt; } | sha256)"
+           cat uv.lock pyproject.toml tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt \
+             tools/kubetee-litellm-overlay/backend_pin/requirements.txt; } | sha256)"
   if [ -d "$DEPS/test-deps" ] && [ "$(cat "$DEPS/.kubetee-key" 2>/dev/null)" = "$key" ]; then
     echo "test dependencies: reusing $DEPS"
   else
@@ -192,6 +200,8 @@ install_dependencies() {
     # Public signature tests use the SDK only in this isolated test target,
     # never as a native application import or core dependency.
     cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"
+    # The quote verification library of kubetee_tdx_quote.py, at the image's pin.
+    cat tools/kubetee-litellm-overlay/backend_pin/requirements.txt >> "$DEPS/requirements.txt"
     docker run --rm \
       --user 0:0 \
       -v "$DEPS/uv:/usr/local/bin/uv:ro" \
