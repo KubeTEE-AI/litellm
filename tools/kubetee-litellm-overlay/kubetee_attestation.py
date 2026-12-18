@@ -72,6 +72,7 @@
 import asyncio
 import base64
 import binascii
+import contextlib
 import datetime
 import hashlib
 import json
@@ -92,6 +93,13 @@ import kubetee_ephemeral
 import kubetee_proof
 
 from litellm.integrations.custom_logger import CustomLogger
+
+# Opt-in backend evidence verification and connection key pinning (kubetee_backend_pin). Loaded only when
+# the gateway sets KUBETEE_BACKEND_PIN; without it the router pre-call step and the evidence path below run
+# exactly as before.
+_BACKEND_PIN: Any = None
+if os.environ.get("KUBETEE_BACKEND_PIN") is not None:
+    import kubetee_backend_pin as _BACKEND_PIN
 
 # kubetee.attestation.v2 only (zero-operator trust). The report_data binds a
 # per-boot in-guest generated key and the possession proof signs the
@@ -500,10 +508,15 @@ async def _fetch_backend_evidence(
     params: dict[str, str] = {"role": _BACKEND_ROLE}
     if nonce:
         params["nonce"] = nonce.lower()
-    async with httpx.AsyncClient(**client_kwargs) as client:
-        resp = await client.get(url, params=params)
-        resp.raise_for_status()
-        return json.loads(resp.content)
+    # With KUBETEE_BACKEND_PIN set, the evidence route is the one deliberate exemption from the connection
+    # key check: this fetch is how a backend's pin set is built, it carries no request content, and the
+    # document it returns is judged by what it proves (kubetee_backend_pin.evidence_fetch_exemption).
+    exemption = _BACKEND_PIN.evidence_fetch_exemption() if _BACKEND_PIN is not None else contextlib.nullcontext()
+    with exemption:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.get(url, params=params)
+            resp.raise_for_status()
+            return json.loads(resp.content)
 
 
 async def _backend_evidence(
@@ -541,6 +554,8 @@ async def _backend_evidence(
         entry["_minted_monotonic"] = time.monotonic()
         entry["_source"] = "fresh-nonce"
         await _observe_backend_evidence(key, entry)  # fresh verify (breaker)
+        if _BACKEND_PIN is not None:
+            _BACKEND_PIN.observe_fresh(api_base, entry, nonce)  # behind the request; records only
         return entry
     entry = _backend_quotes.get(key)
     if entry is not None and (time.monotonic() - entry["_minted_monotonic"]) < _BACKEND_QUOTE_TTL_S:
@@ -2797,12 +2812,28 @@ class KubeTEEAttestationLogger(CustomLogger):
         )
 
     async def async_pre_call_check(self, deployment: dict, parent_otel_span: Any = None) -> dict | None:
-        """Router hop check: a verification stream is not continued on another provider."""
+        """Router hop check: a verification stream is not continued on another provider.
+
+        With KUBETEE_BACKEND_PIN set, also the backend evidence check of this attempt (kubetee_backend_pin).
+        """
         refuse_provider_switch(deployment)
+        if _BACKEND_PIN is not None:
+            await _BACKEND_PIN.check_deployment(deployment)
         return None
 
     def pre_call_check(self, deployment: dict) -> dict | None:
         refuse_provider_switch(deployment)
+        if _BACKEND_PIN is not None:
+            _BACKEND_PIN.check_deployment_sync(deployment)
+        return None
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
+        """With KUBETEE_BACKEND_PIN set: the merged parameters of this provider call (kubetee_backend_pin.check_call).
+
+        Changes nothing in the call; without the setting it returns at once, like the base class.
+        """
+        if _BACKEND_PIN is not None:
+            _BACKEND_PIN.check_call(kwargs)
         return None
 
     async def async_post_call_response_headers_hook(
