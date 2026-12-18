@@ -294,7 +294,13 @@ def apply_redpill_probe_tags() -> bool:
             if tags is not None:
                 info = model_params.get("model_info")
                 model_params = {**model_params, "model_info": {**(info if isinstance(info, Mapping) else {}), "tags": list(tags)}}
-            return await original_check(model_params, *args, **kwargs)
+            # Every health call (the background probe and /health/test_connection both call litellm.ahealth_check)
+            # is a probe: no receipt capture or fetch, in any mode.
+            probe = kubetee_redpill_receipts.PROBE.set(True)
+            try:
+                return await original_check(model_params, *args, **kwargs)
+            finally:
+                kubetee_redpill_receipts.PROBE.reset(probe)
         guarded_check._kubetee_probe_tags = True
         litellm.ahealth_check = guarded_check
     return True

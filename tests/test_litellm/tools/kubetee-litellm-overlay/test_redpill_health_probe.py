@@ -224,6 +224,26 @@ async def test_non_redpill_rows_are_probed_unchanged(redpill_network, monkeypatc
     assert redpill_network == []
 
 
+@pytest.mark.asyncio
+async def test_test_connection_calls_are_marked_as_probes_too(redpill_network, monkeypatch):
+    """/health/test_connection calls litellm.ahealth_check directly, outside the background probe."""
+    import litellm
+
+    receipts = sys.modules["kubetee_redpill_receipts"]
+    marks: list[bool] = []
+
+    async def spy(**kwargs):
+        marks.append(receipts.PROBE.get())
+        return litellm.ModelResponse()
+
+    monkeypatch.setattr(litellm, "acompletion", spy)
+    await litellm.ahealth_check(
+        model_params={"model": "openai/qwen/qwen3.8-27b", "api_base": redpill_tee.TEE_API_BASE, "api_key": "k"},
+        mode="chat",
+    )
+    assert marks == [True] and receipts.PROBE.get() is False
+
+
 def probe_rows_bypassing_registration(*deployments):
     """Rows the registration guard would refuse, handed straight to the probe.
 

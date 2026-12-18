@@ -754,10 +754,13 @@ class AttestationCache:
         earlier = self._retained(named)
         try:
             current = await self.get()
-            if named is not None and named != current.keyset_digest and earlier is None:
-                # A keyset we have not attested: RedPill rotated, or replicas behind tee.redpill.ai serve different
-                # keysets. Attest again (public endpoint, at most once per UNKNOWN_KEYSET_REFRESH seconds).
+            if named is not None and named != current.keyset_digest and (
+                    earlier is None or self._clock() >= earlier.valid_until):
+                # A keyset we have not attested, or whose last attestation is past valid_until: RedPill rotated, or
+                # replicas behind tee.redpill.ai serve different keysets. Attest again (public endpoint, at most
+                # once per UNKNOWN_KEYSET_REFRESH seconds); a fresh attestation of that keyset replaces the kept one.
                 current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
+                earlier = self._retained(named)
         except Rejected:
             # The refresh failed (counted in get). A keyset we attested earlier still covers a request sent while it
             # was current: verify_receipt holds it to valid_until and not_after, as on the success path.

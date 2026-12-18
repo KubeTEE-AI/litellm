@@ -1282,6 +1282,38 @@ async def test_a_receipt_on_an_unknown_keyset_re_attests_once_and_is_counted_as_
     assert outcome == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
 
 
+async def test_two_replicas_with_different_keysets_both_stay_attested():
+    """Replicas A and B behind tee.redpill.ai, each attestation fetch landing on one of them: a kept keyset past
+    its valid_until is attested again (at most once per UNKNOWN_KEYSET_REFRESH), never served stale for an hour."""
+    replica_a, replica_b = synthetic_keyset(not_after=4_000_000_000), synthetic_keyset(not_after=4_000_000_001)
+    landing = iter([replica_a, replica_b, replica_a, replica_b])
+    fetched: list[float] = []
+    now = [1_800_000_000.0]
+
+    async def fetch(nonce: str) -> bytes:
+        fetched.append(now[0])
+        return synthetic_attestation(next(landing), nonce)
+
+    cache = receipts.AttestationCache(fetch=fetch, clock=lambda: now[0])
+    digest = {name: "sha256:" + hashlib.sha256(receipts.jcs(keyset)).hexdigest()
+              for name, keyset in (("a", replica_a), ("b", replica_b))}
+    start = now[0]
+    assert (await cache.for_keyset(digest["a"])).keyset_digest == digest["a"]
+    now[0] = start + 40
+    assert (await cache.for_keyset(digest["b"])).keyset_digest == digest["b"]  # unknown: attested once
+    for offset in (400, 500):  # A's last attestation (t+0) is past valid_until: attest again, not served stale
+        now[0] = start + offset
+        a = await cache.for_keyset(digest["a"])
+        assert a.keyset_digest == digest["a"] and a.valid_until > now[0] and a.current_since == start
+    assert fetched == [start, start + 40, start + 400]  # t+500 reuses the t+400 attestation: no extra fetch
+    now[0] = start + 410  # B is past valid_until, but the last fetch was 10 s ago: within the 30 s limit
+    stale = await cache.for_keyset(digest["b"])
+    assert stale.valid_until < now[0] and len(fetched) == 3
+    now[0] = start + 440
+    fresh = await cache.for_keyset(digest["b"])
+    assert fresh.valid_until > now[0] and len(fetched) == 4
+
+
 async def test_httpx_never_logs_a_receipt_url(caplog):
     caplog.set_level(logging.INFO, logger="httpx")
 
