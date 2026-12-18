@@ -32,8 +32,8 @@
 #     no path is left whose content depends on the order wheels install in;
 #   - nothing here reads the clock, the network beyond hash-pinned wheels, or
 #     an unpinned image.
-ARG BASE_TAG=1.112.7
-ARG BASE_DIGEST=sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478
+ARG BASE_TAG=1.112.9
+ARG BASE_DIGEST=sha256:ce8b88299038cd2edeead957e7dd93612b3598e6b33b41be98d85f91998f0ff9
 FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 
 # The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
@@ -41,8 +41,9 @@ FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 USER root
 
 # CVE-2026-107494, CVE-2026-124709 (OpenSSL) and CVE-2026-143941, -143942,
-# -143943, -143948 (Node.js): from 1.112.7 the base already ships openssl-4.0
-# 4.0.4-r4 with the 4.0.4-r0 libcrypto/libssl and nodejs-26 26.15.0-r1, so the
+# -143943, -143948 (Node.js): from 1.112.7 the base already ships the fixed
+# packages; 1.112.9 has openssl-4.0 4.0.4-r6 with the 4.0.4-r0 libcrypto/libssl
+# and nodejs-26 26.15.1-r0, so the
 # apk backports are gone. Re-adding them would pin older releases than the base
 # has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 

@@ -5045,7 +5045,7 @@ wheels = [
 
 [[package]]
 name = "litellm"
-version = "1.112.7"
+version = "1.112.9"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -5611,17 +5611,17 @@ provides-extras = ["test"]
 
 [[package]]
 name = "litellm-enterprise"
-version = "0.1.89"
+version = "0.1.89.post1"
 source = { editable = "litellm/enterprise" }
 
 [[package]]
 name = "litellm-proxy"
-version = "1.112.7"
+version = "1.112.9"
 source = { editable = "litellm/packaging/litellm-proxy" }
 
 [[package]]
 name = "litellm-proxy-extras"
-version = "0.4.121.post2"
+version = "0.4.121.post3"
 source = { editable = "litellm/proxy-extras" }
 dependencies = [
     { name = "psycopg" },

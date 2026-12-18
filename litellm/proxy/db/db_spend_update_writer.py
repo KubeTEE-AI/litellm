@@ -59,6 +59,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -232,7 +233,7 @@ async def _track_guardrail_usage_of_cost_row(
         )
 
 
-def _is_settle_once_cost_row(payload: SpendLogsPayload) -> bool:
+def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
     """A poll of a job whose cost is charged once, by the first poll that sees it, however often it is polled.
 
     A batch's cost is known only when a retrieve sees it finished (LIT-7048). A video's cost is
@@ -244,13 +245,19 @@ def _is_settle_once_cost_row(payload: SpendLogsPayload) -> bool:
     if payload.get("status") != "success":
         return False
     call_type: Final = payload.get("call_type")
-    request_id: Final = payload["request_id"]
+    request_id: Final = payload.get("request_id")
+    if not isinstance(request_id, str):
+        return False
     if call_type == CallTypes.aretrieve_batch.value:
         return request_id.endswith(BATCH_COST_REQUEST_ID_SUFFIX)
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
 
 
 _COST_CLAIM_FIELDS: Final = frozenset({"request_id", "call_type", "spend", "startTime", "endTime", "status"})
+
+
+def legacy_cost_receipt(payload: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({field: value for field, value in payload.items() if field in _COST_CLAIM_FIELDS})
 
 
 def _cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool) -> Mapping[str, object]:
@@ -270,7 +277,7 @@ def _cost_row_to_write(payload: SpendLogsPayload, disable_spend_logs: bool) -> M
             "accounting_payload": payload["accounting_payload"],
             "accounting_log_disabled": True,
         }
-    return MappingProxyType({field: value for field, value in payload.items() if field in _COST_CLAIM_FIELDS})
+    return legacy_cost_receipt(payload)
 
 
 class _SpendIncrement(TypedDict):
@@ -975,28 +982,32 @@ class DBSpendUpdateWriter:
             )
 
             llm_router: Final = get_llm_router()
-            payload: Final = await get_logging_payload_async(
+            raw_payload: Final = await get_logging_payload_async(
                 kwargs=_SPEND_METADATA_ADAPTER.validate_python(kwargs) if kwargs is not None else None,
                 response_obj=completion_response,
                 start_time=start_time,
                 end_time=end_time,
                 llm_router=llm_router,
             )
-            billable_cost: Final = _billable_cost(response_cost, payload)
+            billable_cost: Final = _billable_cost(response_cost, raw_payload)
             if (
                 proxy_settings.get("disable_responses_id_security") is True
-                and payload["call_type"] in {"aget_responses", "acancel_responses"}
-                and payload["status"] == "success"
+                and raw_payload["call_type"] in {"aget_responses", "acancel_responses"}
+                and raw_payload["status"] == "success"
                 and not billable_cost
             ):
                 return True
-            payload["spend"] = billable_cost or 0.0
-            payload["startTime"] = _iso_timestamp(payload["startTime"])
-            payload["endTime"] = _iso_timestamp(payload["endTime"])
+            raw_payload["spend"] = billable_cost or 0.0
+            raw_payload["startTime"] = _iso_timestamp(raw_payload["startTime"])
+            raw_payload["endTime"] = _iso_timestamp(raw_payload["endTime"])
             if org_id:
-                payload["organization_id"] = org_id
+                raw_payload["organization_id"] = org_id
             if team_id:
-                payload["team_id"] = team_id
+                raw_payload["team_id"] = team_id
+
+            payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
+            )
 
             if use_ledger:
                 from litellm.proxy.spend_tracking.rust_spend_log_rows import LedgerRowInput, ledger_columns
@@ -1206,7 +1217,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         repository: Final = SpendLogsRepository(prisma_client)
         try:
@@ -1918,9 +1930,9 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         agent_id: str | None,
         prisma_client: PrismaClient | None,
-    ):
+    ) -> None:
         try:
-            if agent_id is None or prisma_client is None:
+            if not isinstance(agent_id, str) or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(
