@@ -1,0 +1,4 @@
+# The image is built from `git archive` of this directory (build-image.sh).
+# No line-ending conversion here, on any machine, so the archive has the bytes
+# the commit has and the image digest does not depend on git settings.
+* -text
