@@ -1,4 +1,5 @@
-"""Video create on the proxy: deployment pricing is billed, repeated input_references are sent as files.
+"""Video create on the proxy: deployment pricing is billed, repeated input_references are sent as files;
+the download keeps the headers the gateway set.
 
 Every request goes through the real proxy app, router, video handler and hosted_vllm
 config; only the backend is fake (an httpx MockTransport behind LiteLLM's own
@@ -29,6 +30,11 @@ import litellm
 import litellm.llms.custom_httpx.llm_http_handler as handler_module
 import litellm.llms.hosted_vllm.videos.transformation as hosted_vllm_module
 import litellm.proxy.video_endpoints.endpoints as endpoints_module
+
+# As sitecustomize does in the image: the download routes are wrapped on the
+# module router before proxy_server copies them into the app (include_router).
+videos.install_content_headers(endpoints_module)
+
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -62,6 +68,18 @@ class CostCapture(CustomLogger):
 CAPTURE = CostCapture()
 
 
+class HeaderHook(CustomLogger):
+    """A response-header callback, as kubetee_attestation's evidence and proof headers are."""
+
+    async def async_post_call_response_headers_hook(
+        self, data, user_api_key_dict, response, request_headers=None, litellm_call_info=None
+    ):
+        return {"X-KubeTEE-Unit-Evidence": f"for {data.get('video_id', 'create')}"}
+
+
+HEADER_HOOK = HeaderHook()
+
+
 class FakeBackend:
     """vLLM-Omni's create answer; records every request the gateway sends.
 
@@ -76,6 +94,8 @@ class FakeBackend:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         request.read()
         self.requests.append(request)
+        if request.method == "GET" and request.url.path.endswith("/content"):
+            return httpx.Response(200, content=MP4, headers={"content-type": "video/mp4"})
         fields = {name: body.decode() for name, filename, _, body in _parts(request) if filename is None}
         return httpx.Response(
             200,
@@ -762,6 +782,86 @@ def test_reference_upload_survives_a_deep_copy_and_never_prints_its_bytes():
     assert str(upload) == repr(upload)
 
 
+# --- download headers --------------------------------------------------------
+
+
+async def _download(path: str) -> httpx.Response:
+    transport = httpx.ASGITransport(app=proxy_server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+        return await client.get(path, headers={"Authorization": f"Bearer {MASTER_KEY}"})
+
+
+def _app_content_route(path: str):
+    return next(route for route in proxy_server.app.routes if getattr(route, "path", None) == path)
+
+
+async def _created_video_id(gateway) -> str:
+    created = await _create(FORM)
+    assert created.status_code == 200, created.text
+    assert created.headers["x-kubetee-unit-evidence"] == "for create"
+    return created.json()["id"]
+
+
+@pytest.mark.parametrize("prefix", ["/v1", ""])
+async def test_the_download_carries_the_gateway_headers(installed, gateway, monkeypatch, prefix):
+    monkeypatch.setattr(litellm, "callbacks", [gateway.capture, HEADER_HOOK])
+    video_id = await _created_video_id(gateway)
+
+    response = await _download(f"{prefix}/videos/{video_id}/content")
+
+    assert response.status_code == 200, response.text
+    assert response.content == MP4
+    # The download's own headers are kept ...
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.headers["content-length"] == str(len(MP4))
+    assert response.headers["content-disposition"] == f"attachment; filename=video_{video_id}.mp4"
+    # ... and every header the gateway set on the injected response is added, once.
+    assert response.headers.get_list("x-kubetee-unit-evidence") == [f"for {video_id}"]
+    assert response.headers.get_list("x-litellm-call-id") != []
+    assert len(response.headers.get_list("content-type")) == 1
+
+
+async def test_upstream_download_drops_the_gateway_headers(installed, gateway, monkeypatch):
+    """Upstream's video_content returns its own Response, so FastAPI drops the injected headers.
+
+    When this fails after a base bump, upstream keeps the headers itself (it no
+    longer returns its own Response, or merges them): drop patch 4 of kubetee_videos.
+    """
+    monkeypatch.setattr(litellm, "callbacks", [gateway.capture, HEADER_HOOK])
+    video_id = await _created_video_id(gateway)
+    route = _app_content_route("/v1/videos/{video_id}/content")
+    monkeypatch.setattr(route.dependant, "call", route.endpoint.__wrapped__)
+
+    response = await _download(f"/v1/videos/{video_id}/content")
+
+    assert response.status_code == 200, response.text
+    assert response.content == MP4
+    assert response.headers["content-type"] == "video/mp4"
+    assert "x-kubetee-unit-evidence" not in response.headers
+    assert "x-litellm-call-id" not in response.headers
+
+
+def test_injected_headers_never_replace_the_downloads_own():
+    from starlette.responses import Response
+
+    returned = Response(content=MP4, media_type="video/mp4", headers={"Content-Disposition": "attachment"})
+    injected = Response()
+    injected.headers.update({"content-type": "application/json", "content-disposition": "inline", "x-a": "1"})
+    injected.headers.append("content-length", "0")
+    injected.headers.append("x-b", "1")
+    injected.headers.append("x-b", "2")
+
+    assert videos.with_injected_headers(returned, injected) is returned
+    assert returned.headers["content-type"] == "video/mp4"
+    assert returned.headers.getlist("content-length") == [str(len(MP4))]
+    assert returned.headers.getlist("content-disposition") == ["attachment"]
+    assert returned.headers["x-a"] == "1"
+    assert returned.headers.getlist("x-b") == ["1", "2"]
+    # Anything other than a returned Response is left to FastAPI.
+    assert videos.with_injected_headers(MP4, injected) == MP4
+    assert videos.with_injected_headers(returned, None) is returned
+
+
 # --- wiring ------------------------------------------------------------------
 
 
@@ -771,6 +871,76 @@ def test_install_is_idempotent_and_asserted(installed):
 
     assert handler_module.BaseLLMHTTPHandler.video_generation_handler is handler
     videos.assert_installed()
+
+
+def test_the_download_routes_share_one_wrapper_with_upstreams_signature(installed):
+    import inspect
+
+    module_routes = [route for route in endpoints_module.router.routes if route.path in videos.CONTENT_PATHS]
+    app_routes = [_app_content_route(path) for path in videos.CONTENT_PATHS]
+    assert len(module_routes) == 2
+    wrapper = module_routes[0].endpoint
+    videos.install_endpoints(endpoints_module)
+    videos.install_content_headers(endpoints_module)
+
+    assert {id(route.endpoint) for route in module_routes + app_routes} == {id(wrapper)}
+    assert all(route.dependant.call is wrapper for route in app_routes)
+    assert inspect.signature(wrapper) == inspect.signature(wrapper.__wrapped__)
+    assert wrapper.__wrapped__ is endpoints_module.video_content
+
+
+async def test_a_proxy_loaded_before_the_hook_is_patched_in_place(installed, gateway, monkeypatch):
+    """A process that imported the proxy first (kubetee_attestation does) holds the app's route copies."""
+    for path in videos.CONTENT_PATHS:
+        route = _app_content_route(path)
+        monkeypatch.setattr(route, "endpoint", route.endpoint.__wrapped__)
+        monkeypatch.setattr(route.dependant, "call", route.endpoint)
+    with pytest.raises(RuntimeError, match="video download response headers"):
+        videos.assert_installed()
+
+    videos.install_content_headers(endpoints_module)
+
+    videos.assert_installed()
+    monkeypatch.setattr(litellm, "callbacks", [gateway.capture, HEADER_HOOK])
+    video_id = await _created_video_id(gateway)
+    response = await _download(f"/videos/{video_id}/content")
+    assert response.status_code == 200, response.text
+    assert response.content == MP4
+    assert response.headers.get_list("x-kubetee-unit-evidence") == [f"for {video_id}"]
+
+
+def test_the_ci_smoke_order_is_asserted_in_a_fresh_interpreter():
+    """build-litellm-overlay.yaml's smoke step imports kubetee_attestation (and so the proxy) before sitecustomize."""
+    import os
+    import subprocess
+
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import kubetee_attestation, sitecustomize, kubetee_videos; "
+        "kubetee_videos.assert_installed(); print('download headers asserted')"
+    )
+    env = {**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(OVERLAY)], capture_output=True, text=True, env=env, timeout=300
+    )
+    assert done.returncode == 0, done.stderr[-4000:]
+    assert "download headers asserted" in done.stdout
+
+
+def test_assert_installed_refuses_a_missing_download_patch(installed, monkeypatch):
+    route = _app_content_route("/videos/{video_id}/content")
+    monkeypatch.setattr(route, "endpoint", route.endpoint.__wrapped__)
+
+    with pytest.raises(RuntimeError, match="video download response headers"):
+        videos.assert_installed()
+
+
+def test_assert_installed_refuses_a_moved_download_route(installed, monkeypatch):
+    route = _app_content_route("/videos/{video_id}/content")
+    monkeypatch.setattr(route, "path", "/videos/{video_id}/download")
+
+    with pytest.raises(RuntimeError, match="video download routes are"):
+        videos.assert_installed()
 
 
 def test_assert_installed_refuses_a_missing_patch(installed, monkeypatch):
