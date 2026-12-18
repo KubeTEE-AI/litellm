@@ -29,6 +29,23 @@ Refused on every route (``REFUSED_FIELDS``):
   HTTP headers of a request (``anthropic-beta`` and the like), after
   authentication; a request body has no use for it.
 
+Refused on every route too (``SELECTOR_FIELDS``), the names that pick another
+provider protocol, another API of the backend, another stored credential or
+another account than the deployment's:
+
+- ``deployment_id`` and ``azure`` switch the call to the Azure protocol: the
+  deployment's host is called at ``/openai/deployments/<id>/...`` with the
+  deployment's key in an ``api-key`` header.
+- ``use_litellm_proxy`` switches the call to LiteLLM's proxy provider.
+- ``text_completion`` and ``use_chat_completions_api`` pick which API of the
+  backend a call uses (``/completions`` for a chat request, ``/chat/completions``
+  for a Responses request). The route a client calls decides that, and the
+  deployment where it sets ``use_chat_completions_api``.
+- ``litellm_credential_name`` replaces the stored credential a deployment
+  names: the call goes to that credential's host with that credential's key.
+- ``organization`` sets the ``OpenAI-Organization`` header of an ``openai/``
+  deployment: the account the gateway's key is used under.
+
 Refused on every route but the ones that own the name:
 
 - ``api_key`` (``CALL_ARGUMENT_FIELDS``) replaces the deployment's key: the
@@ -40,11 +57,21 @@ Refused on every route but the ones that own the name:
   path, headers and credential lookup. One value is accepted:
   ``custom_llm_provider=litellm_proxy`` on ``/v1/skills``, which selects the
   gateway's own skill registry and opens no connection.
-- ``Host`` and the credential headers (``REFUSED_HEADERS``) inside
-  ``extra_headers``, ``headers`` and ``default_headers``: a request can add
-  headers to the outbound call, and these names replace the ones the gateway
-  sends. They are refused whether the headers are written as an object or as a
-  list of pairs; other header names are left alone.
+
+Headers a request adds to the outbound call (``extra_headers``, ``headers``,
+``default_headers``) are an allow list, on every route: ``ALLOWED_HEADERS``
+(``anthropic-beta``, ``anthropic-version``, ``openai-beta``) and the
+``x-stainless-*`` telemetry headers of the provider SDKs, with a plain text
+value. Every other name is refused, whether the headers are written as an
+object or as a list of pairs: ``Host`` and the credential headers replace the
+ones the gateway sends, ``Content-Length``, ``Transfer-Encoding`` and
+``Connection`` change the framing of the request on a pooled connection, and
+``Forwarded``, ``X-Forwarded-*``, ``Cookie`` and ``OpenAI-Organization`` tell
+the backend who is calling. A deny list would have to name every such header,
+and the next one a backend or a proxy in front of it starts to read; the three
+names and one prefix above are the ones the provider APIs define for a caller.
+A header value that is not plain text, and a header field whose value is
+neither an object nor a list, are refused too.
 
 The rule is "refused unless the route is listed", not "refused where LiteLLM
 classifies the route as inference": LiteLLM's classification reads the path
@@ -96,6 +123,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from functools import cache
@@ -118,15 +146,28 @@ REFUSED_FIELDS: Final[tuple[str, ...]] = (
     "shared_session",
     "provider_specific_header",
 )
+# The names that pick another provider protocol, API, stored credential or account than the
+# deployment's: refused on every route. No route of the pinned base owns one of them, but for
+# ``litellm_credential_name`` on the vector store registry (``/vector_store/new``).
+SELECTOR_FIELDS: Final[tuple[str, ...]] = (
+    "deployment_id",
+    "azure",
+    "use_litellm_proxy",
+    "text_completion",
+    "use_chat_completions_api",
+    "litellm_credential_name",
+    "organization",
+)
 # Arguments of the model call that a request may not set: refused on every route but the ones
 # that own the name (see the module docstring).
 CALL_ARGUMENT_FIELDS: Final[tuple[str, ...]] = ("custom_llm_provider", "api_key")
-# Request fields that add headers to the outbound call, and the header names refused in them
-# (compared in lower case): the target and the credential the gateway sends.
+# Request fields that add headers to the outbound call, and the only header names a request may
+# set in them (compared in lower case): the feature and version headers of the provider APIs, and
+# the telemetry headers their SDKs send. Every other name is refused: the target and credential
+# the gateway sends, the framing of the outbound request, the hop-by-hop and forwarding headers.
 HEADER_FIELDS: Final[tuple[str, ...]] = ("extra_headers", "headers", "default_headers")
-REFUSED_HEADERS: Final[frozenset[str]] = frozenset(
-    {"host", "authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key"}
-)
+ALLOWED_HEADERS: Final[frozenset[str]] = frozenset({"anthropic-beta", "anthropic-version", "openai-beta"})
+ALLOWED_HEADER_PREFIXES: Final[tuple[str, ...]] = ("x-stainless-",)
 # The routes where ``api_key`` is the route's own parameter: the key filter of a usage or spend
 # report. Each is a literal path of the pinned base (v1.112.7) whose handler declares ``api_key``
 # and calls no model; ``assert_installed`` checks that on the loaded app, and the overlay tests
@@ -172,6 +213,11 @@ PROVIDER_PATH_PREFIX: Final = "/{provider}/"
 # (upstream's ``_NESTED_CONFIG_KEYS``; the overlay tests fail when that list grows).
 KEYWORD_CONTAINERS: Final[tuple[str, ...]] = ("extra_body", "litellm_embedding_config")
 ERROR_TYPE: Final = "invalid_request_error"
+ALLOWED_HEADER_NAMES: Final = ", ".join(
+    (*sorted(ALLOWED_HEADERS), *(prefix + "*" for prefix in ALLOWED_HEADER_PREFIXES))
+)
+# A refused header as it is reported: ``extra_headers.Host``, ``fallbacks[].headers.Cookie``.
+_HEADER_PARAM: Final = re.compile(r"(?:^|[.\]])(?:" + "|".join(HEADER_FIELDS) + r")\.")
 
 
 def refusal_message(field: str) -> str:
@@ -182,6 +228,8 @@ def refusal_message(field: str) -> str:
     )
     if field.rsplit(".", 1)[-1] == "api_key":
         return message + " Your gateway key goes in the Authorization header."
+    if _HEADER_PARAM.search(field):
+        return message + f" The header names a request can set there are: {ALLOWED_HEADER_NAMES}."
     return message
 
 
@@ -229,35 +277,66 @@ def _is_skills_route(route: object) -> bool:
     return isinstance(route, str) and (route == SKILLS_ROUTE or route.startswith(SKILLS_ROUTE + "/"))
 
 
-def _header_names(value: object, auth_utils: Any) -> Iterator[str]:
-    """The header names ``value`` sets, in every shape LiteLLM merges into the outbound headers.
+def _is_allowed_header(name: object, value: object) -> bool:
+    """Whether a request may set this header: a listed name, with a plain text value."""
+    if not isinstance(name, str) or not isinstance(value, str):
+        return False
+    lowered = name.lower()
+    if lowered not in ALLOWED_HEADERS and not lowered.startswith(ALLOWED_HEADER_PREFIXES):
+        return False
+    return value.isascii() and value.isprintable()
+
+
+def _header_items(value: object, auth_utils: Any) -> Iterator[tuple[object, object]] | None:
+    """The headers ``value`` sets as ``(name, value)``, in every shape LiteLLM merges into the outbound headers.
 
     An object, or a list of pairs: Python builds a dict from either, and takes the first item of
-    each pair as the name, whether the pair is written as a list or as an object with two keys.
+    each pair as the name and the second as the value, whether the pair is written as a list, as
+    an object with two keys or as a text of two characters. Any other list item that is text is
+    not a pair (the MCP and agent routes take ``extra_headers`` as a list of header names to
+    forward). None for a value that is none of these: what a call would make of it cannot be
+    told here.
     """
+    if value is None:
+        return iter(())
     headers = _as_mapping(value, auth_utils)
     if headers is not None:
-        yield from (name for name in headers if isinstance(name, str))
-        return
+        return iter(tuple(headers.items()))
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except ValueError:
-            return
-    if isinstance(value, (list, tuple)):
-        for pair in value:
-            if isinstance(pair, (list, tuple, Mapping)):
-                name = next(iter(pair), None)
-                if isinstance(name, str):
-                    yield name
+            return None
+        if isinstance(value, Mapping):
+            return iter(tuple(value.items()))
+    if not isinstance(value, (list, tuple)):
+        return None
+    pairs: list[tuple[object, object]] = []
+    for pair in value:
+        if isinstance(pair, str) and len(pair) != 2:
+            continue
+        if not isinstance(pair, (list, tuple, Mapping)):
+            return None
+        parts = tuple(pair)
+        pairs.append((parts[0] if parts else None, parts[1] if len(parts) > 1 else None))
+    return iter(pairs)
 
 
 def _refused_header(fields: Mapping[str, object], auth_utils: Any) -> str | None:
-    """The first refused header name a header field of ``fields`` sets; no route owns these names."""
+    """The first header a header field of ``fields`` sets that is not an allowed one; no route owns a name.
+
+    The field itself is reported when its value has no shape this module can read headers from.
+    """
     for field in HEADER_FIELDS:
-        for name in _header_names(fields.get(field), auth_utils):
-            if name.strip().lower() in REFUSED_HEADERS:
-                return f"{field}.{name.strip()}"
+        if field not in fields:
+            continue
+        items = _header_items(fields[field], auth_utils)
+        if items is None:
+            return field
+        for name, value in items:
+            if not _is_allowed_header(name, value):
+                shown = name.strip() if isinstance(name, str) else repr(name)
+                return f"{field}.{shown}"
     return None
 
 
@@ -267,7 +346,7 @@ def _first_refused(fields: Mapping[str, object], *, route: object, auth_utils: A
     ``route`` is the route the fields are the root of, or None for anything else (a body checked
     without a route, a keyword container, a fallback entry): only a route can own a name.
     """
-    name = next((name for name in REFUSED_FIELDS if name in fields), None)
+    name = next((name for name in (*REFUSED_FIELDS, *SELECTOR_FIELDS) if name in fields), None)
     if name is not None:
         return name
     for name in CALL_ARGUMENT_FIELDS:
@@ -490,6 +569,24 @@ def assert_installed(app: Any | None = None) -> None:
         ({"custom_llm_provider": "probe"}, unknown, "custom_llm_provider"),
         ({"model": "probe", "fallbacks": [{"model": "probe", "api_key": "probe"}]}, report, "fallbacks[].api_key"),
         ({"model": "probe", "extra_headers": {"Authorization": "probe"}}, chat, "extra_headers.Authorization"),
+        ({"model": "probe", "extra_headers": {"Content-Length": "5"}}, chat, "extra_headers.Content-Length"),
+        (
+            {"model": "probe", "extra_headers": [["Transfer-Encoding", "chunked"]]},
+            chat,
+            "extra_headers.Transfer-Encoding",
+        ),
+        (
+            {"model": "probe", "extra_headers": {"anthropic-beta": "probe\r\nHost: probe"}},
+            chat,
+            "extra_headers.anthropic-beta",
+        ),
+        ({"model": "probe", "extra_headers": 5}, chat, "extra_headers"),
+        ({"model": "probe", "deployment_id": "probe"}, chat, "deployment_id"),
+        ({"model": "probe", "azure": True}, slash_model, "azure"),
+        ({"model": "probe", "litellm_credential_name": "probe"}, unknown, "litellm_credential_name"),
+        ({"model": "probe", "extra_body": {"deployment_id": "probe"}}, chat, "extra_body.deployment_id"),
+        ({"model": "probe", "fallbacks": [{"model": "probe", "azure": True}]}, report, "fallbacks[].azure"),
+        ({"model": "probe", "organization": "probe"}, None, "organization"),
         ({"extra_headers": {"Host": "probe"}}, slash_model, "extra_headers.Host"),
         ({"headers": {"Host": "probe"}}, unknown, "headers.Host"),
         (
@@ -506,9 +603,17 @@ def assert_installed(app: Any | None = None) -> None:
             if str(getattr(refusal, "code", "")) == "400" and getattr(refusal, "param", None) == expected:
                 continue
         raise RuntimeError(f"a request that carries {expected} is not refused")
-    # A report route keeps its own api_key parameter (the key filter of a spend report).
+    # A report route keeps its own api_key parameter (the key filter of a spend report), and a
+    # model call the headers the provider APIs define for a caller.
     auth_utils.is_request_body_safe(
         request_body={"api_key": "probe"}, general_settings={}, llm_router=None, model="", route=report
+    )
+    auth_utils.is_request_body_safe(
+        request_body={"model": "probe", "extra_headers": {"anthropic-beta": "probe", "X-Stainless-Lang": "probe"}},
+        general_settings={},
+        llm_router=None,
+        model="probe",
+        route=chat,
     )
     for request, expected in (
         (_ProbeRequest({PROVIDER_HEADER: "probe"}, "/v1/files"), PROVIDER_HEADER),

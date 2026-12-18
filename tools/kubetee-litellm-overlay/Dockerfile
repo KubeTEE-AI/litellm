@@ -135,10 +135,13 @@ COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-
 # kubetee_client_tls.py: always on; a request that carries a connection setting
 #   (ssl_verify, a client object, the other TLS setting names) gets a 400 at
 #   the start of authentication, before any deployment or connection; so does
-#   a request that carries provider_specific_header, custom_llm_provider,
-#   api_key or a Host or credential header in extra_headers/headers, on every
-#   route but the listed report routes that own api_key, and one that names
-#   the provider in the custom-llm-provider header or as a path prefix.
+#   a request that carries provider_specific_header, a name that picks
+#   another protocol, API or stored credential than the deployment's
+#   (deployment_id, azure, litellm_credential_name, ...), custom_llm_provider
+#   or api_key (on every route but the listed report routes that own api_key),
+#   a header in extra_headers/headers outside the allow list (anthropic-beta,
+#   anthropic-version, openai-beta, x-stainless-*), and one that names the
+#   provider in the custom-llm-provider header or as a path prefix.
 COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
 COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 

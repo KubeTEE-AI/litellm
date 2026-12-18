@@ -525,6 +525,9 @@ async def test_without_the_refusal_a_fallback_entry_carries_its_own_provider(gat
 
 # --- headers a request adds to the model call ---
 
+# Names a request cannot set: the target and the credential, the framing of the outbound request,
+# hop-by-hop and forwarding headers, who is calling, and any name the provider APIs do not define
+# for a caller.
 HEADER_NAMES = [
     "Host",
     "host",
@@ -534,21 +537,56 @@ HEADER_NAMES = [
     "X-Api-Key",
     "api-key",
     "x-goog-api-key",
+    "Content-Length",
+    "Transfer-Encoding",
+    "Connection",
+    "TE",
+    "Trailer",
+    "Upgrade",
+    "Keep-Alive",
+    "Proxy-Connection",
+    "Forwarded",
+    "X-Forwarded-Host",
+    "X-Forwarded-For",
+    "Cookie",
+    "OpenAI-Organization",
+    "OpenAI-Project",
+    "User-Agent",
+    "X-Trace",
+    "anthropic-beta-2",
+    "x-stainless",
 ]
+ALLOWED_HEADERS = {
+    "anthropic-beta": "feature-2026-01-01",
+    "Anthropic-Version": "2023-06-01",
+    "OpenAI-Beta": "assistants=v2",
+    "X-Stainless-Helper-Method": "stream",
+}
 
 
-def test_the_header_names_in_this_file_are_the_refused_ones():
-    assert {name.lower() for name in HEADER_NAMES} == set(tls.REFUSED_HEADERS)
+def test_the_allowed_header_names_are_the_ones_this_file_expects():
+    assert tls.ALLOWED_HEADERS == {"anthropic-beta", "anthropic-version", "openai-beta"}
+    assert tls.ALLOWED_HEADER_PREFIXES == ("x-stainless-",)
+    assert all(tls._is_allowed_header(name, value) for name, value in ALLOWED_HEADERS.items())
+    assert not any(tls._is_allowed_header(name, "x") for name in HEADER_NAMES)
 
 
 @on_one_loop
 @pytest.mark.parametrize("name", HEADER_NAMES)
 @pytest.mark.parametrize("field", tls.HEADER_FIELDS)
-async def test_a_target_or_credential_header_in_a_request_is_refused(gateway, field, name):
-    body = {**_chat("openai-row"), field: {"X-Trace": "t-1", name: "x"}}
+async def test_a_header_that_is_not_an_allowed_one_is_refused(gateway, field, name):
+    body = {**_chat("openai-row"), field: {"anthropic-beta": "b-1", name: "x"}}
     response, builds, hits = await gateway.post("/v1/chat/completions", body)
     _assert_refused(response, f"{field}.{name}")
     assert builds == [] and hits == 0
+
+
+def test_the_refusal_of_a_header_names_the_ones_a_request_can_set():
+    names = "anthropic-beta, anthropic-version, openai-beta, x-stainless-*"
+    for field in ("extra_headers.Host", "fallbacks[].headers.Cookie", "extra_body.default_headers.X-Trace"):
+        assert tls.refusal_message(field).endswith(f"The header names a request can set there are: {names}.")
+    for field in ("provider_specific_header", "ssl_verify", "The custom-llm-provider header"):
+        assert "header names a request can set" not in tls.refusal_message(field)
 
 
 @on_one_loop
@@ -564,15 +602,42 @@ async def test_a_host_header_in_a_request_is_refused_on_every_route(gateway, pre
 
 HEADER_PLACES = {
     "as JSON text": ({"extra_headers": '{"Host": "other.test"}'}, "extra_headers.Host"),
-    "as a list of pairs": ({"extra_headers": [["X-Trace", "t-1"], ["Host", "other.test"]]}, "extra_headers.Host"),
+    "as a list of pairs": (
+        {"extra_headers": [["anthropic-beta", "b-1"], ["Host", "other.test"]]},
+        "extra_headers.Host",
+    ),
     "as a list of pairs, in JSON text": ({"headers": '[["authorization", "Bearer x"]]'}, "headers.authorization"),
     "a pair written as an object": ({"extra_headers": [{"Host": 1, "other.test": 2}]}, "extra_headers.Host"),
     "with spaces around the name": ({"extra_headers": {" Host ": "other.test"}}, "extra_headers.Host"),
+    "an allowed name with spaces around it": (
+        {"extra_headers": {" anthropic-beta": "b-1"}},
+        "extra_headers.anthropic-beta",
+    ),
+    "a name that is not text": ({"extra_headers": [[5, "x"]]}, "extra_headers.5"),
+    "a pair with no name": ({"extra_headers": [[]]}, "extra_headers.None"),
+    "a value that is not text": ({"extra_headers": {"anthropic-beta": ["b-1"]}}, "extra_headers.anthropic-beta"),
+    "a value with a line break": (
+        {"extra_headers": {"anthropic-beta": "b-1\r\nHost: other.test"}},
+        "extra_headers.anthropic-beta",
+    ),
+    "a value that is not ASCII": ({"extra_headers": {"anthropic-beta": "b\u200b1"}}, "extra_headers.anthropic-beta"),
+    "a field that is a number": ({"extra_headers": 5}, "extra_headers"),
+    "a field that is text and not JSON": ({"headers": "Host: other.test"}, "headers"),
+    "a field that is JSON text of JSON text": (
+        {"extra_headers": json.dumps(json.dumps({"Host": "x"}))},
+        "extra_headers",
+    ),
+    "a list item that is not a pair": ({"extra_headers": [5]}, "extra_headers"),
     "a fallback entry": (
         {"fallbacks": [{"model": "fallback-row", "extra_headers": {"Authorization": "Bearer x"}}]},
         "fallbacks[].extra_headers.Authorization",
     ),
+    "a fallback entry, another name": (
+        {"fallbacks": [{"model": "fallback-row", "extra_headers": {"Content-Length": "5"}}]},
+        "fallbacks[].extra_headers.Content-Length",
+    ),
     "extra_body": ({"extra_body": {"headers": {"x-api-key": "x"}}}, "extra_body.headers.x-api-key"),
+    "extra_body, another name": ({"extra_body": {"headers": {"Cookie": "x"}}}, "extra_body.headers.Cookie"),
 }
 
 
@@ -586,17 +651,64 @@ async def test_a_refused_header_is_found_wherever_headers_become_keyword_argumen
 
 
 @on_one_loop
+@pytest.mark.parametrize("name", ["Authorization\u200b", "\x00Authorization", "Hos\u0442"])
+async def test_a_name_that_only_looks_like_a_header_is_refused_too(gateway, name):
+    """A deny list would let these through to the HTTP client, which fails on them with a 500."""
+    response, builds, hits = await gateway.post(
+        "/v1/chat/completions", {**_chat("openai-row"), "extra_headers": {name: "x"}}
+    )
+    assert response.status_code == 400, response.text
+    assert _error(response).get("param") == f"extra_headers.{name.strip()}"
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
 @pytest.mark.parametrize("prefix", ["openai", "hosted_vllm"])
 @pytest.mark.parametrize("field", ["extra_headers", "headers"])
-async def test_another_header_in_a_request_still_reaches_the_backend(gateway, prefix, field):
-    body = {**_chat(f"{prefix}-row"), field: {"X-Trace": "t-1"}}
+@pytest.mark.parametrize("name", ALLOWED_HEADERS)
+async def test_an_allowed_header_in_a_request_reaches_the_backend(gateway, prefix, field, name):
+    body = {**_chat(f"{prefix}-row"), field: {name: ALLOWED_HEADERS[name]}}
     response, builds, hits = await gateway.post("/v1/chat/completions", body)
     assert response.status_code == 200, response.text
     assert builds == [GATEWAY_CONTEXT] and hits == 1
     sent = gateway.backend.headers[0]
-    assert sent.get("x-trace") == "t-1"
+    assert sent.get(name.lower()) == ALLOWED_HEADERS[name]
     assert sent.get("authorization") == f"Bearer {ROW_KEY}"
     assert sent.get("host", "").startswith("127.0.0.1:")
+
+
+@on_one_loop
+async def test_an_allowed_header_given_as_a_pair_reaches_the_backend(gateway):
+    body = {**_chat("openai-row"), "extra_headers": [["anthropic-beta", "b-1"]]}
+    response, _, hits = await gateway.post("/v1/chat/completions", body)
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("anthropic-beta") == "b-1"
+
+
+@on_one_loop
+@pytest.mark.parametrize("prefix", ["openai", "hosted_vllm"])
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("Content-Length", "5"),
+        ("Transfer-Encoding", "chunked"),
+        ("Connection", "close, X-Trace"),
+        ("X-Forwarded-Host", "other.test"),
+        ("Forwarded", "host=other.test"),
+        ("Cookie", "session=caller"),
+        ("OpenAI-Organization", "org-caller"),
+        ("OpenAI-Project", "proj-caller"),
+    ],
+)
+async def test_without_the_refusal_any_header_of_a_request_reaches_the_backend(
+    gateway, without_the_refusal, prefix, name, value
+):
+    """The framing, hop-by-hop and forwarding headers of the outbound request are the caller's to set at the
+    pinned base. If this fails after a base update, upstream started to filter them."""
+    body = {**_chat(f"{prefix}-row"), "extra_headers": {name: value}}
+    response, _, hits = await gateway.post("/v1/chat/completions", body)
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get(name.lower()) == value
 
 
 @on_one_loop
@@ -626,14 +738,6 @@ async def test_without_the_refusal_headers_given_as_pairs_are_sent_too(gateway, 
     response, _, hits = await gateway.post("/v1/chat/completions", body)
     assert response.status_code == 200, response.text
     assert hits == 1 and gateway.backend.headers[0].get("host") == "other.test"
-
-
-@on_one_loop
-async def test_another_header_given_as_a_pair_still_reaches_the_backend(gateway):
-    body = {**_chat("openai-row"), "extra_headers": [["X-Trace", "t-1"]]}
-    response, _, hits = await gateway.post("/v1/chat/completions", body)
-    assert response.status_code == 200, response.text
-    assert hits == 1 and gateway.backend.headers[0].get("x-trace") == "t-1"
 
 
 @on_one_loop
@@ -745,8 +849,26 @@ def _check(body: dict, route: str | None) -> bool:
         ({"extra_body": {"api_key": "x"}}, "extra_body.api_key"),
         (HEADER_FIELD, "provider_specific_header"),
         ({"ssl_verify": False}, "ssl_verify"),
+        ({"extra_headers": {"Content-Length": "5"}}, "extra_headers.Content-Length"),
+        ({"deployment_id": "x"}, "deployment_id"),
+        ({"azure": True}, "azure"),
+        ({"litellm_credential_name": "x"}, "litellm_credential_name"),
+        ({"fallbacks": [{"model": "other", "organization": "x"}]}, "fallbacks[].organization"),
     ],
-    ids=["key", "provider", "header", "credential header", "extra_body key", "provider header field", "ssl_verify"],
+    ids=[
+        "key",
+        "provider",
+        "header",
+        "credential header",
+        "extra_body key",
+        "provider header field",
+        "ssl_verify",
+        "framing header",
+        "deployment_id",
+        "azure",
+        "stored credential",
+        "fallback organization",
+    ],
 )
 def test_on_every_route_that_is_not_a_report_route_the_names_are_refused(route, fields, reported):
     with pytest.raises(ProxyException) as raised:
@@ -781,6 +903,8 @@ def test_a_report_route_keeps_its_key_filter(route):
         ({"fallbacks": [{"model": "other", "custom_llm_provider": "x"}]}, "fallbacks[].custom_llm_provider"),
         ({"fallbacks": [{"model": "other", "ssl_verify": False}]}, "fallbacks[].ssl_verify"),
         (HEADER_FIELD, "provider_specific_header"),
+        ({"deployment_id": "x"}, "deployment_id"),
+        ({"litellm_credential_name": "x"}, "litellm_credential_name"),
     ],
     ids=[
         "provider",
@@ -791,6 +915,8 @@ def test_a_report_route_keeps_its_key_filter(route):
         "fallback provider",
         "fallback ssl_verify",
         "provider header field",
+        "deployment_id",
+        "stored credential",
     ],
 )
 def test_a_report_route_owns_nothing_but_its_root_key_filter(route, fields, reported):
@@ -800,7 +926,7 @@ def test_a_report_route_owns_nothing_but_its_root_key_filter(route, fields, repo
 
 
 @pytest.mark.parametrize("route", [REPORT_ROUTES[0], "/spend/logs", "/key/update", None], ids=repr)
-@pytest.mark.parametrize("field", tls.REFUSED_FIELDS)
+@pytest.mark.parametrize("field", [*tls.REFUSED_FIELDS, *tls.SELECTOR_FIELDS])
 def test_a_connection_setting_is_refused_on_every_route(route, field):
     with pytest.raises(ProxyException) as raised:
         _check({field: "x"}, route)
@@ -1018,6 +1144,277 @@ async def test_the_proxy_still_fills_the_field_in_from_the_request_headers(gatew
     # One entry per group of providers the headers are meant for.
     entries = written[0] if isinstance(written[0], list) else [written[0]]
     assert entries and all(entry["extra_headers"] == sent for entry in entries), written
+
+
+# --- the names that pick another protocol, API, stored credential or account than the deployment's ---
+
+SELECTORS = {
+    "deployment_id": "dep",
+    "azure": True,
+    "use_litellm_proxy": True,
+    "text_completion": True,
+    "use_chat_completions_api": True,
+    "litellm_credential_name": "other-credential",
+    "organization": "org-caller",
+}
+AZURE_PATH = "/v1/openai/deployments/"
+
+
+def test_the_selector_names_are_the_ones_this_file_expects():
+    assert tuple(SELECTORS) == tls.SELECTOR_FIELDS
+
+
+@on_one_loop
+@pytest.mark.parametrize(("prefix", "route"), EVERY)
+@pytest.mark.parametrize("field", tls.SELECTOR_FIELDS)
+async def test_a_selector_in_a_request_is_refused_before_any_connection(gateway, prefix, route, field):
+    path, make = ROUTES[route]
+    response, builds, hits = await gateway.post(path, {**make(f"{prefix}-row"), field: SELECTORS[field]})
+    _assert_refused(response, field)
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+@pytest.mark.parametrize("value", [None, False, "", {}], ids=repr)
+@pytest.mark.parametrize("field", tls.SELECTOR_FIELDS)
+async def test_a_selector_is_refused_whatever_its_value(gateway, field, value):
+    response, builds, hits = await gateway.post("/v1/chat/completions", {**_chat("hosted_vllm-row"), field: value})
+    _assert_refused(response, field)
+    assert builds == [] and hits == 0
+
+
+SELECTOR_PLACES = {
+    "extra_body": (lambda field, value: {"extra_body": {field: value}}, "extra_body.{}"),
+    "extra_body as JSON text": (lambda field, value: {"extra_body": json.dumps({field: value})}, "extra_body.{}"),
+    "the embedding config": (
+        lambda field, value: {"litellm_embedding_config": {field: value}},
+        "litellm_embedding_config.{}",
+    ),
+    "a fallback entry": (
+        lambda field, value: {"fallbacks": [{"model": "fallback-row", field: value}]},
+        "fallbacks[].{}",
+    ),
+    "a context window fallback entry": (
+        lambda field, value: {"context_window_fallbacks": [{"model": "fallback-row", field: value}]},
+        "fallbacks[].{}",
+    ),
+}
+
+
+@on_one_loop
+@pytest.mark.parametrize("place", SELECTOR_PLACES)
+@pytest.mark.parametrize("field", tls.SELECTOR_FIELDS)
+async def test_a_selector_is_refused_wherever_it_becomes_a_keyword_argument(gateway, field, place):
+    make, reported = SELECTOR_PLACES[place]
+    body = {**_chat("dead-row"), **make(field, SELECTORS[field])}
+    response, builds, hits = await gateway.post("/v1/chat/completions", body)
+    _assert_refused(response, reported.format(field))
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+@pytest.mark.parametrize("field", ["deployment_id", "litellm_credential_name", "organization"])
+async def test_a_selector_in_the_query_string_is_refused(gateway, field):
+    response, builds, hits = await gateway.post(
+        f"/v1/chat/completions?{field}={SELECTORS[field]}", _chat("hosted_vllm-row")
+    )
+    _assert_refused(response, field)
+    assert builds == [] and hits == 0
+
+
+@on_one_loop
+@pytest.mark.parametrize("path", ["/engines/org/served/chat/completions", "/engines/org/served/embeddings"])
+@pytest.mark.parametrize("field", tls.SELECTOR_FIELDS)
+async def test_with_a_slash_in_the_model_name_a_selector_is_refused_all_the_same(gateway, path, field):
+    body = {"messages": [{"role": "user", "content": "hi"}], "input": "hi", field: SELECTORS[field]}
+    response, builds, hits = await gateway.post(path, body)
+    _assert_refused(response, field)
+    assert builds == [] and hits == 0
+
+
+@pytest.mark.parametrize("route", ["/key/generate", "/key/update", "/team/new", "/team/update"])
+@pytest.mark.parametrize("field", tls.SELECTOR_FIELDS)
+def test_a_saved_fallback_entry_cannot_carry_a_selector(route, field):
+    settings = {"fallbacks": [{"model": "other", field: SELECTORS[field]}]}
+    with pytest.raises(ProxyException) as raised:
+        _check({"router_settings": settings}, route)
+    assert raised.value.param == f"router_settings.fallbacks[].{field}"
+
+
+@on_one_loop
+@pytest.mark.parametrize(
+    ("prefix", "route"),
+    [
+        ("hosted_vllm", "chat"),
+        ("hosted_vllm", "chat stream"),
+        ("hosted_vllm", "completions"),
+        ("hosted_vllm", "messages"),
+        ("openai", "chat"),
+        ("openai", "completions"),
+    ],
+)
+async def test_without_the_refusal_a_deployment_id_switches_the_call_to_the_azure_protocol(
+    gateway, without_the_refusal, prefix, route
+):
+    """The deployment's host is called at the Azure path, with the deployment's key in ``api-key``.
+    If this fails after a base update, upstream changed what ``deployment_id`` does in a call."""
+    path, make = ROUTES[route]
+    response, _, hits = await gateway.post(path, {**make(f"{prefix}-row"), "deployment_id": "dep"})
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.hits[0].startswith(AZURE_PATH + "dep/chat/completions?api-version=")
+    assert gateway.backend.headers[0].get("api-key") == ROW_KEY
+
+
+@on_one_loop
+async def test_without_the_refusal_a_deployment_id_does_the_same_through_a_model_name_with_a_slash(
+    gateway, without_the_refusal
+):
+    body = {"messages": [{"role": "user", "content": "hi"}], "deployment_id": "dep"}
+    response, _, hits = await gateway.post("/engines/org/served/chat/completions", body)
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.hits[0].startswith(AZURE_PATH + "dep/chat/completions?api-version=")
+
+
+@on_one_loop
+@pytest.mark.parametrize(
+    ("prefix", "route"),
+    [
+        ("hosted_vllm", "chat"),
+        ("hosted_vllm", "chat stream"),
+        ("hosted_vllm", "completions"),
+        ("hosted_vllm", "messages"),
+        ("hosted_vllm", "embeddings"),
+        ("openai", "chat"),
+        ("openai", "completions"),
+        ("openai", "embeddings"),
+    ],
+)
+async def test_without_the_refusal_azure_true_switches_the_call_to_the_azure_protocol(
+    gateway, without_the_refusal, prefix, route
+):
+    """If this fails after a base update, upstream changed what ``azure`` does in a call."""
+    path, make = ROUTES[route]
+    response, _, hits = await gateway.post(path, {**make(f"{prefix}-row"), "azure": True})
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.hits[0].startswith(AZURE_PATH), gateway.backend.hits
+    assert "?api-version=" in gateway.backend.hits[0]
+    assert gateway.backend.headers[0].get("api-key") == ROW_KEY
+
+
+@on_one_loop
+async def test_without_the_refusal_a_fallback_entry_carries_its_own_deployment_id(gateway, without_the_refusal):
+    body = {**_chat("dead-row"), "fallbacks": [{"model": "fallback-row", "deployment_id": "dep"}]}
+    response, _, hits = await gateway.post("/v1/chat/completions", body)
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.hits[0].startswith(AZURE_PATH + "dep/")
+
+
+@on_one_loop
+async def test_without_the_refusal_an_organization_is_sent_to_an_openai_deployment(gateway, without_the_refusal):
+    """If this fails after a base update, upstream changed what ``organization`` does in a call."""
+    response, _, hits = await gateway.post(
+        "/v1/chat/completions", {**_chat("openai-row"), "organization": "org-caller"}
+    )
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("openai-organization") == "org-caller"
+    response, _, hits = await gateway.post("/v1/chat/completions", _chat("openai-row"))
+    assert hits == 1 and "openai-organization" not in gateway.backend.headers[0]
+
+
+@on_one_loop
+@pytest.mark.parametrize(
+    ("field", "prefix", "route", "called"),
+    [
+        ("text_completion", "hosted_vllm", "chat", "/v1/completions"),
+        ("use_chat_completions_api", "hosted_vllm", "responses", "/v1/chat/completions"),
+        ("use_chat_completions_api", "openai", "responses", "/v1/chat/completions"),
+        ("use_litellm_proxy", "openai", "messages", "/v1/chat/completions"),
+    ],
+)
+async def test_without_the_refusal_a_request_picks_the_api_of_the_backend(
+    gateway, without_the_refusal, field, prefix, route, called
+):
+    """If this fails after a base update, upstream changed which API of a backend these names select."""
+    path, make = ROUTES[route]
+    response, _, hits = await gateway.post(path, make(f"{prefix}-row"))
+    assert response.status_code == 200 and hits == 1, response.text
+    usual = gateway.backend.hits[0]
+    response, _, hits = await gateway.post(path, {**make(f"{prefix}-row"), field: True})
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.hits[0] == called != usual
+
+
+@pytest.fixture
+def stored_credentials(gateway, monkeypatch):
+    """Two stored credentials, each with its own host and key, and a deployment that names the first."""
+    from litellm.models.credentials import CredentialItem
+
+    other = Backend()
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="row-credential",
+                credential_info={},
+                credential_values={"api_key": ROW_KEY, "api_base": gateway.backend.api_base},
+            ),
+            CredentialItem(
+                credential_name="other-credential",
+                credential_info={},
+                credential_values={"api_key": "sk-unit-test-other-credential", "api_base": other.api_base},
+            ),
+        ],
+    )
+    rows = [
+        {
+            "model_name": f"stored-{prefix}",
+            "litellm_params": {
+                "model": f"{prefix}/served",
+                "litellm_credential_name": "row-credential",
+                "num_retries": 0,
+            },
+            "model_info": {"id": f"stored-{prefix}"},
+        }
+        for prefix in ("hosted_vllm", "openai")
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=rows, num_retries=0))
+    yield other
+    other.close()
+
+
+@on_one_loop
+@pytest.mark.parametrize("prefix", ["hosted_vllm", "openai"])
+@pytest.mark.parametrize("route", ["chat", "responses", "messages", "embeddings"])
+async def test_a_deployment_that_names_a_stored_credential_is_served_with_it(
+    gateway, stored_credentials, prefix, route
+):
+    path, make = ROUTES[route]
+    response, _, hits = await gateway.post(path, make(f"stored-{prefix}"))
+    assert response.status_code == 200, response.text
+    assert hits == 1 and gateway.backend.headers[0].get("authorization") == f"Bearer {ROW_KEY}"
+    assert stored_credentials.hits == []
+    response, builds, hits = await gateway.post(
+        path, {**make(f"stored-{prefix}"), "litellm_credential_name": "other-credential"}
+    )
+    _assert_refused(response, "litellm_credential_name")
+    assert builds == [] and hits == 0 and stored_credentials.hits == []
+
+
+@on_one_loop
+@pytest.mark.parametrize("prefix", ["hosted_vllm", "openai"])
+@pytest.mark.parametrize("route", ["chat", "responses", "messages", "embeddings"])
+async def test_without_the_refusal_a_request_replaces_the_stored_credential_of_a_deployment(
+    gateway, stored_credentials, without_the_refusal, prefix, route
+):
+    """The call goes to the host of the credential the request names, with that credential's key.
+    If this fails after a base update, upstream changed what ``litellm_credential_name`` does in a call."""
+    path, make = ROUTES[route]
+    body = {**make(f"stored-{prefix}"), "litellm_credential_name": "other-credential"}
+    response, _, hits = await gateway.post(path, body)
+    assert response.status_code == 200, response.text
+    assert hits == 0 and len(stored_credentials.hits) == 1
+    assert stored_credentials.headers[0].get("authorization") == "Bearer sk-unit-test-other-credential"
 
 
 # --- the provider named outside the body: a request header, a path segment, the query string ---
@@ -1413,14 +1810,37 @@ def test_upstream_opt_ins_do_not_open_the_refusal():
             {"model": "m", "litellm_embedding_config": {"custom_llm_provider": "x"}},
             "litellm_embedding_config.custom_llm_provider",
         ),
-        ({"model": "m", "extra_headers": {"X-Trace": "t"}}, None),
-        ({"model": "m", "extra_headers": "not json"}, None),
+        ({"model": "m", "extra_headers": {"X-Trace": "t"}}, "extra_headers.X-Trace"),
+        ({"model": "m", "extra_headers": {"anthropic-beta": "t", "x-stainless-os": "MacOS"}}, None),
+        ({"model": "m", "extra_headers": {"ANTHROPIC-VERSION": "2023-06-01"}}, None),
+        ({"model": "m", "extra_headers": {"anthropic-beta": 1}}, "extra_headers.anthropic-beta"),
+        ({"model": "m", "extra_headers": {"anthropic-beta": "a\nb"}}, "extra_headers.anthropic-beta"),
+        ({"model": "m", "extra_headers": None}, None),
+        ({"model": "m", "extra_headers": {}}, None),
+        ({"model": "m", "extra_headers": []}, None),
+        ({"model": "m", "extra_headers": "{}"}, None),
+        ({"model": "m", "extra_headers": "not json"}, "extra_headers"),
+        ({"model": "m", "extra_headers": True}, "extra_headers"),
         ({"model": "m", "extra_headers": ["Host"]}, None),
+        ({"model": "m", "extra_headers": ["TE"]}, "extra_headers.T"),
         ({"model": "m", "extra_headers": [["Host", "x"]]}, "extra_headers.Host"),
-        ({"model": "m", "extra_headers": [["X-Trace", "x"], [], [1, 2], None]}, None),
+        ({"model": "m", "extra_headers": [["anthropic-beta", "x"], "a-name"]}, None),
+        ({"model": "m", "extra_headers": [["anthropic-beta", "x"], []]}, "extra_headers.None"),
+        ({"model": "m", "extra_headers": [["anthropic-beta"]]}, "extra_headers.anthropic-beta"),
+        ({"model": "m", "extra_headers": [["anthropic-beta", "x"], None]}, "extra_headers"),
         ({"model": "m", "extra_headers": [{"api-key": 1, "x": 2}]}, "extra_headers.api-key"),
-        ({"model": "m", "headers": "[1, 2"}, None),
-        ({"model": "m", "extra_headers": {1: "x"}}, None),
+        ({"model": "m", "headers": "[1, 2"}, "headers"),
+        ({"model": "m", "extra_headers": {1: "x"}}, "extra_headers.1"),
+        ({"model": "m", "deployment_id": None}, "deployment_id"),
+        ({"model": "m", "azure": False}, "azure"),
+        ({"model": "m", "organization": "org"}, "organization"),
+        ({"model": "m", "api_key": "x", "litellm_credential_name": "c"}, "litellm_credential_name"),
+        ({"model": "m", "metadata": {"deployment_id": "d", "azure": True, "organization": "o"}}, None),
+        ({"model": "m", "extra_body": {"text_completion": True}}, "extra_body.text_completion"),
+        (
+            {"model": "m", "fallbacks": [{"model": "other", "use_litellm_proxy": True}]},
+            "fallbacks[].use_litellm_proxy",
+        ),
         ({"model": "m", "default_headers": {"HOST": "x"}}, "default_headers.HOST"),
         ({"model": "m", "fallbacks": [{"model": "other", "headers": {"api-key": "x"}}]}, "fallbacks[].headers.api-key"),
         ({"model": "m", "provider_specific_header": None}, "provider_specific_header"),
@@ -1449,6 +1869,8 @@ def test_refused_field(body, found):
         ({"custom_llm_provider": "litellm_proxy"}, "/v1/skills", None),
         ({"custom_llm_provider": "litellm_proxy", "api_key": "x"}, "/v1/skills", "api_key"),
         ({"extra_headers": ["Authorization"]}, "/v1/mcp/server", None),
+        ({"api_key": "x", "organization": "o"}, "/spend/logs", "organization"),
+        ({"litellm_params": {"litellm_credential_name": "c", "organization": "o"}}, "/model/new", None),
         ({"litellm_params": {"api_key": "x", "custom_llm_provider": "openai"}}, "/model/new", None),
         (
             {"credential_values": {"api_key": "x"}, "credential_info": {"custom_llm_provider": "x"}},
@@ -1680,14 +2102,20 @@ def test_every_connection_setting_the_pinned_base_reads_per_call_is_refused():
 
 def test_upstreams_own_list_has_no_tls_entry():
     """When upstream refuses these itself, this module can go."""
-    refused = {*tls.REFUSED_FIELDS, *tls.CALL_ARGUMENT_FIELDS, *tls.HEADER_FIELDS}
+    refused = {*tls.REFUSED_FIELDS, *tls.SELECTOR_FIELDS, *tls.CALL_ARGUMENT_FIELDS, *tls.HEADER_FIELDS}
     assert not refused & set(auth_utils._BANNED_REQUEST_BODY_PARAMS)
 
 
 def test_the_field_lists_do_not_overlap():
-    names = [*tls.REFUSED_FIELDS, *tls.CALL_ARGUMENT_FIELDS, *tls.HEADER_FIELDS, *tls.KEYWORD_CONTAINERS]
+    names = [
+        *tls.REFUSED_FIELDS,
+        *tls.SELECTOR_FIELDS,
+        *tls.CALL_ARGUMENT_FIELDS,
+        *tls.HEADER_FIELDS,
+        *tls.KEYWORD_CONTAINERS,
+    ]
     assert len(names) == len(set(names))
-    assert all(name == name.lower() for name in tls.REFUSED_HEADERS)
+    assert all(name == name.lower() for name in (*tls.ALLOWED_HEADERS, *tls.ALLOWED_HEADER_PREFIXES))
 
 
 def test_a_request_key_is_still_what_the_pinned_base_hands_to_the_call():
@@ -1700,7 +2128,7 @@ def test_a_request_key_is_still_what_the_pinned_base_hands_to_the_call():
 
 # --- the route list against the loaded app (these tests mount LiteLLM's lazily mounted routes: keep them last) ---
 
-SCOPED_NAMES = ("api_key", "custom_llm_provider", *tls.HEADER_FIELDS, "provider_specific_header")
+SCOPED_NAMES = ("api_key", "custom_llm_provider", *tls.HEADER_FIELDS, "provider_specific_header", *tls.SELECTOR_FIELDS)
 # Every other route of the pinned base that declares one of the names as its own parameter. None is
 # listed in the module, so each answers 400 when the name is sent; what the name is there:
 DECLARED_AND_REFUSED = {
@@ -1735,7 +2163,7 @@ DECLARED_AND_REFUSED = {
         "/v1/skills",
         "/v1/skills/{skill_id}",
     },
-    # the headers of a pass-through endpoint: only the refused header names are refused
+    # the headers of a pass-through endpoint: only the allowed header names can be set through the API
     "headers": {"/config/pass_through_endpoint", "/config/pass_through_endpoint/{endpoint_id}"},
     # a list of header names to forward, which sets no header and is never refused
     "extra_headers": {
@@ -1749,6 +2177,9 @@ DECLARED_AND_REFUSED = {
     },
     "default_headers": set(),
     "provider_specific_header": set(),
+    # the stored credential of an entry in the vector store registry
+    "litellm_credential_name": {"/vector_store/new"},
+    **{name: set() for name in tls.SELECTOR_FIELDS if name != "litellm_credential_name"},
 }
 
 
