@@ -14,12 +14,16 @@ Fixtures:
 
 Synthetic rows use a test RSA key and a TDX v4 quote shell carrying the registers. The quote itself is verified
 by the overlay's shared quote module, which is not in this test image: the tests inject a reader of the quote's
-registers in its place, and test the adapter against a stand-in module.
+registers in its place, and test the adapter against a stand-in module. The module arrives with another change
+than this one: by default every test runs as in a tree without it (``support.without_quote_module``), a test
+of the adapter installs the stand-in, and the tests at the end of the adapter section run against the real
+module and its library where the tree has them, and are skipped where it does not.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import datetime
 import hashlib
 import json
@@ -48,6 +52,7 @@ NOW = 1_800_000_000.0
 MINIMUM = (1, 4, 0)
 OTHER_CHUTE = "99999999-2222-5333-8444-555555555555"
 SIGNER = EvidenceSigner()
+REAL_QUOTE = base64.b64decode(REAL["evidence"][0]["quote"])  # a real TDX quote (public attestation evidence)
 INSTANCE = FakeInstance("instance-a")
 
 
@@ -57,7 +62,7 @@ def clean(monkeypatch):
     evidence._gpu_counts.clear()
     monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV, raising=False)
     monkeypatch.delenv(evidence.TCB_POLICY_ENV, raising=False)
-    monkeypatch.delitem(sys.modules, "kubetee_tdx_quote", raising=False)
+    support.without_quote_module(monkeypatch)
 
 
 def who(instance: FakeInstance = INSTANCE, **changes: Any) -> evidence.Instance:
@@ -751,6 +756,56 @@ async def test_without_a_policy_setting_a_platform_with_intel_advisories_is_refu
     assert (await evidence.shared_quote_verifier(b"raw quote")).tcb_status == "UpToDate"
 
 
+# The tests below run against the shared quote module of the tree under test and its library, and are skipped
+# in a tree without them. The test container has no network: no collateral is fetched.
+
+async def test_the_real_quote_module_has_the_names_and_fields_this_check_reads(monkeypatch):
+    shared = support.with_real_quote_module(monkeypatch)
+    assert evidence.quote_verifier_available()
+    assert all(hasattr(shared, name) for name in evidence._SHARED_NAMES)
+    fields = {field.name for field in dataclasses.fields(shared.VerifiedQuote)}
+    assert {"report_data", "mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3", "tcb_status", "advisory_ids"} <= fields
+    assert {"quote_invalid", "collateral_unavailable"} <= set(evidence.OUTCOMES)
+    # Chutes quotes get a collateral cache of the module's class that is not the one its other callers use.
+    own = evidence._own_collateral(shared)
+    assert type(own) is shared.CollateralCache and own is not shared.COLLATERAL
+    # The policy setting is read by the shared module's own parser.
+    monkeypatch.setenv(evidence.TCB_POLICY_ENV, '{"allow_status": ["UpToDate"], "reject_advisories": []}')
+    evidence.assert_tcb_policy()
+    monkeypatch.setenv(evidence.TCB_POLICY_ENV, "not a policy")
+    with pytest.raises(ValueError, match="does not parse"):
+        evidence.assert_tcb_policy()
+    with pytest.raises(evidence.Rejected) as raised:
+        await evidence.shared_quote_verifier(REAL_QUOTE)
+    assert raised.value.outcome == "tcb_policy"
+
+
+@pytest.mark.parametrize("raw", [b"", b"\x04\x00", support.quote_shell(bytes(64))], ids=["empty", "header", "shell"])
+async def test_the_real_quote_module_refuses_what_is_not_a_tdx_quote(monkeypatch, raw):
+    support.with_real_quote_module(monkeypatch)
+    with pytest.raises(evidence.Rejected) as raised:
+        await evidence.shared_quote_verifier(raw)
+    assert raised.value.outcome == "quote_invalid"
+
+
+async def test_a_real_quote_whose_collateral_cannot_be_fetched_is_not_verified(monkeypatch):
+    """A real TDX quote, the real module, and no way to Intel's collateral: the check does not pass."""
+    shared = support.with_real_quote_module(monkeypatch)
+    fetched: list[bytes] = []
+
+    async def no_collateral(raw_quote: bytes) -> str:
+        fetched.append(raw_quote)
+        raise OSError("no network")
+    monkeypatch.setattr(evidence, "_collateral", (shared, shared.CollateralCache(fetch=no_collateral)))
+    with pytest.raises(evidence.Rejected) as raised:
+        await evidence.shared_quote_verifier(REAL_QUOTE)
+    assert raised.value.outcome == "collateral_unavailable" and fetched == [REAL_QUOTE]
+    row = REAL["evidence"][0]
+    with pytest.raises(evidence.Rejected) as raised:
+        await evidence.check_row(row, REAL["nonce"], REAL["fetched_at"], evidence.shared_quote_verifier)
+    assert raised.value.outcome == "collateral_unavailable"
+
+
 # --- admissions -----------------------------------------------------------------------------------------------
 
 class Evidence:
@@ -879,8 +934,19 @@ async def test_a_quote_that_fails_verification_admits_nothing():
     source = Evidence()
     admissions = admissions_for(source, verify_quote=await rejecting("quote_invalid"))
     assert [(await admit(admissions, instance)).outcome for instance in source.instances] == ["quote_invalid"] * 3
-    default = evidence.Admissions(fetch=source, listed=support.references())  # the shared module is not installed here
+    # The module's own verifier, in a tree without the shared quote module (the fixture's state).
+    default = evidence.Admissions(fetch=source, listed=support.references())
     assert (await admit(default, source.instances[0])).outcome == "quote_verifier_unavailable"
+
+
+async def test_a_quote_the_real_quote_module_refuses_admits_nothing(monkeypatch):
+    """With the shared quote module in the tree, the module's own verifier is the real one: a row whose quote
+    is not a TDX quote (the test rows carry a shell with the registers) is refused as ``quote_invalid``."""
+    support.with_real_quote_module(monkeypatch)
+    source = Evidence()
+    default = evidence.Admissions(fetch=source, listed=support.references())
+    assert [(await admit(default, instance)).outcome for instance in source.instances] == ["quote_invalid"] * 3
+    assert evidence.outcome_counts() == {"quote_invalid": 3}
 
 
 async def test_vm_image_1_6_instances_are_admitted_with_their_workload(chute):

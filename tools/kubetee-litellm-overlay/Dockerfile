@@ -114,6 +114,7 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py /app/.venv/lib/python3.13/site-packages/
 COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
+
 # kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or
 #   enforce). A Chutes TEE row's request is encrypted to the ML-KEM-768 key of one instance and sent through
 #   Chutes' /e2e/invoke; that key is checked against the instance's TDX evidence (recorded, or enforced).
@@ -121,7 +122,7 @@ RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 #   The reference values of that check (Chutes' measurement list and image digests) are fetched from
 #   api.chutes.ai at run time: they are not in this image and not part of what it measures. The image fixes
 #   the minimum VM image version (KUBETEE_CHUTES_MIN_VM_VERSION, default in kubetee_chutes_evidence.py).
-COPY kubetee_chutes_e2ee.py kubetee_chutes_evidence.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

@@ -2,18 +2,32 @@
 
 One setting, ``KUBETEE_CHUTES_E2EE``, three states:
 
-- ``off`` (default, also when unset): the Chutes client is built exactly as before. The row guard asks
-  ``http_client`` once per Chutes client it builds and ``response_headers`` once per response, and both answer
-  with nothing; no guard of this module is installed and no request is changed. The counters are registered at
-  import and stay at zero.
+- ``off`` (default, also when unset): the Chutes client is built exactly as before and no request is changed.
+  What this module still does, all of it without a request to any host: importing it (and
+  ``kubetee_chutes_evidence``) builds one TLS context from the CA bundle and registers three Prometheus counter
+  families, which stay at zero; the entrypoint's start check (``assert_installed``) builds one async and one
+  sync Chutes client, reads their transport classes and closes them; the row guard asks ``http_client`` once
+  per Chutes client it builds and ``response_headers`` once per response, and both answer with nothing. No
+  guard of this module is installed.
 - ``record``: a chat or text completion on a Chutes row tagged ``tee`` is encrypted to the key of one instance
   and sent through ``POST https://api.chutes.ai/e2e/invoke``. The evidence check of that key
   (``kubetee_chutes_evidence``) is counted and logged and does not decide anything.
 - ``enforce``: the same, and a request is only ever encrypted to an instance key whose evidence check passed.
   With no such key the request fails.
 
-In ``record`` and ``enforce`` there is no way back to the plain route: a failed step answers the client with a
-provider error (``x-should-retry: false``; the rows carry ``num_retries: 0`` and no fallbacks).
+**``record`` is not a passive mode.** Only the evidence check is recorded without deciding; the transport is
+switched exactly as in ``enforce``. Turning ``record`` on changes, for every Chutes row tagged ``tee``:
+
+- ``/v1/chat/completions`` and ``/v1/completions`` leave through ``api.chutes.ai/e2e/invoke`` instead of
+  ``llm.chutes.ai``, and a failure of the encrypted route is the request's failure;
+- ``/v1/responses``, embeddings, images, audio and the pass-through routes are refused with a 400;
+- ``/v1/messages`` is refused with a 400 unless LiteLLM serves it through chat completions (below);
+- the upstream's own error text of a 4xx is replaced by a fixed text.
+
+That is the gate for turning ``record`` on in an environment: every client of those rows must be served by
+the carried routes. In ``record`` and ``enforce`` there is no way back to the plain route: a failed step
+answers the client with a provider error (``x-should-retry: false``; the rows carry ``num_retries: 0`` and no
+fallbacks).
 
 Which calls are carried (``install_guards``, ``record`` and ``enforce`` only): chat completions and text
 completions, streamed or not, and ``/v1/messages`` where LiteLLM serves it through chat completions
@@ -156,7 +170,17 @@ MAX_PLAIN_BYTES: Final = 64 * 1024 * 1024
 MAX_EVENT_BYTES: Final = 8 * 1024 * 1024
 MAX_STREAM_CHUNKS: Final = 1_000_000  # encrypted chunks of one stream; each chunk's nonce is kept until it ends
 FAST_GZIP_FROM: Final = 64 * 1024  # request JSON of this size or more is compressed at level 1
-SEAL_IN_THREAD_FROM: Final = 256 * 1024  # request bodies of this size or more are sealed off the event loop
+# A request body or an encrypted answer of this size or more is parsed, compressed and encrypted or decrypted
+# in a worker thread, so megabytes of JSON do not hold the event loop. Below it the work is done in place: a
+# thread hop per request would tie small requests to whatever else occupies the default executor.
+OFF_LOOP_FROM: Final = 256 * 1024
+# What a small encrypted answer may inflate to while it is opened on the event loop. Compression can hide a
+# large document in a small blob; one that inflates past this is opened in a worker thread instead.
+ON_LOOP_PLAIN_BYTES: Final = 1024 * 1024
+# The connection pool to Chutes' relay, shared by every client of these rows (``relay``). No cap on the
+# connections in use, as before, when each request had a pool of its own: a streamed answer holds its
+# connection until it ends. The idle time is httpx's own default.
+RELAY_LIMITS: Final = httpx.Limits(max_connections=None, max_keepalive_connections=64, keepalive_expiry=5.0)
 ERROR_BODY_BYTES: Final = 64 * 1024
 ERROR_BODY_WAIT: Final = 2.0
 DISCOVERY_TIMEOUT: Final = httpx.Timeout(15.0, connect=10.0)
@@ -310,26 +334,58 @@ def seal_request(payload: Mapping[str, Any], e2e_pubkey: str, response_key: Any)
     return kem_ciphertext + nonce + sealed
 
 
-def _gunzip(data: bytes) -> bytes:
+class _OverLimit(ValueError):
+    """The gzip member inflates past the limit it was opened with."""
+
+
+def _gunzip(data: bytes, limit: int = MAX_PLAIN_BYTES) -> bytes:
     """One gzip member, bounded."""
     inflater: Final = zlib.decompressobj(wbits=31)
-    plain: Final = inflater.decompress(data, MAX_PLAIN_BYTES)
-    if not inflater.eof or inflater.unconsumed_tail or inflater.unused_data:
-        raise ValueError("not one gzip member within the size limit")
+    plain: Final = inflater.decompress(data, limit)
+    if inflater.unconsumed_tail or (len(plain) >= limit and not inflater.eof):
+        raise _OverLimit("the gzip member is larger than the limit")
+    if not inflater.eof or inflater.unused_data:
+        raise ValueError("not one gzip member")
     return plain
 
 
-def open_response(blob: bytes, response_key: Any) -> bytes:
-    """The engine's JSON answer inside a non-streamed blob. Raises ``Refused``."""
+def open_response(blob: bytes, response_key: Any, limit: int = MAX_PLAIN_BYTES) -> bytes:
+    """The engine's JSON answer inside a non-streamed blob. Raises ``Refused``; ``_OverLimit`` under ``limit``."""
     if len(blob) < KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES + AEAD_TAG_BYTES:
         raise Refused("decrypt_failed", 502, "the answer is shorter than an encrypted blob")
     kem_ciphertext: Final = blob[:KEM_CIPHERTEXT_BYTES]
     nonce: Final = blob[KEM_CIPHERTEXT_BYTES:KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES]
     try:
         key = _derive(response_key.decapsulate(kem_ciphertext), kem_ciphertext, INFO_RESPONSE)
-        return _gunzip(ChaCha20Poly1305(key).decrypt(nonce, blob[KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES:], None))
+        return _gunzip(ChaCha20Poly1305(key).decrypt(nonce, blob[KEM_CIPHERTEXT_BYTES + AEAD_NONCE_BYTES:], None), limit)
+    except _OverLimit as error:
+        if limit < MAX_PLAIN_BYTES:
+            raise
+        raise Refused("decrypt_failed", 502, "the decrypted answer is larger than the limit") from error
     except (InvalidTag, ValueError, zlib.error) as error:
         raise Refused("decrypt_failed", 502, "the answer does not decrypt under the request's response key") from error
+
+
+def open_answer(blob: bytes, response_key: Any, limit: int = MAX_PLAIN_BYTES) -> bytes:
+    """``open_response``, and the answer is a JSON object. Raises ``Refused``; ``_OverLimit`` under ``limit``."""
+    plain: Final = open_response(blob, response_key, limit)
+    try:
+        if not isinstance(json.loads(plain), dict):
+            raise ValueError("not an object")
+    except (ValueError, RecursionError) as error:
+        raise Refused("decrypt_failed", 502, "the decrypted answer is not a JSON object") from error
+    return plain
+
+
+async def open_answer_off_loop(blob: bytes, response_key: Any) -> bytes:
+    """``open_answer`` without megabytes of work on the event loop: a large blob, or a small one that inflates
+    past ``ON_LOOP_PLAIN_BYTES``, is decrypted, inflated and parsed in a worker thread."""
+    if len(blob) < OFF_LOOP_FROM:
+        try:
+            return open_answer(blob, response_key, ON_LOOP_PLAIN_BYTES)
+        except _OverLimit:
+            pass
+    return await asyncio.to_thread(open_answer, blob, response_key)
 
 
 def stream_key(init: object, response_key: Any) -> bytes:
@@ -662,6 +718,45 @@ def reset() -> None:
     evidence.ADMISSIONS.clear()
 
 
+# --- the connection pool to the relay --------------------------------------------------------------------------
+
+@dataclass
+class _Relay:
+    loop: asyncio.AbstractEventLoop
+    transport: httpx.AsyncHTTPTransport
+
+
+_relay: _Relay | None = None
+
+
+def relay() -> httpx.AsyncHTTPTransport:
+    """The transport every encrypted request is sent through: one connection pool per event loop.
+
+    The row guard builds an OpenAI client per request, so a transport of that client's own would open a TCP
+    and TLS connection to ``api.chutes.ai`` for every request. Sharing the pool is safe here: every such
+    client uses the same TLS context (``evidence.TLS``, TLS 1.3, the public CA bundle, no client certificate)
+    and the same host; the row's key, the chute, the instance and the nonce travel as headers of each request
+    and nothing is bound to the connection; requests are HTTP/1.1, one at a time per connection. Closing a
+    request's client leaves this pool, and an answer still streaming over it, alone.
+    """
+    global _relay
+    loop = asyncio.get_running_loop()
+    if _relay is None or _relay.loop is not loop:
+        old = _relay
+        _relay = _Relay(loop, httpx.AsyncHTTPTransport(verify=evidence.TLS, limits=RELAY_LIMITS))
+        if old is not None and old.loop.is_running():
+            asyncio.run_coroutine_threadsafe(old.transport.aclose(), old.loop)
+    return _relay.transport
+
+
+async def aclose() -> None:
+    """Close the pool of the running loop (tests, shutdown)."""
+    global _relay
+    if _relay is not None and _relay.loop is asyncio.get_running_loop():
+        old, _relay = _relay, None
+        await old.transport.aclose()
+
+
 # --- the transports -------------------------------------------------------------------------------------------
 
 _MESSAGES: Final = {
@@ -802,7 +897,11 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             return _error_response(request, self._mode, 502, "not_covered")
         model: str | None = None
         try:
-            payload, model, stream = _request_fields(await request.aread())
+            body = await request.aread()
+            if len(body) >= OFF_LOOP_FROM:  # parsing megabytes of JSON would hold the event loop
+                payload, model, stream = await asyncio.to_thread(_request_fields, body)
+            else:
+                payload, model, stream = _request_fields(body)
             return await self._serve(request, payload, model, stream)
         except Refused as error:
             record(model, self._mode, error.outcome, error.reason)
@@ -859,7 +958,7 @@ class E2EETransport(httpx.AsyncHTTPTransport):
 
     async def _serve(self, request: httpx.Request, payload: dict[str, Any], model: str, stream: bool) -> httpx.Response:
         api_key: Final = self._api_key or request.headers.get("authorization", "").removeprefix("Bearer ")
-        large: Final = len(request.content) >= SEAL_IN_THREAD_FROM
+        large: Final = len(request.content) >= OFF_LOOP_FROM
         chute_id: Final = await self._chute_ids.resolve(model)
         turned_away: set[str] = set()
         refusal: Refused | None = None
@@ -875,7 +974,7 @@ class E2EETransport(httpx.AsyncHTTPTransport):
                 blob = await asyncio.to_thread(seal_request, payload, ticket.e2e_pubkey, response_key)
             else:
                 blob = seal_request(payload, ticket.e2e_pubkey, response_key)
-            response = await super().handle_async_request(self._invoke(request, api_key, chute_id, ticket, stream, blob))
+            response = await relay().handle_async_request(self._invoke(request, api_key, chute_id, ticket, stream, blob))
             if response.status_code == 200:
                 return await self._answer(request, response, response_key, model, stream,
                                           SERVED if admitted else SERVED_UNADMITTED)
@@ -909,12 +1008,7 @@ class E2EETransport(httpx.AsyncHTTPTransport):
                 chunks.append(chunk)
         finally:
             await response.aclose()
-        plain: Final = open_response(b"".join(chunks), response_key)
-        try:
-            if not isinstance(json.loads(plain), dict):
-                raise ValueError("not an object")
-        except (ValueError, RecursionError) as error:
-            raise Refused("decrypt_failed", 502, "the decrypted answer is not a JSON object") from error
+        plain: Final = await open_answer_off_loop(b"".join(chunks), response_key)
         record(model, self._mode, served, "decrypted")
         headers["content-type"] = "application/json"
         return httpx.Response(200, headers=headers, content=plain, request=request)

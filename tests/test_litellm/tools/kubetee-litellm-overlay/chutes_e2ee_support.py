@@ -10,6 +10,7 @@ import base64
 import datetime
 import gzip
 import hashlib
+import importlib
 import json
 import os
 import secrets
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -32,6 +34,41 @@ if str(OVERLAY) not in sys.path:
     sys.path.insert(0, str(OVERLAY))
 
 import kubetee_chutes_evidence as evidence  # noqa: E402
+
+QUOTE_MODULE = "kubetee_tdx_quote"
+
+
+def _real_quote_module() -> Any:
+    """The overlay's shared quote module with its library, where the tree under test has both.
+
+    It arrives with another change than the Chutes modules. Every test here states which of the two cases it
+    is about, so the same tests hold in a tree with the module and in a tree without it.
+    """
+    try:
+        module = importlib.import_module(QUOTE_MODULE)
+        module.library()
+    except Exception:  # noqa: BLE001 -- absent module, or its library is not installed
+        return None
+    finally:
+        sys.modules.pop(QUOTE_MODULE, None)
+    return module
+
+
+REAL_QUOTE_MODULE = _real_quote_module()
+
+
+def without_quote_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tree without the shared quote module: importing it fails, whether or not its file is there."""
+    monkeypatch.setitem(sys.modules, QUOTE_MODULE, None)
+
+
+def with_real_quote_module(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The shared quote module of this tree and its library; the test is skipped in a tree without them."""
+    if REAL_QUOTE_MODULE is None:
+        pytest.skip("the shared quote module (kubetee_tdx_quote) or its library is not in this tree")
+    monkeypatch.setitem(sys.modules, QUOTE_MODULE, REAL_QUOTE_MODULE)
+    return REAL_QUOTE_MODULE
+
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures/chutes_e2ee"
 MODEL = "unit/Model-TEE"

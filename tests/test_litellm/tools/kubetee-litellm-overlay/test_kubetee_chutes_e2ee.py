@@ -12,10 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import datetime
 import gzip
+import ipaddress
 import json
 import logging
+import re
 import secrets
+import ssl
 import sys
 import types
 from pathlib import Path
@@ -23,7 +27,11 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+from cryptography.x509.oid import NameOID
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -48,8 +56,9 @@ def chutes(monkeypatch):
     monkeypatch.delenv(e2ee.MODE_ENV, raising=False)
     monkeypatch.delenv(e2ee.BYPASS_ENV, raising=False)
     monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV, raising=False)
-    monkeypatch.delitem(sys.modules, "kubetee_tdx_quote", raising=False)
-    # The quote is read, not verified, in these tests: the shared quote module is not in the test image.
+    # The shared quote module arrives with another change: by default a test runs as in a tree without it, and
+    # the quote is read, not verified. Tests of the real module say so (support.with_real_quote_module).
+    support.without_quote_module(monkeypatch)
     monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(verify_quote=support.shell_quote_verifier))
     monkeypatch.setattr(e2ee, "CHUTE_IDS", e2ee.ChuteIds())
     monkeypatch.setattr(e2ee, "DISCOVERY", e2ee.Discovery())
@@ -631,12 +640,175 @@ async def test_a_large_request_is_sealed_off_the_event_loop_and_served(chutes, m
         return await to_thread(function, *args)
     monkeypatch.setattr(e2ee.asyncio, "to_thread", spy)
     await send(transport())
-    assert sealed_in_thread == []
-    large = {**BODY, "messages": [{"role": "user", "content": "y" * e2ee.SEAL_IN_THREAD_FROM}]}
+    assert sealed_in_thread == []  # a small request and a small answer stay on the event loop
+    large = {**BODY, "messages": [{"role": "user", "content": "y" * e2ee.OFF_LOOP_FROM}]}
     response, _ = await send(transport(), large)
-    assert response.status_code == 200 and sealed_in_thread == ["seal_request"]
+    # The body is parsed, then serialised, compressed and encrypted, in worker threads; the small answer is not.
+    assert response.status_code == 200 and sealed_in_thread == ["_request_fields", "seal_request"]
     opened = dict(chutes.opened[-1])
     assert opened.pop("e2e_response_pk") and opened == large
+
+
+@pytest.mark.parametrize(("content", "why"), [
+    (lambda: secrets.token_urlsafe(e2ee.OFF_LOOP_FROM + 4096), "a blob of the size limit or more"),
+    (lambda: "z" * (e2ee.ON_LOOP_PLAIN_BYTES + 1), "a small blob that inflates past what is opened in place"),
+], ids=["large-blob", "small-blob-large-document"])
+async def test_a_large_answer_is_opened_off_the_event_loop_and_served(chutes, monkeypatch, content, why):
+    in_thread: list[str] = []
+    to_thread = asyncio.to_thread
+
+    async def spy(function: Any, *args: Any) -> Any:
+        in_thread.append(function.__name__)
+        return await to_thread(function, *args)
+    monkeypatch.setattr(e2ee.asyncio, "to_thread", spy)
+    chutes.answer = {**support.ANSWER, "choices": [{"index": 0, "finish_reason": "stop",
+                                                    "message": {"role": "assistant", "content": content()}}]}
+    response, data = await send(transport())
+    # Decrypted, inflated and checked to be a JSON object in a worker thread; the small request was not.
+    assert response.status_code == 200 and in_thread == ["open_answer"], why
+    assert data == json.dumps(chutes.answer).encode()
+    assert e2ee.outcome_counts() == {"served_unadmitted": 1}
+    await checked()
+
+
+def test_an_answer_is_opened_within_the_limit_it_is_given():
+    response_key = e2ee.new_response_key()
+    public = base64.b64encode(response_key.public_key().public_bytes_raw()).decode()
+    sealed = FakeInstance.seal(json.dumps({"text": "z" * 4096}).encode(), public)
+    assert len(sealed) < 1400  # compression hides the size of the document
+    assert json.loads(e2ee.open_answer(sealed, response_key))["text"] == "z" * 4096
+    with pytest.raises(e2ee._OverLimit):  # the caller opens it again in a worker thread
+        e2ee.open_answer(sealed, response_key, 1024)
+    # Past the largest answer the route carries it is refused, wherever it is opened.
+    huge = FakeInstance.seal(b" " * (e2ee.MAX_PLAIN_BYTES + 1), public)
+    with pytest.raises(e2ee.Refused) as raised:
+        e2ee.open_answer(huge, response_key)
+    assert raised.value.outcome == "decrypt_failed" and "larger than the limit" in raised.value.reason
+    # An answer that is not a JSON object is refused in both places.
+    for limit in (e2ee.ON_LOOP_PLAIN_BYTES, e2ee.MAX_PLAIN_BYTES):
+        with pytest.raises(e2ee.Refused) as raised:
+            e2ee.open_answer(FakeInstance.seal(b"[1, 2]", public), response_key, limit)
+        assert raised.value.outcome == "decrypt_failed"
+
+
+# --- one connection pool to the relay ---------------------------------------------------------------------------
+
+async def test_every_encrypted_request_goes_through_one_shared_pool(chutes, monkeypatch):
+    """The row guard builds a client per request. Their encrypted requests share one transport, which a
+    client's close does not close; the requests the route does not rewrite stay on the client's own."""
+    sent: list[tuple[str, Any]] = []
+
+    async def spy(used: Any, request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.path, used))
+        return await chutes(request)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", spy)
+    monkeypatch.setattr(e2ee, "MODE", e2ee.RECORD)
+    closed: list[Any] = []
+    close = httpx.AsyncHTTPTransport.aclose
+
+    async def closing(used: Any) -> None:
+        closed.append(used)
+        await close(used)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "aclose", closing)
+    own: list[Any] = []
+    for _ in range(3):
+        client = e2ee.http_client(is_async=True, tags={"origin=chutes", "tee"}, api_key=API_KEY)
+        own.append(client._transport)
+        response = await client.post("https://llm.chutes.ai/v1/chat/completions", json=BODY)
+        assert response.status_code == 200
+        assert (await client.get("https://llm.chutes.ai/v1/models")).status_code == 200  # not rewritten
+        await client.aclose()
+    invokes = [used for path, used in sent if path == "/e2e/invoke"]
+    pool = e2ee.relay()
+    assert len(invokes) == 3 and all(used is pool for used in invokes)
+    assert type(pool) is httpx.AsyncHTTPTransport and all(used is not pool for used in own)
+    assert [used for path, used in sent if path == "/v1/models" and used in own] == own
+    # Each client closed its own transport and never the shared one.
+    assert closed == own
+    # The pool: no cap on the connections in use, idle ones kept for httpx's default time.
+    assert e2ee.RELAY_LIMITS == httpx.Limits(max_connections=None, max_keepalive_connections=64, keepalive_expiry=5.0)
+    assert e2ee.relay() is pool
+    await checked()
+    await e2ee.aclose()
+    assert closed == [*own, pool] and e2ee.relay() is not pool
+
+
+async def test_the_shared_pool_keeps_its_connection_across_requests_and_client_closes(monkeypatch, tmp_path):
+    """Over real sockets (loopback TLS 1.3): three requests, each next to a per-request client that is built
+    and closed as the row guard's are, use one connection."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "relay.test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                   .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(minutes=5))
+                   .not_valid_after(now + datetime.timedelta(hours=1))
+                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+                   .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                   .sign(key, hashes.SHA256()))
+    (tmp_path / "cert.pem").write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / "key.pem").write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    served = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    served.load_cert_chain(tmp_path / "cert.pem", tmp_path / "key.pem")
+    trusted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # verifies the chain and the name, as evidence.TLS does
+    trusted.load_verify_locations(cafile=str(tmp_path / "cert.pem"))
+    trusted.minimum_version = ssl.TLSVersion.TLSv1_3
+    connections: list[str] = []
+    bodies: list[bytes] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connections.append(writer.get_extra_info("ssl_object").version())
+        try:
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).lower()
+                bodies.append(await reader.readexactly(int(re.search(rb"content-length: (\d+)", head).group(1))))
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 2\r\n\r\nok")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=served)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setattr(evidence, "TLS", trusted)
+    monkeypatch.setattr(e2ee, "MODE", e2ee.RECORD)
+    await e2ee.aclose()
+    try:
+        for index in range(3):
+            client = e2ee.http_client(is_async=True, tags={"tee"}, api_key=API_KEY)  # one per request
+            response = await e2ee.relay().handle_async_request(httpx.Request(
+                "POST", f"https://127.0.0.1:{port}/e2e/invoke", content=b"blob-%d" % index))
+            assert response.status_code == 200 and await response.aread() == b"ok"
+            await response.aclose()
+            await client.aclose()
+        assert connections == ["TLSv1.3"] and bodies == [b"blob-0", b"blob-1", b"blob-2"]
+    finally:
+        await e2ee.aclose()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_an_instance_that_restarts_with_a_new_key_is_checked_at_once_and_served(chutes):
+    """The same instance id with a new key: its evidence is asked for on the next request, for that instance
+    alone, and the request is served to the new key. No earlier answer has to run out first."""
+    clock = Clock()
+    chutes.instances = chutes.instances[:1]
+    link = transport(e2ee.ENFORCE, discovery=e2ee.Discovery(clock=clock))
+    response, _ = await send(link)
+    assert response.status_code == 200 and chutes.evidence_asked == ["instance-0"]
+    before = chutes.instances[0]
+    chutes.instances[0] = FakeInstance("instance-0")  # it restarted
+    assert chutes.instances[0].e2e_pubkey != before.e2e_pubkey
+    clock.advance(chutes.nonce_lifetime + 1)  # the nonces issued with the earlier key have run out
+    response, _ = await send(link)
+    assert response.status_code == 200 and chutes.calls["discovery"] == 2
+    assert chutes.evidence_asked == ["instance-0", "instance-0"] and chutes.calls["chute_evidence"] == 0
+    assert evidence.outcome_counts() == {"admitted": 2} and e2ee.outcome_counts() == {"served": 2}
+    assert len(chutes.opened) == 2  # the stand-in opened the second request with the new key
+    # Both keys of that instance id are now verified, each once: a third request asks for no evidence.
+    response, _ = await send(link)
+    assert response.status_code == 200 and chutes.calls["evidence"] == 2
 
 
 async def test_tool_calls_reasoning_and_usage_come_back_unchanged(chutes):
@@ -980,7 +1152,7 @@ async def test_enforce_fails_the_request_when_no_instance_passes(chutes, changes
 
 
 async def test_enforce_admits_nothing_when_the_quote_does_not_verify(chutes, monkeypatch):
-    # The module's own verifier: the shared quote module is not installed in this image.
+    # The module's own verifier, in a tree without the shared quote module (the fixture's state).
     monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions())
     response, data = await send(transport(e2ee.ENFORCE))
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
@@ -992,6 +1164,23 @@ async def test_enforce_admits_nothing_when_the_quote_does_not_verify(chutes, mon
     response, data = await send(transport(e2ee.ENFORCE))
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
     assert evidence.outcome_counts()["quote_invalid"] == 3 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
+
+
+async def test_enforce_with_the_real_quote_module_admits_no_quote_it_refuses(chutes, monkeypatch):
+    """With the shared quote module in the tree the module's own verifier is the real one. The stand-in's rows
+    carry a shell with the registers, not a TDX quote: the real verifier refuses it and nothing is sent."""
+    support.with_real_quote_module(monkeypatch)
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions())
+    response, data = await send(transport(e2ee.ENFORCE))
+    assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
+    assert evidence.outcome_counts() == {"quote_invalid": 3}
+    assert chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
+    # Record counts the same refusals and serves over the encrypted route.
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions())
+    response, _ = await send(transport(e2ee.RECORD))
+    await checked()
+    assert response.status_code == 200 and chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
+    assert evidence.outcome_counts()["quote_invalid"] == 6
 
 
 @pytest.mark.parametrize(("status", "outcome"), [(429, "evidence_rate_limited"), (500, "evidence_fetch_failed")])
@@ -1061,6 +1250,35 @@ def test_the_module_is_off_as_imported():
     assert e2ee.MODE == "off"
     assert e2ee.http_client(is_async=True, tags={"tee", "origin=chutes"}, api_key="k") is None
     assert e2ee.http_client(is_async=False, tags={"tee"}, api_key="k") is None
+
+
+def test_what_still_runs_with_the_setting_off(monkeypatch):
+    """What the module docstring lists for ``off``: one TLS context and three counter families from the import,
+    two clients built and closed by the start check; no request, no guard, no connection pool."""
+    import redpill_tee
+    from prometheus_client import REGISTRY
+    keep_litellm_functions(monkeypatch)
+    monkeypatch.setenv(e2ee.MODE_ENV, "off")
+    monkeypatch.setattr(e2ee, "MODE", "off")
+    monkeypatch.setattr(e2ee, "_relay", None)
+    assert isinstance(evidence.TLS, ssl.SSLContext)
+    assert {"kubetee_chutes_e2ee_requests_total", "kubetee_chutes_evidence_outcomes_total",
+            "kubetee_chutes_gpu_evidence_outcomes_total"} <= set(REGISTRY._names_to_collectors)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", lambda *_: pytest.fail("a request was sent"))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda *_: pytest.fail("a request was sent"))
+    built: list[Any] = []
+
+    def build(**kwargs: Any) -> Any:
+        built.append(redpill_tee.build_public_upstream_client(**kwargs))
+        return built[-1]
+    before = guarded_functions()
+    counts = (dict(e2ee.outcome_counts()), dict(evidence.outcome_counts()))
+    e2ee.assert_installed(build)
+    assert [type(client).__name__ for client in built] == ["AsyncOpenAI", "OpenAI"]
+    assert all(client.is_closed() for client in built)
+    assert [type(client._client._transport) for client in built] == [httpx.AsyncHTTPTransport, httpx.HTTPTransport]
+    assert e2ee._relay is None and guarded_functions() == before
+    assert (dict(e2ee.outcome_counts()), dict(evidence.outcome_counts())) == counts
 
 
 def chutes_client(is_async: bool = True, tee: bool = True):
@@ -1204,7 +1422,7 @@ def test_the_text_completion_client_is_the_guarded_one_for_chutes_and_litellms_o
 def test_the_start_check_matches_the_setting(monkeypatch, caplog):
     import redpill_tee
     build = redpill_tee.build_public_upstream_client
-    monkeypatch.delitem(sys.modules, "kubetee_tdx_quote", raising=False)
+    support.without_quote_module(monkeypatch)  # the start check of a tree without the shared quote module, first
     keep_litellm_functions(monkeypatch)
 
     def state(mode: str) -> None:
@@ -1252,6 +1470,23 @@ def test_the_start_check_matches_the_setting(monkeypatch, caplog):
         e2ee.assert_installed(build)
     state("off")
     e2ee.assert_installed(build)  # off does not look at any of it
+
+
+def test_the_start_check_lets_enforce_start_with_the_real_quote_module(monkeypatch):
+    """In a tree with the shared quote module and its library, enforce starts without a stand-in."""
+    import redpill_tee
+    build = redpill_tee.build_public_upstream_client
+    support.with_real_quote_module(monkeypatch)
+    keep_litellm_functions(monkeypatch)
+    monkeypatch.setenv(e2ee.MODE_ENV, "enforce")
+    monkeypatch.setattr(e2ee, "MODE", "enforce")
+    assert e2ee.install_guards(build)
+    e2ee.assert_installed(build)
+    monkeypatch.setenv(evidence.TCB_POLICY_ENV, '{"allow_status": ["UpToDate"], "reject_advisories": []}')
+    e2ee.assert_installed(build)
+    monkeypatch.setenv(evidence.TCB_POLICY_ENV, "not a policy")
+    with pytest.raises(RuntimeError, match="KUBETEE_CHUTES_TCB_POLICY does not parse"):
+        e2ee.assert_installed(build)
 
 
 def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
