@@ -29,10 +29,12 @@ The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/route
 1. Chute id: the row's upstream model name, looked up in ``GET https://llm.chutes.ai/v1/models`` (``id`` ->
    ``chute_id``; public; kept ``MODELS_TTL`` seconds).
 2. Discovery: ``GET https://api.chutes.ai/e2e/instances/{chute_id}`` with the row's key answers up to five
-   instances, each with its ML-KEM-768 public key (``e2e_pubkey``, base64 of 1184 bytes) and ten single-use
-   nonces bound to that instance, valid ``nonce_expires_in`` seconds (60). Instances and nonces are kept until
-   they expire; a nonce is taken from the pool when it is chosen and never used twice. Discovery is called
-   again only when no usable nonce is left.
+   instances, each with its ML-KEM-768 public key (``e2e_pubkey``, base64 of 1184 bytes), its launch config
+   (``config_id``), the chute version it runs (``version``) and ten single-use nonces bound to that instance,
+   valid ``nonce_expires_in`` seconds (60). Instances and nonces are kept until they expire; a nonce is taken
+   from the pool when it is chosen and never used twice. Discovery is called again only when no usable nonce
+   is left. The evidence check verifies each (instance, key) once and keeps the result: an instance that
+   comes back with another key is checked as new.
 3. Request: the JSON body as the OpenAI client wrote it, plus ``e2e_response_pk`` (base64 of a fresh ML-KEM-768
    public key for this request), gzip-compressed, then
    ``mlkem_ct(1088) || nonce(12) || ChaCha20-Poly1305(key, nonce, gzip)`` with
@@ -444,19 +446,7 @@ async def fetch_models() -> dict[str, str]:
         raise Refused("chute_unresolved", 502, "the model list does not parse") from error
 
 
-class _LoopLock:
-    """An asyncio lock per running loop (a lock belongs to the loop that first waits on it)."""
-
-    def __init__(self) -> None:
-        self._locks: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
-
-    def get(self) -> asyncio.Lock:
-        loop: Final = asyncio.get_running_loop()
-        held: Final = self._locks.get(id(loop))
-        if held is None or held[0] is not loop:
-            self._locks = {key: value for key, value in self._locks.items() if not value[0].is_closed()}
-            self._locks[id(loop)] = (loop, asyncio.Lock())
-        return self._locks[id(loop)][1]
+_LoopLock = evidence.LoopLock  # an asyncio lock per running loop
 
 
 class ChuteIds:
@@ -506,6 +496,13 @@ class Ticket:
     e2e_pubkey: str
     nonce: str
     expires_at: float
+    config_id: str | None = None  # the launch config discovery lists for the instance
+    version: str | None = None  # the chute version discovery lists for the instance
+
+
+def _listed_id(value: object) -> str | None:
+    """A launch config id or chute version as discovery gives it; None where it gives none that can be used."""
+    return value if isinstance(value, str) and 0 < len(value.encode()) <= evidence.MAX_ID_BYTES else None
 
 
 def parse_discovery(body: bytes, now: float) -> list[Ticket]:
@@ -529,11 +526,12 @@ def parse_discovery(body: bytes, now: float) -> list[Ticket]:
                 raise ValueError("instance")
             seen_ids.add(instance_id)
             seen_keys.add(key)
+            config_id, version = _listed_id(instance.get("config_id")), _listed_id(instance.get("version"))
             for nonce in nonces:
                 if not isinstance(nonce, str) or not NONCE_TOKEN.fullmatch(nonce) or nonce in seen_nonces:
                     raise ValueError("nonce")
                 seen_nonces.add(nonce)
-                tickets.append(Ticket(instance_id, key, nonce, expires_at))
+                tickets.append(Ticket(instance_id, key, nonce, expires_at, config_id, version))
     except (evidence.Rejected, ValueError, KeyError, TypeError) as error:
         raise Refused("discovery_failed", 502, "the discovery answer is not well formed") from error
     if not tickets:
@@ -594,17 +592,19 @@ class Discovery:
             self._pools.pop(next(iter(self._pools)))
         return self._pools.setdefault(key, _Pool())
 
-    async def instances(self, chute_id: str, api_key: str, *, again: bool = False) -> dict[str, str]:
-        """Instance id -> key of every instance with a usable nonce; one discovery call when there is none.
+    async def instances(self, chute_id: str, api_key: str, *, again: bool = False) -> dict[str, evidence.Instance]:
+        """Every instance with a usable nonce, by id, as discovery lists it; one discovery call when there is none.
 
         ``again`` asks for one more call although nonces are left (no instance among them was usable).
         """
         pool: Final = self._pool(chute_id, api_key)
 
-        def usable() -> dict[str, str]:
+        def usable() -> dict[str, evidence.Instance]:
             now: Final = self._clock()
             pool.tickets = [ticket for ticket in pool.tickets if ticket.expires_at > now]
-            return {ticket.instance_id: ticket.e2e_pubkey for ticket in pool.tickets}
+            return {ticket.instance_id: evidence.Instance(chute_id, ticket.instance_id, ticket.e2e_pubkey,
+                                                          ticket.config_id, ticket.version)
+                    for ticket in pool.tickets}  # the newest answer's statement of an instance wins
 
         def wanted() -> bool:
             return not pool.tickets or (again and self._clock() - pool.filled_at >= REDISCOVER_AFTER)
@@ -819,23 +819,20 @@ class E2EETransport(httpx.AsyncHTTPTransport):
         """A nonce for one instance, and whether that instance key passed its evidence check."""
         enforce: Final = self._mode == ENFORCE
         unadmitted = False
-        wait = enforce  # a request waits for a running evidence check once, not once per instance
+        wait = enforce  # a request waits for running evidence checks once
         for again in (False, True):
             instances = await self._discovery.instances(chute_id, api_key, again=again)
             candidates = [instance_id for instance_id in instances if instance_id not in turned_away]
-            admitted: list[str] = []
-            for instance_id in candidates:
-                admission = await self._admissions.check(chute_id, instance_id, instances[instance_id], wait=wait)
-                wait = False
-                if admission.ok:
-                    admitted.append(instance_id)
-                else:
-                    unadmitted = True
+            admissions = await self._admissions.check_many(
+                [instances[instance_id] for instance_id in candidates], api_key=api_key, wait=wait)
+            wait = False
+            admitted = [instance_id for instance_id in candidates if admissions[instance_id].ok]
+            unadmitted = unadmitted or len(admitted) < len(candidates)
             for group, passed in ((admitted, True), ([] if enforce else candidates, False)):
                 while group:
                     instance_id = group.pop(secrets.randbelow(len(group)))
                     # The nonce must have been issued with the key that was just checked.
-                    ticket = self._discovery.take(chute_id, api_key, instance_id, instances[instance_id])
+                    ticket = self._discovery.take(chute_id, api_key, instance_id, instances[instance_id].e2e_pubkey)
                     if ticket is not None:
                         return ticket, passed
         if enforce and unadmitted:
@@ -1146,9 +1143,9 @@ def assert_installed(build_client: Callable[..., Any]) -> None:
     assert_guards()
     self_test()
     try:
-        evidence.references()
-    except evidence.Rejected as error:
-        raise RuntimeError(f"kubetee_chutes_e2ee: {error.reason}") from error
+        evidence.minimum_vm_version()  # the published lists are fetched at run time, not here
+    except ValueError as error:
+        raise RuntimeError(f"kubetee_chutes_e2ee: {error}") from error
     if not evidence.quote_verifier_available():
         if mode == ENFORCE:
             raise RuntimeError("kubetee_chutes_e2ee: enforce needs the shared TDX quote module (kubetee_tdx_quote)")

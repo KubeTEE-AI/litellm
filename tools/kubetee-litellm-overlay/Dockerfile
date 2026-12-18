@@ -116,11 +116,12 @@ COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
 # kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or
 #   enforce). A Chutes TEE row's request is encrypted to the ML-KEM-768 key of one instance and sent through
-#   Chutes' /e2e/invoke; that key is checked against the chute's public TDX evidence (recorded, or enforced).
+#   Chutes' /e2e/invoke; that key is checked against the instance's TDX evidence (recorded, or enforced).
 #   No package is added: ML-KEM-768, HKDF and ChaCha20-Poly1305 come from the base's own cryptography.
-# kubetee_chutes_measurements.json: Chutes' published measurement list, pinned by SHA-256 in
-#   kubetee_chutes_evidence.py (MEASUREMENTS_SHA256).
-COPY kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_measurements.json /app/.venv/lib/python3.13/site-packages/
+#   The reference values of that check (Chutes' measurement list and image digests) are fetched from
+#   api.chutes.ai at run time: they are not in this image and not part of what it measures. The image fixes
+#   the minimum VM image version (KUBETEE_CHUTES_MIN_VM_VERSION, default in kubetee_chutes_evidence.py).
+COPY kubetee_chutes_e2ee.py kubetee_chutes_evidence.py /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

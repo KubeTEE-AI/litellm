@@ -1,13 +1,20 @@
 """The evidence check of a Chutes instance key (kubetee_chutes_evidence).
 
-Real fixtures: two rows of Chutes' public evidence route, fetched without a key on 2026-12-17 with a known
-nonce (one per name the signed body gives the quote), and the published measurement list the module pins.
-They hold public attestation evidence and no key, request or answer. The real rows prove everything but the
-instance-key binding, which needs a discovery answer (a keyed call); synthetic rows (a test RSA key and a TDX
-v4 quote shell carrying the registers) cover that and every refusal.
+Fixtures:
 
-The quote itself is verified by the overlay's shared quote module, which is not in this test image: the tests
-inject a reader of the quote's registers in its place, and test the adapter against a stand-in module.
+- ``evidence-rows.json``: two real rows of Chutes' public evidence route, fetched without a key on 2026-12-17
+  with a known nonce, from instances on VM images 1.4.1 and 1.5.0 (one per name the signed body gives the
+  quote). They prove every check but the instance-key binding, which needs a discovery answer (a keyed call).
+- ``tdx-measurements.json``: ten verbatim entries of Chutes' published measurement list, fetched without a key
+  on 2026-12-18, VM images 1.4.0 to 1.6.0, among them the two the real rows match.
+- A VM image 1.6.0 row is **built from the formula of Chutes' verification guide** (sek8s
+  ``docs/tee-verification.md`` at tag v1.6.0), not captured: no public chute ran 1.6.0 on 2026-12-18. The
+  builder (``chutes_e2ee_support.EvidenceSigner.row``) is written apart from the module under test, and one
+  known answer below was computed with ``openssl dgst``.
+
+Synthetic rows use a test RSA key and a TDX v4 quote shell carrying the registers. The quote itself is verified
+by the overlay's shared quote module, which is not in this test image: the tests inject a reader of the quote's
+registers in its place, and test the adapter against a stand-in module.
 """
 from __future__ import annotations
 
@@ -29,83 +36,315 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chutes_e2ee_support as support  # noqa: E402
-from chutes_e2ee_support import CHUTE_ID, REGISTERS, Clock, EvidenceSigner, FakeChutes, FakeInstance  # noqa: E402
+from chutes_e2ee_support import (  # noqa: E402
+    API_KEY, CHUTE_ID, CHUTE_VERSION, CONFIG_ID, IMAGE_DIGEST, PUBLISHED, REGISTERS, REGISTERS_16, WORKLOAD, Clock,
+    EvidenceSigner, FakeChutes, FakeInstance,
+)
 
 evidence = support.evidence
 REAL = json.loads((support.FIXTURES / "evidence-rows.json").read_text())
-LISTED = evidence.References.load()
 NONCE = "ab" * 32
 NOW = 1_800_000_000.0
+MINIMUM = (1, 4, 0)
+OTHER_CHUTE = "99999999-2222-5333-8444-555555555555"
+SIGNER = EvidenceSigner()
+INSTANCE = FakeInstance("instance-a")
 
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
     evidence._counts.clear()
     evidence._gpu_counts.clear()
-    monkeypatch.delenv(evidence.MEASUREMENTS_SHA256_ENV, raising=False)
+    monkeypatch.delenv(evidence.MIN_VM_VERSION_ENV, raising=False)
     monkeypatch.delenv(evidence.TCB_POLICY_ENV, raising=False)
-    monkeypatch.setattr(evidence, "_references", None)
     monkeypatch.delitem(sys.modules, "kubetee_tdx_quote", raising=False)
 
 
+def who(instance: FakeInstance = INSTANCE, **changes: Any) -> evidence.Instance:
+    """The instance as discovery lists it."""
+    listed = {"chute_id": CHUTE_ID, "instance_id": instance.instance_id, "e2e_pubkey": instance.e2e_pubkey,
+              "config_id": CONFIG_ID, "version": CHUTE_VERSION, **changes}
+    return evidence.Instance(**listed)
+
+
 async def check(row: dict[str, Any], nonce: str = NONCE, now: float | None = None, verify=support.shell_quote_verifier):
-    return await evidence.check_row(row, nonce, support.time_now() if now is None else now, verify, LISTED)
+    """Checks 1 to 5: the row alone."""
+    return await evidence.check_row(row, nonce, support.time_now() if now is None else now, verify)
+
+
+async def admit_row(row: dict[str, Any], *, instance: evidence.Instance | None = None, nonce: str = NONCE,
+                    now: float | None = None, verify=support.shell_quote_verifier, listed: Any = None,
+                    digests: Any = None, minimum: tuple[int, int, int] = MINIMUM):
+    """Every check on one row: the matched entry and the supplemental GPU outcome."""
+    checked = await check(row, nonce, now, verify)
+    return await evidence.admit_row(row, checked, instance or who(), nonce, listed or support.references(),
+                                    digests or support.digests(), minimum)
 
 
 async def outcome(row: dict[str, Any], **kwargs: Any) -> str:
     with pytest.raises(evidence.Rejected) as raised:
-        await check(row, **kwargs)
+        await admit_row(row, **kwargs)
     return raised.value.outcome
 
 
-# --- the pinned measurement list ------------------------------------------------------------------------------
+class Source:
+    """A published list or digest list that counts its fetches and can be made to fail."""
 
-def test_the_shipped_measurement_list_is_the_pinned_one():
-    body = (support.OVERLAY / evidence.MEASUREMENTS_FILE).read_bytes()
-    assert hashlib.sha256(body).hexdigest() == evidence.MEASUREMENTS_SHA256 == LISTED.sha256
-    assert len(json.loads(body)) == 49 and len(LISTED) == 44  # 49 published entries, 44 distinct images
-    reference = LISTED.match(REGISTERS[0].lower(), tuple(REGISTERS[1:]))  # the file is upper case; a quote is not
-    assert reference is not None and reference.gpu_count == 8 and reference.expected_gpus == ("b300",)
-    assert LISTED.match("00" * 48, tuple(REGISTERS[1:])) is None
+    def __init__(self, body: Any) -> None:
+        self.body, self.calls, self.failure, self.gate = body, 0, None, None
 
-
-def test_a_list_that_is_not_the_pinned_one_admits_nothing(tmp_path, monkeypatch):
-    changed = tmp_path / "list.json"
-    changed.write_bytes((support.OVERLAY / evidence.MEASUREMENTS_FILE).read_bytes().replace(b"1.5.0", b"1.5.1", 1))
-    with pytest.raises(evidence.Rejected) as raised:
-        evidence.References.load(changed)
-    assert raised.value.outcome == "measurements_unavailable"
-    with pytest.raises(evidence.Rejected):
-        evidence.References.load(tmp_path / "absent.json")
+    async def __call__(self, *_: Any) -> bytes:
+        self.calls += 1
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.failure is not None:
+            raise self.failure
+        return self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
 
 
-def test_the_digest_setting_must_equal_the_built_in_digest_and_never_replaces_it(tmp_path, monkeypatch):
-    changed = tmp_path / "list.json"
-    changed.write_bytes((support.OVERLAY / evidence.MEASUREMENTS_FILE).read_bytes().replace(b"1.5.0", b"1.5.1", 1))
-    # A digest that is not the built-in one refuses the shipped file ...
-    monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, "00" * 32)
-    with pytest.raises(evidence.Rejected) as raised:
-        evidence.references()
-    assert raised.value.outcome == "measurements_unavailable" and "does not name" in raised.value.reason
-    # ... and the digest of another list does not make that list acceptable.
-    monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, hashlib.sha256(changed.read_bytes()).hexdigest())
-    for path in (changed, None):
-        with pytest.raises(evidence.Rejected) as raised:
-            evidence.References.load(path)
-        assert raised.value.outcome == "measurements_unavailable" and "does not name" in raised.value.reason
-    # Set to the built-in digest, in any case and with spaces around it, it changes nothing.
-    monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, f" {evidence.MEASUREMENTS_SHA256.upper()} ")
-    monkeypatch.setattr(evidence, "_references", None)
-    assert len(evidence.references()) == 44 and evidence.pinned_measurements_sha256() == evidence.MEASUREMENTS_SHA256
-    with pytest.raises(evidence.Rejected):
-        evidence.References.load(changed)
+# --- the minimum VM image version -----------------------------------------------------------------------------
+
+def test_the_minimum_vm_image_defaults_to_the_oldest_listed_and_is_a_setting(monkeypatch):
+    assert evidence.DEFAULT_MIN_VM_VERSION == "1.4.0" and evidence.minimum_vm_version() == (1, 4, 0)
+    assert min(evidence.vm_version(item["version"]) for item in PUBLISHED) == (1, 4, 0)
+    for raw, expected in (("1.6.0", (1, 6, 0)), (" 1.5.0 ", (1, 5, 0)), ("", (1, 4, 0)), ("2.0.10", (2, 0, 10))):
+        monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, raw)
+        assert evidence.minimum_vm_version() == expected
+    for raw in ("1.6", "latest", "v1.6.0", "1.6.0-rc1", "1.6.0.1", "1,6,0"):
+        monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, raw)
+        with pytest.raises(ValueError, match=evidence.MIN_VM_VERSION_ENV):
+            evidence.minimum_vm_version()
 
 
-@pytest.mark.parametrize("body", [b"not json", b"[]", b'[{"mrtd": "00"}]', b'{"a": 1}'])
+def test_a_published_version_is_read_as_three_numbers_ignoring_a_suffix():
+    assert evidence.vm_version("1.6.0") == (1, 6, 0) and evidence.vm_version("1.10.2-dev.3") == (1, 10, 2)
+    assert (1, 10, 0) > (1, 6, 0)  # compared as numbers, not as text
+    for unreadable in ("1.6", "1.6.0.1", "one", "", None, 16, "1.6.0-", ["1.6.0"]):
+        assert evidence.vm_version(unreadable) is None
+
+
+# --- the published measurement list ---------------------------------------------------------------------------
+
+def test_the_published_list_parses_in_the_shape_chutes_serves():
+    listed = evidence.References.parse(json.dumps(PUBLISHED).encode())
+    assert len(listed) == len(PUBLISHED) == 10 and listed.skipped == 0
+    reference = listed.match(REGISTERS[0].lower(), tuple(value.lower() for value in REGISTERS[1:]))  # the list is upper case
+    assert reference == evidence.Reference("1.5.0", (1, 5, 0), 8, None, ("b300",))
+    assert listed.match(*_split(REGISTERS_16)) == evidence.Reference("1.6.0", (1, 6, 0), 8, 0, ("b300",))
+    assert listed.match(*_split(support.registers(support.REFERENCE_16_SWITCHES))).nvswitch_count == 4
+    assert listed.match("00" * 48, tuple(REGISTERS[1:])) is None
+    # Entries before 1.6.0 do not record their NVSwitches; every 1.6.0 entry does.
+    assert all((item["nvswitch_count"] is None) == (evidence.vm_version(item["version"]) < (1, 6, 0)) for item in PUBLISHED)
+
+
+def _split(registers: tuple[str, ...]) -> tuple[str, tuple[str, str, str, str]]:
+    return registers[0], tuple(registers[1:])
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[]", b'[{"mrtd": "00"}]', b'{"a": 1}', b'[1, "two", null]',
+                                  b'{"measurements": []}'])
 def test_a_list_that_does_not_parse_is_refused(body):
     with pytest.raises(evidence.Rejected) as raised:
         evidence.References.parse(body)
     assert raised.value.outcome == "measurements_unavailable"
+
+
+def test_an_entry_that_cannot_be_read_matches_nothing_and_the_others_stay():
+    good, other = PUBLISHED[3], PUBLISHED[5]
+    broken = [{**other, "version": "latest"}, {**other, "rtmr2": "zz" * 48}, {key: value for key, value in other.items() if key != "mrtd"},
+              "text", {**other, "rtmr0": other["rtmr0"][:-2]}]
+    listed = evidence.References.parse(json.dumps([good, *broken]).encode())
+    assert len(listed) == 1 and listed.skipped == 5
+    assert listed.match(*_split(support.registers(good))) is not None
+    assert listed.match(*_split(support.registers(other))) is None
+    # A count that is not a number is read as not recorded.
+    listed = evidence.References.parse(json.dumps([{**other, "nvswitch_count": "4", "gpu_count": True}]).encode())
+    assert listed.match(*_split(support.registers(other))) == evidence.Reference("1.6.0", (1, 6, 0), 0, None, ("b300",))
+
+
+def test_one_register_set_listed_for_two_vm_images_is_taken_for_neither():
+    entry = PUBLISHED[5]  # a 1.6.0 entry
+    for copies in ([entry, {**entry, "version": "1.5.0"}], [{**entry, "version": "1.5.0"}, entry, entry]):
+        listed = evidence.References.parse(json.dumps([PUBLISHED[3], *copies]).encode())
+        assert listed.match(*_split(support.registers(entry))) is None and len(listed) == 1
+    # The same image listed for two host classes that measure the same: one entry, the count only where they agree.
+    listed = evidence.References.parse(json.dumps([entry, {**entry, "nvswitch_count": 4, "gpu_count": 4,
+                                                           "expected_gpus": ["h200"]}]).encode())
+    assert listed.match(*_split(support.registers(entry))) == evidence.Reference("1.6.0", (1, 6, 0), 8, None, ("b300", "h200"))
+
+
+async def test_the_list_is_fetched_on_first_use_and_then_only_when_a_quote_matches_no_entry():
+    source, clock = Source(PUBLISHED[:6]), Clock()
+    listed = evidence.PublishedList(fetch=source, clock=clock)
+    assert source.calls == 0  # nothing is fetched until a quote is judged
+    for _ in range(50):
+        assert (await listed.match(*_split(REGISTERS))).version == "1.5.0"
+    clock.advance(30 * 86400)
+    assert (await listed.match(*_split(REGISTERS_16))).version == "1.6.0" and source.calls == 1  # no refetch by age
+    # A quote that matches no entry fetches the list again: an image published since is then known.
+    newer = support.registers(PUBLISHED[8])
+    source.body = PUBLISHED
+    assert (await listed.match(*_split(newer))).version == "1.6.0" and source.calls == 2
+    # ... at most once a minute.
+    unknown = ("00" * 48, tuple(REGISTERS[1:]))
+    for _ in range(5):
+        with pytest.raises(evidence.Rejected) as raised:
+            await listed.match(*unknown)
+        assert raised.value.outcome == "measurement_not_listed"
+    assert source.calls == 2
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    with pytest.raises(evidence.Rejected):
+        await listed.match(*unknown)
+    assert source.calls == 3 and listed.fetches == 3
+
+
+@pytest.mark.parametrize("failure", [
+    evidence.Rejected("measurements_unavailable", "measurement list fetch status 503"),
+    httpx.ConnectError("no route"), RuntimeError("SECRET-DETAIL"), "not json", "empty"])
+async def test_a_list_fetch_that_fails_admits_nothing(failure):
+    source, clock = Source(PUBLISHED), Clock()
+    if isinstance(failure, str):
+        source.body = b"not json" if failure == "not json" else b"[]"
+    else:
+        source.failure = failure
+    listed = evidence.PublishedList(fetch=source, clock=clock)
+    for _ in range(3):
+        with pytest.raises(evidence.Rejected) as raised:
+            await listed.match(*_split(REGISTERS))
+        assert raised.value.outcome == "measurements_unavailable" and "SECRET" not in raised.value.reason
+        with pytest.raises(evidence.Rejected) as raised:
+            await listed.ensure()
+        assert raised.value.outcome == "measurements_unavailable"
+    assert source.calls == 1  # not asked again within the minute
+    source.failure, source.body = None, PUBLISHED
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    assert (await listed.match(*_split(REGISTERS))).version == "1.5.0" and source.calls == 2
+
+
+async def test_a_refetch_that_fails_refuses_the_quote_that_asked_and_keeps_what_was_listed():
+    source, clock = Source(PUBLISHED[:6]), Clock()
+    listed = evidence.PublishedList(fetch=source, clock=clock)
+    assert (await listed.match(*_split(REGISTERS))).version == "1.5.0"
+    source.failure = httpx.ReadTimeout("slow")
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    with pytest.raises(evidence.Rejected) as raised:
+        await listed.match(*_split(support.registers(PUBLISHED[8])))  # in no copy held: the refetch fails
+    assert raised.value.outcome == "measurements_unavailable" and source.calls == 2
+    assert (await listed.match(*_split(REGISTERS))).version == "1.5.0" and source.calls == 2  # still from memory
+    await listed.ensure()
+    assert source.calls == 2
+
+
+async def test_concurrent_quotes_share_one_fetch_of_the_list():
+    source = Source(PUBLISHED)
+    source.gate = asyncio.Event()
+    listed = evidence.PublishedList(fetch=source)
+    waiting = [asyncio.create_task(listed.match(*_split(REGISTERS))) for _ in range(8)]
+    waiting.append(asyncio.create_task(listed.ensure()))
+    await asyncio.sleep(0.01)
+    source.gate.set()
+    await asyncio.gather(*waiting)
+    assert source.calls == 1
+
+
+# --- the published image digests ------------------------------------------------------------------------------
+
+OTHER_DIGEST = "sha256:" + "cd" * 32
+
+
+async def test_the_digest_list_is_fetched_once_and_reused_for_every_chute_and_instance():
+    source, clock = Source(support.digest_page({CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST, "older": OTHER_DIGEST},
+                                                OTHER_CHUTE: {"v": OTHER_DIGEST}})), Clock()
+    digests = evidence.PublishedDigests(fetch=source, clock=clock)
+    assert source.calls == 0
+    for _ in range(20):
+        await digests.check(CHUTE_ID, CHUTE_VERSION, IMAGE_DIGEST)
+        await digests.check(CHUTE_ID, "older", OTHER_DIGEST)
+        await digests.check(OTHER_CHUTE, "v", OTHER_DIGEST)
+    clock.advance(86400)
+    await digests.check(CHUTE_ID, CHUTE_VERSION, IMAGE_DIGEST)
+    assert source.calls == 1
+
+
+@pytest.mark.parametrize(("chute_id", "version", "digest"), [
+    (CHUTE_ID, CHUTE_VERSION, OTHER_DIGEST),  # not the digest published for this version
+    (CHUTE_ID, "a version that is not published", IMAGE_DIGEST),
+    (OTHER_CHUTE, CHUTE_VERSION, IMAGE_DIGEST),  # a chute the list does not name (a private chute is not listed)
+    (CHUTE_ID, "older", IMAGE_DIGEST),  # the digest of another version of the chute
+])
+async def test_a_digest_that_is_not_the_published_one_is_refused_and_refetches_once_a_minute(chute_id, version, digest):
+    source, clock = Source(support.digest_page({CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST, "older": OTHER_DIGEST}})), Clock()
+    digests = evidence.PublishedDigests(fetch=source, clock=clock)
+    for _ in range(4):
+        with pytest.raises(evidence.Rejected) as raised:
+            await digests.check(chute_id, version, digest)
+        assert raised.value.outcome == "image_digest_mismatch"
+    assert source.calls == 1
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    with pytest.raises(evidence.Rejected):
+        await digests.check(chute_id, version, digest)
+    assert source.calls == 2
+    # A chute whose image was just updated is in the next copy.
+    source.body = support.digest_page({chute_id: {version: digest}})
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    await digests.check(chute_id, version, digest)
+    assert source.calls == 3
+
+
+@pytest.mark.parametrize("failure", [
+    evidence.Rejected("image_digests_unavailable", "image digest fetch status 429"), httpx.ConnectError("no route"),
+    RuntimeError("SECRET-DETAIL"), b"not json", b'{"items": []}', b'{"total": 1, "limit": 0, "items": []}',
+    b'{"total": 1, "limit": 1000, "items": {}}'])
+async def test_a_digest_fetch_that_fails_admits_nothing(failure):
+    source, clock = Source(support.digest_page({CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST}})), Clock()
+    good = source.body
+    if isinstance(failure, bytes):
+        source.body = failure
+    else:
+        source.failure = failure
+    digests = evidence.PublishedDigests(fetch=source, clock=clock)
+    for _ in range(3):
+        with pytest.raises(evidence.Rejected) as raised:
+            await digests.check(CHUTE_ID, CHUTE_VERSION, IMAGE_DIGEST)
+        assert raised.value.outcome == "image_digests_unavailable" and "SECRET" not in raised.value.reason
+    assert source.calls == 1  # the route is rate limited per client address: not asked again within the minute
+    source.failure, source.body = None, good
+    clock.advance(evidence.REFERENCE_REFETCH + 1)
+    await digests.check(CHUTE_ID, CHUTE_VERSION, IMAGE_DIGEST)
+    assert source.calls == 2
+
+
+async def test_the_digest_list_is_read_page_by_page_up_to_a_limit():
+    chutes = {f"{index:08d}-2222-5333-8444-555555555555": {"v": OTHER_DIGEST} for index in range(5)}
+    pages: list[int] = []
+
+    async def fetch(page: int) -> bytes:
+        pages.append(page)
+        ids = list(chutes)[page * 2:page * 2 + 2]
+        return json.dumps({**support.digest_page({chute_id: chutes[chute_id] for chute_id in ids}, limit=2),
+                           "total": len(chutes), "page": page}).encode()
+
+    digests = evidence.PublishedDigests(fetch=fetch)
+    await digests.check(list(chutes)[4], "v", OTHER_DIGEST)
+    assert pages == [0, 1, 2]
+
+    async def endless(page: int) -> bytes:
+        return json.dumps({"total": 10 ** 9, "page": page, "limit": 1, "items": []}).encode()
+
+    with pytest.raises(evidence.Rejected) as raised:
+        await evidence.PublishedDigests(fetch=endless).check(CHUTE_ID, "v", OTHER_DIGEST)
+    assert raised.value.outcome == "image_digests_unavailable"
+
+
+def test_a_digest_item_that_cannot_be_read_publishes_nothing():
+    page = {"total": 4, "page": 0, "limit": 1000, "items": [
+        {"chute_id": CHUTE_ID, "versions": [{"version": "v1", "image_digest": IMAGE_DIGEST},
+                                            {"version": "v2", "image_digest": "md5:abcd"},
+                                            {"version": 3, "image_digest": IMAGE_DIGEST}, {"version": "v4"}]},
+        {"chute_id": "not a chute id", "versions": [{"version": "v", "image_digest": IMAGE_DIGEST}]},
+        {"chute_id": OTHER_CHUTE, "versions": "none"}, "text"]}
+    listed, limit, total = evidence.parse_digest_page(json.dumps(page).encode())
+    assert listed == {CHUTE_ID: {"v1": IMAGE_DIGEST}} and (limit, total) == (1000, 4)
 
 
 # --- real rows of the public evidence route -------------------------------------------------------------------
@@ -124,11 +363,22 @@ def test_the_real_fixture_covers_both_names_of_the_quote_and_holds_only_evidence
 
 
 @pytest.mark.parametrize("row", REAL["evidence"], ids=lambda row: row["instance_id"][:8])
-async def test_real_evidence_rows_pass_every_check_before_the_key_binding(row):
+async def test_real_rows_of_vm_images_before_1_6_pass_every_check_before_the_key_binding(row):
     checked = await check(row, REAL["nonce"], REAL["fetched_at"])
-    assert checked.version in {"1.4.1", "1.5.0"}  # the images Chutes published for these machines
-    assert checked.gpu == "gpu_nonce_bound"  # each GPU report carries REPORTDATA[0:32] as its SPDM nonce
-    assert len(checked.key_binding) == 32
+    reference = await support.references().match(checked.quote.mrtd, checked.quote.rtmrs)
+    # The entries Chutes publishes today for these machines: VM images that bind no workload.
+    assert reference.version in {"1.4.1", "1.5.0"} and reference.nvswitch_count is None
+    assert reference.vm_version >= MINIMUM and reference.expected_gpus == ("pro_6000",)
+    # Each real GPU report carries REPORTDATA[0:32] (n, before 1.6.0) as its SPDM nonce.
+    gpus = signed_body(row)["evidence"]["nvtrust_evidence"]
+    assert evidence.gpu_supplemental(gpus, checked.quote.report_data[:32], reference) == "gpu_nonce_bound"
+    # The key these instances publish is not known here (discovery is a keyed call): any other key is refused.
+    listed = {"instance": who(instance_id=row["instance_id"]), "nonce": REAL["nonce"], "now": REAL["fetched_at"]}
+    assert await outcome(row, **listed) == "report_data_key_mismatch"
+    # A minimum above the image's version refuses it although Chutes lists it.
+    expected = "vm_version_below_minimum" if reference.version == "1.4.1" else "report_data_key_mismatch"
+    assert await outcome(row, minimum=(1, 5, 0), **listed) == expected
+    assert await outcome(row, minimum=(1, 6, 0), **listed) == "vm_version_below_minimum"
     # The real row is bound to the nonce it was asked with, and to nothing else.
     assert await outcome(row, nonce=NONCE, now=REAL["fetched_at"]) == "nonce_mismatch"
     # Outside the evidence certificate's validity it is refused.
@@ -156,22 +406,21 @@ async def test_a_real_row_signed_by_another_key_fails_the_report_data_binding():
     assert await outcome(row, nonce=REAL["nonce"]) == "report_data_cert_mismatch"
 
 
-# --- synthetic rows: every refusal ----------------------------------------------------------------------------
-
-SIGNER = EvidenceSigner()
-INSTANCE = FakeInstance("instance-a")
-
+# --- synthetic rows of a VM image before 1.6.0: every refusal -------------------------------------------------
 
 def row(**changes: Any) -> dict[str, Any]:
     return SIGNER.row(INSTANCE.instance_id, NONCE, INSTANCE.e2e_pubkey, **changes)
 
 
-async def test_a_well_formed_row_passes_and_binds_the_instance_key():
+async def test_a_row_of_a_vm_image_before_1_6_passes_and_binds_the_instance_key():
     for name in ("tdx_quote", "quote"):
-        checked = await check(row(quote_name=name))
-        assert checked.key_binding == evidence.key_binding(NONCE, INSTANCE.e2e_pubkey)
-        assert checked.key_binding != evidence.key_binding(NONCE, FakeInstance("other").e2e_pubkey)
-        assert checked.gpu == "gpu_nonce_bound" and checked.version == support.REFERENCE["version"]
+        built = row(quote_name=name)
+        assert built["workload"] is None and built["nvswitch_evidence_raw"] == ""  # as Chutes returns such a row
+        reference, gpu = await admit_row(built)
+        assert (reference.version, gpu) == ("1.5.0", "gpu_nonce_bound")
+        checked = await check(built)
+        assert checked.quote.report_data[:32] == evidence.key_binding(NONCE, INSTANCE.e2e_pubkey)
+    assert await outcome(row(), instance=who(FakeInstance(INSTANCE.instance_id))) == "report_data_key_mismatch"
 
 
 async def rejecting(outcome_name: str):
@@ -182,10 +431,13 @@ async def rejecting(outcome_name: str):
 
 @pytest.mark.parametrize(("changes", "expected"), [
     ({"tee_type": "sev-snp"}, "tee_type_unsupported"),
+    ({"tee_type": "snp"}, "tee_type_unsupported"),  # an AMD row, as include_amd=true would return it
     ({"tee_type": None}, "tee_type_unsupported"),
     ({"certificate": "AAAA"}, "certificate_invalid"),
     ({"certificate": "not base64!"}, "evidence_malformed"),
     ({"signature": base64.b64encode(bytes(256)).decode()}, "signature_invalid"),
+    ({"signature": None}, "evidence_malformed"),  # a row without signature and attested_body is not accepted
+    ({"attested_body": None}, "evidence_malformed"),
     ({"attested_body": base64.b64encode(b'{"evidence": {}, "nonce": "x"}').decode()}, "signature_invalid"),
     ({"body_nonce": "cd" * 32}, "nonce_mismatch"),
     ({"quote": base64.b64encode(support.quote_shell(bytes(64))).decode()}, "quote_mismatch"),  # not the signed quote
@@ -194,9 +446,19 @@ async def rejecting(outcome_name: str):
     ({"report_data": hashlib.sha256(b"x").digest() + hashlib.sha256(b"another key").digest()}, "report_data_cert_mismatch"),
     ({"registers": ("00" * 48, *REGISTERS[1:])}, "measurement_not_listed"),
     ({"registers": (*REGISTERS[:4], "11" * 48)}, "measurement_not_listed"),
+    ({"shown_workload": WORKLOAD}, "workload_unexpected"),  # a workload the guest of such an image did not bind
+    ({"shown_workload": {}}, "workload_unexpected"),
 ], ids=lambda value: value if isinstance(value, str) else None)
 async def test_a_row_that_fails_one_check_is_refused_with_that_outcome(changes, expected):
     assert await outcome(row(**changes)) == expected
+
+
+async def test_an_image_below_the_minimum_is_refused_although_chutes_lists_it():
+    oldest = row(registers=support.registers(support.REFERENCE_14))
+    assert (await admit_row(oldest))[0].version == "1.4.0"
+    assert await outcome(oldest, minimum=(1, 4, 1)) == "vm_version_below_minimum"
+    assert await outcome(row(), minimum=(1, 6, 0)) == "vm_version_below_minimum"
+    assert (await admit_row(row(), minimum=(1, 5, 0)))[0].version == "1.5.0"
 
 
 async def test_a_body_that_names_the_quote_twice_is_refused():
@@ -228,7 +490,7 @@ def gpu(arch: str = "BLACKWELL", head: bytes = b"\x11\xe0\x01\xff", nonce: bytes
     return {"arch": arch, "certificate": "", "evidence": base64.b64encode(head + binding + bytes(8)).decode()}
 
 
-@pytest.mark.parametrize(("gpus", "expected"), [
+GPU_CASES = [
     ([gpu()] * 8, "gpu_nonce_bound"),
     (None, "gpu_absent"),
     ([], "gpu_absent"),
@@ -239,10 +501,133 @@ def gpu(arch: str = "BLACKWELL", head: bytes = b"\x11\xe0\x01\xff", nonce: bytes
     ([{"arch": "BLACKWELL", "evidence": "!"}], "gpu_malformed"),
     ({"not": "a list"}, "gpu_malformed"),
     (["text"], "gpu_malformed"),
-], ids=lambda value: value if isinstance(value, str) else None)
+]
+
+
+@pytest.mark.parametrize(("gpus", "expected"), GPU_CASES, ids=lambda value: value if isinstance(value, str) else None)
 async def test_gpu_evidence_is_read_as_a_supplement_and_never_decides(gpus, expected):
-    checked = await check(row(gpus=gpus))  # the row passes whatever the GPU evidence says
-    assert checked.gpu == expected
+    assert (await admit_row(row(gpus=gpus)))[1] == expected  # the row passes whatever the GPU evidence says
+    assert (await admit_row(row16(gpus=gpus)))[1] == expected  # and on 1.6.0, read from the string the quote binds
+
+
+# --- VM image 1.6.0: the quote binds the workload (rows built from the guide's formula) ------------------------
+
+def row16(**changes: Any) -> dict[str, Any]:
+    return row(**{"registers": REGISTERS_16, "workload": WORKLOAD, **changes})
+
+
+def test_the_workload_binding_equals_a_known_answer_of_the_guides_formula():
+    """SHA256(n || d || c || k || g || s), 192 bytes hashed; the expected value was computed with openssl dgst."""
+    n = hashlib.sha256(b"n").digest()
+    workload = evidence.Workload("sha256:6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
+                                 "11111111-2222-5333-8444-555555555555", "launch-config-0001")
+    bound = evidence.workload_binding(n, workload, '[{"arch": "BLACKWELL"}]', "[]")
+    assert bound.hex() == "c7d88c4a8b6408268952fcb9b6b2289b15f1a1f247c445b3458f802c61617237"
+    assert n.hex() == "1b16b1df538ba12dc3f97edbb85caa7050d46c148134290feba80f8236c83db9"
+    # The strings are hashed as given: the same evidence re-serialised is another value.
+    assert evidence.workload_binding(n, workload, '[{"arch":"BLACKWELL"}]', "[]") != bound
+    assert evidence.workload_binding(n, workload, '[{"arch": "BLACKWELL"}]', "") != bound
+
+
+async def test_a_1_6_row_passes_and_binds_the_key_the_workload_and_the_evidence():
+    for name in ("tdx_quote", "quote"):
+        built = row16(quote_name=name)
+        reference, gpu_outcome = await admit_row(built)
+        assert (reference.version, reference.nvswitch_count, gpu_outcome) == ("1.6.0", 0, "gpu_nonce_bound")
+        checked = await check(built)
+        n = evidence.key_binding(NONCE, INSTANCE.e2e_pubkey)
+        # REPORTDATA[0:32] is no longer n: the check as it was before would refuse this row.
+        assert checked.quote.report_data[:32] != n
+        assert checked.quote.report_data[:32] == support.workload_report_data(
+            n, WORKLOAD, built["gpu_evidence_raw"], built["nvswitch_evidence_raw"])
+        assert set(signed_body(built)["evidence"]) == {name, "gpu_evidence", "nvswitch_evidence", "workload"}
+    # An empty NVSwitch string is read as no NVSwitch, as Chutes' reference tool reads it.
+    assert (await admit_row(row16(switches="")))[0].version == "1.6.0"
+
+
+SWITCHED = {"registers": support.registers(support.REFERENCE_16_SWITCHES), "gpus": [gpu(arch="HOPPER")]}
+
+
+async def test_the_nvswitch_evidence_has_exactly_the_devices_the_matched_entry_lists():
+    reference, gpu_outcome = await admit_row(row16(**SWITCHED, switches=[{"evidence": "x"}] * 4))
+    assert (reference.nvswitch_count, gpu_outcome) == (4, "gpu_nonce_bound")
+    for count in (0, 3, 5):
+        assert await outcome(row16(**SWITCHED, switches=[{"evidence": "x"}] * count)) == "nvswitch_count_mismatch"
+    assert await outcome(row16(switches=[{"evidence": "x"}])) == "nvswitch_count_mismatch"  # a host class without any
+    # An entry that does not record its NVSwitches is refused on 1.6.0, not read as none.
+    for unlisted in ({**support.REFERENCE_16, "nvswitch_count": None},
+                     {key: value for key, value in support.REFERENCE_16.items() if key != "nvswitch_count"}):
+        assert await outcome(row16(), listed=support.references([unlisted])) == "nvswitch_count_unlisted"
+
+
+@pytest.mark.parametrize(("changes", "expected"), [
+    # The version comes from the matched measurement, never from the presence of a workload.
+    ({"shown_workload": None}, "workload_missing"),
+    ({"workload": None}, "workload_missing"),  # a 1.6.0 measurement whose quote binds the nonce and key alone
+    ({"registers": REGISTERS}, "workload_unexpected"),  # a workload-bound quote on a 1.5.0 measurement
+    # What the row shows is not what the quote binds.
+    ({"shown_workload": {**WORKLOAD, "chute_id": OTHER_CHUTE}}, "report_data_binding_mismatch"),
+    ({"shown_workload": {**WORKLOAD, "config_id": "another-config"}}, "report_data_binding_mismatch"),
+    ({"shown_workload": {**WORKLOAD, "image_digest": OTHER_DIGEST}}, "report_data_binding_mismatch"),
+    ({"gpu_evidence_raw": "[]"}, "report_data_binding_mismatch"),
+    ({"nvswitch_evidence_raw": "[ ]"}, "report_data_binding_mismatch"),  # the same list, serialised again
+    ({"nvswitch_evidence_raw": ""}, "report_data_binding_mismatch"),
+    ({"report_data": "n only"}, "report_data_binding_mismatch"),  # REPORTDATA[0:32] in the layout before 1.6.0
+    # The quote binds a workload, and it is not the one asked for.
+    ({"workload": {**WORKLOAD, "chute_id": OTHER_CHUTE}}, "workload_chute_mismatch"),
+    ({"workload": {**WORKLOAD, "config_id": "another-config"}}, "workload_config_mismatch"),
+    ({"workload": {**WORKLOAD, "image_digest": OTHER_DIGEST}}, "image_digest_mismatch"),
+    # Not in the documented shape.
+    ({"shown_workload": "text"}, "evidence_malformed"),
+    ({"shown_workload": {}}, "evidence_malformed"),
+    ({"shown_workload": {**WORKLOAD, "image_digest": "md5:" + "ab" * 16}}, "evidence_malformed"),
+    ({"shown_workload": {**WORKLOAD, "image_digest": IMAGE_DIGEST.upper()}}, "evidence_malformed"),
+    ({"shown_workload": {**WORKLOAD, "config_id": ""}}, "evidence_malformed"),
+    ({"shown_workload": {**WORKLOAD, "chute_id": 7}}, "evidence_malformed"),
+    ({"gpu_evidence_raw": None}, "evidence_malformed"),
+    ({"gpu_evidence_raw": [gpu()]}, "evidence_malformed"),  # the legacy list where the string is read
+    ({"nvswitch_evidence_raw": None}, "evidence_malformed"),
+    ({"switches": "{}"}, "evidence_malformed"),  # bound by the quote, and not a list
+    ({"switches": "not json"}, "evidence_malformed"),
+    ({"tee_type": "snp"}, "tee_type_unsupported"),
+], ids=lambda value: value if isinstance(value, str) else None)
+async def test_a_1_6_row_that_fails_one_check_is_refused_with_that_outcome(changes, expected):
+    if changes.get("report_data") == "n only":
+        changes = {"report_data": evidence.key_binding(NONCE, INSTANCE.e2e_pubkey) + SIGNER.spki_sha256}
+    assert await outcome(row16(**changes)) == expected
+
+
+@pytest.mark.parametrize(("listed", "expected"), [
+    ({"e2e_pubkey": FakeInstance("other").e2e_pubkey}, "report_data_binding_mismatch"),  # not the key the quote binds
+    ({"chute_id": OTHER_CHUTE}, "workload_chute_mismatch"),  # the quote is for another chute than the one asked for
+    ({"config_id": "another-config"}, "workload_config_mismatch"),
+    ({"config_id": None}, "workload_config_mismatch"),  # discovery lists no launch config for the instance
+    ({"config_id": ""}, "workload_config_mismatch"),
+    ({"version": None}, "image_digest_mismatch"),  # discovery lists no chute version for the instance
+    ({"version": "a version that is not published"}, "image_digest_mismatch"),
+])
+async def test_a_1_6_row_is_checked_against_what_discovery_lists_for_the_instance(listed, expected):
+    assert await outcome(row16(), instance=who(**listed)) == expected
+    # Before 1.6.0 the quote binds none of it, and none of it is asked of discovery.
+    if "e2e_pubkey" not in listed:
+        assert (await admit_row(row(), instance=who(**listed)))[0].version == "1.5.0"
+
+
+async def test_a_1_6_row_needs_the_published_digest_and_a_failing_fetch_admits_nothing():
+    failing = Source(None)
+    failing.failure = evidence.Rejected("image_digests_unavailable", "image digest fetch status 429")
+    assert await outcome(row16(), digests=evidence.PublishedDigests(fetch=failing)) == "image_digests_unavailable"
+    unlisted = support.digests({OTHER_CHUTE: {CHUTE_VERSION: IMAGE_DIGEST}})  # a private chute is not in the list
+    assert await outcome(row16(), digests=unlisted) == "image_digest_mismatch"
+    # A row before 1.6.0 never asks for the digests.
+    assert (await admit_row(row(), digests=evidence.PublishedDigests(fetch=failing)))[0].version == "1.5.0"
+    assert failing.calls == 1
+
+
+async def test_the_minimum_can_require_1_6_and_then_only_workload_bound_instances_pass():
+    assert (await admit_row(row16(), minimum=(1, 6, 0)))[0].version == "1.6.0"
+    assert await outcome(row(), minimum=(1, 6, 0)) == "vm_version_below_minimum"
+    assert await outcome(row16(), minimum=(1, 6, 1)) == "vm_version_below_minimum"
 
 
 # --- the adapter to the shared quote module -------------------------------------------------------------------
@@ -253,6 +638,7 @@ async def test_without_the_shared_quote_module_no_quote_verifies():
         await evidence.shared_quote_verifier(b"\x04\x00")
     assert raised.value.outcome == "quote_verifier_unavailable"
     assert await outcome(row(), verify=evidence.shared_quote_verifier) == "quote_verifier_unavailable"
+    assert await outcome(row16(), verify=evidence.shared_quote_verifier) == "quote_verifier_unavailable"
 
 
 def stand_in_quote_module(monkeypatch, result: Any = None, rejected: tuple[str, str] | None = None) -> types.ModuleType:
@@ -350,69 +736,128 @@ async def test_a_quote_library_that_is_missing_under_the_shared_module_is_unavai
     assert raised.value.outcome == "quote_verifier_unavailable"
 
 
+async def test_without_a_policy_setting_a_platform_with_intel_advisories_is_refused(monkeypatch):
+    """Chutes' guide: the status is UpToDate and no advisory applies. A policy setting states its own list."""
+    listed = types.SimpleNamespace(**{**vars(VERIFIED), "advisory_ids": ("INTEL-SA-00837",)})
+    module = stand_in_quote_module(monkeypatch, listed)
+    with pytest.raises(evidence.Rejected) as raised:
+        await evidence.shared_quote_verifier(b"raw quote")
+    assert raised.value.outcome == "tcb_policy" and "INTEL" not in raised.value.reason
+    monkeypatch.setenv(evidence.TCB_POLICY_ENV, '{"allow_status": ["UpToDate"], "reject_advisories": []}')
+    assert (await evidence.shared_quote_verifier(b"raw quote")).tcb_status == "UpToDate"
+    assert module.calls[-1][1] == {"parsed": {"allow_status": ["UpToDate"], "reject_advisories": []}}
+    monkeypatch.delenv(evidence.TCB_POLICY_ENV)
+    stand_in_quote_module(monkeypatch, types.SimpleNamespace(**{**vars(VERIFIED), "advisory_ids": ()}))
+    assert (await evidence.shared_quote_verifier(b"raw quote")).tcb_status == "UpToDate"
+
+
 # --- admissions -----------------------------------------------------------------------------------------------
 
 class Evidence:
-    """The evidence route of one chute: signed rows for its instances, asked with the caller's nonce."""
+    """The single-instance evidence route: one signed row, asked with the caller's nonce and key."""
 
-    def __init__(self) -> None:
-        self.instances = [FakeInstance(f"instance-{index}") for index in range(3)]
+    def __init__(self, instances: int = 3) -> None:
+        self.instances = [FakeInstance(f"instance-{index}") for index in range(instances)]
         self.signer = EvidenceSigner()
-        self.nonces: list[str] = []
+        self.asked: list[tuple[str, str, str]] = []  # instance id, nonce, key
         self.changes: dict[str, dict[str, Any]] = {}
         self.missing: set[str] = set()
         self.failure: evidence.Rejected | None = None
-        self.gate: asyncio.Event | None = None
-        self.extra_rows: list[dict[str, Any]] = []
+        self.gates: dict[str, asyncio.Event] = {}
+        self.vm_16 = False
+        self.running = self.most_running = 0
 
-    async def __call__(self, chute_id: str, nonce: str) -> bytes:
-        assert chute_id == CHUTE_ID
-        self.nonces.append(nonce)
-        if self.gate is not None:
-            await self.gate.wait()
+    @property
+    def nonces(self) -> list[str]:
+        return [nonce for _, nonce, _ in self.asked]
+
+    def ids(self) -> list[str]:
+        return [instance_id for instance_id, _, _ in self.asked]
+
+    async def __call__(self, instance_id: str, nonce: str, api_key: str) -> bytes:
+        self.asked.append((instance_id, nonce, api_key))
+        self.running += 1
+        self.most_running = max(self.most_running, self.running)
+        try:
+            gate = self.gates.get(instance_id) or self.gates.get("*")
+            if gate is not None:
+                await gate.wait()
+            await asyncio.sleep(0)
+        finally:
+            self.running -= 1
         if self.failure is not None:
             raise self.failure
-        rows = [self.signer.row(instance.instance_id, nonce, instance.e2e_pubkey, **self.changes.get(instance.instance_id, {}))
-                for instance in self.instances if instance.instance_id not in self.missing]
-        return json.dumps({"evidence": rows + self.extra_rows, "failed_instance_ids": [], "excluded_instance_ids": []}).encode()
+        if instance_id in self.missing:
+            raise evidence.Rejected("evidence_missing", "the evidence route does not know the instance")
+        instance = next(item for item in self.instances if item.instance_id == instance_id)
+        changes = dict(self.changes.get(instance_id, {}))
+        if self.vm_16:
+            changes = {"registers": REGISTERS_16, "workload": WORKLOAD, **changes}
+        shown_id = changes.pop("instance_id", instance_id)
+        row = self.signer.row(instance_id, nonce, changes.pop("e2e_pubkey", instance.e2e_pubkey), **changes)
+        return json.dumps({**row, "instance_id": shown_id}).encode()
+
+
+def admissions_for(source: Any, clock: Clock | None = None, **changes: Any) -> evidence.Admissions:
+    settings = {"fetch": source, "verify_quote": support.shell_quote_verifier, "listed": support.references(),
+                "digests": support.digests(), "wait": 5.0, **changes}
+    if clock is not None:
+        settings["clock"] = clock
+    return evidence.Admissions(**settings)
 
 
 @pytest.fixture
 def chute():
     source = Evidence()
     clock = Clock(support.time_now())
-    admissions = evidence.Admissions(fetch=source, verify_quote=support.shell_quote_verifier, clock=clock,
-                                     listed=lambda: LISTED, wait=5.0)
-    return source, clock, admissions
+    return source, clock, admissions_for(source, clock)
 
 
-async def admit(admissions: evidence.Admissions, instance: FakeInstance, wait: bool = True) -> evidence.Admission:
-    return await admissions.check(CHUTE_ID, instance.instance_id, instance.e2e_pubkey, wait=wait)
+async def admit(admissions: evidence.Admissions, instance: FakeInstance, wait: bool = True, **listed: Any) -> evidence.Admission:
+    return await admissions.check(who(instance, **listed), api_key=API_KEY, wait=wait)
 
 
 async def settle(admissions: evidence.Admissions) -> None:
-    task = admissions._chutes[CHUTE_ID].task
-    if task is not None:
-        await task
+    for state in list(admissions._states.values()):
+        if state.task is not None:
+            await asyncio.wait({state.task})
 
 
-async def test_an_instance_key_is_admitted_with_a_fresh_nonce_per_evidence_request(chute):
-    source, clock, admissions = chute
-    first = await admit(admissions, source.instances[0])
-    assert first == evidence.Admission(True, "admitted", f"measurement {support.REFERENCE['version']}")
-    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
-    assert len(source.nonces) == 1 and evidence.HEX64.fullmatch(source.nonces[0])  # one answer covers the chute
-    clock.advance(evidence.ADMISSION_TTL + 1)
-    assert (await admit(admissions, source.instances[0])).ok
-    assert len(source.nonces) == 2 and source.nonces[0] != source.nonces[1]
-
-
-async def test_a_key_that_is_not_the_one_in_the_quote_is_not_admitted(chute):
+async def test_an_instance_key_is_admitted_from_its_own_evidence_with_a_fresh_nonce(chute):
     source, _, admissions = chute
+    first = await admit(admissions, source.instances[0])
+    assert first == evidence.Admission(True, "admitted", "VM image 1.5.0")
+    assert source.asked == [("instance-0", source.nonces[0], API_KEY)] and evidence.HEX64.fullmatch(source.nonces[0])
+    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
+    # One request per instance, each with a nonce of its own, and never the whole chute's evidence.
+    assert source.ids() == ["instance-0", "instance-1", "instance-2"] and len(set(source.nonces)) == 3
+    assert admissions.listed.fetches == 1 and admissions.digests.fetches == 0
+
+
+async def test_an_admitted_instance_is_never_asked_for_evidence_again(chute):
+    source, clock, admissions = chute
+    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
+    assert len(source.asked) == 3
+    source.failure = evidence.Rejected("evidence_fetch_failed", "status 500")  # the route would now fail
+    source.signer = EvidenceSigner()  # and another answer would be signed by another key
+    for seconds in (1, 599, 601, 901, 86400, 365 * 86400):  # past the old renewal and expiry points, and far beyond
+        clock.advance(seconds)
+        for _ in range(20):
+            for wait in (True, False):
+                assert all([(await admit(admissions, instance, wait=wait)).ok for instance in source.instances])
+    await settle(admissions)
+    assert len(source.asked) == 3 and admissions.listed.fetches == 1
+    assert evidence.outcome_counts() == {"admitted": 3}  # one result per instance, counted once
+
+
+async def test_an_instance_that_comes_back_with_another_key_is_checked_as_new(chute):
+    source, _, admissions = chute
+    assert (await admit(admissions, source.instances[0])).ok
     impostor = FakeInstance(source.instances[0].instance_id)  # the same instance id, another key
     admission = await admit(admissions, impostor)
     assert (admission.ok, admission.outcome) == (False, "report_data_key_mismatch")
-    assert (await admit(admissions, source.instances[0])).ok  # the key the quote binds is admitted
+    assert source.ids() == ["instance-0", "instance-0"]  # the key that was verified did not vouch for the new one
+    assert (await admit(admissions, source.instances[0])).ok and len(source.asked) == 2
     assert evidence.outcome_counts() == {"report_data_key_mismatch": 1, "admitted": 1}
 
 
@@ -420,7 +865,9 @@ async def test_a_key_that_is_not_the_one_in_the_quote_is_not_admitted(chute):
     ({"report_data": bytes(64)}, "report_data_cert_mismatch"),
     ({"registers": ("00" * 48, *REGISTERS[1:])}, "measurement_not_listed"),
     ({"body_nonce": "cd" * 32}, "nonce_mismatch"),
-    ({"tee_type": "sev"}, "tee_type_unsupported"),
+    ({"tee_type": "snp"}, "tee_type_unsupported"),
+    ({"shown_workload": WORKLOAD}, "workload_unexpected"),
+    ({"registers": REGISTERS_16}, "workload_missing"),
 ])
 async def test_one_failing_row_refuses_that_instance_and_no_other(chute, changes, expected):
     source, _, admissions = chute
@@ -430,103 +877,179 @@ async def test_one_failing_row_refuses_that_instance_and_no_other(chute, changes
 
 async def test_a_quote_that_fails_verification_admits_nothing():
     source = Evidence()
-    admissions = evidence.Admissions(fetch=source, verify_quote=await rejecting("quote_invalid"), listed=lambda: LISTED)
+    admissions = admissions_for(source, verify_quote=await rejecting("quote_invalid"))
     assert [(await admit(admissions, instance)).outcome for instance in source.instances] == ["quote_invalid"] * 3
-    default = evidence.Admissions(fetch=source, listed=lambda: LISTED)  # the shared module is not installed here
+    default = evidence.Admissions(fetch=source, listed=support.references())  # the shared module is not installed here
     assert (await admit(default, source.instances[0])).outcome == "quote_verifier_unavailable"
 
 
-async def test_an_admission_lasts_fifteen_minutes_and_is_renewed_ahead(chute):
-    source, clock, admissions = chute
-    assert (await admit(admissions, source.instances[0])).ok
-    clock.advance(evidence.REFRESH_AFTER - 1)
-    assert (await admit(admissions, source.instances[0])).ok and len(source.nonces) == 1
-    clock.advance(2)  # past the refresh point: the use starts a check in the background and does not wait for it
-    assert (await admit(admissions, source.instances[0], wait=False)).ok
-    await settle(admissions)
-    assert len(source.nonces) == 2
-    # The renewed answer counts from its own time.
-    clock.advance(evidence.ADMISSION_TTL - 1)
-    source.failure = evidence.Rejected("evidence_fetch_failed", "status 500")
-    assert (await admit(admissions, source.instances[0], wait=False)).ok
-    await settle(admissions)
-    clock.advance(2)  # past fifteen minutes with no new answer
-    admission = await admit(admissions, source.instances[0])
-    assert (admission.ok, admission.outcome) == (False, "evidence_fetch_failed")
-
-
-async def test_evidence_is_requested_at_most_once_a_minute_per_chute(chute):
-    source, clock, admissions = chute
-    source.failure = evidence.Rejected("evidence_rate_limited", "the evidence route is rate limited")
-    for _ in range(5):
-        assert (await admit(admissions, source.instances[0])).outcome == "evidence_rate_limited"
-    assert len(source.nonces) == 1
-    clock.advance(evidence.MIN_REFRESH_INTERVAL + 1)
-    source.failure = None
-    assert (await admit(admissions, source.instances[0])).ok and len(source.nonces) == 2
-    # An instance the answer does not name asks again, but not within the minute.
-    newcomer = FakeInstance("instance-new")
-    assert (await admit(admissions, newcomer)).outcome == "evidence_missing" and len(source.nonces) == 2
-    source.instances.append(newcomer)
-    clock.advance(evidence.MIN_REFRESH_INTERVAL + 1)
-    assert (await admit(admissions, newcomer)).ok and len(source.nonces) == 3
-
-
-async def test_concurrent_uses_share_one_evidence_request(chute):
+async def test_vm_image_1_6_instances_are_admitted_with_their_workload(chute):
     source, _, admissions = chute
-    source.gate = asyncio.Event()
+    source.vm_16 = True
+    assert await admit(admissions, source.instances[0]) == evidence.Admission(True, "admitted", "VM image 1.6.0")
+    assert (await admit(admissions, source.instances[1])).ok
+    assert admissions.digests.fetches == 1 and admissions.listed.fetches == 1  # each list once, for both instances
+    # The instance discovery lists under another launch config, chute version or chute is not the one attested.
+    refused = await admit(admissions, source.instances[2], config_id="another-config")
+    assert (refused.ok, refused.outcome) == (False, "workload_config_mismatch")
+    for listed, expected in (({"version": "another-version"}, "image_digest_mismatch"),
+                             ({"chute_id": OTHER_CHUTE}, "workload_chute_mismatch")):
+        fresh = admissions_for(source)
+        assert (await admit(fresh, source.instances[2], **listed)).outcome == expected
+
+
+async def test_the_minimum_vm_image_setting_is_read_at_each_check(chute, monkeypatch):
+    source, _, admissions = chute
+    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "1.6.0")
+    assert (await admit(admissions, source.instances[0])).outcome == "vm_version_below_minimum"
+    source.changes["instance-1"] = {"registers": REGISTERS_16, "workload": WORKLOAD}
+    assert (await admit(admissions, source.instances[1])).ok
+    monkeypatch.setenv(evidence.MIN_VM_VERSION_ENV, "newest")
+    admission = await admit(admissions, source.instances[2])
+    assert (admission.outcome, admission.reason) == ("verifier_error", "the minimum VM image version setting does not parse")
+    assert source.ids() == ["instance-0", "instance-1"]  # with a setting that does not parse no evidence is asked for
+
+
+async def test_a_list_that_cannot_be_fetched_admits_no_instance_and_asks_none_for_evidence():
+    source, clock = Evidence(), Clock(support.time_now())
+    failing = Source(PUBLISHED)
+    failing.failure = httpx.ConnectError("no route")
+    admissions = admissions_for(source, clock, listed=evidence.PublishedList(fetch=failing, clock=clock))
+    for instance in source.instances:
+        admission = await admit(admissions, instance)
+        assert (admission.ok, admission.outcome) == (False, "measurements_unavailable")
+    assert source.asked == [] and failing.calls == 1
+    # Once the list answers, the instances are checked (each after its own retry delay).
+    failing.failure = None
+    clock.advance(evidence.RETRY_FIRST + 1)
+    assert all([(await admit(admissions, instance)).ok for instance in source.instances])
+    assert len(source.asked) == 3 and failing.calls == 2
+
+
+async def test_a_failed_check_is_repeated_later_with_a_growing_delay(chute):
+    source, clock, admissions = chute
+    source.failure = evidence.Rejected("evidence_fetch_failed", "evidence fetch status 502")
+    delays = []
+    for _ in range(6):
+        assert (await admit(admissions, source.instances[0])).outcome == "evidence_fetch_failed"
+        asked = len(source.asked)
+        waited = 0.0
+        while len(source.asked) == asked:
+            clock.advance(15)
+            waited += 15
+            assert (await admit(admissions, source.instances[0])).outcome == "evidence_fetch_failed"
+        delays.append(waited)
+    assert delays == [60.0, 120.0, 240.0, 480.0, 900.0, 900.0]  # doubling from a minute to fifteen
+    source.failure = None
+    clock.advance(evidence.RETRY_MAX + 1)
+    assert (await admit(admissions, source.instances[0])).ok
+    clock.advance(1)
+    source.failure = evidence.Rejected("evidence_fetch_failed", "evidence fetch status 502")
+    assert (await admit(admissions, source.instances[0])).ok  # and stays admitted
+
+
+async def test_a_rate_limited_evidence_route_pauses_every_check_for_the_stated_delay(chute):
+    source, clock, admissions = chute
+    limited = evidence.Rejected("evidence_rate_limited", "the evidence route is rate limited")
+    limited.retry_after = 120.0
+    source.failure = limited
+    assert (await admit(admissions, source.instances[0])).outcome == "evidence_rate_limited"
+    source.failure = None
+    for seconds in (0, 60, 59):
+        clock.advance(seconds)
+        pending = await admit(admissions, source.instances[1])
+        assert (pending.outcome, pending.reason) == ("evidence_pending", "the evidence check of this instance has not started")
+    assert source.ids() == ["instance-0"]
+    clock.advance(2)
+    assert (await admit(admissions, source.instances[1])).ok and (await admit(admissions, source.instances[0])).ok
+    assert source.ids() == ["instance-0", "instance-1", "instance-0"]
+
+
+async def test_evidence_requests_are_bounded_per_minute_and_in_flight():
+    source, clock = Evidence(instances=8), Clock(support.time_now())
+    admissions = admissions_for(source, clock, per_minute=3)
+    outcomes = [(await admit(admissions, instance)).outcome for instance in source.instances]
+    assert outcomes == ["admitted"] * 3 + ["evidence_pending"] * 5 and len(source.asked) == 3
+    clock.advance(59)
+    assert (await admit(admissions, source.instances[3])).outcome == "evidence_pending" and len(source.asked) == 3
+    clock.advance(2)
+    assert (await admit(admissions, source.instances[3])).ok and len(source.asked) == 4
+    # In flight: no more than EVIDENCE_CONCURRENCY guests are producing a quote for this process at once.
+    busy = Evidence(instances=8)
+    busy.gates["*"] = asyncio.Event()
+    admissions = admissions_for(busy, per_minute=100, wait=0.05)
+    results = await admissions.check_many([who(instance) for instance in busy.instances], api_key=API_KEY, wait=False)
+    await asyncio.sleep(0.01)
+    assert busy.running == evidence.EVIDENCE_CONCURRENCY == 4 and set(result.outcome for result in results.values()) == {"evidence_pending"}
+    busy.gates["*"].set()
+    await settle(admissions)
+    assert busy.most_running == 4
+
+
+async def test_concurrent_uses_share_one_evidence_request_per_instance(chute):
+    source, _, admissions = chute
+    source.gates["*"] = asyncio.Event()
     waiting = [asyncio.create_task(admit(admissions, instance)) for instance in source.instances for _ in range(4)]
     await asyncio.sleep(0.01)
     # Without waiting, the result is "pending" while the check runs.
-    assert (await admit(admissions, source.instances[0], wait=False)).outcome == "evidence_pending"
-    source.gate.set()
+    pending = await admit(admissions, source.instances[0], wait=False)
+    assert (pending.outcome, pending.reason) == ("evidence_pending", "the evidence check of this instance is running")
+    source.gates["*"].set()
     assert all(admission.ok for admission in await asyncio.gather(*waiting))
-    assert len(source.nonces) == 1
+    assert sorted(source.ids()) == ["instance-0", "instance-1", "instance-2"]
 
 
-async def test_a_use_does_not_wait_longer_than_the_limit():
+async def test_a_use_waits_for_the_first_instance_that_passes_and_no_longer_than_the_limit():
     source = Evidence()
-    source.gate = asyncio.Event()  # never set: the evidence route does not answer
-    admissions = evidence.Admissions(fetch=source, verify_quote=support.shell_quote_verifier, listed=lambda: LISTED, wait=0.05)
-    assert (await admit(admissions, source.instances[0])).outcome == "evidence_pending"
-    admissions._chutes[CHUTE_ID].task.cancel()
-    await asyncio.sleep(0)
+    source.gates["instance-0"] = asyncio.Event()  # never set: this guest does not answer
+    admissions = admissions_for(source, wait=30.0)
+    started = asyncio.get_running_loop().time()
+    results = await admissions.check_many([who(instance) for instance in source.instances], api_key=API_KEY, wait=True)
+    assert asyncio.get_running_loop().time() - started < 5  # it did not wait for the guest that hangs
+    assert results["instance-0"].outcome == "evidence_pending" and (results["instance-1"].ok or results["instance-2"].ok)
+    # With none that passes, the wait ends at the limit.
+    hanging = Evidence()
+    hanging.gates["*"] = asyncio.Event()
+    admissions = admissions_for(hanging, wait=0.05)
+    assert (await admit(admissions, hanging.instances[0])).outcome == "evidence_pending"
+    # With every check ended and none passed, it ends at once.
+    failing = Evidence()
+    failing.failure = evidence.Rejected("evidence_fetch_failed", "evidence fetch status 502")
+    admissions = admissions_for(failing, wait=30.0)
+    started = asyncio.get_running_loop().time()
+    results = await admissions.check_many([who(instance) for instance in failing.instances], api_key=API_KEY, wait=True)
+    assert asyncio.get_running_loop().time() - started < 5
+    assert {result.outcome for result in results.values()} == {"evidence_fetch_failed"}
+    for group in (source, hanging):
+        for gate in group.gates.values():
+            gate.set()
 
 
-async def test_missing_duplicate_and_unreadable_answers(chute):
-    source, clock, admissions = chute
+async def test_missing_mislabelled_and_unreadable_answers(chute):
+    source, _, admissions = chute
     source.missing = {"instance-2"}
-    source.extra_rows = [source.signer.row("instance-1", NONCE, source.instances[1].e2e_pubkey)]  # a second row for it
+    source.changes["instance-1"] = {"instance_id": "instance-0"}  # the answer is a row of another instance
     assert [(await admit(admissions, instance)).outcome for instance in source.instances] == [
-        "admitted", "evidence_malformed", "evidence_missing"]
-    for body in (b"not json", b'{"evidence": {}}', json.dumps({"evidence": [{}] * (evidence.MAX_ROWS + 1)}).encode()):
-        async def fetch(_: str, __: str, body: bytes = body) -> bytes:
+        "admitted", "evidence_missing", "evidence_missing"]
+    for body in (b"not json", b"[]", b'"text"', b'{"evidence": []}', b'{"instance_id": "instance-0"}{}'):
+        async def fetch(_: str, __: str, ___: str, body: bytes = body) -> bytes:
             return body
-        broken = evidence.Admissions(fetch=fetch, verify_quote=support.shell_quote_verifier, listed=lambda: LISTED)
-        assert (await admit(broken, source.instances[0])).outcome == "evidence_malformed"
+        broken = admissions_for(fetch)
+        assert (await admit(broken, source.instances[0])).outcome in {"evidence_malformed", "evidence_missing"}
 
-    async def crash(_: str, __: str) -> bytes:
+    async def crash(_: str, __: str, ___: str) -> bytes:
         raise RuntimeError("SECRET-DETAIL")
-    crashed = evidence.Admissions(fetch=crash, verify_quote=support.shell_quote_verifier, listed=lambda: LISTED)
-    admission = await admit(crashed, source.instances[0])
+    admission = await admit(admissions_for(crash), source.instances[0])
     assert (admission.outcome, admission.reason) == ("verifier_error", "RuntimeError")
 
 
-async def test_an_evidence_certificate_that_expires_ends_the_admission():
-    source = Evidence()
-    clock = Clock(support.time_now())
-    source.signer = EvidenceSigner(not_after=datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5))
-    admissions = evidence.Admissions(fetch=source, verify_quote=support.shell_quote_verifier, clock=clock, listed=lambda: LISTED)
-    assert (await admit(admissions, source.instances[0])).ok
-    clock.advance(301)
-    assert (await admit(admissions, source.instances[0], wait=False)).outcome == "certificate_invalid"
-
-
-async def test_a_list_that_is_not_the_pinned_one_admits_no_instance(chute, monkeypatch):
-    source, _, _ = chute
-    monkeypatch.setenv(evidence.MEASUREMENTS_SHA256_ENV, "00" * 32)
-    admissions = evidence.Admissions(fetch=source, verify_quote=support.shell_quote_verifier)  # the module's own list
-    assert (await admit(admissions, source.instances[0])).outcome == "measurements_unavailable"
+async def test_the_states_kept_are_bounded(chute, monkeypatch):
+    source, _, admissions = chute
+    monkeypatch.setattr(evidence, "MAX_INSTANCES", 2)
+    for instance in source.instances:
+        assert (await admit(admissions, instance)).ok
+    assert len(admissions._states) == 2  # the least recently used left; it is verified again when it is used again
+    assert (await admit(admissions, source.instances[0])).ok and source.ids().count("instance-0") == 2
 
 
 async def test_one_log_line_per_instance_and_outcome_with_nothing_but_id_outcome_and_reason(chute, caplog):
@@ -538,15 +1061,17 @@ async def test_one_log_line_per_instance_and_outcome_with_nothing_but_id_outcome
             for instance in source.instances:
                 await admit(admissions, instance)
     lines = [record.getMessage() for record in caplog.records]
-    assert sorted(lines) == sorted([
-        f"chutes evidence: instance=instance-0 outcome=admitted reason=measurement {support.REFERENCE['version']} gpu=gpu_nonce_bound",
-        "chutes evidence: instance=instance-1 outcome=measurement_not_listed reason=MRTD and RTMRs are not in the pinned measurement list gpu=gpu_not_checked",
-        f"chutes evidence: instance=instance-2 outcome=admitted reason=measurement {support.REFERENCE['version']} gpu=gpu_arch_mismatch",
+    assert lines[0] == "chutes evidence: measurement list fetched: entries=10 unreadable=0"  # once, at the first check
+    assert sorted(lines[1:]) == sorted([
+        "chutes evidence: instance=instance-0 outcome=admitted reason=VM image 1.5.0 gpu=gpu_nonce_bound",
+        "chutes evidence: instance=instance-1 outcome=measurement_not_listed reason=MRTD and RTMRs are not in the published measurement list gpu=gpu_not_checked",
+        "chutes evidence: instance=instance-2 outcome=admitted reason=VM image 1.5.0 gpu=gpu_arch_mismatch",
     ])
     assert evidence.outcome_counts() == {"admitted": 2, "measurement_not_listed": 1}
     assert evidence.gpu_outcome_counts() == {"gpu_nonce_bound": 1, "gpu_not_checked": 1, "gpu_arch_mismatch": 1}
     text = caplog.text
     assert source.nonces[0] not in text and source.instances[0].e2e_pubkey[:40] not in text and "attested" not in text
+    assert API_KEY not in text and CONFIG_ID not in text
 
 
 def test_the_log_line_and_counters_take_only_known_outcomes_and_plain_text(caplog):
@@ -561,7 +1086,15 @@ def test_the_log_line_and_counters_take_only_known_outcomes_and_plain_text(caplo
     ]
 
 
-# --- the evidence request -------------------------------------------------------------------------------------
+def test_every_outcome_the_check_raises_is_a_known_outcome():
+    source = (support.OVERLAY / "kubetee_chutes_evidence.py").read_text()
+    import re
+    raised = set(re.findall(r'Rejected\(\s*"([a-z_]+)"', source))
+    assert raised and raised <= set(evidence.OUTCOMES)
+    assert len(set(evidence.OUTCOMES)) == len(evidence.OUTCOMES)
+
+
+# --- the requests to Chutes -----------------------------------------------------------------------------------
 
 @pytest.fixture
 def network(monkeypatch):
@@ -570,34 +1103,110 @@ def network(monkeypatch):
     return fake
 
 
-async def test_the_evidence_request_carries_a_nonce_and_no_key(network):
-    body = await evidence.fetch_evidence(CHUTE_ID, NONCE)
+async def test_the_evidence_request_names_one_instance_and_carries_a_nonce_and_the_rows_key(network):
+    body = await evidence.fetch_evidence("instance-1", NONCE, API_KEY)
     request = network.requests[0]
-    assert str(request.url) == f"https://api.chutes.ai/chutes/{CHUTE_ID}/evidence?nonce={NONCE}"
-    assert "authorization" not in request.headers and request.headers["accept-encoding"] == "identity"
-    rows = json.loads(body)["evidence"]
-    assert [row["instance_id"] for row in rows] == ["instance-0", "instance-1", "instance-2"]
+    assert str(request.url) == f"https://api.chutes.ai/instances/instance-1/evidence?nonce={NONCE}"  # no include_amd
+    assert request.headers["authorization"] == f"Bearer {API_KEY}" and request.headers["accept-encoding"] == "identity"
+    assert json.loads(body)["instance_id"] == "instance-1" and network.calls["chute_evidence"] == 0
     await evidence.aclose()
 
 
-@pytest.mark.parametrize(("status", "expected"), [(429, "evidence_rate_limited"), (500, "evidence_fetch_failed"),
-                                                  (404, "evidence_fetch_failed")])
+@pytest.mark.parametrize(("status", "expected"), [
+    (429, "evidence_rate_limited"), (500, "evidence_fetch_failed"), (502, "evidence_fetch_failed"),
+    (404, "evidence_missing"), (409, "tee_type_unsupported"),  # 409: an AMD SEV-SNP instance, without include_amd
+    (400, "evidence_fetch_failed"), (401, "evidence_fetch_failed"), (403, "evidence_fetch_failed")])
 async def test_an_evidence_request_that_fails_is_an_outcome(network, status, expected):
     network.evidence_status = status
     with pytest.raises(evidence.Rejected) as raised:
-        await evidence.fetch_evidence(CHUTE_ID, NONCE)
-    assert raised.value.outcome == expected
+        await evidence.fetch_evidence("instance-0", NONCE, API_KEY)
+    assert raised.value.outcome == expected and API_KEY not in raised.value.reason
+
+
+@pytest.mark.parametrize(("headers", "expected"), [({"retry-after": "17"}, 17.0), ({}, evidence.RATE_LIMIT_PAUSE),
+                                                   ({"retry-after": "86400"}, evidence.MAX_PAUSE),
+                                                   ({"retry-after": "soon"}, evidence.RATE_LIMIT_PAUSE)])
+async def test_a_rate_limited_evidence_request_carries_the_delay_chutes_states(network, headers, expected):
+    network.evidence_status = (429, headers)
+    with pytest.raises(evidence.Rejected) as raised:
+        await evidence.fetch_evidence("instance-0", NONCE, API_KEY)
+    assert raised.value.retry_after == expected
 
 
 async def test_an_evidence_answer_over_the_size_limit_or_a_bad_request_is_refused(network, monkeypatch):
     monkeypatch.setattr(evidence, "MAX_EVIDENCE_BYTES", 100)
     with pytest.raises(evidence.Rejected) as raised:
-        await evidence.fetch_evidence(CHUTE_ID, NONCE)
+        await evidence.fetch_evidence("instance-0", NONCE, API_KEY)
     assert raised.value.outcome == "evidence_fetch_failed"
-    for chute_id, nonce in (("not-a-chute", NONCE), (CHUTE_ID, "short"), (CHUTE_ID, NONCE.upper())):
+    sent = len(network.requests)
+    for instance_id, nonce in (("../chutes", NONCE), ("instance 0", NONCE), ("instance-0", "short"), ("instance-0", NONCE.upper())):
         with pytest.raises(evidence.Rejected) as raised:
-            await evidence.fetch_evidence(chute_id, nonce)
+            await evidence.fetch_evidence(instance_id, nonce, API_KEY)
         assert raised.value.outcome == "verifier_error"
+    assert len(network.requests) == sent
+
+
+async def test_the_published_lists_are_fetched_from_chutes_api_without_a_key(network, monkeypatch):
+    listed = evidence.References.parse(await evidence.fetch_measurements())
+    assert len(listed) == 10
+    digests, limit, total = evidence.parse_digest_page(await evidence.fetch_digest_page(0))
+    assert digests == {CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST}} and (limit, total) == (1000, 1)
+    urls = [str(request.url) for request in network.requests]
+    assert urls == ["https://api.chutes.ai/servers/tdx/measurements",
+                    "https://api.chutes.ai/chutes/image_digests?page=0&limit=1000"]
+    assert all("authorization" not in request.headers for request in network.requests)
+    # A status that is not 200, or an answer over the size limit, is "unavailable".
+    network.measurements_status, network.digests_status = 503, 429
+    for fetch, expected in ((evidence.fetch_measurements(), "measurements_unavailable"),
+                            (evidence.fetch_digest_page(0), "image_digests_unavailable")):
+        with pytest.raises(evidence.Rejected) as raised:
+            await fetch
+        assert raised.value.outcome == expected
+    network.measurements_status = network.digests_status = 200
+    monkeypatch.setattr(evidence, "MAX_MEASUREMENTS_BYTES", 100)
+    monkeypatch.setattr(evidence, "MAX_DIGESTS_BYTES", 10)
+    for fetch, expected in ((evidence.fetch_measurements(), "measurements_unavailable"),
+                            (evidence.fetch_digest_page(0), "image_digests_unavailable")):
+        with pytest.raises(evidence.Rejected) as raised:
+            await fetch
+        assert raised.value.outcome == expected
+
+
+@pytest.mark.parametrize("vm_16", [False, True])
+async def test_the_whole_check_over_the_wire(network, vm_16):
+    """Evidence, the measurement list and (on 1.6.0) the image digests, each fetched as the module fetches them."""
+    network.vm_16 = vm_16
+    admissions = evidence.Admissions(verify_quote=support.shell_quote_verifier, wait=5.0)
+    assert network.requests == []  # constructing it fetches nothing
+    for instance in network.instances:
+        listed = evidence.Instance(CHUTE_ID, instance.instance_id, instance.e2e_pubkey,
+                                   network.config_ids[instance.instance_id], network.chute_version)
+        admission = await admissions.check(listed, api_key=API_KEY, wait=True)
+        assert admission == evidence.Admission(True, "admitted", "VM image 1.6.0" if vm_16 else "VM image 1.5.0")
+    assert network.calls == {"models": 0, "discovery": 0, "invoke": 0, "evidence": 3, "plain": 0, "measurements": 1,
+                             "digests": 1 if vm_16 else 0, "chute_evidence": 0}
+    # The list comes first: a guest is asked for a quote only once it can be judged.
+    assert network.requests[0].url.path == "/servers/tdx/measurements"
+    for instance in network.instances * 3:
+        listed = evidence.Instance(CHUTE_ID, instance.instance_id, instance.e2e_pubkey,
+                                   network.config_ids[instance.instance_id], network.chute_version)
+        assert (await admissions.check(listed, api_key=API_KEY, wait=True)).ok
+    assert network.calls["evidence"] == 3 and network.calls["measurements"] == 1
+    await evidence.aclose()
+
+
+async def test_lists_that_chutes_does_not_serve_admit_nothing_over_the_wire(network):
+    network.measurements_status = 503
+    admissions = evidence.Admissions(verify_quote=support.shell_quote_verifier, wait=5.0)
+    instance = network.instances[0]
+    listed = evidence.Instance(CHUTE_ID, instance.instance_id, instance.e2e_pubkey, network.config_ids[instance.instance_id],
+                               network.chute_version)
+    assert (await admissions.check(listed, api_key=API_KEY, wait=True)).outcome == "measurements_unavailable"
+    assert network.calls["evidence"] == 0
+    network.measurements_status, network.digests_status, network.vm_16 = 200, 429, True
+    fresh = evidence.Admissions(verify_quote=support.shell_quote_verifier, wait=5.0)
+    assert (await fresh.check(listed, api_key=API_KEY, wait=True)).outcome == "image_digests_unavailable"
+    await evidence.aclose()
 
 
 def test_the_fetch_client_requires_tls_1_3():

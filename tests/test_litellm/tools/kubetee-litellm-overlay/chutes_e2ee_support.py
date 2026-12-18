@@ -37,10 +37,64 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures/chutes_e2ee"
 MODEL = "unit/Model-TEE"
 CHUTE_ID = "11111111-2222-5333-8444-555555555555"
 API_KEY = "row-key"
-LISTED = json.loads((OVERLAY / evidence.MEASUREMENTS_FILE).read_bytes())
-# A published image for an eight-GPU Blackwell machine.
-REFERENCE = next(item for item in LISTED if item["expected_gpus"] == ["b300"] and item["gpu_count"] == 8)
-REGISTERS = (REFERENCE["mrtd"], *(REFERENCE["runtime_rtmrs"][f"RTMR{index}"] for index in range(4)))
+CONFIG_ID = "launch-config-0001"
+CHUTE_VERSION = "8c1f0a52-0d0b-5c34-9d4e-2b1c7a3e9f10"  # a chute version, as discovery and the digest list name it
+IMAGE_DIGEST = "sha256:" + hashlib.sha256(b"the chute's container image").hexdigest()
+# Entries of Chutes' published TDX measurement list (GET /servers/tdx/measurements), verbatim, 2026-12-18.
+PUBLISHED = json.loads((FIXTURES / "tdx-measurements.json").read_text())["entries"]
+
+
+def published(version: str, gpus: str, switches: int | None = None, count: int = 8) -> dict[str, Any]:
+    return next(item for item in PUBLISHED if item["version"] == version and item["expected_gpus"] == [gpus]
+                and item["nvswitch_count"] == switches and item["gpu_count"] == count)
+
+
+def registers(entry: dict[str, Any]) -> tuple[str, ...]:
+    return (entry["mrtd"], *(entry[f"rtmr{index}"] for index in range(4)))
+
+
+REFERENCE = published("1.5.0", "b300")  # an eight-GPU Blackwell machine on a VM image that binds no workload
+REFERENCE_16 = published("1.6.0", "b300", 0)  # the same host class on VM image 1.6.0: no NVSwitch
+REFERENCE_16_SWITCHES = published("1.6.0", "h200", 4)  # an eight-GPU Hopper machine with four NVSwitches
+REFERENCE_14 = published("1.4.0", "b300")
+REGISTERS = registers(REFERENCE)
+REGISTERS_16 = registers(REFERENCE_16)
+WORKLOAD = {"image_digest": IMAGE_DIGEST, "chute_id": CHUTE_ID, "config_id": CONFIG_ID}
+
+
+def references(entries: list[dict[str, Any]] | None = None) -> evidence.PublishedList:
+    """A published list that answers with these entries (the fixture's when none are given) and counts its fetches."""
+    async def fetch() -> bytes:
+        return json.dumps(PUBLISHED if entries is None else entries).encode()
+    return evidence.PublishedList(fetch=fetch)
+
+
+def digests(listed: dict[str, dict[str, str]] | None = None) -> evidence.PublishedDigests:
+    """Published image digests: this chute's version and digest when none are given."""
+    listed = {CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST}} if listed is None else listed
+
+    async def fetch(page: int) -> bytes:
+        return json.dumps(digest_page(listed)).encode()
+    return evidence.PublishedDigests(fetch=fetch)
+
+
+def digest_page(listed: dict[str, dict[str, str]], limit: int = 1000) -> dict[str, Any]:
+    """The answer of GET /chutes/image_digests, in the shape Chutes documents."""
+    return {"total": len(listed), "page": 0, "limit": limit, "items": [
+        {"chute_id": chute_id, "name": f"chute {index}", "versions": [
+            {"version": version, "image_digest": digest} for version, digest in versions.items()]}
+        for index, (chute_id, versions) in enumerate(listed.items())]}
+
+
+def workload_report_data(n: bytes, workload: dict[str, str], gpu_evidence: str, nvswitch_evidence: str) -> bytes:
+    """REPORTDATA[0:32] on VM image 1.6.0 or later, from the formula of Chutes' verification guide:
+    SHA256(n || d || c || k || g || s). Written apart from the module under test."""
+    bound = hashlib.sha256()
+    bound.update(n)
+    bound.update(bytes.fromhex(workload["image_digest"].split(":", 1)[1]))
+    for text in (workload["chute_id"], workload["config_id"], gpu_evidence, nvswitch_evidence):
+        bound.update(hashlib.sha256(text.encode("utf-8")).digest())
+    return bound.digest()
 
 
 def time_now() -> float:
@@ -132,16 +186,39 @@ class EvidenceSigner:
 
     def row(self, instance_id: str, nonce: str, e2e_pubkey: str, *, quote_name: str = "tdx_quote",
             report_data: bytes | None = None, registers: tuple[str, ...] = REGISTERS, gpus: Any = "bound",
-            body_nonce: str | None = None, **overrides: Any) -> dict[str, Any]:
-        data = self.report_data(nonce, e2e_pubkey) if report_data is None else report_data
-        quote = b64(quote_shell(data, registers))
-        if gpus == "bound":
-            gpus = [{"arch": "BLACKWELL", "certificate": "", "evidence": b64(b"\x11\xe0\x01\xff" + data[:32] + bytes(8))}]
-        signed = {"evidence": {quote_name: quote}, "nonce": nonce if body_nonce is None else body_nonce}
-        if gpus is not None:
-            signed["evidence"]["nvtrust_evidence"] = json.dumps(gpus)
-        body = json.dumps(signed).encode()
-        row = {"tee_type": "tdx", "instance_id": instance_id, "quote": quote,
+            body_nonce: str | None = None, workload: dict[str, str] | None = None, switches: Any = None,
+            shown_workload: Any = "as bound", **overrides: Any) -> dict[str, Any]:
+        """One evidence row, as the guest's attestation service signs it and Chutes' API returns it.
+
+        Without ``workload``: the shape of a VM image before 1.6.0 (REPORTDATA[0:32] is the hash of the nonce
+        and the key). With ``workload``: the shape of 1.6.0 (the quote also binds the workload and the GPU and
+        NVSwitch evidence strings; ``switches`` is the NVSwitch evidence list). ``shown_workload`` and
+        ``overrides`` change what the row shows after the quote was made.
+        """
+        n = hashlib.sha256((nonce + e2e_pubkey).encode()).digest()
+        if gpus == "bound":  # one GPU whose report carries n as its SPDM nonce, on every VM image
+            gpus = [{"arch": "BLACKWELL", "certificate": "", "evidence": b64(b"\x11\xe0\x01\xff" + n + bytes(8))}]
+        if workload is None:
+            data = n + self.spki_sha256 if report_data is None else report_data
+            quote = b64(quote_shell(data, registers))
+            evidence_body: dict[str, Any] = {quote_name: quote}
+            if gpus is not None:
+                evidence_body["nvtrust_evidence"] = json.dumps(gpus)
+            shown = {"workload": None, "gpu_evidence_raw": json.dumps(gpus if gpus is not None else []),
+                     "nvswitch_evidence_raw": ""}
+        else:
+            gpu_raw = gpus if isinstance(gpus, str) else json.dumps(gpus if gpus is not None else [])
+            switch_raw = switches if isinstance(switches, str) else json.dumps(switches if switches is not None else [])
+            data = (workload_report_data(n, workload, gpu_raw, switch_raw) + self.spki_sha256
+                    if report_data is None else report_data)
+            quote = b64(quote_shell(data, registers))
+            evidence_body = {quote_name: quote, "gpu_evidence": gpu_raw, "nvswitch_evidence": switch_raw,
+                             "workload": workload}
+            shown = {"workload": dict(workload), "gpu_evidence_raw": gpu_raw, "nvswitch_evidence_raw": switch_raw}
+        if shown_workload != "as bound":
+            shown["workload"] = shown_workload
+        body = json.dumps({"evidence": evidence_body, "nonce": nonce if body_nonce is None else body_nonce}).encode()
+        row = {"tee_type": "tdx", "instance_id": instance_id, "quote": quote, **shown,
                "certificate": b64(self.certificate.public_bytes(serialization.Encoding.DER)),
                "signature": b64(self.key.sign(body, padding.PKCS1v15(), hashes.SHA256())),
                "attested_body": b64(body)}
@@ -230,7 +307,8 @@ class FakeChutes:
         self.models = {MODEL: CHUTE_ID}
         self.nonces: dict[str, str] = {}  # issued and unused: nonce -> instance id
         self.used: list[str] = []
-        self.calls = {"models": 0, "discovery": 0, "invoke": 0, "evidence": 0, "plain": 0}
+        self.calls = {"models": 0, "discovery": 0, "invoke": 0, "evidence": 0, "plain": 0, "measurements": 0,
+                      "digests": 0, "chute_evidence": 0}
         self.requests: list[httpx.Request] = []
         self.opened: list[dict[str, Any]] = []  # the plaintext each invoke decrypted to
         self.invoked: list[str] = []  # the instance each invoke named
@@ -248,10 +326,19 @@ class FakeChutes:
         self.tamper = lambda data: data  # on the encrypted answer bytes
         self.cut_stream_after: int | None = None  # relay lines sent before the stream ends without [DONE]
         self.stream_failure: Exception | None = None
-        self.evidence_status = 200
+        self.evidence_status: int | tuple[int, dict[str, str]] = 200
         self.evidence_rows: dict[str, dict[str, Any]] = {}  # instance id -> EvidenceSigner.row keyword changes
         self.evidence_missing: set[str] = set()
         self.evidence_nonces: list[str] = []
+        self.evidence_asked: list[str] = []  # the instance each evidence request named
+        self.evidence_gate: Any = None  # an asyncio.Event the evidence route waits for
+        self.config_ids = {instance.instance_id: f"launch-config-{index}" for index, instance in enumerate(self.instances)}
+        self.chute_version: str | None = CHUTE_VERSION
+        self.vm_16 = False  # True: every instance runs VM image 1.6.0 and its quote binds its workload
+        self.measurements: Any = PUBLISHED  # the answer of GET /servers/tdx/measurements
+        self.measurements_status = 200
+        self.published_digests: dict[str, dict[str, str]] = {CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST}}
+        self.digests_status = 200
         self.streams: list[Chunks] = []
 
     def by_id(self, instance_id: str) -> FakeInstance:
@@ -272,8 +359,22 @@ class FakeChutes:
             return self._discovery(request)
         if request.method == "POST" and path == "/e2e/invoke":
             return await self._invoke(request)
-        if request.method == "GET" and path == f"/chutes/{CHUTE_ID}/evidence":
-            return self._evidence(request)
+        if request.method == "GET" and path.startswith("/instances/") and path.endswith("/evidence"):
+            return await self._evidence(request, path.split("/")[2])
+        if request.method == "GET" and path == "/servers/tdx/measurements":
+            self.calls["measurements"] += 1
+            assert "authorization" not in request.headers, "the measurement list is public: no key is sent"
+            if self.measurements_status != 200:
+                return self._json(request, {"detail": "unavailable"}, self.measurements_status)
+            return self._json(request, self.measurements)
+        if request.method == "GET" and path == "/chutes/image_digests":
+            self.calls["digests"] += 1
+            assert "authorization" not in request.headers, "the image digests are public: no key is sent"
+            if self.digests_status != 200:
+                return self._json(request, {"detail": "Too many requests"}, self.digests_status)
+            return self._json(request, digest_page(self.published_digests))
+        if path.endswith("/evidence"):
+            self.calls["chute_evidence"] += 1  # the whole chute's evidence is never asked for
         return self._json(request, {"detail": "Not found"}, 404)
 
     @staticmethod
@@ -301,7 +402,8 @@ class FakeChutes:
         for instance in (self.discovery_sample or self.instances)[:5]:
             nonces = [secrets.token_urlsafe(24) for _ in range(10)]
             self.nonces.update({nonce: instance.instance_id for nonce in nonces})
-            listed.append({"instance_id": instance.instance_id, "e2e_pubkey": instance.e2e_pubkey, "nonces": nonces})
+            listed.append({"instance_id": instance.instance_id, "e2e_pubkey": instance.e2e_pubkey, "nonces": nonces,
+                           "config_id": self.config_ids.get(instance.instance_id), "version": self.chute_version})
         return self._json(request, {"instances": listed, "nonce_expires_in": self.nonce_lifetime,
                                     "nonce_expires_at": 0})
 
@@ -340,21 +442,30 @@ class FakeChutes:
         self.streams.append(chunks)
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=chunks, request=request)
 
-    def _evidence(self, request: httpx.Request) -> httpx.Response:
+    def workload_of(self, instance_id: str) -> dict[str, str]:
+        return {"image_digest": IMAGE_DIGEST, "chute_id": CHUTE_ID, "config_id": self.config_ids[instance_id]}
+
+    async def _evidence(self, request: httpx.Request, instance_id: str) -> httpx.Response:
+        """GET /instances/{instance_id}/evidence: one row, for one instance, with the caller's key."""
         self.calls["evidence"] += 1
-        assert "authorization" not in request.headers, "the public evidence route gets no key"
+        assert request.headers["authorization"] == f"Bearer {API_KEY}", "the single-instance route takes the row's key"
+        assert "include_amd" not in request.url.params
+        self.evidence_asked.append(instance_id)
+        if self.evidence_gate is not None:
+            await self.evidence_gate.wait()
         if self.evidence_status != 200:
-            return self._json(request, {"detail": "Too many requests"}, self.evidence_status)
+            status, headers = self.evidence_status if isinstance(self.evidence_status, tuple) else (self.evidence_status, {})
+            return self._json(request, {"detail": "Too many requests"}, status, headers)
         nonce = request.url.params["nonce"]
         self.evidence_nonces.append(nonce)
-        rows = []
-        for instance in self.instances:
-            if instance.instance_id in self.evidence_missing:
-                continue
-            changes = dict(self.evidence_rows.get(instance.instance_id, {}))
-            # "e2e_pubkey": the key the instance's quote binds, where it is not the one discovery names.
-            rows.append(self.signer.row(instance.instance_id, nonce, changes.pop("e2e_pubkey", instance.e2e_pubkey), **changes))
-        return self._json(request, {"evidence": rows, "failed_instance_ids": [], "excluded_instance_ids": []})
+        if instance_id in self.evidence_missing or all(item.instance_id != instance_id for item in self.instances):
+            return self._json(request, {"detail": "Instance not found"}, 404)
+        instance = self.by_id(instance_id)
+        changes = dict(self.evidence_rows.get(instance_id, {}))
+        if self.vm_16:
+            changes = {"registers": REGISTERS_16, "workload": self.workload_of(instance_id), **changes}
+        # "e2e_pubkey": the key the instance's quote binds, where it is not the one discovery names.
+        return self._json(request, self.signer.row(instance_id, nonce, changes.pop("e2e_pubkey", instance.e2e_pubkey), **changes))
 
 
 class Clock:
