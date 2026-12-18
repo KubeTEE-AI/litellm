@@ -20,11 +20,25 @@ _CRT = os.path.join(_EW_DIR, "tls.crt")
 _KEY = os.path.join(_EW_DIR, "tls.key")
 
 
+# Opt-in backend evidence verification and connection key pinning
+# (kubetee_backend_pin, KUBETEE_BACKEND_PIN=report|enforce). Only a gateway with
+# the variable set loads it. The check attaches to every context created for
+# the east-west CA file and to no other, on the same keying as the client
+# identity below; the module decides per connection whether the peer is one of
+# KubeTEE's own backends.
+# kubetee-entrypoint.sh asserts the setting and the attachment.
+_backend_pin = None
+if os.environ.get("KUBETEE_BACKEND_PIN") is not None:
+    import kubetee_backend_pin as _backend_pin
+
+
 def _create_default_context(*args, **kwargs):
     ctx = _orig(*args, **kwargs)
     cafile = kwargs.get("cafile")
     if cafile == _CA and os.path.isfile(_CRT) and os.path.isfile(_KEY):
         ctx.load_cert_chain(_CRT, _KEY)
+    if cafile == _CA and _backend_pin is not None:
+        _backend_pin.attach(ctx)
     return ctx
 
 
@@ -42,6 +56,22 @@ import kubetee_metrics_auth  # noqa: E402
 
 kubetee_code_guard.install_on_import()
 kubetee_metrics_auth.install_on_import()
+
+# Always on: a request that carries a connection setting (ssl_verify, a client
+# object, the other TLS setting names) is refused with a 400 at the start of
+# authentication, before a deployment is chosen or a connection is opened; so
+# is a request that carries provider_specific_header, a name that picks another
+# protocol, API or stored credential than the deployment's (deployment_id,
+# azure, litellm_credential_name, ...), custom_llm_provider or api_key (on
+# every route but the listed report routes that own api_key), a header in
+# extra_headers/headers outside the allow list, a fallback entry that carries
+# anything but its model, a name the proxy sets itself (mock_response, ...) in
+# extra_body, a timeout that is not a number of seconds in range, and one that
+# names the provider in a header or as a path prefix (kubetee_client_tls).
+# kubetee-entrypoint.sh asserts it.
+import kubetee_client_tls  # noqa: E402
+
+kubetee_client_tls.install_on_import()
 
 # Always on: the video create call is billed from its deployment's own price, and
 # repeated input_references uploads reach the vLLM-Omni backend as file parts, and

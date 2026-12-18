@@ -33,6 +33,14 @@ set -eu
 if [ -n "${KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS+set}" ]; then
   /app/.venv/bin/python -c 'import kubetee_backend_mrconfigid; kubetee_backend_mrconfigid.assert_from_env()'
 fi
+# An unreadable KUBETEE_BACKEND_PIN, TCB policy or collateral URL, a missing
+# verification library, a missing east-west CA file, a connection check that
+# did not attach, or enforce without KUBETEE_REGISTRY_PUBLIC_KEY stops the
+# start here: the gateway never serves in a mode other than the one configured.
+# Runs after the east-west material above is in place.
+if [ -n "${KUBETEE_BACKEND_PIN+set}" ]; then
+  /app/.venv/bin/python -c 'import kubetee_backend_pin; print("kubetee:", kubetee_backend_pin.assert_from_env())'
+fi
 if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
   /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
 fi
@@ -41,9 +49,14 @@ fi
 # One proxy import checks both, and that the gate sits inside btauth/1. The same
 # import checks the video create patches (pricing, repeated input_references)
 # the privacy patches (spend-log rows, redaction, callback payloads), the
-# client error text middleware, and the public-upstream row guards (RedPill,
-# Chutes, sayGM), with a probe row the router must refuse on its build paths.
-/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed()'
+# client error text middleware, the public-upstream row guards (RedPill,
+# Chutes, sayGM), with a probe row the router must refuse on its build paths,
+# and the refusal of connection settings in a request (kubetee_client_tls),
+# with its list of report routes checked on the app.
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app)'
+# An unreadable KUBETEE_REDPILL_RECEIPTS (off|observe|enforce, default observe),
+# or the removed KUBETEE_REDPILL_RECEIPTS_ENFORCE, stops the start here.
+/app/.venv/bin/python -c 'import kubetee_redpill_receipts; print("kubetee:", kubetee_redpill_receipts.assert_from_env())'
 
 # A refusal (no dns-persist-01, wrong certificate, CA unreachable) stops the
 # start: the gateway never serves a key other than the one generated here.
