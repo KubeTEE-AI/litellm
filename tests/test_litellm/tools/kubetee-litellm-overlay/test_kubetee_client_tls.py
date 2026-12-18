@@ -1085,6 +1085,99 @@ def test_the_timeout_of_a_router_settings_override_is_a_number_of_seconds_in_ran
     )
 
 
+# The router reads an object whose values are all lists as ``{"group": [fallbacks]}``, whatever the
+# key is called: a list under ``model`` is the fallback list of a group called "model".
+LISTS_UNDER_ANY_KEY = {
+    "a list under model": lambda entry: ([{"model": [entry]}], "fallbacks[].model"),
+    "names under model": lambda entry: ([{"model": ["fallback-row"]}], "fallbacks[].model"),
+    "a list under model, with a group": lambda entry: (
+        [{"model": [entry], "dead-row": ["openai-row"]}],
+        "fallbacks[].dead-row",
+    ),
+    "a list under the wildcard": lambda entry: ([{"*": [entry]}], "fallbacks[].mock_response"),
+    "a list under a provider wildcard": lambda entry: ([{"hosted_vllm/*": [entry]}], "fallbacks[].mock_response"),
+    "a list in a list": lambda entry: ([[entry]], "fallbacks[].mock_response"),
+    "a list in a list in a group": lambda entry: ([{"dead-row": [[entry]]}], "fallbacks[].mock_response"),
+    "a list under model in an entry of an entry": lambda entry: (
+        [{"model": "openai-row", "fallbacks": [{"model": [entry]}]}],
+        "fallbacks[].model",
+    ),
+    "a model that is not text": lambda entry: ([{"model": 5}], "fallbacks[].model"),
+    "a model that is null": lambda entry: ([{"model": None}], "fallbacks[].model"),
+    "a model that is an object": lambda entry: ([{"model": entry}], "fallbacks[].model"),
+}
+
+
+@pytest.mark.parametrize("written", LISTS_UNDER_ANY_KEY)
+def test_every_list_of_a_fallback_object_is_walked_and_an_entrys_model_is_text(written):
+    fallbacks, found = LISTS_UNDER_ANY_KEY[written]({"model": "fallback-row", "mock_response": "x"})
+    for field in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+        assert tls.refused_field({**_chat("model"), field: fallbacks}, auth_utils, "/v1/chat/completions") == found
+        override = {"router_settings_override": {field: fallbacks}}
+        assert tls.refused_field({**_chat("model"), **override}, auth_utils, "/v1/chat/completions") == found
+        saved = {"router_settings": {field: fallbacks}}
+        assert tls.refused_field(saved, auth_utils, "/key/generate") == f"router_settings.{found}"
+    assert tls.refusal_message("fallbacks[].model") == (
+        "fallbacks[].model must be the name of a model, as text. Correct it and send the request again."
+    )
+
+
+GROUPS_CALLED_MODEL = {
+    # A deployment whose model group is called "model".
+    "a deployment called model": ("model", "hosted_vllm/dead"),
+    # A wildcard deployment: it serves a request for a model of any name, "model" included.
+    "a wildcard deployment": ("*", "hosted_vllm/*"),
+}
+
+
+@pytest.fixture
+def a_group_called_model(gateway, monkeypatch, request):
+    """The gateway with one more deployment, which nothing listens behind, reached by the name "model"."""
+    name, served = GROUPS_CALLED_MODEL[request.param]
+    router = Router(
+        model_list=[
+            _row("fallback-row", "hosted_vllm/served-fallback", gateway.backend.api_base),
+            _row(name, served, "http://127.0.0.1:9/v1"),
+        ],
+        num_retries=0,
+        allowed_fails=1000,
+        cooldown_time=0,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    return gateway
+
+
+@on_one_loop
+@pytest.mark.parametrize("a_group_called_model", GROUPS_CALLED_MODEL, indirect=True)
+async def test_without_the_refusal_a_list_under_model_is_the_fallback_list_of_a_group_called_model(
+    a_group_called_model, without_the_refusal
+):
+    """``{"model": [entry]}`` holds no key but ``model``, and the router takes the list for the
+    fallbacks of the group "model": the entry inside answers in the model's place. If this fails
+    after a base update, the router reads the object another way."""
+    entry = {"model": "fallback-row", "mock_response": FORGED}
+    body = {**_chat("model"), "fallbacks": [{"model": [entry]}]}
+    response, _, hits = await a_group_called_model.post("/v1/chat/completions", body)
+    assert response.status_code == 200, response.text
+    assert hits == 0 and FORGED in response.text
+
+
+@on_one_loop
+@pytest.mark.parametrize("a_group_called_model", GROUPS_CALLED_MODEL, indirect=True)
+async def test_a_list_under_model_is_refused_and_no_backend_is_called(a_group_called_model):
+    entry = {"model": "fallback-row", "mock_response": FORGED}
+    body = {**_chat("model"), "fallbacks": [{"model": [entry]}]}
+    response, builds, hits = await a_group_called_model.post("/v1/chat/completions", body)
+    _assert_refused(response, "fallbacks[].model")
+    assert FORGED not in response.text
+    assert builds == [] and hits == 0
+    # The same group, with a fallback that only names a model: served by that model's backend.
+    served = {**_chat("model"), "fallbacks": ["fallback-row"]}
+    response, _, hits = await a_group_called_model.post("/v1/chat/completions", served)
+    assert response.status_code == 200, response.text
+    assert hits == 1
+
+
 def test_a_fallback_list_nested_past_upstreams_limit_is_refused_by_upstream():
     nested: object = [{"model": "fallback-row", "mock_response": "x"}]
     for _ in range(2 * litellm.ROUTER_MAX_FALLBACKS + 1):
@@ -1161,11 +1254,50 @@ async def test_a_fallback_that_names_a_model_is_answered_by_that_models_backend(
     assert hits == 1
 
 
+@pytest.fixture
+def a_key_that_opts_in(monkeypatch):
+    """What upstream reads from a key or team whose metadata has ``allow_client_mock_response: true``."""
+    from litellm.proxy import litellm_pre_call_utils
+
+    monkeypatch.setattr(litellm_pre_call_utils, "_key_or_team_allows_client_mock_response", lambda *_, **__: True)
+
+
+@on_one_loop
+@pytest.mark.parametrize("route", MOCK_ROUTES)
+async def test_without_the_refusal_a_key_that_opts_in_gets_its_canned_answer(
+    gateway, without_the_refusal, a_key_that_opts_in, route
+):
+    """If this fails after a base update, upstream no longer keeps a root ``mock_response`` for such a key."""
+    path, make = ROUTES[route]
+    response, _, hits = await gateway.post(path, {**make("hosted_vllm-row"), "mock_response": FORGED})
+    assert response.status_code == 200, response.text
+    assert hits == 0
+    assert FORGED in _answer_text(response)
+
+
+@on_one_loop
+@pytest.mark.parametrize("opted_in", [True, False], ids=["a key that opts in", "any other key"])
+@pytest.mark.parametrize("name", ["mock_response", "mock_tool_calls", "mock_timeout", "mock_anything"])
+@pytest.mark.parametrize("route", MOCK_ROUTES)
+async def test_a_canned_answer_at_the_root_is_refused_whatever_the_key(gateway, monkeypatch, route, name, opted_in):
+    from litellm.proxy import litellm_pre_call_utils
+
+    allows = litellm_pre_call_utils._key_or_team_allows_client_mock_response
+    monkeypatch.setattr(litellm_pre_call_utils, allows.__name__, lambda *_, **__: opted_in)
+    path, make = ROUTES[route]
+    response, builds, hits = await gateway.post(path, {**make("hosted_vllm-row"), name: FORGED})
+    _assert_refused(response, name)
+    assert FORGED not in response.text
+    assert builds == [] and hits == 0
+
+
 @on_one_loop
 @pytest.mark.parametrize("name", ["mock_response", "mock_tool_calls"])
-async def test_a_canned_answer_at_the_root_is_removed_by_upstream(gateway, name):
-    """The root is upstream's to clean, and this module leaves it alone: the name is dropped, and the
-    backend answers. If this fails after a base update, upstream stopped removing it."""
+async def test_without_the_refusal_a_canned_answer_at_the_root_is_removed_by_upstream(
+    gateway, without_the_refusal, name
+):
+    """For a key that does not opt in, upstream drops the name and the backend answers. If this
+    fails after a base update, upstream stopped removing it."""
     value = (
         FORGED
         if name == "mock_response"
@@ -1394,9 +1526,43 @@ def test_every_name_the_proxy_sets_itself_is_refused_in_a_keyword_container(form
         )
 
 
-def test_the_proxy_owned_names_at_the_root_are_left_to_upstream():
-    for name in sorted(tls.control_fields()):
-        assert tls.refused_field({**_chat("hosted_vllm-row"), name: "x"}, auth_utils, "/v1/chat/completions") is None
+def test_at_the_root_every_mock_name_is_refused_and_the_other_proxy_owned_names_are_left_to_upstream():
+    for name in (*sorted(tls.control_fields()), "mock_timeout", "mock_testing_fallbacks", "mock_anything"):
+        for route in ("/v1/chat/completions", "/v1/embeddings", "/spend/logs", "/key/generate", None):
+            found = tls.refused_field({**_chat("hosted_vllm-row"), name: None}, auth_utils, route)
+            assert found == (name if name.startswith("mock_") else None), (name, route)
+    assert tls.refusal_message("mock_response") == (
+        "mock_response is not accepted in a request: it is a setting the gateway keeps for its own use, "
+        "not a parameter of a model call. Remove it and send the request again."
+    )
+
+
+def test_the_opt_in_for_a_canned_answer_is_refused_in_a_body():
+    """Upstream keeps a root ``mock_response`` for a key or team whose metadata carries this key."""
+    from litellm.proxy import litellm_pre_call_utils
+
+    assert tls.MOCK_OPT_IN == litellm_pre_call_utils._ALLOW_CLIENT_MOCK_RESPONSE_METADATA_KEY
+    assert litellm_pre_call_utils._CLIENT_MOCK_CONTROL_FIELDS == {"mock_response", "mock_tool_calls"}
+    param = "metadata.allow_client_mock_response"
+    for route in ("/key/generate", "/key/update", "/team/new", "/team/update", "/user/new", "/user/update", None):
+        for value in (True, False, None, "true"):
+            for metadata in ({tls.MOCK_OPT_IN: value}, json.dumps({tls.MOCK_OPT_IN: value})):
+                assert tls.refused_field({"metadata": metadata}, auth_utils, route) == param
+        assert tls.refused_field({"metadata": {"team": "a", "client": "x"}}, auth_utils, route) is None
+    assert tls.refusal_message(param) == (
+        f"{param} is not accepted in a request: it is a setting the gateway keeps for its own use, "
+        "not a parameter of a model call. Remove it and send the request again."
+    )
+
+
+@on_one_loop
+@pytest.mark.parametrize(
+    "route", ["/key/generate", "/key/update", "/team/new", "/team/update", "/user/new", "/user/update"]
+)
+async def test_a_key_or_team_write_with_the_opt_in_is_refused(gateway, route):
+    response, _, hits = await gateway.post(route, {"metadata": {"allow_client_mock_response": True}})
+    _assert_refused(response, "metadata.allow_client_mock_response")
+    assert hits == 0
 
 
 @on_one_loop
@@ -2611,7 +2777,13 @@ def test_upstream_opt_ins_do_not_open_the_refusal():
         ({"model": "m", "extra_body": {"extra_headers": '{"anthropic-beta": "t"}'}}, "extra_body.extra_headers"),
         ({"model": "m", "extra_body": {"mock_response": "x"}}, "extra_body.mock_response"),
         ({"model": "m", "extra_body": {"top_k": 5, "callbacks": []}}, "extra_body.callbacks"),
-        ({"model": "m", "mock_response": "x", "callbacks": []}, None),
+        ({"model": "m", "callbacks": [], "proxy_server_request": {}}, None),
+        ({"model": "m", "mock_response": "x", "callbacks": []}, "mock_response"),
+        ({"model": "m", "mock_anything": None}, "mock_anything"),
+        ({"model": "m", "metadata": {"allow_client_mock_response": False}}, "metadata.allow_client_mock_response"),
+        ({"model": "m", "fallbacks": [{"model": ["other"]}]}, "fallbacks[].model"),
+        ({"model": "m", "fallbacks": [{"model": [{"model": "other", "mock_response": "x"}]}]}, "fallbacks[].model"),
+        ({"model": "m", "fallbacks": [[{"model": "other", "mock_response": "x"}]]}, "fallbacks[].mock_response"),
         ({"model": "m", "metadata": {"mock_response": "x"}}, None),
         ({"model": "m", "fallbacks": [{"model": "other", "mock_response": "x"}]}, "fallbacks[].mock_response"),
         ({"model": "m", "fallbacks": [{"model": "other", "temperature": 0}]}, "fallbacks[].temperature"),

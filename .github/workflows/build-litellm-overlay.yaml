@@ -486,6 +486,7 @@ jobs:
           grep -q '^FALLBACK_ENTRY_FIELDS' kubetee_client_tls.py
           grep -q '^CONTROL_FIELDS_LIST: Final = "_UNTRUSTED_ROOT_CONTROL_FIELDS"$' kubetee_client_tls.py
           grep -q '^MAX_TIMEOUT_SECONDS: Final = 86400$' kubetee_client_tls.py
+          grep -q '^MOCK_OPT_IN: Final = "allow_client_mock_response"$' kubetee_client_tls.py
           # Chutes E2EE (KUBETEE_CHUTES_E2EE, off by default): both modules are copied, and redpill_tee
           # asserts the setting before the gateway starts. No measurement list ships in the image: the
           # reference values are fetched from Chutes at run time.

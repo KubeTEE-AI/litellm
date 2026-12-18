@@ -114,7 +114,15 @@ In ``extra_body`` and ``litellm_embedding_config`` the names the proxy sets
 itself are refused (``control_fields``): upstream's own list of them
 (``_UNTRUSTED_ROOT_CONTROL_FIELDS``, read from the loaded base, not copied)
 and every ``mock_*`` name. Upstream removes those names from the root of a
-request and from nowhere else; the root is left to it.
+request and from nowhere else, and keeps ``mock_response`` and
+``mock_tool_calls`` there for a key or team whose metadata carries
+``allow_client_mock_response``. So every ``mock_*`` name is refused at the
+root too, whatever the key, and so is that metadata key in a request body
+(a key, team or user write). The other names stay upstream's to remove.
+
+An entry's ``model`` is text: the router reads ``{"model": [...]}`` as the
+fallbacks of a group called "model", so every list in a fallback object is
+walked, whatever its key.
 
 ``timeout``, ``request_timeout`` and ``stream_timeout`` in a body, the
 ``timeout`` of a ``router_settings_override``, and LiteLLM's
@@ -288,6 +296,8 @@ FALLBACK_ENTRY_FIELDS: Final[frozenset[str]] = frozenset(
 CONTROL_FIELDS_MODULE: Final = "litellm.proxy.litellm_pre_call_utils"
 CONTROL_FIELDS_LIST: Final = "_UNTRUSTED_ROOT_CONTROL_FIELDS"
 MOCK_PREFIX: Final = "mock_"
+# Key or team metadata that makes upstream keep a canned answer a request sends at its root.
+MOCK_OPT_IN: Final = "allow_client_mock_response"
 # How long a request asks the gateway to wait for a model, in the body and in LiteLLM's headers.
 TIMEOUT_FIELDS: Final[tuple[str, ...]] = ("timeout", "request_timeout", "stream_timeout")
 TIMEOUT_HEADERS: Final[tuple[str, ...]] = ("x-litellm-timeout", "x-litellm-stream-timeout")
@@ -312,6 +322,8 @@ _NUMBER_RULES: Final[Mapping[str, str]] = {
 
 def refusal_message(field: str) -> str:
     """The text of the refusal; ``field`` is the body field, or the header or path part, as written."""
+    if field.endswith("fallbacks[].model"):
+        return f"{field} must be the name of a model, as text. Correct it and send the request again."
     if _ENTRY_PARAM.search(field):
         return (
             f"{field} is not accepted in a request: a fallback entry names a model and carries no arguments "
@@ -319,7 +331,8 @@ def refusal_message(field: str) -> str:
         )
     if field in _NUMBER_RULES:
         return f"{field} must be {_NUMBER_RULES[field]}. Correct it and send the request again."
-    if not _HEADER_PARAM.search(field) and is_control_field(field.rpartition(".")[2]):
+    last = field.rpartition(".")[2]
+    if not _HEADER_PARAM.search(field) and (last == MOCK_OPT_IN or is_control_field(last)):
         return (
             f"{field} is not accepted in a request: it is a setting the gateway keeps for its own use, "
             "not a parameter of a model call. Remove it and send the request again."
@@ -489,7 +502,11 @@ def _first_refused(fields: Mapping[str, object], *, route: object, place: str) -
     checked without a route, a keyword container): only a route can own a name.
     """
     if place == _ENTRY:
-        return next((str(name) for name in fields if name not in FALLBACK_ENTRY_FIELDS), None)
+        name = next((str(name) for name in fields if name not in FALLBACK_ENTRY_FIELDS), None)
+        if name is None and "model" in fields and not isinstance(fields["model"], str):
+            # The router reads ``{"model": [...]}`` as the fallbacks of a group called "model".
+            return "model"
+        return name
     name = next((name for name in (*REFUSED_FIELDS, *SELECTOR_FIELDS) if name in fields), None)
     if name is not None:
         return name
@@ -505,8 +522,12 @@ def _first_refused(fields: Mapping[str, object], *, route: object, place: str) -
     if header is not None:
         return header
     if place == _CONTAINER:
-        # The root is left to upstream, which removes these names there before a call is made.
         return next((name for name in fields if is_control_field(name)), None)
+    # At the root upstream removes its own names before a call is made, but keeps a canned answer
+    # for a key or team whose metadata opts in: no ``mock_*`` name is taken from a request at all.
+    name = next((name for name in fields if isinstance(name, str) and name.startswith(MOCK_PREFIX)), None)
+    if name is not None:
+        return name
     return next((name for name in TIMEOUT_FIELDS if not _is_seconds(fields.get(name))), None)
 
 
@@ -535,15 +556,19 @@ def _fallback_entries(value: object, limit: int, depth: int = 0) -> Iterator[Map
     if items is None or depth > limit:
         return
     for item in items:
+        if isinstance(item, list):
+            yield from _fallback_entries(item, limit, depth + 1)
         if not isinstance(item, Mapping):
             continue
         nested = tuple(item.values())
         if "model" in item or not (nested and all(isinstance(targets, list) for targets in nested)):
             yield item
-            # An entry: only its own fallback lists are read further, every other key is refused.
-            nested = tuple(item.get(name) for name in sorted(FALLBACK_ENTRY_FIELDS - {"model"}))
-        for targets in nested:
-            yield from _fallback_entries(targets, limit, depth + 1)
+        # Every list is walked, whatever its key: the router reads ``{"model": [...]}`` as the
+        # fallbacks of a group called "model". Of an entry's own fallback lists, also one written
+        # as an object or as JSON text.
+        for name, targets in item.items():
+            if isinstance(targets, list) or name in FALLBACK_ENTRY_FIELDS - {"model"}:
+                yield from _fallback_entries(targets, limit, depth + 1)
 
 
 def _places(body: Mapping[str, object], auth_utils: Any) -> Iterator[tuple[str, Mapping[str, object], str]]:
@@ -586,6 +611,10 @@ def refused_field(body: object, auth_utils: Any | None = None, route: object = N
     override = _as_mapping(body.get("router_settings_override"), module)
     if override is not None and not _is_seconds(override.get("timeout")):
         return OVERRIDE_TIMEOUT
+    # The opt-in that makes upstream keep a request's canned answer, on a key, team or user write.
+    metadata = _as_mapping(body.get("metadata"), module)
+    if metadata is not None and MOCK_OPT_IN in metadata:
+        return f"metadata.{MOCK_OPT_IN}"
     return None
 
 
@@ -841,6 +870,21 @@ def assert_installed(app: Any | None = None) -> None:
             chat,
             "litellm_embedding_config.callbacks",
         ),
+        # A list under the key ``model``: the fallbacks of a group of that name, for the router.
+        (
+            {"model": "probe", "fallbacks": [{"model": [{"model": "probe", "mock_response": "p"}]}]},
+            chat,
+            "fallbacks[].model",
+        ),
+        (
+            {"model": "probe", "fallbacks": [{"*": [{"model": "probe", "mock_response": "p"}]}]},
+            chat,
+            "fallbacks[].mock_response",
+        ),
+        # A canned answer at the root, which upstream keeps for a key that opts in; and the opt-in.
+        ({"model": "probe", "mock_response": "probe"}, chat, "mock_response"),
+        ({"model": "probe", "mock_tool_calls": []}, None, "mock_tool_calls"),
+        ({"metadata": {MOCK_OPT_IN: True}}, "/key/generate", f"metadata.{MOCK_OPT_IN}"),
         # One object in place of a list, and JSON text, as a form field carries a list.
         ({"model": "probe", "fallbacks": {"model": "probe", "mock_response": "p"}}, chat, "fallbacks[].mock_response"),
         ({"model": "probe", "fallbacks": '[{"model": "probe", "metadata": {}}]'}, chat, "fallbacks[].metadata"),
