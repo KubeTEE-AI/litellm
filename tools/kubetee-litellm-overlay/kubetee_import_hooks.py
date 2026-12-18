@@ -5,7 +5,10 @@ kubetee_metrics_auth, kubetee_privacy, kubetee_client_tls, ...). sitecustomize
 installs them at interpreter start, so the finder sits in front of the path
 finders before LiteLLM imports anything. Several overlay modules may patch the
 same LiteLLM module: one finder per module name holds every callback and runs
-them in the order they were registered.
+them in the order they were registered. Every callback runs even when an
+earlier one raises; the first error is raised once all have run, so the import
+still fails as it did, and one module's failed patch does not leave another
+module's patch out.
 """
 
 from __future__ import annotations
@@ -36,8 +39,14 @@ class _AfterImport(importlib.abc.MetaPathFinder):
             execute(module)
             if finder in sys.meta_path:
                 sys.meta_path.remove(finder)
+            failures: list[BaseException] = []
             for callback in finder.callbacks:
-                callback(module)
+                try:
+                    callback(module)
+                except Exception as failure:  # noqa: BLE001  # raised below, after the other patches ran
+                    failures.append(failure)
+            if failures:
+                raise failures[0]
 
         loader.exec_module = exec_module  # type: ignore[method-assign]
         return spec

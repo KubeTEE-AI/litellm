@@ -45,8 +45,9 @@ kubetee_metrics_auth.install_on_import()
 
 # Always on: a request that carries a connection setting (ssl_verify, a client
 # object, the other TLS setting names) is refused with a 400 at the start of
-# authentication, before a deployment is chosen or a connection is opened
-# (kubetee_client_tls). kubetee-entrypoint.sh asserts it.
+# authentication, before a deployment is chosen or a connection is opened; so
+# is a model call that carries custom_llm_provider, api_key or a Host or
+# credential header (kubetee_client_tls). kubetee-entrypoint.sh asserts it.
 import kubetee_client_tls  # noqa: E402
 
 kubetee_client_tls.install_on_import()
