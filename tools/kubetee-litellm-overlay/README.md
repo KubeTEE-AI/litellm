@@ -200,7 +200,7 @@ These are the inputs the build downloads, each pinned in the commit:
 | Base image `ghcr.io/berriai/litellm` | digest, `BASE_DIGEST` in the Dockerfile | GHCR |
 | `uv` binary, `ghcr.io/astral-sh/uv` | tag and digest, in the Dockerfile | GHCR |
 | BuildKit, `moby/buildkit` | tag and digest, in `build-image.sh` | Docker Hub |
-| Wheels | SHA-256 of each file, in `gamma_hotkey_sdk/requirements.txt` | PyPI |
+| Wheels | SHA-256 of each file, in `gamma_hotkey_sdk/requirements.txt` and `backend_pin/requirements.txt` | PyPI |
 
 Nothing in the build reads the clock or an input that is not in this table,
 so the date of a rebuild does not change the result: a rebuild months later
