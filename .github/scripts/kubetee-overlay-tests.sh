@@ -111,6 +111,9 @@ spec() {
         # Real proxy app and router against a local backend; reads the pinned LiteLLM source for header reads.
         test_kubetee_call_id.py)
           NET=off ;;
+        # Real proxy app and router; the failing row dials a closed loopback port.
+        test_kubetee_fresh_mint_refusal.py)
+          NET=off ;;
         # Reads the installed (pinned) LiteLLM source; imports only kubetee_privacy.
         test_kubetee_privacy_callback_inventory.py)
           NET=off ;;

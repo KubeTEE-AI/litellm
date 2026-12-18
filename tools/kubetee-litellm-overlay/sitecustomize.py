@@ -58,8 +58,9 @@ kubetee_code_guard.install_on_import()
 kubetee_metrics_auth.install_on_import()
 
 # Always on: the video create call is billed from its deployment's own price, and
-# repeated input_references uploads reach the vLLM-Omni backend as file parts
-# (kubetee_videos). kubetee-entrypoint.sh asserts it.
+# repeated input_references uploads reach the vLLM-Omni backend as file parts, and
+# the video download keeps the headers the gateway set (kubetee_videos).
+# kubetee-entrypoint.sh asserts it.
 import kubetee_videos  # noqa: E402
 
 kubetee_videos.install_on_import()

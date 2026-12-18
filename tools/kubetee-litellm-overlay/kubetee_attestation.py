@@ -81,6 +81,7 @@ import os
 import re
 import socket
 import time
+from collections import OrderedDict
 from typing import Any, Final
 from urllib.parse import urlencode, urlsplit
 
@@ -122,6 +123,61 @@ _PROOF_HEADER = "x-kubetee-proof"
 _FRESH_MINT_LIMIT: Final[int] = int(os.environ.get("KUBETEE_FRESH_MINT_LIMIT", "1"))
 _FRESH_MINT_WINDOW_S: Final[float] = float(os.environ.get("KUBETEE_FRESH_MINT_WINDOW_S", "60"))
 _fresh_mint_limiter = kubetee_proof.FreshMintLimiter(_FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S)
+
+# Requests the fresh-mint limit refused. The 429 raised by async_pre_call_hook
+# reaches LiteLLM's failure path, which on most routes calls the
+# response-header hook with response=None for the request; without this mark
+# that hook minted the gateway's own SNP evidence for the refused nonce.
+#
+# The mark is the request's call id (`litellm_call_id`), mapped to an expiry:
+# no request data is kept. The proxy generates that id for every request
+# (a UUID4) before the pre-call hook, and kubetee_privacy removes any id a
+# client sends in the x-litellm-call-id header or the body, so a client can
+# neither set it nor guess another request's. The id survives into whatever
+# dict LiteLLM hands the response hook (a fallback attempt's copy, a callback's
+# replacement), unlike the dict's identity. A route whose failure path never
+# calls the response hook leaves its mark to expire: each mark lives one
+# fresh-mint window, expired marks are pruned on every insert, and the map is
+# capped, oldest first.
+_MINT_REFUSED: Final[OrderedDict[str, float]] = OrderedDict()
+_MINT_REFUSED_MAX: Final = 65536
+_MINT_REFUSED_TTL_S: Final = max(1.0, _FRESH_MINT_WINDOW_S)
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _refusal_key(data: Any) -> str | None:
+    call_id = data.get("litellm_call_id") if isinstance(data, dict) else None
+    return call_id if isinstance(call_id, str) and call_id else None
+
+
+def _prune_mint_refused(now: float) -> None:
+    # Every mark has the same lifetime, so insertion order is expiry order.
+    while _MINT_REFUSED and next(iter(_MINT_REFUSED.values())) <= now:
+        _MINT_REFUSED.popitem(last=False)
+
+
+def _mark_mint_refused(data: Any) -> None:
+    key = _refusal_key(data)
+    if key is None:
+        return
+    now = _now()
+    _prune_mint_refused(now)
+    _MINT_REFUSED[key] = now + _MINT_REFUSED_TTL_S
+    _MINT_REFUSED.move_to_end(key)
+    while len(_MINT_REFUSED) > _MINT_REFUSED_MAX:
+        _MINT_REFUSED.popitem(last=False)
+
+
+def _take_mint_refused(data: Any) -> bool:
+    """True once, within its lifetime, for the call the fresh-mint limit refused; the mark is removed."""
+    key = _refusal_key(data)
+    if key is None:
+        return False
+    expires = _MINT_REFUSED.pop(key, None)
+    return expires is not None and expires > _now()
 _TLS_DIR = os.environ.get("KUBETEE_TLS_DIR", "/etc/tls")
 _TLS_KEY_PATH = os.environ.get("KUBETEE_TLS_KEY", os.path.join(_TLS_DIR, "tls.key"))
 _TLS_CERT_PATH = os.environ.get("KUBETEE_TLS_CERT", os.path.join(_TLS_DIR, "tls.crt"))
@@ -1860,8 +1916,15 @@ async def _proof_headers(
     # streaming path the body is not assembled at header-freeze -> fall back to
     # request-binding and SAY SO (mode: request-bound).
     # Decision routes (/v1/systemone, /v1/decisions) have no messages/choices:
-    # bind their answers and decision request instead (kubetee_proof).
-    decision = kubetee_proof.decision_proof_inputs(data, response)
+    # bind their answers and decision request instead (kubetee_proof). Any
+    # other route has no recipe and gets X-KubeTEE-Proof-Error instead of a
+    # proof. The request URL decides the route (kubetee_proof.proof_route).
+    route = kubetee_proof.proof_route(data, response)
+    if route is None:
+        # No recipe for this route (image, video, ...): an error, never a
+        # signature over {messages: null, model}.
+        return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
+    decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
     if decision is not None:
         mode = decision.response_mode
         r_input = decision.response_input
@@ -2734,10 +2797,18 @@ class KubeTEEAttestationLogger(CustomLogger):
 
         from fastapi import HTTPException
 
+        # The advice names what X-KubeTEE-Proof: 1 returns on THIS route: the
+        # same recipe test as the response hook's proof.
+        recipe = kubetee_proof.has_proof_recipe(data)
+        _mark_mint_refused(data)
         raise HTTPException(
             status_code=429,
-            detail=kubetee_proof.rate_limit_error(_FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after),
-            headers=kubetee_proof.rate_limit_headers(_FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after),
+            detail=kubetee_proof.rate_limit_error(
+                _FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after, proof_recipe=recipe
+            ),
+            headers=kubetee_proof.rate_limit_headers(
+                _FRESH_MINT_LIMIT, _FRESH_MINT_WINDOW_S, retry_after, proof_recipe=recipe
+            ),
         )
 
     async def async_pre_call_check(self, deployment: dict, parent_otel_span: Any = None) -> dict | None:
@@ -2782,6 +2853,11 @@ class KubeTEEAttestationLogger(CustomLogger):
         into the HTTP response.
         """
         headers = request_headers or {}
+        if response is None and _take_mint_refused(data):
+            # The fresh-mint 429 (async_pre_call_hook): no gateway mint and no
+            # evidence headers. Its Retry-After and X-KubeTEE-RateLimit-*
+            # headers and body come from the refusal itself.
+            return None
         # Every response a deployment served names its provider, with or
         # without a proof request (kubetee for KubeTEE hardware).
         # The error path calls this hook with response=None. Its routing
