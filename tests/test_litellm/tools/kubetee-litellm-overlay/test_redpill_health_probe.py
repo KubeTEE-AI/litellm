@@ -25,6 +25,8 @@ sys.path.insert(0, str(OVERLAY))  # redpill_tee imports its sibling kubetee_redp
 
 
 def _load(name: str):
+    if str(OVERLAY) not in sys.path:  # overlay modules import their siblings by name
+        sys.path.insert(0, str(OVERLAY))
     spec = importlib.util.spec_from_file_location(name, OVERLAY / f"{name}.py")
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
