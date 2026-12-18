@@ -102,6 +102,9 @@ spec() {
         # Real proxy app, router and video handler against a fake backend transport.
         test_kubetee_videos.py)
           NET=off ;;
+        # Wire vectors, a local fake instance and relay, evidence fixtures; the real router with the network replaced.
+        test_kubetee_chutes_e2ee.py|test_kubetee_chutes_evidence.py)
+          NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;
