@@ -15,11 +15,14 @@ import httpx
 import openai
 import pytest
 
+# redpill_tee imports its sibling kubetee_redpill_receipts.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay"))
 SPEC = importlib.util.spec_from_file_location(
     "redpill_tee",
     Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay/redpill_tee.py",
 )
 assert SPEC and SPEC.loader
+sys.path.insert(0, str(Path(SPEC.origin).parent))  # redpill_tee imports sibling overlay modules by name
 redpill_tee = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = redpill_tee
 SPEC.loader.exec_module(redpill_tee)
@@ -78,7 +81,9 @@ def test_qwen_client_has_certifi_web_pki_without_eastwest_mtls():
         is_async=True, api_base=redpill_tee.TEE_API_BASE,
         model="qwen/qwen3.8-27b", api_key="unit-key", litellm_params=params(),
     )
-    assert type(client._client._transport).__name__ == "AsyncHTTPTransport"
+    # RedPill rows get the receipt-capturing subclass of the plain httpx transport (kubetee_redpill_receipts).
+    assert type(client._client._transport).__name__ == "ReceiptCapturingTransport"
+    assert isinstance(client._client._transport, httpx.AsyncHTTPTransport)
     tls = context(client)
     assert tls.check_hostname and tls.verify_mode == ssl.CERT_REQUIRED
     expected = ssl.create_default_context(cafile=certifi.where())
@@ -118,7 +123,9 @@ def test_real_adapter_builds_isolated_client_only_for_valid_tags():
         is_async=True, api_base=redpill_tee.TEE_API_BASE,
         litellm_params=params(), api_key="unit-key", model="qwen/qwen3.8-27b",
     )
-    assert type(client._client._transport).__name__ == "AsyncHTTPTransport"
+    # RedPill rows get the receipt-capturing subclass of the plain httpx transport (kubetee_redpill_receipts).
+    assert type(client._client._transport).__name__ == "ReceiptCapturingTransport"
+    assert isinstance(client._client._transport, httpx.AsyncHTTPTransport)
     assert not client._client._transport._pool._ssl_context.cert_store_stats().get("x509_client", 0)
     close(client)
     for litellm_params in (None, {}, {"litellm_metadata": {"model_info": {"tags": ["default"]}}}):
@@ -134,8 +141,10 @@ def test_async_and_sync_transport_methods_use_independent_clients():
         is_async=is_async, api_base="https://tee.redpill.ai:443/v1/",
         api_key="unit-key", litellm_params=params(),
     ) for is_async in (True, False)]
-    assert type(clients[0]._client._transport).__name__ == "AsyncHTTPTransport"
-    assert type(clients[1]._client._transport).__name__ == "HTTPTransport"
+    assert type(clients[0]._client._transport).__name__ == "ReceiptCapturingTransport"
+    assert type(clients[1]._client._transport).__name__ == "UncoveredSyncTransport"
+    assert isinstance(clients[0]._client._transport, httpx.AsyncHTTPTransport)
+    assert isinstance(clients[1]._client._transport, httpx.HTTPTransport)
     for client in clients:
         assert client._base_url.host == "tee.redpill.ai"
         assert client._base_url.path == "/v1/"

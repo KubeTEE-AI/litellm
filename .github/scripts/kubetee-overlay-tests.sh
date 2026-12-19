@@ -13,11 +13,16 @@
 # containers. Containers run in parallel, KUBETEE_TEST_JOBS at a time
 # (default 4: the public-repository runner has 4 CPUs and 16 GB).
 #
+# A file that takes longer than the rest together is run in parts (parts_of):
+# N containers, part K running every Nth collected test starting at the Kth,
+# in the file's own order. Each part prints how many tests it runs and how
+# many the file has, and the run fails unless the parts add up to the file.
+#
 # BASE_REPOSITORY and DEFAULT_BASE_DIGEST come from the workflow env in CI and
 # default to the Dockerfile's pinned base. Test dependencies go to
 # KUBETEE_TEST_DEPS: a fresh /tmp directory in CI, and locally a cache that is
-# reused while uv.lock, pyproject.toml, the Gamma SDK requirements, the base
-# digest and the uv image are unchanged.
+# reused while uv.lock, pyproject.toml, the Gamma SDK and backend pin
+# requirements, the base digest and the uv image are unchanged.
 set -euo pipefail
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -37,16 +42,58 @@ OVERLAY_DIR=tests/test_litellm/tools/kubetee-litellm-overlay
 OVERLAY=/tests/test_litellm/tools/kubetee-litellm-overlay
 COMMON=(-q -p no:cacheprovider --import-mode=importlib)
 UNIT_K='azure_entra_credential or secret_reference_in_a_credential or resolved_client_auth_reference_still or routes_to_reader or routes_to_writer or passphrase_returns_none or streaming'
-LAUNCH='import sys
+LAUNCH='import os, sys
 sys.path[:0] = ["/workspace/test-deps", "/app/.venv/lib/python3.13/site-packages"]
 import pytest
-raise SystemExit(pytest.main(sys.argv[1:]))'
+
+
+class Part:
+    """KUBETEE_TEST_PART=K/N: every Nth collected test, starting at the Kth, in the order of the file."""
+
+    def __init__(self, spec):
+        self.k, self.n = (int(number) for number in spec.split("/"))
+        assert 1 <= self.k <= self.n, spec
+        self.line = None
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, config, items):
+        mine = [item for index, item in enumerate(items) if index % self.n == self.k - 1]
+        config.hook.pytest_deselected(items=[item for index, item in enumerate(items) if index % self.n != self.k - 1])
+        self.line = f"kubetee-part {self.k}/{self.n}: runs {len(mine)} of {len(items)} collected tests"
+        items[:] = mine
+
+    def pytest_report_collectionfinish(self):
+        return self.line
+
+
+part = os.environ.get("KUBETEE_TEST_PART")
+raise SystemExit(pytest.main(sys.argv[1:], plugins=[Part(part)] if part else []))'
+
+# parts_of FILE: how many containers an overlay test file is split over.
+parts_of() {
+  case "$1" in
+    # About 3,400 tests against the real proxy app: longer than every other group together.
+    test_kubetee_client_tls.py) echo 4 ;;
+    *) echo 1 ;;
+  esac
+}
+
+# groups_of FILE: the group of an overlay test file, or one group per part.
+groups_of() {
+  local parts part
+  parts="$(parts_of "$1")"
+  if [ "$parts" = 1 ]; then
+    echo "overlay:$1"
+  else
+    for part in $(seq 1 "$parts"); do echo "overlay:$1@$part/$parts"; done
+  fi
+}
 
 all_groups() {
   echo upstream-unit-filtered
   echo upstream-unit-selected
   for path in "$OVERLAY_DIR"/test_*.py; do
-    echo "overlay:${path##*/}"
+    groups_of "${path##*/}"
   done
 }
 
@@ -73,9 +120,16 @@ spec() {
                /tests/unit/test_router/test_router.py::test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_name
                /tests/unit/proxy/common_utils/test_reset_budget_job.py
                /tests/unit/repositories/test_unit_of_work.py) ;;
-    overlay:test_*.py)
-      local file="${1#overlay:}"
+    overlay:test_*.py|overlay:test_*.py@*/*)
+      local file="${1#overlay:}" part=""
+      if [ "$file" != "${file%@*}" ]; then part="${file##*@}"; file="${file%@*}"; fi
       [ -f "$OVERLAY_DIR/$file" ] || { echo "no such overlay test file: $file" >&2; return 2; }
+      if [ -n "$part" ]; then
+        case "$part" in
+          [1-9]/"$(parts_of "$file")") [ "${part%/*}" -le "${part#*/}" ] ;;
+          *) false ;;
+        esac || { echo "no such part of $file: $part (it has $(parts_of "$file"))" >&2; return 2; }
+      fi
       TARGETS=("$OVERLAY/$file")
       case "$file" in
         # Release gates (registry matcher, SNP evidence, provider-invoice
@@ -102,6 +156,9 @@ spec() {
         # Real proxy app, router and video handler against a fake backend transport.
         test_kubetee_videos.py)
           NET=off ;;
+        # Wire vectors, a local fake instance and relay, evidence fixtures; the real router with the network replaced.
+        test_kubetee_chutes_e2ee.py|test_kubetee_chutes_evidence.py)
+          NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;
@@ -110,6 +167,9 @@ spec() {
           NET=off ;;
         # Real proxy app and router against a local backend; reads the pinned LiteLLM source for header reads.
         test_kubetee_call_id.py)
+          NET=off ;;
+        # Real proxy app and router; the failing row dials a closed loopback port.
+        test_kubetee_fresh_mint_refusal.py)
           NET=off ;;
         # Reads the installed (pinned) LiteLLM source; imports only kubetee_privacy.
         test_kubetee_privacy_callback_inventory.py)
@@ -120,9 +180,20 @@ spec() {
         # Imports the real proxy with the sitecustomize hook (error text middleware).
         test_kubetee_error_text.py)
           NET=off ;;
+        # Real proxy app and router against a local backend, with the overlay's sitecustomize hooks.
+        test_kubetee_client_tls.py|test_kubetee_client_tls_scan.py)
+          NET=off ;;
+        # Fixture receipts and synthetic exchanges; the real router path with the network replaced.
+        test_kubetee_redpill_receipts.py)
+          NET=off ;;
+        # Real router and LiteLLM HTTP clients against local TLS backends; quotes verified with the
+        # pinned library against committed collateral. Nothing leaves the container.
+        test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)
+          NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;
-      esac ;;
+      esac
+      if [ -n "$part" ]; then ENVS="${ENVS:+$ENVS }KUBETEE_TEST_PART=$part"; fi ;;
     *)
       echo "unknown group: $1 (see --list)" >&2
       return 2 ;;
@@ -169,7 +240,8 @@ install_dependencies() {
   mkdir -p "$DEPS"
   local key
   key="$({ echo "kubetee-overlay-test-deps 1 $BASE $UV_IMAGE"
-           cat uv.lock pyproject.toml tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt; } | sha256)"
+           cat uv.lock pyproject.toml tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt \
+             tools/kubetee-litellm-overlay/backend_pin/requirements.txt; } | sha256)"
   if [ -d "$DEPS/test-deps" ] && [ "$(cat "$DEPS/.kubetee-key" 2>/dev/null)" = "$key" ]; then
     echo "test dependencies: reusing $DEPS"
   else
@@ -189,6 +261,8 @@ install_dependencies() {
     # Public signature tests use the SDK only in this isolated test target,
     # never as a native application import or core dependency.
     cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"
+    # The quote verification library of kubetee_tdx_quote.py, at the image's pin.
+    cat tools/kubetee-litellm-overlay/backend_pin/requirements.txt >> "$DEPS/requirements.txt"
     docker run --rm \
       --user 0:0 \
       -v "$DEPS/uv:/usr/local/bin/uv:ro" \
@@ -231,11 +305,14 @@ if [ "$#" -gt 0 ]; then
   selected=()
   for wanted in "$@"; do
     case "$wanted" in
-      upstream-unit-*|overlay:*) group="$wanted" ;;
-      *) group="overlay:${wanted##*/}" ;;
+      upstream-unit-*|overlay:*@*) groups="$wanted" ;;
+      # A file named without a part: all of its parts.
+      *) groups="$(groups_of "${wanted##*[:/]}")" ;;
     esac
-    spec "$group" > /dev/null
-    selected+=("$group")
+    for group in $groups; do
+      spec "$group" > /dev/null
+      selected+=("$group")
+    done
   done
 else
   selected=()
@@ -256,6 +333,34 @@ for group in "${selected[@]}"; do
   cat "$logs/$safe.log" 2>/dev/null || true
   if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::endgroup::"; fi
   if [ "$rc" != 0 ]; then failed+=("$group"); fi
+done
+# A file run in parts ran whole only if the parts add up to the file. Checked when all of its
+# parts were in this run.
+for path in "$OVERLAY_DIR"/test_*.py; do
+  file="${path##*/}"
+  parts="$(parts_of "$file")"
+  [ "$parts" != 1 ] || continue
+  ran=0
+  total=""
+  state=ok
+  for part in $(seq 1 "$parts"); do
+    group="overlay:$file@$part/$parts"
+    case " ${selected[*]} " in *" $group "*) ;; *) state=skipped; break ;; esac
+    safe="$(printf '%s' "$group" | tr -c 'A-Za-z0-9._-' '_')"
+    line="$(grep -a -m1 -o "kubetee-part $part/$parts: runs [0-9]* of [0-9]* collected tests" "$logs/$safe.log" 2>/dev/null || true)"
+    counts="${line#*: runs }"
+    counts="${counts% collected tests}"
+    if [ -z "$line" ] || { [ -n "$total" ] && [ "$total" != "${counts#* of }" ]; }; then state=bad; break; fi
+    total="${counts#* of }"
+    ran=$((ran + ${counts% of *}))
+  done
+  [ "$state" != skipped ] || continue
+  if [ "$state" = ok ] && [ "$ran" = "$total" ]; then
+    echo "$file: $parts parts ran $ran of $total collected tests"
+  else
+    echo "the parts of $file do not add up to the file ($ran of ${total:-?} collected tests)" >&2
+    failed+=("overlay:$file@*/$parts")
+  fi
 done
 if [ "${#failed[@]}" -gt 0 ]; then
   echo "FAILED: ${#failed[@]} of ${#selected[@]} groups: ${failed[*]}" >&2

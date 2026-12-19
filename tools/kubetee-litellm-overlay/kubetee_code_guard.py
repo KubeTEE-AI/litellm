@@ -12,6 +12,10 @@ Every one of those paths compiles through
 right after the sandbox module executes, before any importer binds the name,
 with one that refuses every source except upstream's built-in
 response-rejection guardrail (a constant shipped in this measured image).
+From 1.112.9 the guardrail class passes the function a module it parsed
+itself (``ast.parse`` of the guardrail's code) instead of the source text; a
+parsed module is let through only when it has the structure of that same
+constant parsed the same way, so every other code is still refused.
 The refusal is a SyntaxError, which the endpoint and the guardrail already
 report as a compilation error.
 
@@ -21,6 +25,7 @@ kubetee-entrypoint.sh asserts it on the real modules before LiteLLM starts.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import sys
 from collections.abc import Callable
@@ -40,10 +45,19 @@ REFUSAL: Final = (
 )
 
 
+def _is_builtin(source: object) -> bool:
+    """Whether ``source`` is upstream's built-in guardrail, as text or as the module parsed from it."""
+    builtin = importlib.import_module(_BUILTIN_MODULE).RESPONSE_REJECTION_GUARDRAIL_CODE
+    if isinstance(source, str):
+        return source == builtin
+    if type(source) is ast.Module:
+        return ast.dump(source) == ast.dump(ast.parse(builtin, filename="<guardrail>", mode="exec"))
+    return False
+
+
 def _guard(original: Callable[..., CodeType]) -> Callable[..., CodeType]:
-    def compile_sandboxed(source: str, filename: str = "<guardrail>") -> CodeType:
-        builtin = importlib.import_module(_BUILTIN_MODULE).RESPONSE_REJECTION_GUARDRAIL_CODE
-        if isinstance(source, str) and source == builtin:
+    def compile_sandboxed(source: str | ast.Module, filename: str = "<guardrail>") -> CodeType:
+        if _is_builtin(source):
             return original(source, filename)
         raise SyntaxError(REFUSAL)
 

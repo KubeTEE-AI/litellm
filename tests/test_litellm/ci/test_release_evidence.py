@@ -350,7 +350,21 @@ class WorkflowInvariantTests(unittest.TestCase):
         group = self.plan[f"overlay:{test_file}"]
         self.assertIn(f"/tests/test_litellm/tools/kubetee-litellm-overlay/{test_file}", group["pytest"])
         self.assertNotIn(" -k ", group["pytest"])
+        self.assertNotIn("KUBETEE_TEST_PART", group["env"])
         return group
+
+    def overlay_parts(self, test_file: str) -> list[dict[str, str]]:
+        """The groups that run one overlay test file in parts: parts 1 to N of N, each told which it is."""
+        names = sorted(name for name in self.plan if name.startswith(f"overlay:{test_file}@"))
+        count = len(names)
+        self.assertGreater(count, 1, test_file)
+        self.assertEqual(names, [f"overlay:{test_file}@{part}/{count}" for part in range(1, count + 1)])
+        groups = [self.plan[name] for name in names]
+        for part, group in enumerate(groups, start=1):
+            self.assertIn(f"/tests/test_litellm/tools/kubetee-litellm-overlay/{test_file}", group["pytest"])
+            self.assertNotIn(" -k ", group["pytest"])
+            self.assertEqual(group["env"].split()[-1], f"KUBETEE_TEST_PART={part}/{count}")
+        return groups
 
     def test_regression_tests_run_through_the_shared_runner(self) -> None:
         self.assertIn("run: .github/scripts/kubetee-overlay-tests.sh", self.workflow)
@@ -358,15 +372,30 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertTrue(os.access(_TEST_RUNNER, os.X_OK), "the runner must be executable")
 
     def test_every_overlay_test_file_runs_whole_in_its_own_container(self) -> None:
+        # One container for a file, or parts 1 to N of N for a file the runner splits.
         files = sorted(path.name for path in _OVERLAY_TESTS.glob("test_*.py"))
-        groups = sorted(name.split(":", 1)[1] for name in self.plan if name.startswith("overlay:"))
-        self.assertEqual(groups, files)
+        groups = [name.split(":", 1)[1] for name in self.plan if name.startswith("overlay:")]
+        self.assertEqual(sorted({name.split("@")[0] for name in groups}), files)
+        split = sorted({name.split("@")[0] for name in groups if "@" in name})
+        self.assertEqual(split, ["test_kubetee_client_tls.py"])
         for name in files:
-            self.overlay_gate(name)
+            if name in split:
+                self.assertNotIn(f"overlay:{name}", self.plan)
+                self.overlay_parts(name)
+            else:
+                self.overlay_gate(name)
         for name, group in self.plan.items():
             if " -k " in group["pytest"]:
                 self.assertTrue(name.startswith("upstream-unit-"), name)
                 self.assertNotIn("kubetee-litellm-overlay", group["pytest"], name)
+
+    def test_the_parts_of_a_split_file_must_add_up_to_the_file(self) -> None:
+        # A part runs every Nth collected test; the runner fails unless the parts it ran report,
+        # together, as many tests as the file has.
+        self.assertIn('if index % self.n == self.k - 1]', self.runner)
+        self.assertIn('f"kubetee-part {self.k}/{self.n}: runs {len(mine)} of {len(items)} collected tests"', self.runner)
+        self.assertIn('if [ "$state" = ok ] && [ "$ran" = "$total" ]; then', self.runner)
+        self.assertIn('failed+=("overlay:$file@*/$parts")', self.runner)
 
     def test_production_publish_requires_a_push_event(self) -> None:
         publish_line = next(
@@ -409,14 +438,15 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertIn('version("semver") == "3.1.3"', self.workflow)
 
     def test_openssl_and_nodejs_security_fixes_are_verified_in_the_built_image(self) -> None:
-        # From 1.112.7 the upstream base ships the fixed OpenSSL and Node.js packages, so the
+        # From 1.112.7 the upstream base ships the fixed OpenSSL and Node.js packages (1.112.9:
+        # openssl-4.0 4.0.4-r6, nodejs-26 26.15.1-r0), so the
         # apk backports are gone (re-adding them would pin older releases than the base has);
         # the built-image check keeps the CVEs closed.
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
         self.assertNotIn("RUN apk add", dockerfile)
-        packages = ("openssl-4.0=4.0.4-r4", "openssl-4.0-libcrypto=4.0.4-r0", "openssl-4.0-libssl=4.0.4-r0")
+        packages = ("openssl-4.0=4.0.4-r6", "openssl-4.0-libcrypto=4.0.4-r0", "openssl-4.0-libssl=4.0.4-r0")
         self.assertIn(f"for p in {' '.join(packages)}; do apk info -e \"$p\" || exit 1; done", self.workflow)
-        self.assertIn('apk info -e "nodejs-26=26.15.0-r1"', self.workflow)
+        self.assertIn('apk info -e "nodejs-26=26.15.1-r0"', self.workflow)
 
     def test_hotkey_auth_module_is_in_every_measured_inventory(self) -> None:
         module = "kubetee_gamma_hotkey_auth.py"
@@ -576,14 +606,17 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertEqual((sdk_directory / "site-path.pth").read_text(encoding="utf-8"), "/opt/kubetee-gamma-sdk\n")
 
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt", dockerfile)
+        self.assertIn(
+            "COPY --chmod=0644 gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt", dockerfile
+        )
         install = dockerfile.split("uv pip install --target /opt/kubetee-gamma-sdk", 1)[1].split(
-            "COPY gamma_hotkey_sdk/site-path.pth", 1
+            "COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth", 1
         )[0]
         self.assertIn("--require-hashes", install)
         self.assertIn("--no-deps", install)
         self.assertIn(
-            "COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth",
+            "COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth"
+            " /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth",
             dockerfile,
         )
 

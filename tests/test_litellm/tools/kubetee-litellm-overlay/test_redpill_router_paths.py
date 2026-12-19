@@ -23,11 +23,14 @@ from pathlib import Path
 
 import pytest
 
+# redpill_tee imports its sibling kubetee_redpill_receipts.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay"))
 SPEC = importlib.util.spec_from_file_location(
     "redpill_tee",
     Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay/redpill_tee.py",
 )
 assert SPEC and SPEC.loader
+sys.path.insert(0, str(Path(SPEC.origin).parent))  # redpill_tee imports sibling overlay modules by name
 redpill_tee = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = redpill_tee
 SPEC.loader.exec_module(redpill_tee)

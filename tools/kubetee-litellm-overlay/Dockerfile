@@ -21,8 +21,19 @@
 # The AMD64 build resolves and records the matching child image digest.
 # From 1.112 upstream publishes only ghcr.io/berriai/litellm (litellm-database
 # stopped after 1.110.4); it carries prisma and pgbouncer and runs as 65532.
-ARG BASE_TAG=1.112.7
-ARG BASE_DIGEST=sha256:d3024dcb281d6db132796e495597c3673cdadf08312b6d580e1f73bdcbce4478
+#
+# The build is reproducible: build-image.sh gives the same image digest for the
+# same commit (README.md, "Rebuild a release and compare its digest"). Three
+# things in this file keep it so:
+#   - every COPY sets the file mode, so the umask of the checkout does not
+#     reach the image;
+#   - uv installs with --no-cache, so its cache (random directory names,
+#     index responses that change over time) is not left in the layer, and
+#     no path is left whose content depends on the order wheels install in;
+#   - nothing here reads the clock, the network beyond hash-pinned wheels, or
+#     an unpinned image.
+ARG BASE_TAG=1.112.9
+ARG BASE_DIGEST=sha256:ce8b88299038cd2edeead957e7dd93612b3598e6b33b41be98d85f91998f0ff9
 FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 
 # The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
@@ -30,22 +41,48 @@ FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 USER root
 
 # CVE-2026-107494, CVE-2026-124709 (OpenSSL) and CVE-2026-143941, -143942,
-# -143943, -143948 (Node.js): from 1.112.7 the base already ships openssl-4.0
-# 4.0.4-r4 with the 4.0.4-r0 libcrypto/libssl and nodejs-26 26.15.0-r1, so the
+# -143943, -143948 (Node.js): from 1.112.7 the base already ships the fixed
+# packages; 1.112.9 has openssl-4.0 4.0.4-r6 with the 4.0.4-r0 libcrypto/libssl
+# and nodejs-26 26.15.1-r0, so the
 # apk backports are gone. Re-adding them would pin older releases than the base
 # has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 
 # The Gamma SDK target holds only closure packages absent from this exact base.
 # Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter
 # startup, preserving inherited versions. This adds imports, not middleware wiring.
-COPY gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
+#
+# eth-abi, eth-rlp and hexbytes each ship a top-level docs/ directory (Sphinx
+# sources, nothing imports them) with different files under the same names. uv
+# installs wheels in parallel, so the last one to finish would decide the
+# content. The directory is removed, and check_install.py fails the build if
+# any other path is installed by several wheels with different content.
+#
+# The same step installs the TDX quote verification library of
+# kubetee_tdx_quote.py (dcap-qvl: one wheel, one compiled extension, no Python
+# dependencies), hash-pinned, into its own target /opt/kubetee-backend-pin,
+# which its .pth appends after base site-packages like the SDK's, with the same
+# install check. Only a gateway that sets KUBETEE_BACKEND_PIN imports it.
+COPY --chmod=0644 gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
+COPY --chmod=0644 backend_pin/requirements.txt /tmp/backend-pin-requirements.txt
 RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
-    uv pip install --target /opt/kubetee-gamma-sdk \
+    --mount=type=bind,source=gamma_hotkey_sdk/check_install.py,target=/usr/local/bin/kubetee-check-install.py \
+    uv pip install --target /opt/kubetee-backend-pin \
       --python /app/.venv/bin/python \
+      --no-cache \
+      --require-hashes --no-deps \
+      --requirement /tmp/backend-pin-requirements.txt \
+    && rm -f /tmp/backend-pin-requirements.txt \
+    && /app/.venv/bin/python -B /usr/local/bin/kubetee-check-install.py /opt/kubetee-backend-pin \
+    && uv pip install --target /opt/kubetee-gamma-sdk \
+      --python /app/.venv/bin/python \
+      --no-cache \
       --require-hashes --no-deps \
       --requirement /tmp/gamma-hotkey-sdk-requirements.txt \
-    && rm -f /tmp/gamma-hotkey-sdk-requirements.txt
-COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
+    && rm -f /tmp/gamma-hotkey-sdk-requirements.txt \
+    && rm -rf /opt/kubetee-gamma-sdk/docs \
+    && /app/.venv/bin/python -B /usr/local/bin/kubetee-check-install.py /opt/kubetee-gamma-sdk
+COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
+COPY --chmod=0644 backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-backend-pin.pth
 
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
@@ -111,9 +148,37 @@ COPY gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-
 #   the field and reason without backend paths, tracebacks, engine/provider
 #   names, internal rows or fallback narration, carry request_id (the call id,
 #   logged without error text), and x-litellm-model-api-base/-name are dropped.
-COPY kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py /app/.venv/lib/python3.13/site-packages/
-COPY kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
-RUN chmod 0755 /app/docker/kubetee-entrypoint.sh
+# kubetee_client_tls.py: always on; a request that carries a connection setting
+#   (ssl_verify, a client object, the other TLS setting names) gets a 400 at
+#   the start of authentication, before any deployment or connection; so does
+#   a request that carries provider_specific_header, a name that picks
+#   another protocol, API or stored credential than the deployment's
+#   (deployment_id, azure, litellm_credential_name, ...), custom_llm_provider
+#   or api_key (on every route but the listed report routes that own api_key),
+#   a header in extra_headers/headers outside the allow list (anthropic-beta,
+#   anthropic-version, openai-beta, x-stainless-*) or not written as an
+#   object of text to text, a fallback entry that carries anything but its
+#   model, a name the proxy sets itself (mock_response, ...) in extra_body, a
+#   timeout that is not a number of seconds in range, and one that names the
+#   provider in the custom-llm-provider header or as a path prefix.
+# kubetee_backend_pin.py, kubetee_tdx_quote.py: opt-in (KUBETEE_BACKEND_PIN=
+#   report|enforce); the gateway verifies each KubeTEE backend's TDX evidence
+#   against Intel collateral and a stated TCB policy and compares the key of
+#   connections built from the east-west TLS context to that backend with the
+#   keyset the evidence binds. report records only; the entrypoint asserts the
+#   setting and the attachment.
+COPY --chmod=0644 kubetee_backend_pin.py kubetee_tdx_quote.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
+
+# kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or
+#   enforce). A Chutes TEE row's request is encrypted to the ML-KEM-768 key of one instance and sent through
+#   Chutes' /e2e/invoke; that key is checked against the instance's TDX evidence (recorded, or enforced).
+#   No package is added: ML-KEM-768, HKDF and ChaCha20-Poly1305 come from the base's own cryptography.
+#   The reference values of that check (Chutes' measurement list and image digests) are fetched from
+#   api.chutes.ai at run time: they are not in this image and not part of what it measures. The image fixes
+#   the minimum VM image version (KUBETEE_CHUTES_MIN_VM_VERSION, default in kubetee_chutes_evidence.py).
+COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

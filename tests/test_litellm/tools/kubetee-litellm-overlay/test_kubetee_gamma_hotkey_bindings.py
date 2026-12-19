@@ -472,13 +472,14 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
 def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
-    # The custom-code refusal, the metrics identity, the video fixes, the privacy
+    # The custom-code refusal, the metrics identity, the connection-setting refusal, the video fixes, the privacy
     # invariants and the client error text install themselves on every start; record that sitecustomize asks,
     # without hooking this process (their own tests cover what they install).
     installs = []
     for name in (
         "kubetee_code_guard",
         "kubetee_metrics_auth",
+        "kubetee_client_tls",
         "kubetee_videos",
         "kubetee_privacy",
         "kubetee_error_text",
@@ -495,6 +496,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     assert installs == [
         "kubetee_code_guard",
         "kubetee_metrics_auth",
+        "kubetee_client_tls",
         "kubetee_videos",
         "kubetee_privacy",
         "kubetee_error_text",
