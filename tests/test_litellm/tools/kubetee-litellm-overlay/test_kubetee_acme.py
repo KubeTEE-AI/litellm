@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """In-guest ACME issuance for the gateway's serving key (kubetee_acme).
 
 The CA is a fake injected as the transport: it verifies every request's JWS

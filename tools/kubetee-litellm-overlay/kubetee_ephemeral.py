@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Per-boot in-guest key generation for kubetee.attestation.v2 (Phase 6).
 
 Zero-operator trust: the key that carries the TLS-possession proof is

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Video fixes for the gateway's OpenAI-style ``/v1/videos`` lane.
 
 Upstream gaps on the proxy path, closed here without touching core:

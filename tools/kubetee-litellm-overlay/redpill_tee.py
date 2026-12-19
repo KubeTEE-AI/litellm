@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Public Web-PKI transport for tagged models on third-party upstreams (RedPill, Chutes, sayGM).
 
 The OpenAI adapter remains LiteLLM's native request/streaming/response path.

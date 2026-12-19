@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Skills Hub: the list stays public, a download needs a LiteLLM key or btauth/1.
 
 Stock LiteLLM has one switch, ``general_settings.claude_code_marketplace_auth_required``.

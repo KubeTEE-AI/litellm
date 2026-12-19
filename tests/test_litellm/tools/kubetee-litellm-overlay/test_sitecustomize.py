@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The east-west wrapper preserves every non-mTLS SSLContext return path."""
 
 from __future__ import annotations

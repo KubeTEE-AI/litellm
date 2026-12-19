@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """RedPill receipt-level verification (kubetee_redpill_receipts), observe and enforce.
 
 Real fixtures: six receipts RedPill signed on 2026-12-17 (five models and one stream) with the SHA-256 of the

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Opt-in btauth/1 attachment for the KubeTEE gateway (Gamma V1.3).
 
 ``KUBETEE_GAMMA_AUTH_FACTORY=<module>:<callable>`` names a factory (this image ships

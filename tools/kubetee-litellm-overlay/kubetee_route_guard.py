@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 # KubeTEE route guard for the LiteLLM gateway.
 #
 # Baked into ghcr.io/kubetee-ai/litellm-database:<tag> (NOT ConfigMap-mounted

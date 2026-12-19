@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Upgrade guard: every callback the pinned LiteLLM source can register is classified by kubetee_privacy.
 
 kubetee_privacy decides per callback whether it keeps the live call details

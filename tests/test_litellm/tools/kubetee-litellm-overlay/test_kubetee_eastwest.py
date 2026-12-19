@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """East-west material: placed by the measured startup, or fetched through the CDH."""
 
 from __future__ import annotations

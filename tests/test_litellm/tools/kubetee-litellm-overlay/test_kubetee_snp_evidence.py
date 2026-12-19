@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Native CoCo v0.23 fixture shared with the gm-miner SNP verifier.
 
 The fixture is stock attestation-service/tests/e2e/evidence.json, not a

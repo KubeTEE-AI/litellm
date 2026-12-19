@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 # Reproducible build of the KubeTEE LiteLLM gateway overlay image.
 #
 # The same commit gives the same image digest on any machine: CI publishes

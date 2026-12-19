@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Intel TDX quote verification for the gateway overlay, through the pinned ``dcap-qvl`` library.
 
 What ``verify`` checks, all of it inside ``dcap-qvl`` (this module holds no quote or certificate

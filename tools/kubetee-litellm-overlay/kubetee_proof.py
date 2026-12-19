@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """KubeTEE proof-of-inference (kubetee.proof.v1) + fresh-mint rate limiting.
 
 This module is PURE: it imports only `kubetee_binding` (sibling, pure), the

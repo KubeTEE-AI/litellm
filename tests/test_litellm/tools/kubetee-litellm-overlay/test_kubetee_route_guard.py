@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Retired-video backend protection against the current upstream callback contracts."""
 
 from __future__ import annotations

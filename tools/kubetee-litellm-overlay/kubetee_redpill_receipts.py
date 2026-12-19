@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Receipt-level verification of RedPill (``tee.redpill.ai``) responses, observe mode by default.
 
 What it checks, per request on a RedPill row (chat completions, completions, embeddings; streams too):
