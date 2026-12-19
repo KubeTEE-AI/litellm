@@ -205,14 +205,24 @@ def _validate_nonce(nonce: str | None) -> str | None:
 
 # A present but malformed X-KubeTEE-Nonce is refused before any backend is
 # called (async_pre_call_hook): a normal answer with only an error header let a
-# client believe it had received request-bound evidence. An empty value is
-# malformed. Upper-case hex stays accepted (normalized to lower case), as does
-# surrounding whitespace, as before.
+# client believe it had received request-bound evidence. An empty or
+# whitespace-only value counts as absent (`_nonce_header`): a client or proxy
+# that sends the header empty is served as before, without evidence.
+# Upper-case hex stays accepted (normalized to lower case), as does surrounding
+# whitespace, as before.
 INVALID_NONCE_CODE: Final = "kubetee_invalid_nonce"
 INVALID_NONCE_MESSAGE: Final = (
     "X-KubeTEE-Nonce must be exactly 64 hexadecimal characters (32 bytes, hex-encoded). "
     "Send a valid nonce, or leave the header out to get an answer without request-bound evidence."
 )
+
+
+def _nonce_header(headers: Any) -> str | None:
+    """The X-KubeTEE-Nonce value, or None when the header is absent, empty or whitespace only."""
+    value = _request_header(headers, _NONCE_HEADER)
+    if value is None or not value.strip():
+        return None
+    return value
 
 
 def invalid_nonce_error() -> dict[str, Any]:
@@ -2585,7 +2595,7 @@ def _is_verification_request(request: Any) -> bool:
     headers = _router_request_headers(request)
     if not headers:
         return False
-    nonce = _request_header(headers, _NONCE_HEADER)
+    nonce = _nonce_header(headers)
     if nonce is not None:
         return _validate_nonce(nonce) is not None
     return (_request_header(headers, _PROOF_HEADER) or "").strip() != ""
@@ -2799,7 +2809,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         zero external docs to recover). X-KubeTEE-Proof (proof-of-inference) is
         NOT rate-limited and passes through untouched.
 
-        A present but malformed X-KubeTEE-Nonce (an empty value included) is
+        A present, non-empty but malformed X-KubeTEE-Nonce is
         refused first with a 400 (`invalid_nonce_error`), on every route that
         runs this hook, streaming included: the client must not take a normal
         answer for one that carries request-bound evidence.
@@ -2808,11 +2818,11 @@ class KubeTEEAttestationLogger(CustomLogger):
         the model runs (LiteLLM renders `detail` as the JSON body).
         """
         headers = _pre_call_request_headers(data)
-        raw_nonce = _request_header(headers, _NONCE_HEADER)
+        raw_nonce = _nonce_header(headers)
         if raw_nonce is None:
             return None  # no fresh mint requested — nothing to rate-limit
         if _validate_nonce(raw_nonce) is None:
-            # Present but malformed (empty included): refused here, before any
+            # Present, non-empty and malformed: refused here, before any
             # backend is called and before a rate-limit permit is taken. No
             # model runs, so nothing is charged.
             from fastapi import HTTPException
@@ -2902,7 +2912,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         # never described as served by any backend.
         was_served = response is not None
         served = provider_headers(served_backend(litellm_call_info)) if was_served else {}
-        nonce = _request_header(headers, _NONCE_HEADER)
+        nonce = _nonce_header(headers)
         raw_nonce = _validate_nonce(nonce)
         if nonce is not None and raw_nonce is None:
             # Malformed nonce: signal, don't fail the completion.

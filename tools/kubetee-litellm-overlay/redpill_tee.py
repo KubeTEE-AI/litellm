@@ -639,15 +639,13 @@ def stamp_charged_usage_cost(response: object) -> None:
     stamp_litellm_bill_on_usage(response, usage, float(charge))
 
 
-# sayGM caches prompts by itself and refuses a request that carries an Anthropic
-# ``cache_control`` mark with a 400. LiteLLM keeps the marks for an ``openai`` row whose
-# api_base is not on openai.com (``OpenAIGPTConfig._should_preserve_cache_control_for_endpoint``),
-# so ``remove_cache_control_flag_from_messages_and_tools`` never runs for these rows, and its
-# other branch (``prompt_cache_breakpoint``) is refused by sayGM on Claude models. No row setting
-# changes this. On /v1/chat/completions, for a row tagged ``origin=saygm``, the marks are
-# removed from the request before it leaves: on each message, each content part, each tool
-# (and its ``function``), and a top-level ``cache_control``. Nothing else is changed, and the
-# caller's own objects are copied, never edited (another row of a fallback keeps its marks).
+# Rows tagged ``origin=saygm`` are sent without Anthropic ``cache_control`` marks on
+# /v1/chat/completions, because that upstream refuses them. LiteLLM keeps the marks for an
+# ``openai`` row whose api_base is not on openai.com
+# (``OpenAIGPTConfig._should_preserve_cache_control_for_endpoint``), and no row setting removes
+# them. Removed: on each message, each content part, each tool call and tool (and its
+# ``function``), and a top-level ``cache_control``. Nothing else is changed, and the caller's own
+# objects are copied, never edited.
 _CACHE_MARK: Final = "cache_control"
 _CHAT_COMPLETIONS_PATH: Final = "/chat/completions"
 
@@ -679,15 +677,8 @@ def _unmarked(item: object) -> object:
     return item
 
 
-def _message_unmarked(message: object) -> object:
-    message = _unmarked(message)
-    content: Final = message.get("content") if isinstance(message, Mapping) else None
-    if isinstance(content, list) and any(isinstance(part, Mapping) and _CACHE_MARK in part for part in content):
-        message = {**message, "content": [_unmarked(part) for part in content]}
-    return message
-
-
 def _tool_unmarked(tool: object) -> object:
+    """A tool, or a tool call, without its own mark or its ``function``'s."""
     tool = _unmarked(tool)
     function: Final = tool.get("function") if isinstance(tool, Mapping) else None
     if isinstance(function, Mapping) and _CACHE_MARK in function:
@@ -695,8 +686,23 @@ def _tool_unmarked(tool: object) -> object:
     return tool
 
 
+def _message_unmarked(message: object) -> object:
+    message = _unmarked(message)
+    if not isinstance(message, Mapping):
+        return message
+    content: Final = message.get("content")
+    if isinstance(content, list) and any(isinstance(part, Mapping) and _CACHE_MARK in part for part in content):
+        message = {**message, "content": [_unmarked(part) for part in content]}
+    calls: Final = message.get("tool_calls")
+    if isinstance(calls, list):
+        sent_calls = [_tool_unmarked(call) for call in calls]
+        if any(a is not b for a, b in zip(sent_calls, calls)):
+            message = {**message, "tool_calls": sent_calls}
+    return message
+
+
 def saygm_chat_without_cache_marks(kwargs: Mapping[str, object], call_type: object) -> dict[str, object] | None:
-    """The provider call's kwargs without cache marks, for a sayGM row on chat completions; else None."""
+    """The provider call's kwargs without cache marks, for a row tagged origin=saygm on chat completions; else None."""
     if getattr(call_type, "value", call_type) not in ("acompletion", "completion"):
         return None
     if not _request_path(kwargs).endswith(_CHAT_COMPLETIONS_PATH):
@@ -723,7 +729,7 @@ def saygm_chat_without_cache_marks(kwargs: Mapping[str, object], call_type: obje
 
 class RedPillTee(CustomLogger):
     """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost``, and removing
-    cache marks from a sayGM row's chat completions call."""
+    cache marks from chat completions calls of rows tagged origin=saygm."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -734,13 +740,13 @@ class RedPillTee(CustomLogger):
         return response
 
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
-        """Cache marks removed from a sayGM row's chat completions call (``saygm_chat_without_cache_marks``)."""
+        """Cache marks removed from a chat completions call of a row tagged origin=saygm."""
         try:
             return saygm_chat_without_cache_marks(kwargs, call_type)
         except Exception:  # noqa: BLE001  # never fail a call over this; it leaves as before
             import logging
 
-            logging.getLogger("LiteLLM Proxy").exception("kubetee: sayGM cache-mark removal skipped")
+            logging.getLogger("LiteLLM Proxy").exception("kubetee: cache-mark removal skipped (origin=saygm row)")
             return None
 
     async def async_post_call_response_headers_hook(

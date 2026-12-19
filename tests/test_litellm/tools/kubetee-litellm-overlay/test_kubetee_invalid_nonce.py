@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """A present but malformed X-KubeTEE-Nonce is refused with a 400 before any backend is called.
 
 The nonce asks for request-bound evidence and must be exactly 64 hexadecimal
@@ -10,7 +12,8 @@ Rules pinned here:
   * absent header: unchanged (the request is served, no evidence headers);
   * valid (64 hex, lower or upper case; surrounding whitespace kept as before):
     served with the fresh evidence, as before;
-  * short, long, non-hex and empty values: 400, on chat (streaming included),
+  * an empty or whitespace-only value counts as absent (served as before);
+  * short, long and non-hex values: 400, on chat (streaming included),
     ``/v1/messages``, ``/v1/responses`` and embeddings;
   * the refusal happens before the backend: the refused rows dial a closed
     loopback port, so a call that reached the backend would fail with a 5xx,
@@ -161,7 +164,6 @@ MALFORMED = {
     "short": "ab" * 31,
     "long": "ab" * 33,
     "non-hex": "zz" + "ab" * 31,
-    "empty": "",
     "inner space": "ab" * 16 + " " + "ab" * 15 + "a",
 }
 
@@ -219,13 +221,25 @@ async def test_a_malformed_nonce_is_refused_even_on_a_row_that_would_answer(gate
     assert gateway["successes"].events == 0
 
 
-async def test_no_header_changes_nothing(gateway):
-    response = await _call("/v1/chat/completions", _chat(SERVED), None)
+@pytest.mark.parametrize("value", [None, "", "   "], ids=["absent", "empty", "whitespace only"])
+async def test_no_header_changes_nothing(gateway, value):
+    response = await _call("/v1/chat/completions", _chat(SERVED), value)
 
     assert response.status_code == 200, response.text
     assert response.json()["choices"][0]["message"]["content"] == "hi"
     assert gateway["mints"].calls == []
     assert not any(k.lower().startswith("x-kubetee-attestation") for k in response.headers)
+    assert gateway["limiter"].calls == 0
+
+
+@pytest.mark.parametrize("value", ["", "   "], ids=["empty", "whitespace only"])
+async def test_an_empty_header_on_a_stream_is_served_as_absent(gateway, value):
+    response = await _call("/v1/chat/completions", _chat(SERVED, stream=True), value)
+
+    assert response.status_code == 200, response.text
+    assert "data:" in response.text
+    assert gateway["mints"].calls == []
+    assert "x-kubetee-attestation-error" not in response.headers
 
 
 @pytest.mark.parametrize("value, normalized", [
@@ -253,6 +267,9 @@ async def test_a_valid_nonce_on_a_stream_is_served(gateway):
 
 
 def test_the_validator_keeps_todays_rule():
+    assert att._nonce_header({"X-KubeTEE-Nonce": ""}) is None
+    assert att._nonce_header({"X-KubeTEE-Nonce": "  "}) is None
+    assert att._nonce_header({"x-kubetee-nonce": "abc"}) == "abc"
     assert att._validate_nonce(NONCE) == NONCE
     assert att._validate_nonce(NONCE.upper()) == NONCE
     for value in MALFORMED.values():

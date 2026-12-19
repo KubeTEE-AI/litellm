@@ -1,14 +1,15 @@
-"""sayGM rows: Anthropic ``cache_control`` marks removed on /v1/chat/completions before the request leaves.
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
+"""Rows tagged ``origin=saygm``: Anthropic ``cache_control`` marks removed on /v1/chat/completions.
 
-sayGM caches prompts by itself and refuses a request that carries a ``cache_control``
-mark with a 400. LiteLLM keeps the marks for an ``openai`` row whose api_base is not
-on openai.com, so a marked chat request to a sayGM Claude row failed. For a row tagged
-``origin=saygm``, the gateway now removes the marks on each message, each content part,
-each tool (and its ``function``) and a top-level ``cache_control``; nothing else in the
-request changes, and every other row is untouched.
+That upstream refuses a request that carries a ``cache_control`` mark. LiteLLM keeps the marks
+for an ``openai`` row whose api_base is not on openai.com, so a marked chat request failed. For
+a row tagged ``origin=saygm`` the gateway now removes the marks on each message, each content
+part, each tool call and tool (and its ``function``) and a top-level ``cache_control``; nothing
+else in the request changes, and every other row is untouched.
 
-The requests go through the real proxy app and router to a local backend that records
-the body it receives.
+The requests go through the real proxy app and router to a local backend that records the
+body it receives.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from litellm.types.utils import CallTypes  # noqa: E402
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 MASTER_KEY = "sk-unit-test-master"
-SAYGM_CLAUDE = "anthropic/claude-unit"
+TAGGED = "outside/unit-model"
 OTHER = "unit-other-openai-compatible"
 
 MARK = {"type": "ephemeral"}
@@ -59,7 +60,10 @@ def _marked_request(model: str, **extra) -> dict:
                 {"type": "text", "text": "a long document", "cache_control": MARK},
                 {"type": "text", "text": "the question"},
             ]},
-            {"role": "assistant", "content": "an earlier answer", "cache_control": MARK},
+            {"role": "assistant", "content": "an earlier answer", "cache_control": MARK,
+             "tool_calls": [{"id": "call_1", "type": "function", "cache_control": MARK,
+                             "function": {"name": "lookup", "arguments": "{}", "cache_control": MARK}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a tool result"},
             {"role": "user", "content": "plain text turn"},
         ],
         "tools": [
@@ -84,7 +88,10 @@ def _unmarked_request(model: str, **extra) -> dict:
                 {"type": "text", "text": "a long document"},
                 {"type": "text", "text": "the question"},
             ]},
-            {"role": "assistant", "content": "an earlier answer"},
+            {"role": "assistant", "content": "an earlier answer",
+             "tool_calls": [{"id": "call_1", "type": "function",
+                             "function": {"name": "lookup", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a tool result"},
             {"role": "user", "content": "plain text turn"},
         ],
         "tools": [
@@ -160,13 +167,13 @@ def _row(name: str, row_id: str, api_base: str, tags: list[str] | None) -> dict:
 def gateway(monkeypatch):
     from litellm.router_rust.surface.registry import HostRegistry
 
-    # The sayGM row policy refuses a row whose api_base is not api.saygm.com. The rows here point at
+    # The origin=saygm row policy refuses a row whose api_base is not that upstream's. The rows here point at
     # the local backend, so its build step is bypassed for this router only (the policy has its own tests).
     monkeypatch.setattr(HostRegistry, "_build_validate", HostRegistry._build_validate._redpill_original)
     backend = Backend()
     router = Router(
         model_list=[
-            _row(SAYGM_CLAUDE, "saygm-row", backend.api_base, ["origin=saygm"]),
+            _row(TAGGED, "saygm-row", backend.api_base, ["origin=saygm"]),
             _row(OTHER, "other-row", backend.api_base, None),
         ],
         num_retries=0,
@@ -203,13 +210,13 @@ def _has_mark(value: object, *, skip_schemas: bool = True) -> bool:
 async def test_a_saygm_row_gets_no_marks_and_nothing_else_changes(gateway, stream):
     extra = {"stream": True} if stream else {}
 
-    marked = await _post("/v1/chat/completions", _marked_request(SAYGM_CLAUDE, **extra))
-    unmarked = await _post("/v1/chat/completions", _unmarked_request(SAYGM_CLAUDE, **extra))
+    marked = await _post("/v1/chat/completions", _marked_request(TAGGED, **extra))
+    unmarked = await _post("/v1/chat/completions", _unmarked_request(TAGGED, **extra))
 
     assert marked.status_code == 200, marked.text
     assert unmarked.status_code == 200, unmarked.text
     sent_marked, sent_unmarked = gateway.bodies
-    # The four places: system prompt, content parts, a whole message, tools (and a function).
+    # Every place: system prompt, content parts, a whole message, tool calls, tools (and a function).
     assert not _has_mark(sent_marked)
     # Nothing else changed: byte for byte what the same request without marks sends.
     assert sent_marked == sent_unmarked
@@ -236,20 +243,20 @@ async def test_a_client_tag_does_not_make_another_row_a_saygm_row(gateway):
 
 
 async def test_a_request_without_marks_is_sent_as_before(gateway):
-    response = await _post("/v1/chat/completions", _unmarked_request(SAYGM_CLAUDE))
+    response = await _post("/v1/chat/completions", _unmarked_request(TAGGED))
 
     assert response.status_code == 200, response.text
     (sent,) = gateway.bodies
-    assert sent["messages"] == _unmarked_request(SAYGM_CLAUDE)["messages"]
+    assert sent["messages"] == _unmarked_request(TAGGED)["messages"]
 
 
 # ----------------------------------------------------------------------------- the function itself
 
 
 def _kwargs(**extra) -> dict:
-    request = _marked_request(SAYGM_CLAUDE)
+    request = _marked_request(TAGGED)
     return {
-        "model": "claude-unit",
+        "model": "unit-model",
         "messages": request["messages"],
         "tools": request["tools"],
         "model_info": {"id": "saygm-row"},

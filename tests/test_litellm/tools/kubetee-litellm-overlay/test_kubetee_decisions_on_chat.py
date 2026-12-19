@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """A chat-shaped request that names a decisions model gets a 400 that says what to do.
 
 A decisions row (``model_info.mode`` "decisions") is served only on
