@@ -964,6 +964,15 @@ jobs:
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'apk info -e "nodejs-26=26.15.1-r0" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.1-r0 from the base"'
+          docker run --rm --entrypoint sh \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'for p in glibc-2.44=2.44-r38 ld-linux-2.44=2.44-r38 libcrypt1-2.44=2.44-r38 glibc-2.44-locale-posix=2.44-r38; do apk info -e "$p" || exit 1; done; echo "CVE-2026-136270 fixed: glibc 2.44-r38 from the overlay step"'
+          # CVE-2026-136270 is reached through set-user-ID and set-group-ID programs.
+          # The image has none (the base has none, and nothing here adds one); a
+          # later base or package that brings one stops the build here.
+          docker run --rm --entrypoint sh \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'found="$(find / -xdev -type f -perm /6000)" || exit 1; if [ -n "$found" ]; then echo "set-user-ID or set-group-ID files in the image:"; echo "$found"; exit 1; fi; echo "no set-user-ID or set-group-ID file in the image"'
           # Nothing that differs between two builds is left in the SDK layer: no uv
           # cache, and no path that several wheels install with different content.
           docker run --rm --entrypoint sh \
