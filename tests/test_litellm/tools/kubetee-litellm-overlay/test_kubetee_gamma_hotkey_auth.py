@@ -40,7 +40,7 @@ def native_openapi():
     api_key = [{"APIKeyHeader": []}]
     header_param = {"name": "x-litellm-api-key", "in": "header", "required": False, "schema": {"type": "string"}}
 
-    def llm(operation_id, required):
+    def llm(operation_id, required, response=None):
         return {
             "operationId": operation_id,
             "summary": "native summary",
@@ -60,13 +60,28 @@ def native_openapi():
                 },
             },
             "responses": {
-                "200": {"description": "Successful Response", "content": {"application/json": {"schema": {}}}},
+                "200": {
+                    "description": "Successful Response",
+                    "content": {"application/json": {"schema": response or {}}},
+                },
                 "422": {
                     "description": "Validation Error",
                     "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}},
                 },
             },
         }
+
+    def bodyless(operation_id, method_parameters=()):
+        """A native route documented without a request body or answer schema (images, videos in 1.112.9)."""
+        return {
+            "operationId": operation_id,
+            "security": api_key,
+            "parameters": [*method_parameters, header_param],
+            "responses": {"200": {"description": "Successful Response", "content": {"application/json": {"schema": {}}}}},
+        }
+
+    video_id = {"name": "video_id", "in": "path", "required": True, "schema": {"type": "string"}}
+    model_query = {"name": "model", "in": "query", "required": False, "schema": {"type": "string"}}
 
     return {
         "openapi": "3.1.0",
@@ -82,6 +97,31 @@ def native_openapi():
                 }
             },
             "/v1/embeddings": {"post": llm("embeddings_v1_embeddings_post", ["model"])},
+            "/v1/systemone": {
+                "post": llm(
+                    "systemone_v1_systemone_post",
+                    ["state", "questions", "model"],
+                    {"$ref": "#/components/schemas/DecisionsResponse"},
+                )
+            },
+            "/v1/decisions": {
+                "post": llm(
+                    "decisions_v1_decisions_post",
+                    ["input", "questions", "model"],
+                    {"$ref": "#/components/schemas/OpenAIDecisionResponse"},
+                )
+            },
+            "/v1/images/generations": {"post": bodyless("image_generation_v1_images_generations_post", [model_query])},
+            "/v1/images/edits": {"post": bodyless("image_edit_api_v1_images_edits_post")},
+            "/v1/videos": {
+                "get": bodyless("video_list_v1_videos_get"),
+                "post": bodyless("video_generation_v1_videos_post"),
+            },
+            "/v1/videos/{video_id}": {"get": bodyless("video_status_v1_videos__video_id__get", [video_id])},
+            "/v1/videos/{video_id}/content": {
+                "get": bodyless("video_content_v1_videos__video_id__content_get", [video_id])
+            },
+            "/v1/videos/{video_id}/remix": {"post": bodyless("video_remix_v1_videos__video_id__remix_post", [video_id])},
             "/v1/models": {
                 "get": {
                     "operationId": "model_list_v1_models_get",
@@ -117,6 +157,8 @@ def native_openapi():
                     "properties": {"data": {"items": {"$ref": "#/components/schemas/ModelCard"}}},
                 },
                 "ModelCard": {"type": "object", "properties": {"id": {"type": "string"}}},
+                "DecisionsResponse": {"type": "object", "properties": {"answers": {"type": "object"}}},
+                "OpenAIDecisionResponse": {"type": "object", "properties": {"answers": {"type": "array"}}},
                 "HTTPValidationError": {"type": "object"},
                 "GenerateKeyRequest": {"type": "object", "properties": {"team_id": {"type": "string"}}},
                 "NewTeamRequest": {"type": "object"},
@@ -2498,6 +2540,13 @@ EXPECTED_OPERATIONS = {
     ("/v1/responses", "post"): "createResponse",
     ("/v1/messages", "post"): "createMessage",
     ("/v1/embeddings", "post"): "createEmbedding",
+    ("/v1/systemone", "post"): "createSystemOneDecision",
+    ("/v1/decisions", "post"): "createDecision",
+    ("/v1/images/generations", "post"): "createImage",
+    ("/v1/images/edits", "post"): "editImage",
+    ("/v1/videos", "post"): "createVideo",
+    ("/v1/videos/{video_id}", "get"): "getVideo",
+    ("/v1/videos/{video_id}/content", "get"): "downloadVideo",
     ("/v1/models", "get"): "listModels",
     ("/key/generate", "post"): "generateKey",
     ("/key/list", "get"): "listKeys",
@@ -2515,9 +2564,15 @@ def operations_of(spec):
 
 def assert_customer_spec(spec, public_base_url):
     """Checks shared with the real-LiteLLM spec test in test_kubetee_gamma_hotkey_bindings.py."""
+    from openapi_spec_validator import validate
+
+    validate(spec)
     operations = operations_of(spec)
     assert {key: operation["operationId"] for key, operation in operations.items()} == EXPECTED_OPERATIONS
     assert spec["servers"] == [{"url": public_base_url}]
+    text = json.dumps(spec)
+    assert text.count("X-KubeTEE-Nonce:") == 1 and text.count("X-KubeTEE-Proof:") == 1
+    assert "X-KubeTEE-Nonce: exactly 64 hex characters" in spec["info"]["description"]
     assert spec["components"]["securitySchemes"] == {"btauth": hotkey_auth.BTAUTH_SCHEME}
     assert spec["security"] == [{"btauth": []}]
     for (path, _method), operation in operations.items():
@@ -2705,7 +2760,13 @@ async def test_openapi_document_is_the_filtered_native_spec_signed_with_btauth()
     assert fixture.verifications == []
     spec = response.json()
     assert_customer_spec(spec, PUBLIC_BASE_URL)
-    assert set(spec["components"]["schemas"]) == {"ModelList", "ModelCard", *hotkey_auth._GAMMA_COMPONENTS}
+    assert set(spec["components"]["schemas"]) == {
+        "ModelList",
+        "ModelCard",
+        "DecisionsResponse",
+        "OpenAIDecisionResponse",
+        *hotkey_auth._GAMMA_COMPONENTS,
+    }
     operations = operations_of(spec)
     chat = operations[("/v1/chat/completions", "post")]
     native_chat = fixture.native_spec["paths"]["/v1/chat/completions"]["post"]["requestBody"]
@@ -2721,7 +2782,7 @@ async def test_openapi_document_is_the_filtered_native_spec_signed_with_btauth()
         "messages",
         "max_tokens",
     ]
-    assert [tag["name"] for tag in spec["tags"]] == ["inference", "keys", "balance"]
+    assert [tag["name"] for tag in spec["tags"]] == ["inference", "decisions", "images", "videos", "keys", "balance"]
     assert fixture.native_spec == native_openapi(), "the native spec must not be mutated"
 
 
@@ -2758,6 +2819,148 @@ def test_spec_builder_refuses_external_or_unresolved_references():
     del spec["components"]["schemas"]["ModelCard"]
     with pytest.raises(ValueError, match="unresolved"):
         hotkey_auth.build_customer_openapi(spec, PUBLIC_BASE_URL)
+
+
+# The route of every model kind the gateway sells (pricing.json "mode"), and the operations a caller of that kind needs.
+MODE_OPERATIONS = {
+    "chat": {"createChatCompletion", "createResponse", "createMessage"},
+    "embedding": {"createEmbedding"},
+    "decisions": {"createSystemOneDecision", "createDecision"},
+    "image_generation": {"createImage", "editImage"},
+    "video_generation": {"createVideo", "getVideo", "downloadVideo"},
+}
+
+
+def test_openapi_lists_the_operations_of_every_model_kind():
+    spec = hotkey_auth.build_customer_openapi(native_openapi(), PUBLIC_BASE_URL)
+    advertised = {operation["operationId"] for operation in operations_of(spec).values()}
+
+    for mode, needed in MODE_OPERATIONS.items():
+        assert needed <= advertised, (mode, sorted(needed - advertised))
+    for prose in (spec["info"]["description"], hotkey_auth.build_services_document(PUBLIC_BASE_URL, 90, "5x")["description"]):
+        assert all(word in prose for word in ("decision", "image", "video")), prose
+
+
+def test_media_operations_keep_the_signed_scheme_and_the_balance_refusal():
+    spec = hotkey_auth.build_customer_openapi(native_openapi(), PUBLIC_BASE_URL)
+    operations = operations_of(spec)
+
+    systemone = operations[("/v1/systemone", "post")]
+    body = systemone["requestBody"]["content"]["application/json"]["schema"]
+    assert body["required"] == ["state", "questions", "model"]
+    assert systemone["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/DecisionsResponse"
+    }
+    image = operations[("/v1/images/generations", "post")]
+    assert image["requestBody"]["content"]["application/json"]["schema"]["required"] == ["model", "prompt"]
+    assert "parameters" not in image, "the native model query parameter is not part of the customer body"
+    video = operations[("/v1/videos", "post")]["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert video["required"] == ["model", "prompt", "seconds"]
+    assert {"aspect_ratio", "size", "input_reference", "input_references", "extra_params"} <= set(video["properties"])
+    assert video["properties"]["seconds"]["pattern"] == "^[1-9][0-9]*$"
+    download = operations[("/v1/videos/{video_id}/content", "get")]
+    assert list(download["responses"]["200"]["content"]) == ["video/mp4"]
+    for key in [("/v1/videos/{video_id}", "get"), ("/v1/videos/{video_id}/content", "get")]:
+        assert [parameter["name"] for parameter in operations[key]["parameters"]] == ["video_id"]
+    for key in EXPECTED_OPERATIONS:
+        if key[0].startswith("/v1/") and key != ("/v1/models", "get"):
+            operation = operations[key]
+            assert operation["security"] == [{"btauth": []}], key
+            assert operation["responses"]["402"]["content"]["application/json"]["schema"] == {
+                "$ref": "#/components/schemas/KubeTEEGammaError"
+            }, key
+            assert "429" in operation["responses"], key
+    for key in [("/v1/models", "get"), ("/gamma/balance", "get")]:
+        assert "429" not in operations[key]["responses"], key
+    # The key operations keep their own 429 (key management rate limit), not the fresh-evidence one.
+    assert "X-KubeTEE-Nonce" not in operations[("/key/generate", "post")]["responses"]["429"]["description"]
+    assert "calibrated" not in json.dumps(spec)
+
+
+def test_video_seconds_pattern_is_the_form_the_gateway_accepts():
+    import re
+
+    import kubetee_videos
+
+    pattern = hotkey_auth._MEDIA_OPERATIONS[("/v1/videos", "post")]["requestBody"]["content"]["multipart/form-data"][
+        "schema"
+    ]["properties"]["seconds"]["pattern"]
+    for value in ("4", "6", "15", "120", "0", "04", "6.0", " 6", "-5", ""):
+        assert bool(re.fullmatch(pattern, value)) == bool(kubetee_videos._WHOLE_SECONDS.fullmatch(value)), value
+    assert kubetee_videos.MIN_SECONDS == 4.0
+
+
+def test_documented_media_reference_form_is_the_one_the_gateway_forwards():
+    """image_reference etc.: one form field holding a JSON list; a repeated field keeps only its last value."""
+    from litellm.llms.hosted_vllm.videos.transformation import HostedVLLMVideoConfig
+    from litellm.types.router import GenericLiteLLMParams
+    from starlette.datastructures import FormData
+
+    assert "JSON list" in hotkey_auth._MEDIA_REFERENCE["description"]
+    # The proxy reads a multipart body as dict(FormData) (read_request_body): a repeated field keeps its last value.
+    form = FormData([("image_reference", '{"image_url": "data:a"}'), ("image_reference", '{"image_url": "data:b"}')])
+    assert dict(form)["image_reference"] == '{"image_url": "data:b"}'
+
+    def transform(value):
+        data, _files, _url = HostedVLLMVideoConfig().transform_video_create_request(
+            model="m",
+            prompt="p",
+            api_base="https://video-backend.invalid/v1/videos",
+            video_create_optional_request_params={"seconds": "6", "image_reference": value},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        return data
+
+    listed = json.dumps([{"image_url": "data:image/png;base64,AAAA"}, {"image_url": "data:image/png;base64,BBBB"}])
+    assert transform(listed)["image_reference"] == listed, "a JSON list is forwarded unchanged, in order"
+    # The list is parsed, not passed blind: each entry's URL is checked.
+    with pytest.raises(Exception, match="scheme"):
+        transform(json.dumps([{"image_url": "data:image/png;base64,AAAA"}, {"image_url": "file:///etc/passwd"}]))
+
+
+@pytest.mark.parametrize(
+    ("path", "method"), [("/v1/images/generations", "post"), ("/v1/videos", "post"), ("/v1/videos/{video_id}", "get")]
+)
+def test_spec_builder_refuses_a_media_route_native_litellm_does_not_serve(path, method):
+    spec = native_openapi()
+    del spec["paths"][path][method]
+
+    with pytest.raises(ValueError, match=f"native OpenAPI spec has no {method.upper()} {path}"):
+        hotkey_auth.build_customer_openapi(spec, PUBLIC_BASE_URL)
+
+
+@pytest.mark.asyncio
+async def test_every_advertised_inference_route_reaches_native_litellm_with_the_hotkey_key():
+    """Each advertised inference route, signed, is forwarded by the middleware with the hotkey's key.
+
+    A fake native app answers; this proves the middleware's routing, not what LiteLLM or a backend does.
+    """
+    fixture = SignedGatewayFixture()
+    app = FastAPI()
+
+    @app.api_route("/{path:path}", methods=["GET", "POST"])
+    async def native(path: str, request: Request):
+        return JSONResponse({"native_path": f"/{path}", "authorization": request.headers.get("authorization")})
+
+    app.add_middleware(GammaHotkeyMiddleware, **middleware_options(fixture))
+    spec = hotkey_auth.build_customer_openapi(native_openapi(), PUBLIC_BASE_URL)
+
+    for (path, method), operation in operations_of(spec).items():
+        if operation["tags"] == ["keys"] or path == "/gamma/balance":
+            assert (method.upper(), path) in hotkey_auth.KEY_ADMIN_ACTIONS or path == "/gamma/balance"
+            continue
+        target = path.replace("{video_id}", "video_abc")
+        segments = target.removeprefix("/v1").strip("/").split("/")
+        assert segments[0] not in hotkey_auth._MANAGEMENT_SEGMENTS, path
+        body = b"{}" if method == "post" else b""
+        fixture.now_ns += 1  # a fresh btauth/1 nonce per request
+        response = await signed_call(fixture, app, method.upper(), target, body)
+        assert response.status_code == 200, (path, response.text)
+        assert response.json() == {"native_path": target, "authorization": f"Bearer {DERIVED_KEY}"}, path
+    # The video list is blocked for every key (kubetee_route_guard), so it is never advertised.
+    assert "get" not in spec["paths"]["/v1/videos"]
+    assert "/v1/videos/{video_id}/remix" not in spec["paths"]
 
 
 @pytest.mark.asyncio
