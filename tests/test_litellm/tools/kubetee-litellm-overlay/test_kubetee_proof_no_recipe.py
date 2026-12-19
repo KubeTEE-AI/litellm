@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Proof-of-inference on routes with no proof recipe: an error, never a constant.
 
 The chat recipes read the request's ``messages`` and the response's ``choices``.

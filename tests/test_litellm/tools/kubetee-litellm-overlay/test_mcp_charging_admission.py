@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Budget admission for MCP servers priced by the provider's own invoice.
 
 LiteLLM 1.112 skips the budget check for an MCP tool call it classifies as free

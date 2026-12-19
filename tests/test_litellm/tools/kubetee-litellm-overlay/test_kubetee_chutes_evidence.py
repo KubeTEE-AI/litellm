@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The evidence check of a Chutes instance key (kubetee_chutes_evidence).
 
 Fixtures:

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 # KubeTEE client-facing AMD SEV-SNP attestation for the public gateway.
 #
 # Baked into the litellm-database overlay image (site-packages), loaded as a

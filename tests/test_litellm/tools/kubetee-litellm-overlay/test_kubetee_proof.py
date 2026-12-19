@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """CI-enforced gates for proof-of-inference + the fresh-mint 429 gate.
 
 Two independent client opt-in headers, both on the SAME routed serving pod:

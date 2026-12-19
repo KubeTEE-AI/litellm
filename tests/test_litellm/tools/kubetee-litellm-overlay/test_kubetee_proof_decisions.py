@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Proof-of-inference on the decision routes (/v1/systemone, /v1/decisions).
 
 A decision request has no `messages` and its response no `choices`, so the chat

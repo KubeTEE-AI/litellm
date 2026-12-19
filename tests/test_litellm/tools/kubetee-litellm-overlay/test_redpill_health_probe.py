@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Background and on-demand health probes of RedPill TEE rows, through upstream's real probe code.
 
 Upstream's ``_run_model_health_check`` sends the deployment's ``litellm_params`` and, when the row

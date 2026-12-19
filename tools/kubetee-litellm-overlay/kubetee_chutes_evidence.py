@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Evidence check of the key a Chutes instance publishes, before the gateway encrypts a request to it.
 
 Used by ``kubetee_chutes_e2ee`` (``KUBETEE_CHUTES_E2EE``): in the ``record`` state the result is counted and

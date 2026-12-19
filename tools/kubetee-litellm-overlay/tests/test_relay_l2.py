@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Offline regression for Layer-2 caller-binding relay completeness.
 
 Run from anywhere; needs no cluster, no Trustee, no network. Stubs the

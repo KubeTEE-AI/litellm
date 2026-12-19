@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """CI gate: every ``X-KubeTEE-*`` header value must be latin-1 safe.
 
 HTTP header values are latin-1 (PEP 3333 / ASGI). A single non-latin-1 byte in

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Gamma V1.3 gateway bindings for btauth/1: the ``KUBETEE_GAMMA_AUTH_FACTORY`` target.
 
 Deploy with ``KUBETEE_GAMMA_AUTH_FACTORY=kubetee_gamma_gateway:build``. ``build()`` returns exactly the bindings

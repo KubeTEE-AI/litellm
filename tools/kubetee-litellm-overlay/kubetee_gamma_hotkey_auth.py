@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """btauth/1 for the KubeTEE gateway, Gamma V1.3 (one LiteLLM team per hotkey).
 
 Requests without ``X-Bittensor-*`` headers reach LiteLLM untouched. A request

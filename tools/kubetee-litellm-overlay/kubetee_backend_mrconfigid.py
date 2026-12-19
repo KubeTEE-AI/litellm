@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Per-backend accepted MRCONFIGIDs for the gateway's backend attestation check.
 
 A TDX backend's MRCONFIGID is the SHA-384 of its InitData. Each backend with

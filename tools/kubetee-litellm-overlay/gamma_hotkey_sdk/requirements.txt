@@ -151,16 +151,16 @@ bitarray==3.12.5 \
     --hash=sha256:fc40befd922fcf9226415964b01ba54a08f758f67bce138c7b4dbb4203c670e6 \
     --hash=sha256:ffe0c570b9708fe85ec3306889471e8ce46957ddf24c6e26f1fe13f0b5129362
     # via -r requirements.in
-bittensor==11.3.12 \
-    --hash=sha256:5e66c37cf1af89f571ff4d6acc5b75dc170c7909a206d6d32d5937ca021777a6 \
-    --hash=sha256:f44a7a34630b9ee4fac245d4336cd2922768da5179d8456189ab4382b36599fe
+bittensor==11.3.15 \
+    --hash=sha256:0f844063bc3d5ab510ea5b7c8dc9a763748936aecb0038abf1834e267d87a7bb \
+    --hash=sha256:91a6bc98c20638ea595581d8f319f2910e6700741ab9b23b2d9c8be11e5d018a
     # via -r requirements.in
-bittensor-core==0.1.19 \
-    --hash=sha256:01d9cd5bd0c24f423e603dc7eb0961c9eb757dce90ce3489d2cf203af14a1621 \
-    --hash=sha256:1b7d570b64eca2f18f9da6ec0fd8f71265bfcf2cb20dd634aad8334a4eb8cfe4 \
-    --hash=sha256:1bbd11e3f5c5b82de9aebc70d436e860b74cf61610e1ea593f756b61032b59b8 \
-    --hash=sha256:7284052ee9aa3d8b0591cf4f9e2798816de3d6fe085dfafa28837ccb6720f14c \
-    --hash=sha256:bed75533d9b35040d1d4c53f9d83ca5bd8c262c0330fd53a4f44acf0236328fd
+bittensor-core==0.1.22 \
+    --hash=sha256:1e672c3a559d85f2de7bb3582ecffe4e41586009400b2ff10a1ccb655aa15060 \
+    --hash=sha256:568a78a4d708cf8c7955d5c4482353376238b1098ba4e1ae1293df8b833b08ec \
+    --hash=sha256:a2cede8337e18a0f43133bc65fdbb688293c9f6ae7974faacf969e07e62ff7e1 \
+    --hash=sha256:bcbcd3cb4d49e602e9f74cb84f1cfef6b6fdcd75a64a9768c2d8d47039d5c2d4 \
+    --hash=sha256:e2e9c035e9519fb509640389172e5d6a2663ba4bebc3b72c9ff118e1871e58f4
     # via -r requirements.in
 ckzg==2.1.8 \
     --hash=sha256:036b8de43a07340609a3a4445d4da542cb9487c58dc0752c2d419c7be1f3dbdb \

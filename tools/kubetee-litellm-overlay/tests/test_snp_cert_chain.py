@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Offline regression for SNP cert-chain delivery (VCEK + ASK/ARK via KDS).
 
 Run from anywhere; needs no cluster, no Trustee, NO network (AMD KDS is

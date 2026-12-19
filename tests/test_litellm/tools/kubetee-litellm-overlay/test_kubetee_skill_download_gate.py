@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Skills Hub downloads need a LiteLLM key or btauth/1; the Hub list stays public."""
 
 import importlib
