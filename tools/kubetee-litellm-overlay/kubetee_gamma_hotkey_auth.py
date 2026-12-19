@@ -950,8 +950,10 @@ _MESSAGES_BODY = {
 _MODEL_FIELD = {"type": "string", "description": "Model id, as listed by listModels and in pricing.json."}
 _BINARY = {"type": "string", "format": "binary"}
 _MEDIA_REFERENCE = {
-    "description": "A reference: an object such as {\"image_url\": \"https://...\"} (or video_url, audio_url),"
-    " or a base64 data URL. Repeat the field for several references, in order.",
+    "type": "string",
+    "description": "One form field: a JSON object such as {\"image_url\": \"https://...\"} (video_url, audio_url"
+    " for the other fields; the URL may be a base64 data URL), or a JSON list of such objects, in order, for"
+    " several references. Send the field once: a repeated field keeps only its last value.",
 }
 _IMAGES_RESPONSE = {
     "type": "object",
@@ -1066,8 +1068,8 @@ _MEDIA_OPERATIONS: dict[tuple[str, str], dict[str, Any]] = {
                             "prompt": {"type": "string"},
                             "seconds": {
                                 "type": "string",
-                                "pattern": "^[0-9]+$",
-                                "description": "Length in whole seconds; this is the billed length.",
+                                "pattern": "^[1-9][0-9]*$",
+                                "description": "Length in whole seconds, at least 4; this is the billed length.",
                                 "example": "6",
                             },
                             "aspect_ratio": {"type": "string", "example": "16:9"},
@@ -1137,7 +1139,7 @@ CUSTOMER_OPERATIONS: tuple[tuple[str, str, str, str, str, bool], ...] = (
 SERVICE_KEY_OPERATIONS: Mapping[str, str] = {"create": "generateKey", "list": "listKeys", "revoke": "deleteKey"}
 _TAGS = [
     {"name": "inference", "description": "OpenAI- and Anthropic-compatible model APIs, paid from your gamma balance."},
-    {"name": "decisions", "description": "Decision models: calibrated yes/no, choice and score answers."},
+    {"name": "decisions", "description": "Decision models: yes/no, choice and score answers with probabilities."},
     {"name": "images", "description": "Image generation and editing (OpenAI Images API)."},
     {"name": "videos", "description": "Video generation jobs: create, poll, download (OpenAI Videos API)."},
     {"name": "keys", "description": "Manage the sk- keys of your hotkey for agents that take only an API key."},
@@ -1306,8 +1308,9 @@ _INFO_DESCRIPTION = (
     " sk- key from generateKey (Authorization: Bearer sk-...) on the same operations.\n\n"
     "Evidence (optional request headers on model requests):\n"
     "- X-KubeTEE-Nonce: exactly 64 hex characters. The response carries the gateway's fresh attestation evidence"
-    " bound to that nonce (X-KubeTEE-* response headers). Fresh evidence is rate-limited per key; a nonce of"
-    " another form returns X-KubeTEE-Attestation-Error and no evidence.\n"
+    " bound to that nonce (X-KubeTEE-* response headers). Fresh evidence is limited to 1 per minute per key:"
+    " over the limit the whole request is refused with a 429 before the model runs (the X-KubeTEE-Proof header"
+    " below is the unlimited alternative). A nonce of another form returns X-KubeTEE-Attestation-Error and no evidence.\n"
     "- X-KubeTEE-Proof: 1, or 64 hex characters (your nonce as the anchor). The response carries a signed proof"
     " of inference (X-KubeTEE-Proof-* headers) on chat, messages and the decision routes; other routes answer"
     " X-KubeTEE-Proof-Error.\n"
@@ -1358,6 +1361,15 @@ def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> d
                 "content": _json_content(_ref("KubeTEEGammaError")),
             },
         )
+        if tag not in ("keys", "balance") and operation_id != "listModels":
+            operation["responses"].setdefault(
+                "429",
+                {
+                    "description": "Fresh evidence (X-KubeTEE-Nonce) over the per-key limit: the request is refused"
+                    " before the model runs",
+                    "content": _json_content({"type": "object"}),
+                },
+            )
         if path != "/gamma/balance":
             operation["responses"].setdefault(
                 "402",

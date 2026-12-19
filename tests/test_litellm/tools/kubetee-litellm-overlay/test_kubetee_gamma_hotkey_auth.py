@@ -2857,6 +2857,7 @@ def test_media_operations_keep_the_signed_scheme_and_the_balance_refusal():
     video = operations[("/v1/videos", "post")]["requestBody"]["content"]["multipart/form-data"]["schema"]
     assert video["required"] == ["model", "prompt", "seconds"]
     assert {"aspect_ratio", "size", "input_reference", "input_references", "extra_params"} <= set(video["properties"])
+    assert video["properties"]["seconds"]["pattern"] == "^[1-9][0-9]*$"
     download = operations[("/v1/videos/{video_id}/content", "get")]
     assert list(download["responses"]["200"]["content"]) == ["video/mp4"]
     for key in [("/v1/videos/{video_id}", "get"), ("/v1/videos/{video_id}/content", "get")]:
@@ -2868,6 +2869,54 @@ def test_media_operations_keep_the_signed_scheme_and_the_balance_refusal():
             assert operation["responses"]["402"]["content"]["application/json"]["schema"] == {
                 "$ref": "#/components/schemas/KubeTEEGammaError"
             }, key
+            assert "429" in operation["responses"], key
+    for key in [("/v1/models", "get"), ("/gamma/balance", "get")]:
+        assert "429" not in operations[key]["responses"], key
+    # The key operations keep their own 429 (key management rate limit), not the fresh-evidence one.
+    assert "X-KubeTEE-Nonce" not in operations[("/key/generate", "post")]["responses"]["429"]["description"]
+    assert "calibrated" not in json.dumps(spec)
+
+
+def test_video_seconds_pattern_is_the_form_the_gateway_accepts():
+    import re
+
+    import kubetee_videos
+
+    pattern = hotkey_auth._MEDIA_OPERATIONS[("/v1/videos", "post")]["requestBody"]["content"]["multipart/form-data"][
+        "schema"
+    ]["properties"]["seconds"]["pattern"]
+    for value in ("4", "6", "15", "120", "0", "04", "6.0", " 6", "-5", ""):
+        assert bool(re.fullmatch(pattern, value)) == bool(kubetee_videos._WHOLE_SECONDS.fullmatch(value)), value
+    assert kubetee_videos.MIN_SECONDS == 4.0
+
+
+def test_documented_media_reference_form_is_the_one_the_gateway_forwards():
+    """image_reference etc.: one form field holding a JSON list; a repeated field keeps only its last value."""
+    from litellm.llms.hosted_vllm.videos.transformation import HostedVLLMVideoConfig
+    from litellm.types.router import GenericLiteLLMParams
+    from starlette.datastructures import FormData
+
+    assert "JSON list" in hotkey_auth._MEDIA_REFERENCE["description"]
+    # The proxy reads a multipart body as dict(FormData) (read_request_body): a repeated field keeps its last value.
+    form = FormData([("image_reference", '{"image_url": "data:a"}'), ("image_reference", '{"image_url": "data:b"}')])
+    assert dict(form)["image_reference"] == '{"image_url": "data:b"}'
+
+    def transform(value):
+        data, _files, _url = HostedVLLMVideoConfig().transform_video_create_request(
+            model="m",
+            prompt="p",
+            api_base="https://video-backend.invalid/v1/videos",
+            video_create_optional_request_params={"seconds": "6", "image_reference": value},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        return data
+
+    listed = json.dumps([{"image_url": "data:image/png;base64,AAAA"}, {"image_url": "data:image/png;base64,BBBB"}])
+    assert transform(listed)["image_reference"] == listed, "a JSON list is forwarded unchanged, in order"
+    # The list is parsed, not passed blind: each entry's URL is checked.
+    with pytest.raises(Exception, match="scheme"):
+        transform(json.dumps([{"image_url": "data:image/png;base64,AAAA"}, {"image_url": "file:///etc/passwd"}]))
 
 
 @pytest.mark.parametrize(
@@ -2883,7 +2932,10 @@ def test_spec_builder_refuses_a_media_route_native_litellm_does_not_serve(path, 
 
 @pytest.mark.asyncio
 async def test_every_advertised_inference_route_reaches_native_litellm_with_the_hotkey_key():
-    """What the spec advertises is what the middleware forwards: no route a Gamma caller cannot use."""
+    """Each advertised inference route, signed, is forwarded by the middleware with the hotkey's key.
+
+    A fake native app answers; this proves the middleware's routing, not what LiteLLM or a backend does.
+    """
     fixture = SignedGatewayFixture()
     app = FastAPI()
 
