@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Build-time check: the wolfi packages the overlay upgrades are the pinned files.
 
 Run by the Dockerfile right after ``apk add``, with the image's own Python:
