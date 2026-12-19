@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Offline regression for the gateway measurement-drift circuit breaker.
 
 Run from anywhere; needs no cluster, no Trustee, no backend. Stubs the

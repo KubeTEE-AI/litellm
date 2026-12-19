@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """KubeTEE attestation binding, kubetee.attestation.v2 (zero-operator trust).
 
 The binding is **v2 only**. The v2 statement binds a per-boot in-guest

@@ -443,10 +443,28 @@ class WorkflowInvariantTests(unittest.TestCase):
         # apk backports are gone (re-adding them would pin older releases than the base has);
         # the built-image check keeps the CVEs closed.
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
-        self.assertNotIn("RUN apk add", dockerfile)
+        self.assertNotIn("openssl", dockerfile.split("RUN ", 1)[1])
+        self.assertNotIn("nodejs", dockerfile.split("RUN ", 1)[1])
         packages = ("openssl-4.0=4.0.4-r6", "openssl-4.0-libcrypto=4.0.4-r0", "openssl-4.0-libssl=4.0.4-r0")
         self.assertIn(f"for p in {' '.join(packages)}; do apk info -e \"$p\" || exit 1; done", self.workflow)
         self.assertIn('apk info -e "nodejs-26=26.15.1-r0"', self.workflow)
+
+    def test_glibc_security_fix_is_installed_and_verified_in_the_built_image(self) -> None:
+        # CVE-2026-136270: the 1.112.9 base ships glibc 2.44-r31; the overlay upgrades the four
+        # glibc packages to 2.44-r38 (fixed from 2.44-r34) and the built-image check keeps it closed.
+        packages = (
+            "glibc-2.44=2.44-r38",
+            "ld-linux-2.44=2.44-r38",
+            "libcrypt1-2.44=2.44-r38",
+            "glibc-2.44-locale-posix=2.44-r38",
+        )
+        dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
+        for package in packages:
+            self.assertIn(f"      {package} \\\n", dockerfile)
+        self.assertIn(f"for p in {' '.join(packages)}; do apk info -e \"$p\" || exit 1; done", self.workflow)
+
+    def test_the_built_image_has_no_set_user_id_or_set_group_id_file(self) -> None:
+        self.assertIn('found="$(find / -xdev -type f -perm /6000)" || exit 1;', self.workflow)
 
     def test_hotkey_auth_module_is_in_every_measured_inventory(self) -> None:
         module = "kubetee_gamma_hotkey_auth.py"
@@ -601,7 +619,7 @@ class WorkflowInvariantTests(unittest.TestCase):
                 "typer",
             },
         )
-        self.assertIn("bittensor==11.3.12", requirements)
+        self.assertIn("bittensor==11.3.15", requirements)
         self.assertGreaterEqual(requirements.count("--hash=sha256:"), len(requirement_names))
         self.assertEqual((sdk_directory / "site-path.pth").read_text(encoding="utf-8"), "/opt/kubetee-gamma-sdk\n")
 
@@ -624,7 +642,7 @@ class WorkflowInvariantTests(unittest.TestCase):
         built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
         self.assertIn("import bittensor", built_image_check)
         self.assertIn("import kubetee_gamma_hotkey_auth", built_image_check)
-        self.assertIn("version('bittensor') == '11.3.12'", built_image_check)
+        self.assertIn("version('bittensor') == '11.3.15'", built_image_check)
         self.assertIn("sys.path.index('/app/.venv/lib/python3.13/site-packages')", built_image_check)
         self.assertIn("sys.path.index('/opt/kubetee-gamma-sdk')", built_image_check)
 

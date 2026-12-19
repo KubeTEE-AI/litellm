@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Price provider-invoiced MCP tool calls from the cost the provider reports.
 
 A server opts in with ``mcp_info.mcp_server_cost_info.response_cost_field`` (Firecrawl:

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 import asyncio
 import importlib.util
 import json
@@ -585,6 +587,13 @@ def test_real_litellm_proxy_import_attaches_btauth_and_serves_the_customer_spec(
     helpers.assert_customer_spec(documents["openapi"], "https://llm.kubetee.ai")
     chat = documents["openapi"]["paths"]["/v1/chat/completions"]["post"]["requestBody"]["content"]["application/json"]
     assert {"reasoning_effort", "max_completion_tokens", "model", "messages"} <= set(chat["schema"]["properties"])
+    # The decision routes are documented from LiteLLM's own body and answer models.
+    systemone = documents["openapi"]["paths"]["/v1/systemone"]["post"]
+    systemone_body = systemone["requestBody"]["content"]["application/json"]["schema"]
+    assert {"state", "questions", "model"} <= set(systemone_body["required"])
+    assert systemone["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DecisionsResponse")
+    decisions_body = documents["openapi"]["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]["application/json"]
+    assert {"input", "questions", "model"} <= set(decisions_body["schema"]["required"])
     assert documents["services"]["services"][0] == {
         "type": "openapi",
         "endpoint": "https://llm.kubetee.ai/gamma/openapi.json",

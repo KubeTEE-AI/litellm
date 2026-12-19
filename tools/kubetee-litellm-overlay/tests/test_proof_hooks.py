@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Offline integration test for the two LiteLLM hooks' WIRING.
 
 Stubs `litellm` + `fastapi`, monkeypatches the network/signing seams

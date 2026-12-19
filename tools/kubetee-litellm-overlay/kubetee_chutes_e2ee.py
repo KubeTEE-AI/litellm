@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """End-to-end encryption to Chutes instances for the gateway's Chutes TEE rows.
 
 One setting, ``KUBETEE_CHUTES_E2EE``, three states:

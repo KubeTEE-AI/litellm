@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """A request the fresh-mint limit refuses makes no gateway mint; the proof recipe is the route's.
 
 The 429 that ``async_pre_call_hook`` raises reaches LiteLLM's failure path,

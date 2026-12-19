@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """CI-enforced gates for the SIGNED reference-registry matcher + path fix.
 
 These are the security-critical behaviors of ``kubetee_attestation`` that the

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Trustee EAR / AR4SI appraisal for the KubeTEE attestation bundle.
 
 Standards core (plan ``ear-in-report``): the bundle's ``appraisal`` block

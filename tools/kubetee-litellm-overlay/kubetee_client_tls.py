@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Refuse request parameters that choose how the gateway connects to a model.
 
 LiteLLM hands the root fields of a request body to the provider call as

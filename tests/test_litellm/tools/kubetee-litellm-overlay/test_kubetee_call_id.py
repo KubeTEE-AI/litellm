@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The gateway generates the id of every call; what a client sends as one is ignored.
 
 LiteLLM takes ``litellm_call_id`` from the ``x-litellm-call-id`` request header, and on some

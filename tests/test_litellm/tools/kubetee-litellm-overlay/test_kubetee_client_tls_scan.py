@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Which names in a request change what a backend receives: a scan of the pinned base.
 
 ``kubetee_client_tls`` refuses the names it lists. This file looks for the ones it does not list:
