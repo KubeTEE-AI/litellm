@@ -619,7 +619,7 @@ class WorkflowInvariantTests(unittest.TestCase):
                 "typer",
             },
         )
-        self.assertIn("bittensor==11.3.12", requirements)
+        self.assertIn("bittensor==11.3.15", requirements)
         self.assertGreaterEqual(requirements.count("--hash=sha256:"), len(requirement_names))
         self.assertEqual((sdk_directory / "site-path.pth").read_text(encoding="utf-8"), "/opt/kubetee-gamma-sdk\n")
 
@@ -642,7 +642,7 @@ class WorkflowInvariantTests(unittest.TestCase):
         built_image_check = self.workflow.split("- name: Verify built image and published registry reference", 1)[1]
         self.assertIn("import bittensor", built_image_check)
         self.assertIn("import kubetee_gamma_hotkey_auth", built_image_check)
-        self.assertIn("version('bittensor') == '11.3.12'", built_image_check)
+        self.assertIn("version('bittensor') == '11.3.15'", built_image_check)
         self.assertIn("sys.path.index('/app/.venv/lib/python3.13/site-packages')", built_image_check)
         self.assertIn("sys.path.index('/opt/kubetee-gamma-sdk')", built_image_check)
 
