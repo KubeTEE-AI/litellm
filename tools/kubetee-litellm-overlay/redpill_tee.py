@@ -637,8 +637,91 @@ def stamp_charged_usage_cost(response: object) -> None:
     stamp_litellm_bill_on_usage(response, usage, float(charge))
 
 
+# sayGM caches prompts by itself and refuses a request that carries an Anthropic
+# ``cache_control`` mark with a 400. LiteLLM keeps the marks for an ``openai`` row whose
+# api_base is not on openai.com (``OpenAIGPTConfig._should_preserve_cache_control_for_endpoint``),
+# so ``remove_cache_control_flag_from_messages_and_tools`` never runs for these rows, and its
+# other branch (``prompt_cache_breakpoint``) is refused by sayGM on Claude models. No row setting
+# changes this. On /v1/chat/completions, for a row tagged ``origin=saygm``, the marks are
+# removed from the request before it leaves: on each message, each content part, each tool
+# (and its ``function``), and a top-level ``cache_control``. Nothing else is changed, and the
+# caller's own objects are copied, never edited (another row of a fallback keeps its marks).
+_CACHE_MARK: Final = "cache_control"
+_CHAT_COMPLETIONS_PATH: Final = "/chat/completions"
+
+
+def _row_tags(model_info: object) -> tuple[str, ...]:
+    """The served row's own tags (``litellm_params.tags``), read from the router by row id."""
+    row_id: Final = model_info.get("id") if isinstance(model_info, Mapping) else None
+    if not isinstance(row_id, str) or not row_id:
+        return ()
+    from litellm.proxy import proxy_server
+
+    router: Final = getattr(proxy_server, "llm_router", None)
+    row: Final = router.registry().deployment_dict(row_id) if router is not None else None
+    params: Final = row.get("litellm_params") if isinstance(row, Mapping) else None
+    tags: Final = params.get("tags") if isinstance(params, Mapping) else None
+    return tuple(tag for tag in tags if isinstance(tag, str)) if isinstance(tags, (list, tuple)) else ()
+
+
+def _request_path(kwargs: Mapping[str, object]) -> str:
+    server: Final = kwargs.get("proxy_server_request")
+    url: Final = server.get("url") if isinstance(server, Mapping) else None
+    return urlsplit(url).path if isinstance(url, str) else ""
+
+
+def _unmarked(item: object) -> object:
+    """``item`` without its own ``cache_control`` key (a shallow copy), or ``item`` itself."""
+    if isinstance(item, Mapping) and _CACHE_MARK in item:
+        return {key: value for key, value in item.items() if key != _CACHE_MARK}
+    return item
+
+
+def _message_unmarked(message: object) -> object:
+    message = _unmarked(message)
+    content: Final = message.get("content") if isinstance(message, Mapping) else None
+    if isinstance(content, list) and any(isinstance(part, Mapping) and _CACHE_MARK in part for part in content):
+        message = {**message, "content": [_unmarked(part) for part in content]}
+    return message
+
+
+def _tool_unmarked(tool: object) -> object:
+    tool = _unmarked(tool)
+    function: Final = tool.get("function") if isinstance(tool, Mapping) else None
+    if isinstance(function, Mapping) and _CACHE_MARK in function:
+        tool = {**tool, "function": _unmarked(function)}
+    return tool
+
+
+def saygm_chat_without_cache_marks(kwargs: Mapping[str, object], call_type: object) -> dict[str, object] | None:
+    """The provider call's kwargs without cache marks, for a sayGM row on chat completions; else None."""
+    if getattr(call_type, "value", call_type) not in ("acompletion", "completion"):
+        return None
+    if not _request_path(kwargs).endswith(_CHAT_COMPLETIONS_PATH):
+        return None
+    if SAYGM.origin_tag not in _row_tags(kwargs.get("model_info")):
+        return None
+    messages: Final = kwargs.get("messages")
+    tools: Final = kwargs.get("tools")
+    changed: dict[str, object] = {}
+    if isinstance(messages, list):
+        sent = [_message_unmarked(message) for message in messages]
+        if any(a is not b for a, b in zip(sent, messages)):
+            changed["messages"] = sent
+    if isinstance(tools, list):
+        sent_tools = [_tool_unmarked(tool) for tool in tools]
+        if any(a is not b for a, b in zip(sent_tools, tools)):
+            changed["tools"] = sent_tools
+    if not changed and _CACHE_MARK not in kwargs:
+        return None
+    out: Final = {key: value for key, value in kwargs.items() if key != _CACHE_MARK}
+    out.update(changed)
+    return out
+
+
 class RedPillTee(CustomLogger):
-    """Applying the public-PKI transport at callback load, and returning the charge as ``usage.cost``."""
+    """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost``, and removing
+    cache marks from a sayGM row's chat completions call."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -647,6 +730,16 @@ class RedPillTee(CustomLogger):
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
         stamp_charged_usage_cost(response)
         return response
+
+    async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
+        """Cache marks removed from a sayGM row's chat completions call (``saygm_chat_without_cache_marks``)."""
+        try:
+            return saygm_chat_without_cache_marks(kwargs, call_type)
+        except Exception:  # noqa: BLE001  # never fail a call over this; it leaves as before
+            import logging
+
+            logging.getLogger("LiteLLM Proxy").exception("kubetee: sayGM cache-mark removal skipped")
+            return None
 
     async def async_post_call_response_headers_hook(
         self, data: dict, user_api_key_dict: Any, response: Any,
