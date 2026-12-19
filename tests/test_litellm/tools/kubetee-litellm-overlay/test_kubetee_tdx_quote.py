@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """TDX quote verification through the pinned library, on quotes two backends served through the gateway.
 
 The fixtures are backend evidence as a client of the staging gateway received it on 2026-12-17, and the

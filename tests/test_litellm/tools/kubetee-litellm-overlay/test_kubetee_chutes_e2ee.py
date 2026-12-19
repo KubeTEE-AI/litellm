@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Chutes end-to-end encryption (kubetee_chutes_e2ee): off, record and enforce.
 
 The network is a local stand-in for Chutes (chutes_e2ee_support.FakeChutes): the public model list, discovery

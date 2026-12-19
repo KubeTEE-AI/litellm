@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Fail the image build when the SDK install depends on install order.
 
 uv installs wheels in parallel. When two wheels ship the same path with

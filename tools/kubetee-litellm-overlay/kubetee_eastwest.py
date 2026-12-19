@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """East-west mTLS material fetched at container start into container-local scratch.
 
 Plan ``eastwest-keys-strict``: the east-west client key/cert + CA never touch

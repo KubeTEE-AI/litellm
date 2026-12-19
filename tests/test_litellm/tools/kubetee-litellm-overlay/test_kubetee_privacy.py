@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Privacy invariants: no request or response content in spend-log rows or exporting callbacks.
 
 The patches are installed the way sitecustomize installs them, before LiteLLM is

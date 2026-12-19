@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Backend evidence verification and connection key pinning for KubeTEE-hosted backends.
 
 One setting, ``KUBETEE_BACKEND_PIN`` = ``off`` (default) | ``report`` | ``enforce``.

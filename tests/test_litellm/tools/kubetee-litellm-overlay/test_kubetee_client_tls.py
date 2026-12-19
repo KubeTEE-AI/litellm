@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """A request cannot choose how the gateway connects to a model (kubetee_client_tls).
 
 The proxy tests send requests through the real proxy app and router to a local backend and read

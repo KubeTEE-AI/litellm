@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Privacy invariants of the confidential gateway, enforced by measured code.
 
 The gateway's Postgres (spend logs) and Redis run outside the confidential

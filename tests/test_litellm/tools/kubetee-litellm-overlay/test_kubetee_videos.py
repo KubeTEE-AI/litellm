@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Video create on the proxy: deployment pricing is billed, repeated input_references are sent as files;
 the download keeps the headers the gateway set.
 

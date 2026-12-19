@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Fail-closed RFC 9261 response headers for the KubeTEE gateway overlay."""
 
 from __future__ import annotations

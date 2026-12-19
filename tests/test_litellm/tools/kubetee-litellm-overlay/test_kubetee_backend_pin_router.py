@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The backend pin on the real request path: upstream's ``Router`` and HTTP clients, only the network replaced.
 
 Each case sends a request through ``Router`` (the Rust router core, LiteLLM's own handlers and HTTP clients,

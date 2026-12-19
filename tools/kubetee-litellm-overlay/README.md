@@ -297,3 +297,7 @@ done
 4. Update `nim/eastwest/kubetee_attestation.py` (and `kubetee_binding.py`) in the root repo to match
    (source-of-truth sync), and the Fleet values if registration changed.
 5. Update the policy allowlist if the image tag changed (see above).
+
+## Licence
+
+Copyright (c) 2026 KubeTEE AI LTD. This directory and its tests (`tests/test_litellm/tools/kubetee-litellm-overlay/`) are source-available under the [PolyForm Shield License 1.0.0](LICENSE) from 2026-12-19: any purpose is permitted except providing a product that competes with it, as the licence defines. Versions published before that date remain under the MIT terms of this fork's top-level `LICENSE`. The rest of this repository is upstream LiteLLM under its own licence. It is not an open-source licence.

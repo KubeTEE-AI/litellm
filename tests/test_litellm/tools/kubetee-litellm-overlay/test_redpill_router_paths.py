@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The public-upstream row policy on every path that puts a deployment into the router.
 
 The proxy loads its database rows with ``Router.apply(ChangeSet(upsert=[...]))``
