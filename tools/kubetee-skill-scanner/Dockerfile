@@ -47,7 +47,7 @@ RUN python - <<'PY'
 import hashlib
 from pathlib import Path
 
-wheels = tuple(Path("/opt/uv-cache").rglob("skillspector-2.13.9-*.whl"))
+wheels = tuple(Path("/opt/uv-cache").rglob("skillspector-2.14.0-*.whl"))
 if len(wheels) != 1:
     raise RuntimeError(f"Expected one SkillSpector wheel, found {wheels}")
 wheel = wheels[0]
