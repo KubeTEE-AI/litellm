@@ -60,6 +60,7 @@ def _load(name: str, path: Path) -> ModuleType:
 
 
 check_install: Final = _load("kubetee_check_install", _OVERLAY / "gamma_hotkey_sdk" / "check_install.py")
+check_apk_pins: Final = _load("kubetee_check_apk_pins", _OVERLAY / "apk_pins" / "check_apk_pins.py")
 oci_diff: Final = _load("kubetee_oci_diff", _REPO_ROOT / ".github" / "scripts" / "kubetee_oci_diff.py")
 
 
@@ -123,8 +124,38 @@ class DockerfileTests(unittest.TestCase):
             source = re.search(r"from=([^,]+)", mount).group(1)
             self.assertRegex(source, r"^ghcr\.io/astral-sh/uv:[0-9.]+@sha256:[0-9a-f]{64}$")
 
-    def test_the_only_run_step_is_the_hash_locked_install(self) -> None:
+    def test_the_apk_step_installs_only_pinned_packages_and_checks_their_checksums(self) -> None:
         runs = self._all("RUN")
+        apk_steps = [run for run in runs if "apk " in run]
+        self.assertEqual(len(apk_steps), 1, apk_steps)
+        step = apk_steps[0]
+        self.assertEqual(runs.index(step), 0, "the package upgrade runs before the wheel install")
+        self.assertIn("apk add --no-cache ", step)
+        added = step.split("apk add --no-cache ", 1)[1].split(" && ", 1)[0].split()
+        self.assertGreater(len(added), 0)
+        # Every package names an exact version; nothing floats to "latest".
+        for package in added:
+            self.assertRegex(package, r"^[a-z0-9.+_-]+=[0-9][0-9a-z._+-]*-r[0-9]+$", package)
+        # The checksum check covers exactly the packages added, at the same versions.
+        self.assertIn(
+            "--mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/kubetee-check-apk-pins.py",
+            step,
+        )
+        check = step.split(
+            "/app/.venv/bin/python -I -B /usr/local/bin/kubetee-check-apk-pins.py /usr/lib/apk/db/installed ", 1
+        )
+        self.assertEqual(len(check), 2, "the checksum check runs after apk add")
+        pins = check[1].split()
+        self.assertEqual(sorted("=".join(check_apk_pins.parse_pin(pin)[:2]) for pin in pins), sorted(added))
+        for pin in pins:
+            self.assertRegex(check_apk_pins.parse_pin(pin)[2], r"^Q1[A-Za-z0-9+/]{27}=$", pin)
+        # ldconfig's aux-cache records inodes and times and differs on every run.
+        self.assertIn("rm -f /var/cache/ldconfig/aux-cache", step)
+        for word in ("apk upgrade", "apk update", "curl", "wget", "date"):
+            self.assertNotIn(word, step)
+
+    def test_the_other_run_step_is_the_hash_locked_install(self) -> None:
+        runs = [run for run in self._all("RUN") if "apk " not in run]
         self.assertEqual(len(runs), 1, runs)
         install = runs[0]
         self.assertIn("uv pip install --target /opt/kubetee-gamma-sdk", install)
@@ -628,6 +659,59 @@ class BuildScriptRunTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 1)
         self.assertIn("run it from a git clone", done.stderr)
+
+
+class CheckApkPinsTests(unittest.TestCase):
+    DATABASE = (
+        "C:Q1aaaaaaaaaaaaaaaaaaaaaaaaaaaa=\nP:glibc-2.44\nV:2.44-r38\nA:x86_64\n\n"
+        "C:Q1bbbbbbbbbbbbbbbbbbbbbbbbbbbb=\nP:glibc-2.44-locale-posix\nV:2.44-r38\nA:x86_64\n\n"
+    )
+
+    def _run(self, *pins: str) -> tuple[int, str, str]:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        database = Path(directory.name) / "installed"
+        database.write_text(self.DATABASE, encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = check_apk_pins.main(["check_apk_pins.py", str(database), *pins])
+        return status, out.getvalue(), err.getvalue()
+
+    def test_matching_pins_pass(self) -> None:
+        status, out, _ = self._run(
+            "glibc-2.44=2.44-r38=Q1aaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+            "glibc-2.44-locale-posix=2.44-r38=Q1bbbbbbbbbbbbbbbbbbbbbbbbbbbb=",
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("apk pin ok: glibc-2.44 2.44-r38", out)
+
+    def test_a_package_name_is_matched_exactly(self) -> None:
+        # glibc-2.44 must not be satisfied by the glibc-2.44-locale-posix record.
+        records = check_apk_pins.installed(self.DATABASE)
+        self.assertEqual(
+            check_apk_pins.mismatches(records, [("glibc-2.44-locale", "2.44-r38", "Q1x")]),
+            ["glibc-2.44-locale: 0 installed records, expected 1"],
+        )
+
+    def test_another_checksum_fails(self) -> None:
+        status, _, err = self._run("glibc-2.44=2.44-r38=Q1cccccccccccccccccccccccccccc=")
+        self.assertEqual(status, 1)
+        self.assertIn("glibc-2.44: installed 2.44-r38 Q1aaaaaaaaaaaaaaaaaaaaaaaaaaaa=", err)
+
+    def test_another_version_fails(self) -> None:
+        status, _, err = self._run("glibc-2.44=2.44-r31=Q1aaaaaaaaaaaaaaaaaaaaaaaaaaaa=")
+        self.assertEqual(status, 1)
+        self.assertIn("pinned 2.44-r31", err)
+
+    def test_a_missing_package_fails(self) -> None:
+        status, _, err = self._run("ld-linux-2.44=2.44-r38=Q1dddddddddddddddddddddddddddd=")
+        self.assertEqual(status, 1)
+        self.assertIn("ld-linux-2.44: 0 installed records", err)
+
+    def test_wrong_usage_fails(self) -> None:
+        self.assertEqual(self._run()[0], 2)
+        self.assertEqual(self._run("glibc-2.44=2.44-r38")[0], 2)
+        self.assertEqual(self._run("glibc-2.44=2.44-r38=sha256:abc")[0], 2)
 
 
 class CheckInstallTests(unittest.TestCase):

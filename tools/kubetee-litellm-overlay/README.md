@@ -133,8 +133,9 @@ You need:
   architecture Docker needs emulation for it;
 - `cosign` 3.0.5 or later, to read the source commit from the signed
   provenance;
-- network access to GHCR, Docker Hub and PyPI, which must still serve the
-  pinned inputs listed below.
+- network access to GHCR, Docker Hub, PyPI and the wolfi package repositories
+  (`packages.wolfi.dev`, `apk.cgr.dev`), which must still serve the pinned
+  inputs listed below.
 
 ```bash
 # The released image as tag@sha256, from the signed measurements document.
@@ -193,8 +194,10 @@ what the script fixes so that the machine adds nothing:
   signature and provenance from cosign in the workflow.
 
 The Dockerfile does its part: every `COPY` sets the file mode, `uv` leaves no
-cache in the layer, and no path is left whose content depends on the order
-the wheels install in.
+cache in the layer, no path is left whose content depends on the order
+the wheels install in, and the `apk` step installs exact package versions,
+checks their checksums and removes ldconfig's `aux-cache` (inode numbers and
+times, different on every run).
 
 These are the inputs the build downloads, each pinned in the commit:
 
@@ -204,10 +207,11 @@ These are the inputs the build downloads, each pinned in the commit:
 | `uv` binary, `ghcr.io/astral-sh/uv` | tag and digest, in the Dockerfile | GHCR |
 | BuildKit, `moby/buildkit` | tag and digest, in `build-image.sh` | Docker Hub |
 | Wheels | SHA-256 of each file, in `gamma_hotkey_sdk/requirements.txt` and `backend_pin/requirements.txt` | PyPI |
+| wolfi packages (glibc 2.44, for CVE-2026-136270) | version and APKINDEX checksum, in the Dockerfile's `apk` step, checked by `apk_pins/check_apk_pins.py` after apk has verified the wolfi signature | `packages.wolfi.dev`, `apk.cgr.dev` |
 
 Nothing in the build reads the clock or an input that is not in this table,
 so the date of a rebuild does not change the result: a rebuild months later
-gives the same digest for as long as those four are still served. When one of
+gives the same digest for as long as those five are still served. When one of
 them has been withdrawn the build fails; it does not give another image. The
 equal digest has been checked on `linux/amd64` in CI and on an arm64 Mac
 under emulation, in the days after the commit. A rebuild long after a release

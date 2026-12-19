@@ -47,6 +47,29 @@ USER root
 # apk backports are gone. Re-adding them would pin older releases than the base
 # has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 
+# CVE-2026-136270 (glibc): the 1.112.9 base ships glibc-2.44, ld-linux-2.44,
+# libcrypt1-2.44 and glibc-2.44-locale-posix at 2.44-r31; the fix is in 2.44-r34.
+# They are upgraded together to 2.44-r38, the newest release in wolfi. apk
+# verifies each package with the image's own wolfi signing keys; then
+# apk_pins/check_apk_pins.py requires each installed package to carry the
+# APKINDEX checksum pinned here, so a rebuild installs these exact files or
+# fails. ldconfig's aux-cache (inode numbers and times, different on every
+# run) is removed: ldconfig rebuilds it when needed, and /etc/ld.so.cache,
+# which the loader reads, comes out the same on every run. Drop this step when
+# the base ships 2.44-r34 or later.
+RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/kubetee-check-apk-pins.py \
+    apk add --no-cache \
+      glibc-2.44=2.44-r38 \
+      ld-linux-2.44=2.44-r38 \
+      libcrypt1-2.44=2.44-r38 \
+      glibc-2.44-locale-posix=2.44-r38 \
+    && rm -f /var/cache/ldconfig/aux-cache \
+    && /app/.venv/bin/python -I -B /usr/local/bin/kubetee-check-apk-pins.py /usr/lib/apk/db/installed \
+      glibc-2.44=2.44-r38=Q1gaASE+pxPFLYin/D1l/hxcteDZ0= \
+      ld-linux-2.44=2.44-r38=Q1gixSvrxQs27qaDIrc5h+pDaKPr4= \
+      libcrypt1-2.44=2.44-r38=Q1+5s+/nw1Ajkq4aDbekL/p1LWJgo= \
+      glibc-2.44-locale-posix=2.44-r38=Q1DwDN9G8IvoyPE87kgRQUOeK9B8k=
+
 # The Gamma SDK target holds only closure packages absent from this exact base.
 # Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter
 # startup, preserving inherited versions. This adds imports, not middleware wiring.
