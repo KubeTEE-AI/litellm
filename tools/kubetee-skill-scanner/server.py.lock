@@ -15,7 +15,7 @@ exclude-newer = "2026-12-07T00:00:00Z"
 requirements = [
     { name = "fastapi", specifier = "==0.162.0" },
     { name = "python-multipart", specifier = "==0.0.33" },
-    { name = "skillspector", git = "https://github.com/NVIDIA/skillspector.git?rev=9af01233e8f77a83c230829787e243e56d5c24e7" },
+    { name = "skillspector", git = "https://github.com/NVIDIA/skillspector.git?rev=507556b02a3025923859f9e6bc3b539d46ef8c4e" },
     { name = "uvicorn", specifier = "==0.54.0" },
 ]
 build-constraints = [
@@ -1497,8 +1497,8 @@ wheels = [
 
 [[package]]
 name = "skillspector"
-version = "2.13.9"
-source = { git = "https://github.com/NVIDIA/skillspector.git?rev=9af01233e8f77a83c230829787e243e56d5c24e7#9af01233e8f77a83c230829787e243e56d5c24e7" }
+version = "2.14.0"
+source = { git = "https://github.com/NVIDIA/skillspector.git?rev=507556b02a3025923859f9e6bc3b539d46ef8c4e#507556b02a3025923859f9e6bc3b539d46ef8c4e" }
 dependencies = [
     { name = "boto3" },
     { name = "google-auth", extra = ["requests"] },
