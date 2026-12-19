@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """CI-enforced gates for SNP cert-chain delivery (VCEK + ASK/ARK via AMD KDS).
 
 Root cause this pins: CoCo's AA returns an EMPTY ``cert_chain`` on our guests

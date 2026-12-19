@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Test doubles for the Chutes E2EE overlay tests: an instance, the relay with its nonces, and signed evidence.
 
 Everything here follows the layout Chutes documents and implements (see ``kubetee_chutes_e2ee``'s docstring).

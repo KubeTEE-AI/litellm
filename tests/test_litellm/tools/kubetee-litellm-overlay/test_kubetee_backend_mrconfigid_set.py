@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Per-backend accepted MRCONFIGIDs (KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS).
 
 The backend gate in ``kubetee_attestation`` accepts, for a backend named in

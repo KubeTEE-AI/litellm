@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Client-facing error text without backend internals; the reason a client needs stays.
 
 LiteLLM passes a backend's error text through to the client almost verbatim, and

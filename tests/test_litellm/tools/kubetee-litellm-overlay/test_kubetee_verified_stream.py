@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """A verification stream never switches provider mid-stream, through the real router.
 
 Each case streams through upstream's ``Router`` (the Rust router core). The KubeTEE-hosted rows

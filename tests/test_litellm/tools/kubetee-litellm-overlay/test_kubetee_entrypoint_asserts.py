@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """kubetee-entrypoint.sh's patch assertions, run the way the image runs them.
 
 Each ``assert_installed`` line of the entrypoint runs verbatim in a fresh

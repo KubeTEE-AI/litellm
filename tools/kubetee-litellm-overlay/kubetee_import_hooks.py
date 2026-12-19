@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Run callbacks on a module right after it executes, before any importer binds its names.
 
 Shared by the overlay's import-time patches (kubetee_code_guard,

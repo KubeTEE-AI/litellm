@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Writes wire-vectors.json. Not a test and not run in CI: kept so the vectors can be made again.
 
 Needs pqcrypto 0.4.0 (PQClean ML-KEM-768, the library Chutes' own client uses), kyber-py 1.2.0 and

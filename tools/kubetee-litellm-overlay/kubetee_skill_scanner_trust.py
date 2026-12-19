@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Reach the Skills Hub scanner over east-west mutual TLS 1.3.
 
 Upstream's scan client (``litellm.proxy.discovery_endpoints.skill_scanning``)
