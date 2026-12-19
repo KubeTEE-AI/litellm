@@ -201,6 +201,30 @@ def _validate_nonce(nonce: str | None) -> str | None:
     return nonce.lower()
 
 
+# A present but malformed X-KubeTEE-Nonce is refused before any backend is
+# called (async_pre_call_hook): a normal answer with only an error header let a
+# client believe it had received request-bound evidence. An empty value is
+# malformed. Upper-case hex stays accepted (normalized to lower case), as does
+# surrounding whitespace, as before.
+INVALID_NONCE_CODE: Final = "kubetee_invalid_nonce"
+INVALID_NONCE_MESSAGE: Final = (
+    "X-KubeTEE-Nonce must be exactly 64 hexadecimal characters (32 bytes, hex-encoded). "
+    "Send a valid nonce, or leave the header out to get an answer without request-bound evidence."
+)
+
+
+def invalid_nonce_error() -> dict[str, Any]:
+    """The OpenAI-style 400 body for a malformed X-KubeTEE-Nonce."""
+    return {
+        "error": {
+            "message": INVALID_NONCE_MESSAGE,
+            "type": "invalid_request_error",
+            "param": "X-KubeTEE-Nonce",
+            "code": INVALID_NONCE_CODE,
+        }
+    }
+
+
 def _load_serving_key():
     """The serving key, or None. cert-manager litellm-tls (RS256) by
     default; an EC P-256 override via KUBETEE_TLS_KEY signs ES256."""
@@ -2553,8 +2577,8 @@ def _is_verification_request(request: Any) -> bool:
     """Whether the response hook attaches verification for this request.
 
     Mirrors async_post_call_response_headers_hook: a malformed X-KubeTEE-Nonce
-    gets only an error header (no backend labels, no proof), so it is not a
-    verification request; a valid nonce or a non-empty X-KubeTEE-Proof is.
+    is refused before the call (async_pre_call_hook) and is not a verification
+    request; a valid nonce or a non-empty X-KubeTEE-Proof is.
     """
     headers = _router_request_headers(request)
     if not headers:
@@ -2773,17 +2797,27 @@ class KubeTEEAttestationLogger(CustomLogger):
         zero external docs to recover). X-KubeTEE-Proof (proof-of-inference) is
         NOT rate-limited and passes through untouched.
 
-        Returns None to allow; raises HTTPException(429) to reject BEFORE the
-        model runs (LiteLLM renders `detail` as the JSON body).
+        A present but malformed X-KubeTEE-Nonce (an empty value included) is
+        refused first with a 400 (`invalid_nonce_error`), on every route that
+        runs this hook, streaming included: the client must not take a normal
+        answer for one that carries request-bound evidence.
+
+        Returns None to allow; raises HTTPException(400 or 429) to reject BEFORE
+        the model runs (LiteLLM renders `detail` as the JSON body).
         """
         headers = _pre_call_request_headers(data)
         raw_nonce = _request_header(headers, _NONCE_HEADER)
         if raw_nonce is None:
             return None  # no fresh mint requested — nothing to rate-limit
-        # Malformed nonce is handled (and reported) on the response path; do not
-        # consume a rate-limit permit here for a request that will be rejected.
         if _validate_nonce(raw_nonce) is None:
-            return None
+            # Present but malformed (empty included): refused here, before any
+            # backend is called and before a rate-limit permit is taken. No
+            # model runs, so nothing is charged.
+            from fastapi import HTTPException
+
+            refusal = HTTPException(status_code=400, detail=invalid_nonce_error())
+            refusal.param = "X-KubeTEE-Nonce"  # read into the OpenAI error's `param`
+            raise refusal
 
         # Per-key (a virtual key when present; else the bearer token).
         key_id = (
