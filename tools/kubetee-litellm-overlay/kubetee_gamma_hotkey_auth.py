@@ -945,12 +945,181 @@ _MESSAGES_BODY = {
         }
     ),
 }
-# (path, method, operationId, summary, tag, served by native LiteLLM)
+_MODEL_FIELD = {"type": "string", "description": "Model id, as listed by listModels and in pricing.json."}
+_BINARY = {"type": "string", "format": "binary"}
+_MEDIA_REFERENCE = {
+    "description": "A reference: an object such as {\"image_url\": \"https://...\"} (or video_url, audio_url),"
+    " or a base64 data URL. Repeat the field for several references, in order.",
+}
+_IMAGES_RESPONSE = {
+    "type": "object",
+    "required": ["data"],
+    "properties": {
+        "created": {"type": "integer"},
+        "data": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "b64_json": {"type": "string", "description": "The image, base64-encoded (PNG or JPEG)."},
+                    "url": {"type": "string"},
+                    "revised_prompt": {"type": "string"},
+                },
+            },
+        },
+        "usage": {"type": "object"},
+    },
+}
+_VIDEO_OBJECT = {
+    "type": "object",
+    "description": "A video job (OpenAI Videos API object).",
+    "required": ["id", "object", "status"],
+    "properties": {
+        "id": {"type": "string", "description": "Job id. Keep it: jobs cannot be listed."},
+        "object": {"type": "string", "const": "video"},
+        "status": {"type": "string", "description": "queued, then in_progress, then completed or failed."},
+        "model": {"type": ["string", "null"]},
+        "seconds": {"type": ["string", "null"], "description": "The billed length, in seconds."},
+        "size": {"type": ["string", "null"]},
+        "progress": {"type": ["integer", "null"]},
+        "created_at": {"type": ["integer", "null"], "description": "Unix time."},
+        "completed_at": {"type": ["integer", "null"], "description": "Unix time."},
+        "expires_at": {
+            "type": ["integer", "null"],
+            "description": "Unix time after which the result can no longer be downloaded.",
+        },
+        "error": {"type": ["object", "null"]},
+    },
+}
+_VIDEO_ID = {
+    "name": "video_id",
+    "in": "path",
+    "required": True,
+    "description": "The id createVideo returned.",
+    "schema": {"type": "string"},
+}
+_NOT_FOUND = {"description": "Unknown or expired video id", "content": _json_content({"type": "object"})}
+# Inference routes native LiteLLM serves but documents without a usable body or answer: the customer spec
+# writes them here, from what the gateway accepts (the video fields are the ones kubetee_videos reads).
+_MEDIA_OPERATIONS: dict[tuple[str, str], dict[str, Any]] = {
+    ("/v1/images/generations", "post"): {
+        "description": "Generate images from a text prompt (OpenAI Images API). Billed per image.",
+        "requestBody": {
+            "required": True,
+            "content": _json_content(
+                {
+                    "type": "object",
+                    "required": ["model", "prompt"],
+                    "properties": {
+                        "model": _MODEL_FIELD,
+                        "prompt": {"type": "string"},
+                        "n": {"type": "integer", "minimum": 1, "description": "Number of images."},
+                        "size": {"type": "string", "description": "WIDTHxHEIGHT.", "example": "1024x1024"},
+                    },
+                    "additionalProperties": True,
+                }
+            ),
+        },
+        "responses": {"200": {"description": "The images", "content": _json_content(_IMAGES_RESPONSE)}},
+    },
+    ("/v1/images/edits", "post"): {
+        "description": "Edit one or more input images from a text prompt (OpenAI Images API). Billed per image.",
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["model", "prompt", "image"],
+                        "properties": {
+                            "model": _MODEL_FIELD,
+                            "prompt": {"type": "string"},
+                            "image": {
+                                "description": "Input image file (PNG, JPEG or WebP). Repeat the part for several.",
+                                "anyOf": [_BINARY, {"type": "array", "items": _BINARY}],
+                            },
+                            "n": {"type": "integer", "minimum": 1, "description": "Number of images."},
+                            "size": {"type": "string", "description": "WIDTHxHEIGHT."},
+                        },
+                    }
+                }
+            },
+        },
+        "responses": {"200": {"description": "The images", "content": _json_content(_IMAGES_RESPONSE)}},
+    },
+    ("/v1/videos", "post"): {
+        "description": "Create a video job (OpenAI Videos API, multipart form). The job is billed per requested"
+        " second when it is accepted. Poll getVideo until it is completed, then download it with"
+        " downloadVideo. A text-to-video request names aspect_ratio; a request with references takes the"
+        " task from them.",
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["model", "prompt", "seconds"],
+                        "properties": {
+                            "model": _MODEL_FIELD,
+                            "prompt": {"type": "string"},
+                            "seconds": {
+                                "type": "string",
+                                "pattern": "^[0-9]+$",
+                                "description": "Length in whole seconds; this is the billed length.",
+                                "example": "6",
+                            },
+                            "aspect_ratio": {"type": "string", "example": "16:9"},
+                            "size": {"type": "string", "description": "Output size, WIDTHxHEIGHT."},
+                            "input_reference": {**_BINARY, "description": "One reference file."},
+                            "input_references": {
+                                "type": "array",
+                                "items": _BINARY,
+                                "description": "Several reference files (images, video, audio): repeat the part"
+                                " once per file, in order.",
+                            },
+                            "image_reference": _MEDIA_REFERENCE,
+                            "video_reference": _MEDIA_REFERENCE,
+                            "audio_reference": _MEDIA_REFERENCE,
+                            "extra_params": {
+                                "type": "string",
+                                "description": "JSON object of model options, for example {\"task\": \"ref2va\"}.",
+                            },
+                        },
+                    }
+                }
+            },
+        },
+        "responses": {"200": {"description": "The job, queued", "content": _json_content(_VIDEO_OBJECT)}},
+    },
+    ("/v1/videos/{video_id}", "get"): {
+        "description": "Read a video job's status.",
+        "parameters": [_VIDEO_ID],
+        "responses": {"200": {"description": "The job", "content": _json_content(_VIDEO_OBJECT)}, "404": _NOT_FOUND},
+    },
+    ("/v1/videos/{video_id}/content", "get"): {
+        "description": "Download a completed video (MP4) before expires_at.",
+        "parameters": [_VIDEO_ID],
+        "responses": {
+            "200": {"description": "The video", "content": {"video/mp4": {"schema": _BINARY}}},
+            "404": _NOT_FOUND,
+        },
+    },
+}
+# (path, method, operationId, summary, tag, documented from native LiteLLM's own spec). Every route here is
+# served by native LiteLLM except /key/* and /gamma/balance; the others are written in _KEY_OPERATIONS and
+# _MEDIA_OPERATIONS.
 CUSTOMER_OPERATIONS: tuple[tuple[str, str, str, str, str, bool], ...] = (
     ("/v1/chat/completions", "post", "createChatCompletion", "Chat with a model (OpenAI API)", "inference", True),
     ("/v1/responses", "post", "createResponse", "Create a model response (OpenAI Responses API)", "inference", True),
     ("/v1/messages", "post", "createMessage", "Create a message (Anthropic Messages API)", "inference", True),
     ("/v1/embeddings", "post", "createEmbedding", "Create embeddings", "inference", True),
+    ("/v1/systemone", "post", "createSystemOneDecision", "Ask a decision model named questions", "decisions", True),
+    ("/v1/decisions", "post", "createDecision", "Ask a decision model a list of questions", "decisions", True),
+    ("/v1/images/generations", "post", "createImage", "Generate images", "images", False),
+    ("/v1/images/edits", "post", "editImage", "Edit images", "images", False),
+    ("/v1/videos", "post", "createVideo", "Create a video job", "videos", False),
+    ("/v1/videos/{video_id}", "get", "getVideo", "Read a video job", "videos", False),
+    ("/v1/videos/{video_id}/content", "get", "downloadVideo", "Download a video", "videos", False),
     ("/v1/models", "get", "listModels", "List the models you can use", "inference", True),
     ("/key/generate", "post", "generateKey", "Create an sk- key for an agent or app", "keys", False),
     ("/key/list", "get", "listKeys", "List your keys", "keys", False),
@@ -966,6 +1135,9 @@ CUSTOMER_OPERATIONS: tuple[tuple[str, str, str, str, str, bool], ...] = (
 SERVICE_KEY_OPERATIONS: Mapping[str, str] = {"create": "generateKey", "list": "listKeys", "revoke": "deleteKey"}
 _TAGS = [
     {"name": "inference", "description": "OpenAI- and Anthropic-compatible model APIs, paid from your gamma balance."},
+    {"name": "decisions", "description": "Decision models: calibrated yes/no, choice and score answers."},
+    {"name": "images", "description": "Image generation and editing (OpenAI Images API)."},
+    {"name": "videos", "description": "Video generation jobs: create, poll, download (OpenAI Videos API)."},
     {"name": "keys", "description": "Manage the sk- keys of your hotkey for agents that take only an API key."},
     {"name": "balance", "description": "Read your prepaid gamma balance."},
 ]
@@ -1126,6 +1298,21 @@ def _drop_refused_body_fields(
                 strip(media.get("schema"), set())
 
 
+_INFO_DESCRIPTION = (
+    "Confidential AI inference in a TEE on Bittensor subnet 90, paid with gamma: chat, embeddings, decisions,"
+    " image and video generation. Sign every request with btauth/1. Agents that take only an API key use an"
+    " sk- key from generateKey (Authorization: Bearer sk-...) on the same operations.\n\n"
+    "Evidence (optional request headers on model requests):\n"
+    "- X-KubeTEE-Nonce: exactly 64 hex characters. The response carries the gateway's fresh attestation evidence"
+    " bound to that nonce (X-KubeTEE-* response headers). Fresh evidence is rate-limited per key; a nonce of"
+    " another form returns X-KubeTEE-Attestation-Error and no evidence.\n"
+    "- X-KubeTEE-Proof: 1, or 64 hex characters (your nonce as the anchor). The response carries a signed proof"
+    " of inference (X-KubeTEE-Proof-* headers) on chat, messages and the decision routes; other routes answer"
+    " X-KubeTEE-Proof-Error.\n"
+    "GET /v1/attestation?nonce=<64 hex> returns the same gateway evidence without a request."
+)
+
+
 def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> dict[str, Any]:
     """Filter LiteLLM's own OpenAPI spec to the customer operations, signed with btauth/1."""
     native_paths = native.get("paths")
@@ -1152,6 +1339,10 @@ def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> d
             operation["responses"] = {
                 "200": copy.deepcopy(source.get("responses", {}).get("200", {"description": "OK"}))
             }
+        elif (path, method) in _MEDIA_OPERATIONS:
+            if not isinstance(native_paths.get(path, {}).get(method), Mapping):
+                raise ValueError(f"native OpenAPI spec has no {method.upper()} {path}")
+            operation = copy.deepcopy(_MEDIA_OPERATIONS[(path, method)])
         else:
             operation = copy.deepcopy(_KEY_OPERATIONS[(path, method)])
         operation["operationId"] = operation_id
@@ -1200,8 +1391,7 @@ def build_customer_openapi(native: Mapping[str, Any], public_base_url: str) -> d
         "info": {
             "title": "KubeTEE",
             "version": str(info.get("version", "1")) if isinstance(info, Mapping) else "1",
-            "description": "Confidential AI inference on Bittensor subnet 90, paid with gamma. Sign every request"
-            " with btauth/1. Agents that take only an API key use an sk- key from generateKey.",
+            "description": _INFO_DESCRIPTION,
         },
         "servers": [{"url": public_base_url}],
         "tags": copy.deepcopy(_TAGS),
@@ -1216,7 +1406,8 @@ def build_services_document(public_base_url: str, netuid: int, receiver_hotkey: 
         "version": 1,
         "name": "KubeTEE",
         "description": "Confidential AI inference in trusted execution environments: OpenAI- and"
-        " Anthropic-compatible APIs and an MCP gateway, paid with gamma.",
+        " Anthropic-compatible APIs for chat and embeddings, decision models, image and video generation, and"
+        " an MCP gateway, paid with gamma.",
         "publishers": [{"netuid": netuid, "hotkey": receiver_hotkey}],
         "services": [
             {"type": "openapi", "endpoint": f"{public_base_url}{_OPENAPI_PATH}"},
@@ -1298,8 +1489,10 @@ def build_pricing_document(public_base_url: str, hubs: Mapping[str, Any]) -> dic
         "version": 1,
         "currency": "USD",
         "description": "Charged to the prepaid gamma credit of the hotkey that signs the request. Models are"
-        " priced per token of the deployment that served the request (cache_read_input_token_cost applies to"
-        " cached prompt tokens). MCP tools are priced per call or metered from the tool result.",
+        " priced by the deployment that served the request, in the units its usd_per_token fields name: per"
+        " token (cache_read_input_token_cost applies to cached prompt tokens), per image"
+        " (output_cost_per_image) or per second of video (output_cost_per_video_per_second). MCP tools are"
+        " priced per call or metered from the tool result.",
         "models": models,
         "mcp_servers": mcp_servers,
         "skills": skills,
