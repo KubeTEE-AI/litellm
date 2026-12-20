@@ -162,6 +162,9 @@ spec() {
         # The real image dispatch and router; every Chutes answer comes from a mock transport.
         test_kubetee_chutes_image.py)
           NET=off ;;
+        # Real proxy app, router and image dispatch billing the Chutes image rows; Chutes is a mock transport.
+        test_kubetee_chutes_image_billing.py)
+          NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;

@@ -27,6 +27,15 @@ A row served by it:
 - tags ``origin=chutes`` and ``tee``, plus the forwarded-row contract every Chutes row carries;
   ``redpill_tee.validate_public_upstream_deployment`` checks it on every write and router build
   (``validate_row_endpoint`` holds the image-specific part).
+- ``output_cost_per_image`` in ``litellm_params``: the price of one image (Chutes' price for the
+  chute). The image routes read a deployment's price from the call's parameters
+  (``CustomPricingLiteLLMParams``); the admin API drops pricing keys from ``model_info`` on every
+  write (``without_server_derived_pricing``), so a price there is never stored.
+
+Billing: base 1.112.9 hands a custom provider's edit its call before the edit's pre-call logging,
+so on the proxy an edit's logging object never learned its deployment and the edit cost $0, with
+no model group on the spend-log row. The handler fills it in (``log_edit_call``), so an edit is
+charged the row's ``output_cost_per_image`` like a generation.
 
 The OpenAI request is mapped to the chute's body (``generation_body``, ``edit_body``): ``size``
 ``WxH`` to ``width``/``height`` within 128 to 2048; ``seed``, ``negative_prompt``,
@@ -351,6 +360,52 @@ def _headers(api_key: object, model: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "image/*"}
 
 
+# ---------------------------------------------------------------------------- edit logging
+
+# The fields of the chute's body an edit logs: the numbers only. The prompt, the negative prompt and
+# the images are the client's content, never logged.
+_LOGGED_BODY_FIELDS: Final = frozenset({"width", "height", "seed", "num_inference_steps", "true_cfg_scale"})
+_ROUTER_METADATA_FIELDS: Final = ("metadata", "litellm_metadata")
+
+
+def log_edit_call(logging_obj: Any, model: str, optional_params: Mapping[str, Any] | None,
+                  body: Mapping[str, Any]) -> None:
+    """Give an edit's logging object its deployment, as base 1.112.9 does for a built-in provider.
+
+    ``litellm.images.main.image_edit`` hands a provider in ``litellm._custom_providers`` its call
+    before the edit's pre-call ``update_from_kwargs`` (``image_generation`` makes that call before
+    it dispatches). The proxy makes the call's logging object from the request alone
+    (``base_process_llm_request``), so an edit never learned its deployment: no
+    ``output_cost_per_image``, no ``model_info`` id, no router metadata. It cost $0, with no
+    ``x-litellm-response-cost`` header and no model group on the spend-log row (staging gate,
+    2026-12-20). This makes that call with the values the base passes for a built-in provider: the
+    router's ``metadata`` and ``litellm_metadata``, the call's pricing fields and ``model_info``,
+    the call id, the provider, and the numeric fields sent to the chute (never the prompt, the
+    negative prompt or the images). A custom handler's ``optional_params`` holds the call's keyword arguments
+    (``_custom_handler_edit_params``), and the proxy refuses pricing fields in a request body
+    (``is_request_body_safe``), so the price is the row's.
+    """
+    update = getattr(logging_obj, "update_from_kwargs", None)
+    if not callable(update):
+        return
+    from litellm.types.router import CustomPricingLiteLLMParams
+
+    params = dict(optional_params or {})
+    litellm_params = {
+        field: params[field]
+        for field in (*CustomPricingLiteLLMParams.model_fields, "litellm_call_id", "model_info")
+        if params.get(field) is not None
+    }
+    update(
+        kwargs={field: params[field] for field in _ROUTER_METADATA_FIELDS if isinstance(params.get(field), dict)},
+        model=model,
+        user=params.get("user"),
+        optional_params={key: value for key, value in body.items() if key in _LOGGED_BODY_FIELDS},
+        litellm_params=litellm_params,
+        custom_llm_provider=PROVIDER,
+    )
+
+
 # ---------------------------------------------------------------------------- handler
 
 
@@ -422,12 +477,14 @@ def _handler_class() -> type:
                               api_key: str | None, api_base: str | None, optional_params: dict, logging_obj: Any,
                               timeout: Any = None, client: Any = None) -> Any:
             url, headers, body = self._prepare(model, api_key, api_base, lambda: edit_body(prompt, image, optional_params))
+            log_edit_call(logging_obj, model, optional_params, body)
             return _filled(model_response, await self._apost(model, url, headers, body, timeout))
 
         def image_edit(self, model: str, image: Sequence[Any], prompt: str | None, model_response: Any,
                        api_key: str | None, api_base: str | None, optional_params: dict, logging_obj: Any,
                        timeout: Any = None, client: Any = None) -> Any:
             url, headers, body = self._prepare(model, api_key, api_base, lambda: edit_body(prompt, image, optional_params))
+            log_edit_call(logging_obj, model, optional_params, body)
             return _filled(model_response, self._post(model, url, headers, body, timeout))
 
     return ChutesImageLLM
@@ -532,6 +589,7 @@ __all__ = [
     "handler",
     "install_on_import",
     "is_image_model",
+    "log_edit_call",
     "register",
     "tls_context",
     "validate_row_endpoint",
