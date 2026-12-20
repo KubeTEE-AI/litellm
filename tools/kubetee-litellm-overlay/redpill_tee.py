@@ -10,6 +10,12 @@ RedPill serves TEE models only, so every RedPill row carries 'tee'. Chutes and
 sayGM also serve non-TEE models: a row there carries 'tee' exactly when its
 upstream model is the provider's TEE SKU, which both mark with a name suffix
 that matches their own confidential flag.
+
+Chutes image chutes are the exception to the OpenAI adapter: each is its own host
+(``https://<slug>.chutes.ai/generate``) served by the ``kubetee_chutes_image``
+provider. Their rows keep the Chutes origin tag and the forwarded-row contract
+checked here; ``kubetee_chutes_image.validate_row_endpoint`` checks their model,
+host and path, and admits TEE chutes only.
 """
 from __future__ import annotations
 
@@ -27,6 +33,7 @@ from urllib.parse import urlsplit
 import certifi
 import httpx
 import kubetee_chutes_e2ee
+import kubetee_chutes_image
 import openai
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -192,14 +199,21 @@ def validate_public_upstream_deployment(params: Mapping | Any, model_info: Mappi
     values["model_info"] = info
     tags = deployment_tags(values)
     upstream = upstream_for(values, values.get("api_base"))
-    if upstream is None:
-        return
-    if resolve_upstream_api_base(upstream, values, values.get("api_base")) is None:
-        raise ValueError(upstream.error)
     model = values.get("model")
-    if not isinstance(model, str) or not model.startswith("openai/") or not model.removeprefix("openai/").strip("/"):
-        raise ValueError(f"{upstream.error}; internal provider must be native openai/<any-upstream-model>")
-    _check_tee_label(upstream, tags, model.removeprefix("openai/"))
+    if kubetee_chutes_image.is_image_model(model):
+        # A Chutes image chute (kubetee_chutes_image): its own host and path, TEE chutes only. Never
+        # a row of another upstream, and never a row without the Chutes origin tag.
+        if upstream is not CHUTES:
+            raise ValueError(kubetee_chutes_image.ROW_ERROR)
+        kubetee_chutes_image.validate_row_endpoint(values, tags, CHUTES.origin_tag)
+    else:
+        if upstream is None:
+            return
+        if resolve_upstream_api_base(upstream, values, values.get("api_base")) is None:
+            raise ValueError(upstream.error)
+        if not isinstance(model, str) or not model.startswith("openai/") or not model.removeprefix("openai/").strip("/"):
+            raise ValueError(f"{upstream.error}; internal provider must be native openai/<any-upstream-model>")
+        _check_tee_label(upstream, tags, model.removeprefix("openai/"))
     # The management API persists only os.environ/<KEY_ENV>. LiteLLM's Router
     # resolves that same pointer from the validated environment before passing
     # its deployment to get_litellm_params. Do not treat it as raw admin input:
@@ -245,10 +259,13 @@ _PROBE_ROW_TAGS: Final[contextvars.ContextVar[tuple[str, ...] | None]] = context
 
 
 def is_public_upstream_row(params: Mapping, info: Mapping) -> bool:
-    """The rows ``validate_public_upstream_deployment`` governs: an upstream origin tag, or an upstream host."""
+    """The rows ``validate_public_upstream_deployment`` governs: an upstream origin tag, an upstream host,
+    or a Chutes image model (``kubetee_chutes_image/``)."""
     tags = deployment_tags({**params, "model_info": info})
     host = _host(params.get("api_base"))
-    return any(upstream.origin_tag in tags or upstream.host == host for upstream in UPSTREAMS)
+    return kubetee_chutes_image.is_image_model(params.get("model")) or any(
+        upstream.origin_tag in tags or upstream.host == host for upstream in UPSTREAMS
+    )
 
 
 is_redpill_row: Final = is_public_upstream_row
