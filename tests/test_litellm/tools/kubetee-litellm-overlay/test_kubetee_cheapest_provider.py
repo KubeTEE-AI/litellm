@@ -59,13 +59,14 @@ NONCE_HDR = {"x-kubetee-nonce": NONCE}
 FAIL = "litellm.InternalServerError"
 # The client price both live DeepSeek V4.1 Flash 1214 rows bill (Phala's price), per token.
 PRICE_IN, PRICE_OUT = 3e-7, 1.2e-6
-# Both gateways' router_settings (fleet-kubetee litellm/{staging,production}/values.yaml), plus the
-# routing_strategy the database owns there (LiteLLM_Config router_settings: least-busy, set live through
-# POST /config/update; record of 2026-12-20).
-GATEWAY_SETTINGS = {"num_retries": 3, "cooldown_time": 5, "enable_pre_call_checks": True,
+# Both gateways' router settings as GET /router/settings reported them (2026-12-21 00:25 EET): num_retries,
+# cooldown_time and the pre-call checks from the config file (fleet-kubetee litellm/{staging,production}/
+# values.yaml), routing_strategy and allowed_fails from the database (LiteLLM_Config router_settings, written
+# with POST /config/update). The saved fallbacks are tested on their own below.
+GATEWAY_SETTINGS = {"num_retries": 3, "cooldown_time": 5, "allowed_fails": 3, "enable_pre_call_checks": True,
                     "optional_pre_call_checks": ["session_affinity"], "routing_strategy": "least-busy"}
-# The order filter runs before the strategy (router-core select.rs), so either strategy gives the same walk.
-STRATEGIES = ["least-busy", "simple-shuffle"]
+# The order filter runs before the strategy (router-core select.rs), so every strategy gives the same walk.
+STRATEGIES = ["least-busy", "simple-shuffle", "cost-based-routing"]
 
 
 @pytest.fixture(autouse=True)
@@ -286,6 +287,7 @@ async def test_a_failed_call_is_tried_once_and_moves_to_the_next_provider(gatewa
 
 
 async def test_the_walk_never_leaves_the_group(gateway):
+    """No saved fallbacks (production today): the order walk ends with the group's last order level."""
     install, attempts = gateway
     router = install([phala_row(1, reply=FAIL), chutes_row(2, reply=FAIL),
                       phala_row(1, reply=OTHER_REPLY, name=OTHER, row_id="other-group-row")])
@@ -293,6 +295,61 @@ async def test_the_walk_never_leaves_the_group(gateway):
         await ask(router)
     assert OTHER_REPLY not in str(raised.value)
     assert attempts == ["phala-row", "chutes-row"]
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+async def test_a_failed_chutes_call_moves_to_the_phala_row_in_the_same_call(gateway, strategy):
+    """The live shape since 2026-12-21 (Pierre, 00:06): Chutes order 1, Phala order 2 as its fallback. A Chutes
+    failure inside one call is answered by Phala in that call. The outside rows' num_retries 0 and the guard's
+    no-fallbacks rule do not stop it: the order walk is the router's own, not a row fallback."""
+    install, attempts = gateway
+    router = install([phala_row(2), chutes_row(1, reply=FAIL)], routing_strategy=strategy)
+    response, content, _ = await ask(router)
+    assert (served_id(response), content) == ("phala-row", PHALA_REPLY)
+    assert attempts == ["chutes-row", "phala-row"]
+
+
+@pytest.mark.parametrize("order", [None, 1])
+async def test_peer_rows_get_no_in_call_failover(gateway, order):
+    """Rows of one order, or without any (Kimi K3.1 Pro and GLM 5.3: RedPill beside Phala), are peers: the
+    strategy picks one, and with the rows' num_retries 0 a failure ends that call, though a healthy peer is
+    there. Only a higher order level is walked to."""
+    install, attempts = gateway
+    router = install([phala_row(order, reply=FAIL), chutes_row(order)])
+    outcomes = []
+    for _ in range(6):
+        before = len(attempts)
+        try:
+            response, _, _ = await ask(router)
+            outcomes.append(("served", served_id(response)))
+        except Exception:
+            outcomes.append(("failed", attempts[-1]))
+        assert len(attempts) - before == 1, "one attempt per call: the healthy peer is not tried after a failure"
+    assert ("failed", "phala-row") in outcomes
+    assert set(outcomes) <= {("served", "chutes-row"), ("failed", "phala-row")}
+
+
+async def test_saved_fallbacks_run_after_the_last_order_level(gateway):
+    """router_settings.fallbacks (database-owned) hop to another group only after every order level of the
+    request's group has failed."""
+    install, attempts = gateway
+    router = install([chutes_row(1, reply=FAIL), phala_row(2, reply=FAIL),
+                      phala_row(None, reply=OTHER_REPLY, name=OTHER, row_id="other-group-row")],
+                     fallbacks=[{DS: [OTHER]}])
+    response, content, _ = await ask(router)
+    assert (served_id(response), content) == ("other-group-row", OTHER_REPLY)
+    assert attempts == ["chutes-row", "phala-row", "other-group-row"]
+
+
+async def test_a_saved_fallback_for_groups_that_are_gone_changes_nothing(gateway):
+    """Staging still saves deepseek/deepseek-v4.1-flash-1017 -> native-openai/deepseek-v4.1-flash-1017-redpill-tee,
+    and neither group exists: a request to a live group never matches the entry."""
+    install, attempts = gateway
+    router = install([chutes_row(1, reply=FAIL), phala_row(2)],
+                     fallbacks=[{"deepseek/deepseek-v4.1-flash-1017": ["native-openai/deepseek-v4.1-flash-1017-redpill-tee"]}])
+    response, content, _ = await ask(router)
+    assert (served_id(response), content) == ("phala-row", PHALA_REPLY)
+    assert attempts == ["chutes-row", "phala-row"]
 
 
 async def test_an_unordered_group_is_unchanged(gateway):
