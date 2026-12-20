@@ -115,25 +115,27 @@ def gateway(monkeypatch):
         return {"X-KubeTEE-Backend-Attested": "unit-test-backend"}
 
     monkeypatch.setattr(att, "_backend_identity_headers", backend_headers)
+    # Every row stands for a KubeTEE TEE row: a "-tee" group is served only by rows tagged "tee" or
+    # KubeTEE-hosted (kubetee_attestation.refuse_non_tee_row), and these run on mocks or 127.0.0.1.
     router = Router(
         model_list=[
             {
                 "model_name": SERVED,
                 "litellm_params": {"model": "openai/moonshotai/Kimi-K3.1-Pro", "api_key": "sk-unit-test-backend",
                                    "num_retries": 0, "mock_response": "hi"},
-                "model_info": {"id": "served-row"},
+                "model_info": {"id": "served-row", "tags": ["tee"]},
             },
             {
                 "model_name": EMBED,
                 "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "sk-unit-test-backend",
                                    "mock_response": [0.1, 0.2]},
-                "model_info": {"id": "embed-row", "mode": "embedding"},
+                "model_info": {"id": "embed-row", "mode": "embedding", "tags": ["tee"]},
             },
             {
                 "model_name": FAILING,
                 "litellm_params": {"model": "openai/moonshotai/Kimi-K3.1-Pro", "api_key": "sk-unit-test-backend",
                                    "api_base": f"http://127.0.0.1:{_closed_port()}/v1", "num_retries": 0},
-                "model_info": {"id": "failing-row"},
+                "model_info": {"id": "failing-row", "tags": ["tee"]},
             },
         ],
         num_retries=0,

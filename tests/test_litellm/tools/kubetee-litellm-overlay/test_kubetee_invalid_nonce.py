@@ -113,25 +113,27 @@ def gateway(monkeypatch):
 
     monkeypatch.setattr(att, "_backend_identity_headers", backend_headers)
     closed = f"http://127.0.0.1:{_closed_port()}/v1"
+    # Every row stands for a KubeTEE TEE row: a "-tee" group is served only by rows tagged "tee" or
+    # KubeTEE-hosted (kubetee_attestation.refuse_non_tee_row), and these run on mocks or 127.0.0.1.
     router = Router(
         model_list=[
             {
                 "model_name": SERVED,
                 "litellm_params": {"model": "openai/unit-model", "api_key": "sk-unit-test-backend",
                                    "num_retries": 0, "mock_response": "hi"},
-                "model_info": {"id": "served-row"},
+                "model_info": {"id": "served-row", "tags": ["tee"]},
             },
             {
                 "model_name": UNREACHABLE,
                 "litellm_params": {"model": "openai/unit-model", "api_key": "sk-unit-test-backend",
                                    "api_base": closed, "num_retries": 0},
-                "model_info": {"id": "unreachable-row"},
+                "model_info": {"id": "unreachable-row", "tags": ["tee"]},
             },
             {
                 "model_name": EMBED_UNREACHABLE,
                 "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "sk-unit-test-backend",
                                    "api_base": closed, "num_retries": 0},
-                "model_info": {"id": "embed-unreachable-row", "mode": "embedding"},
+                "model_info": {"id": "embed-unreachable-row", "mode": "embedding", "tags": ["tee"]},
             },
         ],
         num_retries=0,
