@@ -2085,7 +2085,7 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
 # Decided from the row that actually served the request (the response's
 # deployment id, then its api_base), never from the requested model name: a
 # fallback can serve a KubeTEE-hosted model name from a RedPill row. Public
-# upstreams are the ones redpill_tee governs (RedPill, Chutes, sayGM). A row is
+# upstreams are the ones redpill_tee governs (RedPill, Chutes, sayGM, Phala). A row is
 # KubeTEE-hosted only when the request went to KubeTEE's own inference domain
 # (the east-west mTLS hosts) and the row names no other origin. A tag is row
 # metadata, not where the request went: origin=kubetee alone is not enough.
@@ -2892,7 +2892,7 @@ class KubeTEEAttestationLogger(CustomLogger):
     ) -> dict[str, str] | None:
         """Provider header on every served response; opt-in inline evidence.
 
-        `X-KubeTEE-Provider` names who served (kubetee, redpill, chutes, saygm,
+        `X-KubeTEE-Provider` names who served (kubetee, redpill, chutes, saygm, phala,
         or unknown) on every response a deployment served. The inline SNP
         evidence and proof headers fire when the client sent X-KubeTEE-Nonce
         or X-KubeTEE-Proof. Returns X-KubeTEE-* headers that LiteLLM merges
