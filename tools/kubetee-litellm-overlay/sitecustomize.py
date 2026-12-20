@@ -83,6 +83,14 @@ import kubetee_videos  # noqa: E402
 
 kubetee_videos.install_on_import()
 
+# Always on: Chutes image chutes serve /v1/images/generations and /v1/images/edits
+# through the kubetee_chutes_image provider, registered in litellm.custom_provider_map
+# right after litellm is imported (no config entry). Its rows pass the Chutes row
+# guard in redpill_tee. kubetee-entrypoint.sh asserts it.
+import kubetee_chutes_image  # noqa: E402
+
+kubetee_chutes_image.install_on_import()
+
 # Always on: no request or response content in spend-log rows or logging
 # callbacks, whatever the config, database, key, team or request says
 # (kubetee_privacy, versioned invariants). kubetee-entrypoint.sh checks the
