@@ -467,11 +467,14 @@ def test_an_openai_row_cannot_point_at_an_image_chute():
         redpill_tee.validate_public_upstream_deployment(image_row(model="openai/qwen-image"))
 
 
-def router_row(**changes):
+def router_row(name: str = "qwen/qwen-image-tee", row_id: str = "chutes-image-row", price: float = 0.0125,
+               **changes):
+    """A row as the admin API stores it: the per-image price in ``litellm_params``, where the image
+    routes read it (``CustomPricingLiteLLMParams``), and the routing facts in ``model_info``."""
     params = image_row(**changes)
     info = params.pop("model_info")
-    return {"model_name": "qwen/qwen-image-tee", "litellm_params": params,
-            "model_info": {"id": "chutes-image-row", "output_cost_per_image": 0.0125, **info}}
+    params["output_cost_per_image"] = price
+    return {"model_name": name, "litellm_params": params, "model_info": {"id": row_id, **info}}
 
 
 @pytest.mark.asyncio
@@ -501,9 +504,8 @@ async def test_router_serves_an_edit_row_and_charges_its_per_image_price(upstrea
     monkeypatch.setenv("CHUTES_API_KEY", KEY)
     redpill_tee.apply_registry_row_guard()
     fake = upstream()
-    row = router_row(api_base=EDIT, model="kubetee_chutes_image/qwen-image-edit-2511-tee",
-                     model_info={"mode": "image_generation", "output_cost_per_image": 0.006})
-    row["model_name"] = "qwen/qwen-image-edit-2511-tee"
+    row = router_row(name="qwen/qwen-image-edit-2511-tee", price=0.006, api_base=EDIT,
+                     model="kubetee_chutes_image/qwen-image-edit-2511-tee")
     router = litellm.Router(model_list=[row])
     response = await router.aimage_edit(model="qwen/qwen-image-edit-2511-tee", prompt=PROMPT,
                                         image=[upload(b"one"), upload(b"two")])
