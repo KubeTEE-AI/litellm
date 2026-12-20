@@ -234,8 +234,13 @@ def validate_public_upstream_deployment(params: Mapping | Any, model_info: Mappi
     if (api_key not in ((pointer, environment_key) if credential_source == "runtime" else (pointer,))
             or "default" in tags):
         raise ValueError(upstream.error)
+    # The row asks for no retry of a failed call: the router's retry budget for it is 0 (the row's own
+    # num_retries wins over router_settings.num_retries). Another provider of the same model is reached
+    # only through LiteLLM's order fallback inside the row's own group (``litellm_params.order``, cheapest
+    # provider first; decision 2026-12-20), and kubetee_attestation.refuse_non_tee_row keeps every row a
+    # "-tee" group can reach TEE. A row's fallback lists, below, could name another group: refused.
     if values.get("num_retries") != 0:
-        raise ValueError(f"{upstream.error}; num_retries must be 0: never retry into another deployment")
+        raise ValueError(f"{upstream.error}; num_retries must be 0: the row asks for no retry of a failed call")
     if upstream.access_group is not None and list(info.get("access_groups") or []) != [upstream.access_group]:
         raise ValueError(f"{upstream.error}; access_groups must be exactly ['{upstream.access_group}']")
     if info.get("upstream_tracking") != "receipt-forwarded-unverified":
@@ -244,7 +249,7 @@ def validate_public_upstream_deployment(params: Mapping | Any, model_info: Mappi
         raise ValueError(f"{upstream.error}; allow_fail_open must be false")
     for forbidden in ("allow_fallbacks", "fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
         if values.get(forbidden):
-            raise ValueError(f"{upstream.error}; no automatic fallback to another deployment")
+            raise ValueError(f"{upstream.error}; no automatic fallback to another model group")
 
 
 validate_redpill_deployment: Final = validate_public_upstream_deployment

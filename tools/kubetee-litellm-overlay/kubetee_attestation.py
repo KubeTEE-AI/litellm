@@ -2668,6 +2668,68 @@ def refuse_provider_switch(deployment: Any) -> None:
         raise VerifiedStreamProviderSwitchRefused(origin.provider, target)
 
 
+# ---------------------------------------------------------------------------
+# A model named "...-tee" is served only by a TEE row, on every attempt.
+#
+# The rows of one model group are tried cheapest provider first, and a failed
+# call moves on to the group's next order level (``litellm_params.order``,
+# LiteLLM's own order fallback; decision 2026-12-20). Outside rows used to be
+# reachable only as the router's one pick (``num_retries: 0``, no fallbacks:
+# "never retry into a non-TEE deployment"). A request may now reach every row of
+# its group, so the rule those row settings kept is checked where every attempt
+# passes, the router's per-attempt hop check: a row of a group whose name ends
+# in "-tee" must be tagged "tee" or be KubeTEE-hosted (on KubeTEE's inference
+# domain, naming no other origin). Anything else is refused before the call: the
+# prompt never reaches it, and the order walk moves on to the group's next level.
+# Groups without the suffix (sayGM's frontier models) are not checked.
+# ---------------------------------------------------------------------------
+TEE_MODEL_SUFFIX: Final = "-tee"
+
+
+class NonTeeRowRefused(Exception):
+    """An attempt on a row that is not TEE for a model named "-tee", refused before the call.
+
+    412, like VerifiedStreamProviderSwitchRefused: a 4xx the router never retries on the same
+    row, so the walk moves on to the group's next order level, checked the same way.
+    """
+
+    status_code = 412
+
+    def __init__(self, model_name: str, deployment_id: Any) -> None:
+        self.model_name = model_name
+        self.deployment_id = deployment_id
+        super().__init__(
+            f"model '{model_name}' is a TEE model; deployment '{deployment_id}' is neither tagged 'tee' "
+            "nor KubeTEE-hosted, and is not used"
+        )
+
+
+def _is_tee_row(params: dict, info: dict) -> bool:
+    """Tagged "tee", or KubeTEE-hosted: on KubeTEE's inference domain and naming no other origin."""
+    tags = _row_tags(params, info)
+    if "tee" in tags:
+        return True
+    foreign_origin = any(t.startswith("origin=") and t != _KUBETEE_ORIGIN_TAG for t in tags)
+    return not foreign_origin and _on_kubetee_inference_domain(_backend_host(params.get("api_base")))
+
+
+def refuse_non_tee_row(deployment: Any) -> None:
+    """Raise NonTeeRowRefused when a row of a "-tee" group is neither tagged "tee" nor KubeTEE-hosted."""
+    if not isinstance(deployment, dict):
+        return
+    name = deployment.get("model_name")
+    if not isinstance(name, str) or not name.lower().endswith(TEE_MODEL_SUFFIX):
+        return
+    params = deployment.get("litellm_params")
+    info = deployment.get("model_info")
+    params = params if isinstance(params, dict) else {}
+    info = info if isinstance(info, dict) else {}
+    if _is_tee_row(params, info):
+        return
+    logger.warning("kubetee: row %s of TEE model %s is not TEE; attempt refused", info.get("id"), name)
+    raise NonTeeRowRefused(name, info.get("id"))
+
+
 def install_verified_stream_guard(streaming_module: Any) -> bool:
     """Wrap StreamAttempt's recovery entries so their walk knows it recovers a verification stream."""
     attempt_cls = getattr(streaming_module, "StreamAttempt", None)
@@ -2858,17 +2920,20 @@ class KubeTEEAttestationLogger(CustomLogger):
         )
 
     async def async_pre_call_check(self, deployment: dict, parent_otel_span: Any = None) -> dict | None:
-        """Router hop check: a verification stream is not continued on another provider.
+        """Router hop check: a verification stream is not continued on another provider, and a
+        "-tee" model is never served by a row that is not TEE (refuse_non_tee_row).
 
         With KUBETEE_BACKEND_PIN set, also the backend evidence check of this attempt (kubetee_backend_pin).
         """
         refuse_provider_switch(deployment)
+        refuse_non_tee_row(deployment)
         if _BACKEND_PIN is not None:
             await _BACKEND_PIN.check_deployment(deployment)
         return None
 
     def pre_call_check(self, deployment: dict) -> dict | None:
         refuse_provider_switch(deployment)
+        refuse_non_tee_row(deployment)
         if _BACKEND_PIN is not None:
             _BACKEND_PIN.check_deployment_sync(deployment)
         return None
