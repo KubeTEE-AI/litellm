@@ -17,9 +17,12 @@ A row served by it:
 
 - ``model``: ``kubetee_chutes_image/<label>``. The label is not sent anywhere: the chute is the
   row's ``api_base``.
-- ``api_base``: ``https://<slug>.chutes.ai/generate``, exactly: HTTPS, one label under
-  ``chutes.ai``, port 443, path ``/generate``, no user, query or fragment. Anything else is
-  refused before a connection is opened (``endpoint_url``).
+- ``api_base``: ``https://<host>/generate`` for one of the ``ALLOWED_HOSTS`` exactly: HTTPS,
+  port 443, path ``/generate``, no user, query or fragment. Anything else, another ``*.chutes.ai``
+  chute included, is refused before a connection is opened (``endpoint_url``). Chute subdomains
+  belong to Chutes users: a row aimed at another user's chute would hand that user
+  ``CHUTES_API_KEY``. The allowlist is measured with the image, so adding a chute is a code change
+  shipped on a release train (orchestrator decision, 2026-12-20).
 - ``api_key``: ``os.environ/CHUTES_API_KEY``, resolved by the router.
 - tags ``origin=chutes`` and ``tee``, plus the forwarded-row contract every Chutes row carries;
   ``redpill_tee.validate_public_upstream_deployment`` checks it on every write and router build
@@ -57,10 +60,13 @@ import httpx
 
 PROVIDER: Final = "kubetee_chutes_image"
 MODEL_PREFIX: Final = f"{PROVIDER}/"
-HOST_SUFFIX: Final = ".chutes.ai"
 ENDPOINT_PATH: Final = "/generate"
-# One DNS label under chutes.ai: a chute slug (lowercase letters, digits, inner hyphens).
-_HOST: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.chutes\.ai")
+# The approved image chutes, exactly (Chutes' public listing marks both ``tee: true``, 2026-12-20):
+# Qwen-Image (generation) and Qwen-Image-Edit-2511 (edits). No other host receives the key.
+ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({
+    "vonkaiser-qwen-image-tee.chutes.ai",
+    "vonkaiser-qwen-image-edit-2511.chutes.ai",
+})
 _SIZE: Final = re.compile(r"([0-9]{1,5})x([0-9]{1,5})")
 _INTEGER: Final = re.compile(r"[+-]?[0-9]{1,12}")
 MAX_INPUT_IMAGES: Final = 3
@@ -69,7 +75,7 @@ MAX_RESPONSE_BYTES: Final = 64 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS: Final = 300.0
 ROW_ERROR: Final = (
     "Chutes image deployments require model 'kubetee_chutes_image/<name>', tags ['origin=chutes', 'tee'], "
-    "HTTPS api_base https://<chute>.chutes.ai/generate, and os.environ/CHUTES_API_KEY"
+    f"HTTPS api_base https://<host>/generate for a host in {sorted(ALLOWED_HOSTS)}, and os.environ/CHUTES_API_KEY"
 )
 
 
@@ -101,7 +107,7 @@ def is_image_model(model: object) -> bool:
 
 
 def endpoint_url(api_base: object) -> str:
-    """The chute URL a row names, or ``ValueError``: only ``https://<slug>.chutes.ai/generate``."""
+    """The chute URL a row names, or ``ValueError``: only ``https://<allowed host>/generate``."""
     if not isinstance(api_base, str):
         raise ValueError(ROW_ERROR)  # noqa: TRY004 - a configuration refusal is a ValueError API boundary
     try:
@@ -113,7 +119,7 @@ def endpoint_url(api_base: object) -> str:
     if (
         url.scheme != "https"
         or host is None
-        or not _HOST.fullmatch(host)
+        or host not in ALLOWED_HOSTS
         or url.netloc.lower() not in (host, f"{host}:443")  # no user or password, no other port
         or port not in (None, 443)
         or url.path != ENDPOINT_PATH
@@ -510,6 +516,7 @@ def assert_installed() -> None:
 
 
 __all__ = [
+    "ALLOWED_HOSTS",
     "EDIT",
     "GENERATION",
     "MODEL_PREFIX",

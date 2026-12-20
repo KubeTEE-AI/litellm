@@ -15,7 +15,8 @@ Chutes image chutes are the exception to the OpenAI adapter: each is its own hos
 (``https://<slug>.chutes.ai/generate``) served by the ``kubetee_chutes_image``
 provider. Their rows keep the Chutes origin tag and the forwarded-row contract
 checked here; ``kubetee_chutes_image.validate_row_endpoint`` checks their model,
-host and path, and admits TEE chutes only.
+host (one of ``kubetee_chutes_image.ALLOWED_HOSTS``, exactly) and path, and admits
+TEE chutes only.
 """
 from __future__ import annotations
 

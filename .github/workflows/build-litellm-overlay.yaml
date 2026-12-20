@@ -477,6 +477,8 @@ jobs:
           grep -qF 'kubetee_chutes_image.assert_installed()' kubetee-entrypoint.sh
           grep -q '^PROVIDER: Final = "kubetee_chutes_image"$' kubetee_chutes_image.py
           grep -q 'kubetee_chutes_image.validate_row_endpoint' redpill_tee.py
+          grep -q '^ALLOWED_HOSTS: Final\[frozenset\[str\]\] = frozenset({$' kubetee_chutes_image.py
+          grep -q 'or host not in ALLOWED_HOSTS' kubetee_chutes_image.py
           grep -q 'COPY.*kubetee_client_tls' Dockerfile
           grep -q '^kubetee_client_tls.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_client_tls.assert_installed(_app)' kubetee-entrypoint.sh

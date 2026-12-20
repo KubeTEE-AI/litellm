@@ -286,6 +286,11 @@ def test_edit_body_refuses_file_paths_and_empty_images():
     "http://vonkaiser-qwen-image-tee.chutes.ai/generate",
     "https://example.com/generate",
     "https://chutes.ai/generate",
+    "https://otheruser-qwen-image-tee.chutes.ai/generate",       # a sibling chute of another Chutes user
+    "https://vonkaiser-qwen-image-tee-2.chutes.ai/generate",     # near-miss of an allowed slug
+    "https://vonkaiser-qwen-image.chutes.ai/generate",
+    "https://llm.chutes.ai/generate",
+    "https://api.chutes.ai/generate",
     "https://vonkaiser-qwen-image-tee.chutes.ai.evil.example/generate",
     "https://a.b.chutes.ai/generate",
     "https://user:pw@vonkaiser-qwen-image-tee.chutes.ai/generate",
@@ -442,6 +447,21 @@ def test_a_chutes_image_row_breaking_the_contract_is_refused(changes):
         redpill_tee.validate_public_upstream_deployment(image_row(**changes))
 
 
+@pytest.mark.parametrize("api_base", [
+    "https://otheruser-qwen-image-tee.chutes.ai/generate",
+    "https://vonkaiser-flux-tee.chutes.ai/generate",
+])
+def test_a_row_on_a_sibling_chutes_host_is_refused(api_base):
+    with pytest.raises(ValueError):
+        redpill_tee.validate_public_upstream_deployment(image_row(api_base=api_base))
+
+
+def test_the_allowlist_is_exactly_the_two_approved_chutes():
+    assert chutes_image.ALLOWED_HOSTS == {
+        "vonkaiser-qwen-image-tee.chutes.ai", "vonkaiser-qwen-image-edit-2511.chutes.ai",
+    }
+
+
 def test_an_openai_row_cannot_point_at_an_image_chute():
     with pytest.raises(ValueError):
         redpill_tee.validate_public_upstream_deployment(image_row(model="openai/qwen-image"))
@@ -482,7 +502,7 @@ async def test_router_serves_an_edit_row_and_charges_its_per_image_price(upstrea
     redpill_tee.apply_registry_row_guard()
     fake = upstream()
     row = router_row(api_base=EDIT, model="kubetee_chutes_image/qwen-image-edit-2511-tee",
-                     model_info={"mode": "image_edit", "output_cost_per_image": 0.006})
+                     model_info={"mode": "image_generation", "output_cost_per_image": 0.006})
     row["model_name"] = "qwen/qwen-image-edit-2511-tee"
     router = litellm.Router(model_list=[row])
     response = await router.aimage_edit(model="qwen/qwen-image-edit-2511-tee", prompt=PROMPT,
