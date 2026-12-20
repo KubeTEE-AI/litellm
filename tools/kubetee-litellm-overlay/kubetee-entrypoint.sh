@@ -52,7 +52,7 @@ fi
 # import checks the video create patches (pricing, repeated input_references)
 # the privacy patches (spend-log rows, redaction, callback payloads), the
 # client error text middleware, the public-upstream row guards (RedPill,
-# Chutes, sayGM), with a probe row the router must refuse on its build paths,
+# Chutes, sayGM, Phala), with a probe row the router must refuse on its build paths,
 # the Chutes image provider (kubetee_chutes_image) registered with its handler,
 # and the refusal of connection settings in a request (kubetee_client_tls),
 # with its list of report routes checked on the app.

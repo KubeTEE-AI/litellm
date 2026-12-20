@@ -183,11 +183,12 @@ _HOST_SUFFIXES: Final = (
     ".localdomain",
     "redpill.ai",
     "chutes.ai",
+    ".phala.com",
 )
 _URL: Final = re.compile(r"\b(?:https?|wss?|grpcs?)://[^\s'\"`<>)\]]+")
 _HOSTNAME: Final = re.compile(
     r"(?<![\w.@/-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:inference\.kubetee\.ai|svc(?:\.cluster\.local)?|cluster\.local"
-    r"|internal|redpill\.ai|chutes\.ai)(?::\d+)?(?![\w.-])",
+    r"|internal|redpill\.ai|chutes\.ai|phala\.com)(?::\d+)?(?![\w.-])",
     re.I,
 )
 _IPV4: Final = re.compile(r"(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})(:\d{1,5})?(?![\w.])")

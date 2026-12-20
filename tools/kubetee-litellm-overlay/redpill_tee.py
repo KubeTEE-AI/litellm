@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
 # Copyright (c) 2026 KubeTEE AI LTD
-"""Public Web-PKI transport for tagged models on third-party upstreams (RedPill, Chutes, sayGM).
+"""Public Web-PKI transport for tagged models on third-party upstreams (RedPill, Chutes, sayGM, Phala).
 
 The OpenAI adapter remains LiteLLM's native request/streaming/response path.
 Only admin-declared deployment tags replace its HTTP client. The KBS east-west
 CA and client certificate remain on all other OpenAI clients.
 
-RedPill serves TEE models only, so every RedPill row carries 'tee'. Chutes and
+RedPill and Phala serve TEE models only, so every row of theirs carries 'tee'. Chutes and
 sayGM also serve non-TEE models: a row there carries 'tee' exactly when its
 upstream model is the provider's TEE SKU, which both mark with a name suffix
 that matches their own confidential flag.
@@ -25,6 +25,7 @@ import dataclasses
 import importlib
 import inspect
 import os
+import re
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -77,7 +78,11 @@ class PublicUpstream:
 REDPILL: Final = PublicUpstream("RedPill", "redpill", "tee.redpill.ai", "REDPILL_API_KEY", None, "origin-redpill-models")
 CHUTES: Final = PublicUpstream("Chutes", "chutes", "llm.chutes.ai", "CHUTES_API_KEY", "-TEE", None)
 SAYGM: Final = PublicUpstream("sayGM", "saygm", "api.saygm.com", "SAYGM_API_KEY", "-tee", None)
-UPSTREAMS: Final = (REDPILL, CHUTES, SAYGM)
+# Phala's Private AI API: every model it lists is TEE-only (``is_tee: true`` on GET /v1/models, 2026-12-20) and its ids
+# carry no TEE suffix, so, as on RedPill, every row needs 'tee'. No access group: a RedPill-style group only gates rows
+# for keys and teams that already name it, and a new group would need admin-API writes before any row could serve.
+PHALA: Final = PublicUpstream("Phala", "phala", "inference.phala.com", "PHALA_AI_API_KEY", None, None)
+UPSTREAMS: Final = (REDPILL, CHUTES, SAYGM, PHALA)
 
 TEE_API_BASE: Final = REDPILL.api_base
 ERROR: Final = REDPILL.error
@@ -745,9 +750,63 @@ def saygm_chat_without_cache_marks(kwargs: Mapping[str, object], call_type: obje
     return out
 
 
+# Phala answers every call with the id of its signed receipt and the ACI keyset and version it was signed under.
+# LiteLLM hands upstream headers on only as ``llm_provider-<name>`` (``process_response_headers``), and
+# kubetee_error_text drops that whole prefix from every response, so a client never saw them. They are forwarded
+# under their own names, only for a response that a row of the Phala upstream served, and only in a safe form.
+# Forwarded, not verified: the gateway does not fetch or check the receipt.
+PHALA_RECEIPT_HEADERS: Final = ("x-receipt-id", "x-aci-keyset-digest", "x-aci-version")
+_RECEIPT_HEADER_VALUE: Final = re.compile(r"[A-Za-z0-9._:/+=-]{1,256}")
+
+
+def _served_row(model_id: object) -> Mapping[str, object] | None:
+    """The router's own record of the deployment that served, by its id."""
+    if not isinstance(model_id, str) or not model_id:
+        return None
+    from litellm.proxy import proxy_server
+
+    router: Final = getattr(proxy_server, "llm_router", None)
+    row: Final = router.registry().deployment_dict(model_id) if router is not None else None
+    return row if isinstance(row, Mapping) else None
+
+
+def _served_upstream(hidden: Mapping[str, object], litellm_call_info: Mapping[str, object] | None) -> PublicUpstream | None:
+    """The governed upstream of the row that served: the served row's tags and api_base, else the reported api_base."""
+    info: Final = litellm_call_info or {}
+    call_model_info: Final = info.get("model_info") if isinstance(info.get("model_info"), Mapping) else {}
+    model_id: Final = info.get("model_id") or hidden.get("model_id") or call_model_info.get("id")
+    row: Final = _served_row(model_id)
+    params: Final = row.get("litellm_params") if row is not None and isinstance(row.get("litellm_params"), Mapping) else {}
+    row_info: Final = row.get("model_info") if row is not None and isinstance(row.get("model_info"), Mapping) else {}
+    api_base: Final = info.get("api_base") or hidden.get("api_base") or params.get("api_base")
+    return upstream_for({**params, "model_info": dict(row_info)}, api_base)
+
+
+def phala_receipt_headers(response: object, litellm_call_info: Mapping[str, object] | None = None) -> dict[str, str]:
+    """Phala's receipt headers, under their own names, for a response a Phala row served; else nothing."""
+    hidden: Final = getattr(response, "_hidden_params", None)
+    if not isinstance(hidden, Mapping):
+        return {}
+    upstream_headers: Final = hidden.get("additional_headers")
+    if not isinstance(upstream_headers, Mapping) or not upstream_headers:
+        return {}
+    try:
+        if _served_upstream(hidden, litellm_call_info) is not PHALA:
+            return {}
+    except ValueError:  # a row naming two origins is no one provider's
+        return {}
+    received: Final = {str(name).lower(): value for name, value in upstream_headers.items()}
+    forwarded: Final = {}
+    for name in PHALA_RECEIPT_HEADERS:
+        value = received.get(f"llm_provider-{name}")
+        if isinstance(value, str) and _RECEIPT_HEADER_VALUE.fullmatch(value):
+            forwarded[name] = value
+    return forwarded
+
+
 class RedPillTee(CustomLogger):
-    """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost``, and removing
-    cache marks from chat completions calls of rows tagged origin=saygm."""
+    """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost``, removing
+    cache marks from chat completions calls of rows tagged origin=saygm, and forwarding Phala's receipt headers."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -771,8 +830,17 @@ class RedPillTee(CustomLogger):
         self, data: dict, user_api_key_dict: Any, response: Any,
         request_headers: dict[str, str] | None = None, litellm_call_info: dict[str, Any] | None = None,
     ) -> dict[str, str] | None:
-        """``X-KubeTEE-Upstream-E2EE`` on a response the Chutes encrypted route served (record or enforce)."""
-        return kubetee_chutes_e2ee.response_headers(response) or None
+        """``X-KubeTEE-Upstream-E2EE`` on a response the Chutes encrypted route served (record or enforce), and
+        Phala's receipt headers (``x-receipt-id``, ``x-aci-keyset-digest``, ``x-aci-version``) on one a Phala row
+        served: forwarded, not verified."""
+        headers: Final = dict(kubetee_chutes_e2ee.response_headers(response))
+        try:
+            headers.update(phala_receipt_headers(response, litellm_call_info))
+        except Exception:  # noqa: BLE001  # never fail a response over these headers; it leaves without them
+            import logging
+
+            logging.getLogger("LiteLLM Proxy").exception("kubetee: Phala receipt headers skipped")
+        return headers or None
 
 
 redpill_tee_logger = RedPillTee()
