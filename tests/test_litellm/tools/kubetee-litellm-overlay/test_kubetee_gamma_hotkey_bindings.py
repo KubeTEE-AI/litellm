@@ -461,6 +461,10 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     proxy_server = _fake_native_header_modules(monkeypatch)
     proxy_server.app = app
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
+    # The fake ``litellm`` above is not LiteLLM: the Chutes image provider registers on the real one only.
+    chutes_image = ModuleType("kubetee_chutes_image")
+    chutes_image.install_on_import = lambda: None
+    monkeypatch.setitem(sys.modules, "kubetee_chutes_image", chutes_image)
     factory_calls = []
     _configure_factory(monkeypatch, _valid_provider_bindings(), factory_calls)
 
@@ -483,6 +487,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_metrics_auth",
         "kubetee_client_tls",
         "kubetee_videos",
+        "kubetee_chutes_image",
         "kubetee_privacy",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
@@ -500,6 +505,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_metrics_auth",
         "kubetee_client_tls",
         "kubetee_videos",
+        "kubetee_chutes_image",
         "kubetee_privacy",
         "kubetee_error_text",
         "kubetee_skill_download_gate",

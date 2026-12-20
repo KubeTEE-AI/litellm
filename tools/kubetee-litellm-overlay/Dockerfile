@@ -201,7 +201,10 @@ COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 #   The reference values of that check (Chutes' measurement list and image digests) are fetched from
 #   api.chutes.ai at run time: they are not in this image and not part of what it measures. The image fixes
 #   the minimum VM image version (KUBETEE_CHUTES_MIN_VM_VERSION, default in kubetee_chutes_evidence.py).
-COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py /app/.venv/lib/python3.13/site-packages/
+#   kubetee_chutes_image.py: the kubetee_chutes_image provider (Chutes image chutes on /v1/images/generations
+#   and /v1/images/edits, raw image bytes back as b64_json), registered by sitecustomize right after litellm
+#   is imported; redpill_tee imports it for the Chutes image row contract. Always on, no package added.
+COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_image.py /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.
