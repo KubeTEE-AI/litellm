@@ -10,6 +10,10 @@ refuses it before routing, still with a 400, with a message that names the
 model kind, the route and the request shape. The check reads the row's mode,
 never the model name.
 
+The reverse is refused the same way: a model whose every row declares another
+mode (chat, embedding, image) on ``/v1/systemone`` or ``/v1/decisions`` was
+sent to its provider as a decision and came back as a 500.
+
 Every request goes through the real proxy app and router; the decisions row
 points at a local backend that answers a decision and counts its requests.
 """
@@ -43,6 +47,10 @@ MASTER_KEY = "sk-unit-test-master"
 DECISIONS = "decisionmodels/unit-decisions-tee"
 # A chat row whose name looks like a decisions model: the check reads the mode, not the name.
 CHAT_NAMED_LIKE_DECISIONS = "decisionmodels/unit-chat-tee"
+CHAT = "unit/chat-tee"
+EMBEDDING = "unit/embedding-tee"
+# No row of this group declares a mode: the guard cannot tell what it is.
+NO_MODE = "unit/no-mode-tee"
 
 
 class Backend:
@@ -99,6 +107,20 @@ def gateway(monkeypatch):
                                    "num_retries": 0, "mock_response": "hi"},
                 "model_info": {"id": "chat-row", "mode": "chat"},
             },
+            *(
+                {
+                    "model_name": name,
+                    "litellm_params": {"model": f"{provider}/unit-model", "api_base": backend.api_base,
+                                       "api_key": "sk-unit-test-backend", "num_retries": 0},
+                    "model_info": {"id": row_id, **info},
+                }
+                for name, provider, row_id, info in (
+                    (CHAT, "openai", "chat-backend-row-1", {"mode": "chat"}),
+                    (CHAT, "openai", "chat-backend-row-2", {"mode": "chat"}),
+                    (EMBEDDING, "openai", "embedding-row", {"mode": "embedding"}),
+                    (NO_MODE, "eu_jev", "no-mode-row", {}),
+                )
+            ),
         ],
         num_retries=0,
         allowed_fails=1000,
@@ -199,3 +221,93 @@ def test_a_mixed_group_is_left_to_the_router(monkeypatch):
 
     monkeypatch.setattr(proxy_server, "llm_router", FakeRouter())
     assert not guard._is_decisions_group("any")
+
+
+SYSTEMONE_FIELDS = {"state": "the sky is blue", "questions": {"q": {"type": "noul", "instructions": "is it blue?"}}}
+DECISIONS_FIELDS = {"input": "the sky is blue",
+                    "questions": [{"type": "predicate", "name": "q", "instructions": "is it blue?"}]}
+DECISION_ROUTES = {
+    "/v1/systemone": SYSTEMONE_FIELDS,
+    "/systemone": SYSTEMONE_FIELDS,
+    "/v1/decisions": DECISIONS_FIELDS,
+    "/decisions": DECISIONS_FIELDS,
+}
+
+
+@pytest.mark.parametrize("model", [CHAT, CHAT_NAMED_LIKE_DECISIONS, EMBEDDING])
+@pytest.mark.parametrize("path", list(DECISION_ROUTES))
+async def test_a_decision_request_to_another_kind_of_model_says_what_to_do(gateway, path, model):
+    response = await _call(path, {"model": model, **DECISION_ROUTES[path]})
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["message"] == guard.NOT_A_DECISIONS_MODEL_MESSAGE
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "model"
+    assert gateway.paths == []  # refused before the backend
+
+
+@pytest.mark.parametrize("path", list(DECISION_ROUTES))
+@pytest.mark.parametrize("model", [DECISIONS, NO_MODE])
+async def test_a_decisions_row_and_a_row_without_a_mode_still_reach_the_backend(gateway, path, model):
+    response = await _call(path, {"model": model, **DECISION_ROUTES[path]})
+
+    assert response.status_code == 200, response.text
+    assert len(gateway.paths) == 1
+
+
+@pytest.mark.parametrize("path", list(DECISION_ROUTES))
+async def test_an_unknown_model_on_a_decision_route_is_left_to_the_router(gateway, path):
+    response = await _call(path, {"model": "no-such-model", **DECISION_ROUTES[path]})
+
+    assert response.status_code != 200
+    assert _message(response) != guard.NOT_A_DECISIONS_MODEL_MESSAGE
+    assert gateway.paths == []
+
+
+async def test_a_chat_model_still_answers_chat(gateway):
+    response = await _call("/v1/chat/completions",
+                           {"model": CHAT, "messages": [{"role": "user", "content": "hi"}]})
+
+    assert _message(response) != guard.NOT_A_DECISIONS_MODEL_MESSAGE
+    assert len(gateway.paths) == 1  # it reached its backend (which only speaks decisions)
+
+
+def test_the_error_text_middleware_keeps_the_reverse_message():
+    message = guard.NOT_A_DECISIONS_MODEL_MESSAGE
+    assert kubetee_error_text.clean_message(message) == (message, None)
+
+
+@pytest.mark.parametrize(
+    ("modes", "refused"),
+    [
+        (["chat"], True),
+        (["chat", "embedding"], True),
+        (["chat", "decisions"], False),
+        (["evaluation"], False),
+        (["chat", None], False),
+        ([None], False),
+        ([], False),
+    ],
+)
+def test_only_a_group_whose_every_row_declares_another_mode_is_refused(monkeypatch, modes, refused):
+    class Registry:
+        def deployments(self, model, source):
+            return [{"model_info": {"mode": mode} if mode else {}} for mode in modes]
+
+    class FakeRouter:
+        def registry(self):
+            return Registry()
+
+    monkeypatch.setattr(proxy_server, "llm_router", FakeRouter())
+    assert guard._is_other_mode_group("any") is refused
+
+
+async def test_a_failing_check_never_breaks_a_decision_request(gateway, monkeypatch):
+    def broken(model):
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(guard, "_is_other_mode_group", broken)
+    response = await _call("/v1/systemone", {"model": DECISIONS, **SYSTEMONE_FIELDS})
+
+    assert response.status_code == 200, response.text
