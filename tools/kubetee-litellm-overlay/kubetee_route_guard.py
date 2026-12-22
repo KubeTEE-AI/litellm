@@ -62,6 +62,14 @@
 # message that names the model kind, the route to use and the request shape.
 # Keyed on the row's mode, never on the model name; a group with any row that
 # is not a decisions row is left to the router.
+#
+# Any other model on a decision route (2026-12-22): the same rule in reverse.
+# No provider in the base answers a decision through a chat model, so a chat
+# model named on /v1/systemone or /v1/decisions was sent to its provider as a
+# decision and came back as a 500 (staging: a TLS verification error). A group
+# whose every row declares a mode, none of them a decisions mode, is refused
+# with a 400. A row without a mode could be anything, so its group is left to
+# the router.
 
 import threading
 from typing import Any
@@ -95,36 +103,55 @@ DECISIONS_MODEL_MESSAGE = (
 )
 
 
-def _is_decisions_group(model: Any) -> bool:
-    """True when every deployment of the named group is a decisions row (by its mode)."""
+# Decision call types (POST /v1/systemone, POST /v1/decisions).
+_DECISION_CALL_TYPES = frozenset({"asystemone", "systemone", "adecisions", "decisions"})
+NOT_A_DECISIONS_MODEL_CODE = "not_a_decisions_model"
+NOT_A_DECISIONS_MODEL_MESSAGE = (
+    "This model does not answer decision requests. Name a decisions model on POST /v1/systemone "
+    "or POST /v1/decisions, or send a chat model to POST /v1/chat/completions."
+)
+
+
+def _group_modes(model: Any) -> list:
+    """The mode each deployment of the named group declares (None where it declares none); empty when unknown."""
     if not isinstance(model, str) or not model:
-        return False
+        return []
     from litellm.proxy import proxy_server
-    from litellm.types.utils import is_decisions_model_mode
 
     router = getattr(proxy_server, "llm_router", None)
     if router is None:
-        return False
-    deployments = router.registry().deployments(model, source="all") or []
-    if not deployments:
-        return False
-    for deployment in deployments:
+        return []
+    modes = []
+    for deployment in router.registry().deployments(model, source="all") or []:
         info = deployment.get("model_info") if isinstance(deployment, dict) else None
-        mode = info.get("mode") if isinstance(info, dict) else None
-        if not is_decisions_model_mode(mode):
-            return False
-    return True
+        modes.append(info.get("mode") if isinstance(info, dict) else None)
+    return modes
 
 
-def decisions_model_error() -> dict:
-    return {
-        "error": {
-            "message": DECISIONS_MODEL_MESSAGE,
-            "type": "invalid_request_error",
-            "param": "model",
-            "code": DECISIONS_MODEL_CODE,
-        }
-    }
+def _is_decisions_group(model: Any) -> bool:
+    """True when every deployment of the named group is a decisions row (by its mode)."""
+    from litellm.types.utils import is_decisions_model_mode
+
+    modes = _group_modes(model)
+    return bool(modes) and all(is_decisions_model_mode(mode) for mode in modes)
+
+
+def _is_other_mode_group(model: Any) -> bool:
+    """True when every deployment of the named group declares a mode and none of them is a decisions mode."""
+    from litellm.types.utils import is_decisions_model_mode
+
+    modes = _group_modes(model)
+    return bool(modes) and all(mode and not is_decisions_model_mode(mode) for mode in modes)
+
+
+def _model_refusal(message: str, code: str) -> HTTPException:
+    """A 400 in the OpenAI error shape that names the `model` parameter."""
+    refusal = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"error": {"message": message, "type": "invalid_request_error", "param": "model", "code": code}},
+    )
+    refusal.param = "model"  # read into the OpenAI error's `param`
+    return refusal
 
 
 def _is_blocked(call_type: Any) -> bool:
@@ -159,7 +186,8 @@ def _video_id_is_resolvable(video_id: Any) -> bool:
 
 
 class KubeTEERouteGuard(CustomLogger):
-    """Rejects blocked call_types, unresolvable video polls and decisions models on chat routes, before routing."""
+    """Rejects, before routing: blocked call_types, unresolvable video polls, and a model on the wrong kind of route
+    (a decisions model on a chat route, any other model on a decision route)."""
 
     async def async_pre_call_hook(
         self,
@@ -204,9 +232,14 @@ class KubeTEERouteGuard(CustomLogger):
             except Exception:  # noqa: BLE001  # never break a chat request over this check
                 decisions = False
             if decisions:
-                refusal = HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=decisions_model_error())
-                refusal.param = "model"  # read into the OpenAI error's `param`
-                raise refusal
+                raise _model_refusal(DECISIONS_MODEL_MESSAGE, DECISIONS_MODEL_CODE)
+        if call_type in _DECISION_CALL_TYPES and isinstance(data, dict):
+            try:
+                other_mode = _is_other_mode_group(data.get("model"))
+            except Exception:  # noqa: BLE001  # never break a decision request over this check
+                other_mode = False
+            if other_mode:
+                raise _model_refusal(NOT_A_DECISIONS_MODEL_MESSAGE, NOT_A_DECISIONS_MODEL_CODE)
 
 
 kubetee_route_guard_logger = KubeTEERouteGuard()
