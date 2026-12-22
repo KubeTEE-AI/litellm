@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
+import hmac
 import importlib
 import inspect
 import os
@@ -29,6 +30,7 @@ import re
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -40,6 +42,7 @@ import openai
 
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
+from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
 import kubetee_redpill_receipts
@@ -568,6 +571,7 @@ def apply_redpill_tee_trust() -> bool:
             return original_update(db_model, updated_patch, *args, **kwargs)
         checked_update._redpill_guard = True
         management.update_db_model = checked_update
+    apply_public_decisions()
     apply_redpill_probe_tags()
     return True
 
@@ -650,6 +654,7 @@ def assert_installed() -> None:
     kubetee_redpill_receipts.assert_installed(build_public_upstream_client, {
         "model_info": {"tags": [REDPILL.origin_tag, "tee"]},
     })
+    assert_decisions_installed()
 
 
 def stamp_charged_usage_cost(response: object) -> None:
@@ -663,6 +668,11 @@ def stamp_charged_usage_cost(response: object) -> None:
     hidden: Final = getattr(response, "_hidden_params", None)
     charge: Final = hidden.get("response_cost") if isinstance(hidden, dict) else None
     if getattr(usage, "cost", None) is None or isinstance(charge, bool) or not isinstance(charge, (int, float)):
+        return
+    usage_config: Final = getattr(usage, "model_config", None)
+    if isinstance(usage_config, Mapping) and usage_config.get("frozen"):
+        # A decisions answer's usage block is frozen: writing to it raised and turned the answer into an HTTP 500.
+        # Never fail a response over this stamp. PublicSystemOneConfig drops the upstream's cost before it gets here.
         return
     stamp_litellm_bill_on_usage(response, usage, float(charge))
 
@@ -807,6 +817,308 @@ def phala_receipt_headers(response: object, litellm_call_info: Mapping[str, obje
         if isinstance(value, str) and _RECEIPT_HEADER_VALUE.fullmatch(value):
             forwarded[name] = value
     return forwarded
+
+
+# --- Decisions (System One) on Phala ----------------------------------------------------------------------------------
+# Phala serves its decision models (``output_modalities`` "decisions", e.g. jaredpalmer/kev-4b) at one route only:
+# ``POST https://inference.phala.com/v1/systemone``, with the System One body (``model``, ``state`` and ``questions``
+# keyed by id; other fields are not forwarded), never ``/v1/decisions`` and never streamed. It answers with
+# ``usage.cost``, its charge to KubeTEE, and the receipt headers above (docs.phala.com, API reference "System One",
+# read 2026-12-22).
+#
+# A Phala row keeps the contract every public upstream has (``openai/<Phala model id>``, checked above). For such a row
+# LiteLLM prepares a decisions call with ``OpenAIDecisionsConfig`` (the OpenAI shape, at ``/v1/decisions``) and sends it
+# through its shared HTTP client on the gateway's private trust anchor, which cannot verify Phala's certificate
+# (staging, 2026-12-22: CERTIFICATE_VERIFY_FAILED). Instead, a decisions call to an allow-listed upstream (Phala only)
+# is prepared with ``PublicSystemOneConfig`` (System One at ``/v1/systemone``, both request shapes) and sent through a
+# public Web-PKI client, TLS 1.3 at least and no redirects, after its tags, ``api_base`` and key are checked as a chat
+# row's are. A decisions call to any other governed upstream (RedPill, Chutes, sayGM) is refused before a request is
+# built, and LiteLLM's own config never reaches a governed host. A call to a host no upstream governs keeps LiteLLM's
+# config, client and trust.
+DECISIONS_UPSTREAMS: Final = (PHALA,)
+# Where PublicSystemOneConfig keeps an answer's receipt headers until the response object exists (_format_response).
+UPSTREAM_HEADERS_KEY: Final = "kubetee_upstream_headers"
+# The api_base and kwargs of the decisions call being prepared (prepare_call), for get_decisions_provider_config.
+_DECISIONS_CALL: Final[contextvars.ContextVar[tuple[object, Mapping[str, object]] | None]] = contextvars.ContextVar(
+    "kubetee_decisions_call", default=None,
+)
+
+
+class PublicSystemOneConfig(BaseDecisionsConfig):
+    """System One at ``<api_base host>/v1/systemone`` (``BaseDecisionsConfig.path``) for an allow-listed outside provider.
+
+    Only what Phala forwards is sent: no images, safety identifier, prompt cache or system messages (the base refuses
+    them, or drops them with ``drop_params``). The bearer key is the row's. The upstream's ``usage.cost`` (its charge
+    to KubeTEE) is dropped, so the client is billed and shown only the row's price; its receipt headers are kept.
+    """
+
+    def unwrap_response(self, payload: object) -> object:
+        usage: Final = payload.get("usage") if isinstance(payload, Mapping) else None
+        if not isinstance(usage, Mapping) or "cost" not in usage:
+            return payload
+        return {**payload, "usage": {key: value for key, value in usage.items() if key != "cost"}}
+
+    def transform_decisions_response(self, model: str, custom_llm_provider: str, raw_response: httpx.Response,
+                                     request: Any) -> Any:
+        response: Final = super().transform_decisions_response(model, custom_llm_provider, raw_response, request)
+        received: Final = {name: raw_response.headers[name] for name in PHALA_RECEIPT_HEADERS if name in raw_response.headers}
+        if not received:
+            return response
+        return dataclasses.replace(response, extra=MappingProxyType({**response.extra, UPSTREAM_HEADERS_KEY: received}))
+
+
+def decisions_upstream(api_base: object, call_params: object) -> PublicUpstream | None:
+    """The governed upstream a decisions call goes to: its row's origin tag, else the host its api_base names."""
+    params: Final = effective_params(call_params if isinstance(call_params, Mapping) else {}, tags_only=True)
+    return upstream_for(params, api_base)
+
+
+def decisions_refusal(upstream: PublicUpstream) -> str:
+    allowed: Final = ", ".join(candidate.name for candidate in DECISIONS_UPSTREAMS)
+    return f"{upstream.name} serves no decisions models through this gateway (decisions go only to {allowed})"
+
+
+def select_decisions_config(config: Any, api_base: object, call_params: object) -> Any:
+    """The config a decisions call is prepared with: PublicSystemOneConfig for an allow-listed upstream's row,
+    LiteLLM's own for a host no upstream governs. Raises ValueError for any other governed upstream."""
+    from litellm.llms.openai.decisions.transformation import OpenAIDecisionsConfig
+
+    upstream: Final = decisions_upstream(api_base, call_params)
+    if upstream is None:
+        return config
+    if upstream not in DECISIONS_UPSTREAMS:
+        raise ValueError(decisions_refusal(upstream))
+    if type(config) is not OpenAIDecisionsConfig:
+        raise ValueError(f"{upstream.error}; internal provider must be native openai/<any-upstream-model>")
+    return PublicSystemOneConfig()
+
+
+def check_decisions_send(provider_config: object, api_base: object, api_key: object,
+                         call_params: object) -> PublicUpstream | None:
+    """Before a decisions request leaves: None when it goes to no governed upstream (LiteLLM's own client), else
+    the allow-listed upstream it may reach through the public client. Raises ValueError for anything else.
+
+    The same checks as a chat row's client: the row names the upstream with its tags and its exact api_base, and the
+    key sent is the pod's own ``os.environ/<KEY_ENV>`` (never one from the request).
+    """
+    upstream: Final = decisions_upstream(api_base, call_params)
+    ours: Final = isinstance(provider_config, PublicSystemOneConfig)
+    if upstream is None:
+        if ours:
+            raise ValueError("the public System One client goes only to an allow-listed outside provider")
+        return None
+    if upstream not in DECISIONS_UPSTREAMS:
+        raise ValueError(decisions_refusal(upstream))
+    if not ours:
+        raise ValueError(f"{upstream.error}; a decisions call to {upstream.name} is sent only as System One")
+    params: Final = effective_params(call_params if isinstance(call_params, Mapping) else {}, tags_only=True)
+    if resolve_upstream_api_base(upstream, params, api_base) is None:
+        raise ValueError(upstream.error)
+    key: Final = os.environ.get(upstream.key_env)
+    if not key or not isinstance(api_key, str) or not hmac.compare_digest(api_key.encode(), key.encode()):
+        raise ValueError(f"{upstream.error}; the key sent must be {upstream.key_env} from pod Secret env")
+    return upstream
+
+
+def _public_tls_context() -> ssl.SSLContext:
+    context: Final = ssl.create_default_context(cafile=certifi.where())
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    return context
+
+
+def public_decisions_client(*, is_async: bool) -> Any:
+    """A LiteLLM HTTP handler on public Web-PKI (certifi), TLS 1.3 at least, no client certificate, no redirects.
+
+    Built for one decisions call and closed after it, like the chat clients of these rows.
+    """
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+
+    if is_async:
+        return AsyncHTTPHandler(client=httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(verify=_public_tls_context()), follow_redirects=False))
+    return HTTPHandler(client=httpx.Client(
+        transport=httpx.HTTPTransport(verify=_public_tls_context()), follow_redirects=False))
+
+
+def decisions_seam() -> dict[str, Any]:
+    """The upstream decisions functions the guards stand in, checked; raises RuntimeError when a base moved one."""
+    try:
+        # By module path: the litellm package binds the names decisions and systemone to its functions.
+        call = importlib.import_module("litellm.decisions.call")
+        decisions_main = importlib.import_module("litellm.decisions.main")
+        systemone_main = importlib.import_module("litellm.systemone.main")
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+    except ImportError as error:
+        raise RuntimeError(f"redpill_tee: upstream decisions modules moved: {error}") from error
+
+    def parameters(function: object) -> tuple[str, ...]:
+        function = getattr(function, "_redpill_original", function)
+        return tuple(inspect.signature(function).parameters) if callable(function) else ()
+
+    expected: Final = {
+        "prepare_call": (parameters(getattr(call, "prepare_call", None)), {"api_base", "kwargs"}),
+        "get_decisions_provider_config": (parameters(getattr(call, "get_decisions_provider_config", None)),
+                                          {"model", "custom_llm_provider"}),
+        "_format_response": (parameters(getattr(call, "_format_response", None)), {"response", "call"}),
+        "BaseLLMHTTPHandler.adecisions": (parameters(_unwrapped(BaseLLMHTTPHandler, "adecisions")),
+                                          {"provider_config", "api_base", "api_key", "litellm_params", "client"}),
+        "BaseLLMHTTPHandler.decisions": (parameters(_unwrapped(BaseLLMHTTPHandler, "decisions")),
+                                         {"provider_config", "api_base", "api_key", "litellm_params", "client"}),
+    }
+    changed: Final = [name for name, (given, needed) in expected.items() if not needed <= set(given)]
+    if changed:
+        raise RuntimeError(f"redpill_tee: upstream decisions functions missing or changed: {', '.join(changed)}")
+    if BaseDecisionsConfig.path != "/v1/systemone" or not isinstance(getattr(call, "_HANDLER", None), BaseLLMHTTPHandler):
+        raise RuntimeError("redpill_tee: upstream BaseDecisionsConfig.path or decisions _HANDLER changed")
+    return {"call": call, "decisions_main": decisions_main, "systemone_main": systemone_main,
+            "handler": BaseLLMHTTPHandler}
+
+
+def apply_public_decisions() -> bool:
+    """Prepare and send decisions calls of allow-listed upstream rows as above; refuse the other governed upstreams."""
+    import litellm
+
+    seam: Final = decisions_seam()
+    call: Final = seam["call"]
+
+    original_prepare = call.prepare_call
+    if not getattr(original_prepare, "_redpill_guard", False):
+        def guarded_prepare(**arguments: Any) -> Any:
+            api_base: Final = arguments.get("api_base")
+            kwargs: Final = arguments.get("kwargs")
+            alias: Final = kwargs.get("base_url") if isinstance(kwargs, Mapping) else None
+            call_api_base: Final = alias if api_base is None and isinstance(alias, str) and alias else api_base
+            token: Final = _DECISIONS_CALL.set((call_api_base, kwargs if isinstance(kwargs, Mapping) else {}))
+            try:
+                return original_prepare(**arguments)
+            finally:
+                _DECISIONS_CALL.reset(token)
+        guarded_prepare._redpill_guard = True
+        guarded_prepare._redpill_original = original_prepare
+        call.prepare_call = guarded_prepare
+    # decisions() and systemone() took the name at import: they call the guarded function too.
+    for module in (seam["decisions_main"], seam["systemone_main"]):
+        if getattr(module.prepare_call, "_redpill_original", module.prepare_call) is getattr(
+            call.prepare_call, "_redpill_original", None,
+        ):
+            module.prepare_call = call.prepare_call
+
+    original_config = call.get_decisions_provider_config
+    if not getattr(original_config, "_redpill_guard", False):
+        def guarded_config(*args: Any, **kwargs: Any) -> Any:
+            config: Final = original_config(*args, **kwargs)
+            route: Final = _DECISIONS_CALL.get()
+            if route is None:  # not a call being prepared (a router capability check): LiteLLM's own
+                return config
+            try:
+                return select_decisions_config(config, *route)
+            except ValueError as error:
+                model: Final = args[0] if args else kwargs.get("model")
+                provider: Final = args[1] if len(args) > 1 else kwargs.get("custom_llm_provider")
+                raise litellm.BadRequestError(message=str(error), model=str(model), llm_provider=str(provider)) from error
+        guarded_config._redpill_guard = True
+        guarded_config._redpill_original = original_config
+        call.get_decisions_provider_config = guarded_config
+
+    original_format = call._format_response
+    if not getattr(original_format, "_redpill_guard", False):
+        def guarded_format(response: Any, decisions_call: Any) -> Any:
+            formatted: Final = original_format(response, decisions_call)
+            if not isinstance(getattr(decisions_call, "provider_config", None), PublicSystemOneConfig):
+                return formatted
+            received: Final = response.extra.get(UPSTREAM_HEADERS_KEY)
+            if isinstance(received, Mapping) and received:
+                # Where LiteLLM keeps a chat answer's upstream headers: phala_receipt_headers forwards them.
+                hidden: Final = formatted.hidden_params
+                upstream_headers: Final = dict(hidden.get("additional_headers") or {})
+                upstream_headers.update({f"llm_provider-{name}": value for name, value in received.items()})
+                hidden["additional_headers"] = upstream_headers
+            return formatted
+        guarded_format._redpill_guard = True
+        guarded_format._redpill_original = original_format
+        call._format_response = guarded_format
+
+    handler: Final = seam["handler"]
+    original_async = handler.adecisions
+    if not getattr(original_async, "_redpill_guard", False):
+        async_signature: Final = inspect.signature(original_async)
+
+        async def guarded_adecisions(self: Any, *args: Any, **kwargs: Any) -> Any:
+            bound: Final = async_signature.bind(self, *args, **kwargs)
+            given: Final = bound.arguments
+            if check_decisions_send(given.get("provider_config"), given.get("api_base"), given.get("api_key"),
+                                    given.get("litellm_params")) is None:
+                return await original_async(self, *args, **kwargs)
+            public: Final = public_decisions_client(is_async=True)
+            bound.arguments["client"] = public
+            try:
+                return await original_async(*bound.args, **bound.kwargs)
+            finally:
+                await public.client.aclose()
+        guarded_adecisions._redpill_guard = True
+        guarded_adecisions._redpill_original = original_async
+        handler.adecisions = guarded_adecisions
+
+    original_sync = handler.decisions
+    if not getattr(original_sync, "_redpill_guard", False):
+        sync_signature: Final = inspect.signature(original_sync)
+
+        def guarded_decisions(self: Any, *args: Any, **kwargs: Any) -> Any:
+            bound: Final = sync_signature.bind(self, *args, **kwargs)
+            given: Final = bound.arguments
+            if check_decisions_send(given.get("provider_config"), given.get("api_base"), given.get("api_key"),
+                                    given.get("litellm_params")) is None:
+                return original_sync(self, *args, **kwargs)
+            public: Final = public_decisions_client(is_async=False)
+            bound.arguments["client"] = public
+            try:
+                return original_sync(*bound.args, **bound.kwargs)
+            finally:
+                public.client.close()
+        guarded_decisions._redpill_guard = True
+        guarded_decisions._redpill_original = original_sync
+        handler.decisions = guarded_decisions
+    return True
+
+
+def assert_decisions_installed() -> None:
+    """Fail unless every decisions guard is in place and decides as above (run by assert_installed at start)."""
+    from litellm.llms.openai.decisions.transformation import OpenAIDecisionsConfig
+
+    seam: Final = decisions_seam()
+    call: Final = seam["call"]
+    guards: Final = {
+        "decisions.call.prepare_call": call.prepare_call,
+        "decisions.main.prepare_call": seam["decisions_main"].prepare_call,
+        "systemone.main.prepare_call": seam["systemone_main"].prepare_call,
+        "decisions.call.get_decisions_provider_config": call.get_decisions_provider_config,
+        "decisions.call._format_response": call._format_response,
+        "BaseLLMHTTPHandler.adecisions": seam["handler"].adecisions,
+        "BaseLLMHTTPHandler.decisions": seam["handler"].decisions,
+    }
+    missing: Final = [name for name, patched in guards.items() if not getattr(patched, "_redpill_guard", False)]
+    if missing:
+        raise RuntimeError(f"redpill_tee: decisions guard not installed in pid {os.getpid()}: {', '.join(missing)}")
+    probe_params: Final = {"model_info": {"tags": [PHALA.origin_tag, "tee"]}}
+    config: Final = select_decisions_config(OpenAIDecisionsConfig(), PHALA.api_base, probe_params)
+    if type(config) is not PublicSystemOneConfig or config.get_complete_url(PHALA.api_base, "probe") != (
+        f"{PHALA.api_base}/systemone"
+    ):
+        raise RuntimeError("redpill_tee: a Phala decisions call is not prepared as System One at /v1/systemone")
+    for upstream in UPSTREAMS:
+        if upstream in DECISIONS_UPSTREAMS:
+            continue
+        try:
+            select_decisions_config(OpenAIDecisionsConfig(), upstream.api_base, {"model_info": {"tags": [upstream.origin_tag]}})
+        except ValueError:
+            continue
+        raise RuntimeError(f"redpill_tee: a decisions call to {upstream.name} is not refused")
+    public: Final = public_decisions_client(is_async=False)
+    try:
+        if public.client._transport._pool._ssl_context.minimum_version != ssl.TLSVersion.TLSv1_3:
+            raise RuntimeError("redpill_tee: the public decisions client allows TLS below 1.3")
+    finally:
+        public.client.close()
 
 
 class RedPillTee(CustomLogger):

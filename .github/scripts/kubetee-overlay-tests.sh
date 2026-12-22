@@ -165,6 +165,9 @@ spec() {
         # Real proxy app, router and image dispatch billing the Chutes image rows; Chutes is a mock transport.
         test_kubetee_chutes_image_billing.py)
           NET=off ;;
+        # Real proxy app, router and decisions handler on the Phala decisions rows; Phala is a mock transport.
+        test_phala_decisions.py)
+          NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;
