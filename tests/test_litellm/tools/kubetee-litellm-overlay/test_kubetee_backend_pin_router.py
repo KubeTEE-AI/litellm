@@ -401,7 +401,8 @@ async def test_enforce_refuses_a_call_whose_parameters_carry_their_own_ssl_verif
 FALLBACK_GROUP = "another-model"
 FALLBACK_ROW = {
     "model_name": FALLBACK_GROUP,
-    "litellm_params": {"model": "openai/another", "api_key": "unit-test", "mock_response": "served by the fallback group"},
+    "litellm_params": {"model": "openai/another", "api_key": "unit-test", "mock_response": "served by the fallback group",
+                       "tags": ["tee"]},
     "model_info": {"id": "fallback-row"},
 }
 

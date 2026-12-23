@@ -176,6 +176,7 @@ def test_invariants_are_versioned_and_named():
         "stdout-exception-text",
         "call-id-generated",
         "guardrail-types",
+        "non-tee-opt-in",
         "startup-config",
     ]
     assert all(invariant.statement.endswith(".") for invariant in privacy.INVARIANTS)

@@ -133,7 +133,7 @@ from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
-PRIVACY_INVARIANTS_VERSION: Final = 4
+PRIVACY_INVARIANTS_VERSION: Final = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,10 +224,28 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     ),
     Invariant(
         "guardrail-types",
-        "Only guardrails that run inside the gateway (type tool_permission) can be created, whether from the "
-        "config, the database or the admin API; a guardrail type that sends the request to an outside service is "
-        "refused. The legacy path (litellm_settings.guardrails and litellm_settings.callbacks, from the config or "
+        "Only guardrails that run inside the gateway (types tool_permission and litellm_content_filter) can be "
+        "created, whether from the config, the database or the admin API; a guardrail type that sends the request "
+        "to an outside service is refused. The content filter is created only with mode pre_call and these "
+        "settings: default_on, patterns, blocked_words, severity_threshold, and categories (category, enabled, "
+        "action, severity_threshold). Any other setting is refused, image_model, the rerouting settings and rule "
+        "files among them, so the filter calls no model or service and reads no rule file named in a setting. The "
+        "text it matches reaches no log line, spend-log row or exporting callback; the caller's own error can name "
+        "the matched rule or keyword. The legacy path (litellm_settings.guardrails and litellm_settings.callbacks, from the config or "
         "the database) loads only prometheus and the measured overlay loggers.",
+    ),
+    Invariant(
+        "non-tee-opt-in",
+        "A model row that is not in a TEE (no tee tag, and not on KubeTEE's own inference domain) is called only "
+        "for a request that carries the header X-KubeTEE-Allow-Non-TEE: 1. Without it, a request that names a model "
+        "with such a row gets HTTP 400 before anything is sent or billed, and a retry or fallback never reaches such "
+        "a row. A model whose name ends in -tee, kubetee/auto-tee included, is never served by such a row, with or "
+        "without the header. The header counts for its own request only; no key, team, user, row or config setting "
+        "replaces it or turns the check off. Requests that carry only an id need no header: reading the status of a "
+        "video or downloading it, reading or deleting a file, and reading or cancelling a batch. A "
+        "guardrail set on such a row runs before the row is called, or the row is not called; the content filter "
+        "reads the main text of a request (messages, input, prompt), not every field. Web search tools and "
+        "MCP servers are not model rows, and provider pass-through routes that name no model row are not covered.",
     ),
     Invariant(
         "startup-config",
@@ -244,7 +262,16 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
 )
 
 # Guardrail types that run inside the gateway; others call an outside service with the request.
-ALLOWED_GUARDRAILS: Final = frozenset({"tool_permission"})
+CONTENT_FILTER: Final = "litellm_content_filter"
+ALLOWED_GUARDRAILS: Final = frozenset({"tool_permission", CONTENT_FILTER})
+# The content filter stays inside the gateway only with these settings, so any other one is refused, a setting
+# of a later LiteLLM release included. Refused today, among others: image_model (sends the request's images to a
+# model), on_sensitive_data and sensitive_data_route_to_model (send the request to another model),
+# blocked_words_file and a category's category_file (rules read from a file nobody measured).
+CONTENT_FILTER_SETTINGS: Final = frozenset(
+    {"guardrail", "mode", "default_on", "patterns", "blocked_words", "categories", "severity_threshold"}
+)
+CONTENT_FILTER_CATEGORY_SETTINGS: Final = frozenset({"category", "enabled", "action", "severity_threshold"})
 
 WITHHELD: Final = "[withheld by kubetee_privacy]"
 EMPTY_JSON: Final = "{}"
@@ -259,6 +286,7 @@ COMMON_PROCESSING_MODULE: Final = "litellm.proxy.common_request_processing"
 LOGGING_MODULE: Final = "litellm.litellm_core_utils.litellm_logging"
 CUSTOM_LOGGER_MODULE: Final = "litellm.integrations.custom_logger"
 GUARDRAIL_REGISTRY_MODULE: Final = "litellm.proxy.guardrails.guardrail_registry"
+CONTENT_FILTER_MODULE: Final = "litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter"
 CALLBACK_UTILS_MODULE: Final = "litellm.proxy.common_utils.callback_utils"
 PROXY_UTILS_MODULE: Final = "litellm.proxy.utils"
 SLACK_ALERTING_MODULE: Final = "litellm.integrations.SlackAlerting.slack_alerting"
@@ -2047,23 +2075,130 @@ def guardrail_type(guardrail: Mapping[str, object]) -> object:
     return getattr(params, "guardrail", None)
 
 
+def _as_fields(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, Mapping):
+        return value
+    dump: Final = getattr(value, "model_dump", None)
+    return dump() if callable(dump) else None
+
+
+def _set_fields(params: Mapping[str, object]) -> set[str]:
+    """The settings that differ from LiteLLM's own default: a stored guardrail carries every field."""
+    from litellm.types.guardrails import LitellmParams
+
+    defaults: Final = LitellmParams.model_fields
+    return {
+        str(name)
+        for name, value in params.items()
+        if value is not None and not (name in defaults and value == defaults[name].default)
+    }
+
+
+def content_filter_violations(params: object) -> list[str]:
+    """Why these content filter settings are refused. Settings are named, their values never quoted."""
+    fields: Final = _as_fields(params)
+    if fields is None:
+        return ["its litellm_params must be a mapping"]
+    violations: Final = [
+        f"setting {name} is not allowed" for name in sorted(_set_fields(fields) - CONTENT_FILTER_SETTINGS)
+    ]
+    mode: Final = fields.get("mode")
+    if (list(mode) if isinstance(mode, (list, tuple)) else [mode]) != ["pre_call"]:
+        violations.append("mode must be pre_call")
+    categories: Final = fields.get("categories")
+    if categories is not None:
+        entries: Final = (
+            [_as_fields(entry) for entry in categories] if isinstance(categories, (list, tuple)) else [None]
+        )
+        if any(entry is None for entry in entries):
+            violations.append("categories must be a list of mappings")
+        refused: Final = {
+            str(name)
+            for entry in entries
+            if entry is not None
+            for name, value in entry.items()
+            if value is not None and name not in CONTENT_FILTER_CATEGORY_SETTINGS
+        }
+        violations.extend(f"category setting {name} is not allowed" for name in sorted(refused))
+    return violations
+
+
+def guardrail_violation(guardrail: object) -> str | None:
+    """Why this guardrail may not run in the gateway, or None."""
+    kind: Final = guardrail_type(guardrail) if isinstance(guardrail, Mapping) else None
+    if not isinstance(kind, str) or kind not in ALLOWED_GUARDRAILS:
+        return f"type {kind!r} is not allowed (allowed: {', '.join(sorted(ALLOWED_GUARDRAILS))})"
+    if kind == CONTENT_FILTER:
+        violations: Final = content_filter_violations(guardrail.get("litellm_params"))
+        if violations:
+            return f"type {kind!r}: {'; '.join(violations)}"
+    return None
+
+
 def install_guardrail_registry(module: Any) -> None:
-    """Every guardrail LiteLLM creates (config, database poll, admin API) must be an allowed type."""
+    """Every guardrail LiteLLM creates (config, database poll, admin API) must be an allowed type and settings."""
     handler: Final = module.InMemoryGuardrailHandler
     original: Final = handler.initialize_guardrail
     if _is_marked(original):
         return
 
     def initialize_guardrail(self: Any, guardrail: Any, *args: Any, **kw: Any) -> Any:
-        kind = guardrail_type(guardrail) if isinstance(guardrail, Mapping) else None
-        if kind not in ALLOWED_GUARDRAILS:
-            raise ValueError(
-                f"kubetee_privacy: guardrail type {kind!r} is not allowed "
-                f"(allowed: {', '.join(sorted(ALLOWED_GUARDRAILS))})"
-            )
-        return original(self, guardrail, *args, **kw)
+        violation: Final = guardrail_violation(guardrail)
+        if violation is not None:
+            raise ValueError(f"kubetee_privacy: guardrail {violation}")
+        building: Final = _BUILDING_GUARDRAIL.set(True)
+        try:
+            return original(self, guardrail, *args, **kw)
+        finally:
+            _BUILDING_GUARDRAIL.reset(building)
 
     handler.initialize_guardrail = _marked(functools.wraps(original)(initialize_guardrail))
+
+
+# Set while a guardrail is created: the content filter's log lines are then about its settings, not a request.
+_BUILDING_GUARDRAIL: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "kubetee_building_guardrail", default=False
+)
+FILTER_LINE_WITHHELD: Final = "kubetee_privacy: litellm_content_filter log line withheld (it can quote the request)"
+
+
+class _ContentFilterLog:
+    """The content filter's logger. Its lines on a request quote the matched text, so each keeps its level only."""
+
+    def __init__(self, target: logging.Logger) -> None:
+        self._target = target
+
+    def log(self, level: int, msg: object, *args: object, **kw: Any) -> None:
+        if _BUILDING_GUARDRAIL.get():
+            self._target.log(level, msg, *args, **{"stacklevel": 3, **kw})
+        else:
+            self._target.log(level, FILTER_LINE_WITHHELD, stacklevel=3)
+
+    def debug(self, msg: object, *args: object, **kw: Any) -> None:
+        self.log(logging.DEBUG, msg, *args, **kw)
+
+    def info(self, msg: object, *args: object, **kw: Any) -> None:
+        self.log(logging.INFO, msg, *args, **kw)
+
+    def warning(self, msg: object, *args: object, **kw: Any) -> None:
+        self.log(logging.WARNING, msg, *args, **kw)
+
+    def error(self, msg: object, *args: object, **kw: Any) -> None:
+        self.log(logging.ERROR, msg, *args, **kw)
+
+    def critical(self, msg: object, *args: object, **kw: Any) -> None:
+        self.log(logging.CRITICAL, msg, *args, **kw)
+
+    def exception(self, msg: object, *args: object, **kw: Any) -> None:
+        self.log(logging.ERROR, msg, *args, **{"exc_info": True, **kw})
+
+    def isEnabledFor(self, level: int) -> bool:  # logging.Logger's name
+        return self._target.isEnabledFor(level)
+
+
+def install_content_filter_log(module: Any) -> None:
+    if not isinstance(module.verbose_proxy_logger, _ContentFilterLog):
+        module.verbose_proxy_logger = _ContentFilterLog(module.verbose_proxy_logger)
 
 
 def split_callback_names(value: object) -> tuple[list[object], list[object]]:
@@ -2940,6 +3075,7 @@ _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (LOGGING_MODULE, install_logging),
     (CUSTOM_LOGGER_MODULE, install_custom_logger),
     (GUARDRAIL_REGISTRY_MODULE, install_guardrail_registry),
+    (CONTENT_FILTER_MODULE, install_content_filter_log),
     (CALLBACK_UTILS_MODULE, install_callback_loader),
     (PROXY_UTILS_MODULE, install_proxy_alerts),
     (SLACK_ALERTING_MODULE, install_slack_alerts),
@@ -3055,6 +3191,9 @@ def assert_installed() -> None:
     unwrapped: Final = unwrapped_receivers(custom_logger.CustomLogger)
     if unwrapped:
         raise RuntimeError(f"kubetee_privacy: logging hooks are not wrapped in pid {os.getpid()}: {unwrapped[:5]}")
+    content_filter: Final = importlib.import_module(CONTENT_FILTER_MODULE)
+    if not isinstance(content_filter.verbose_proxy_logger, _ContentFilterLog):
+        raise RuntimeError("kubetee_privacy: the content filter's log lines are not withheld")
     for name in LITELLM_LOGGERS:
         if _FLOOR not in logging.getLogger(name).filters:
             raise RuntimeError(f"kubetee_privacy: the INFO floor is not installed on logger {name!r}")
@@ -3204,11 +3343,9 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
         violations.append("guardrails must be a list")
     else:
         for index, guardrail in enumerate(guardrails):
-            kind = guardrail_type(guardrail) if isinstance(guardrail, Mapping) else None
-            if kind not in ALLOWED_GUARDRAILS:
-                violations.append(
-                    f"guardrails[{index}] type {kind!r} is not allowed (allowed: {', '.join(sorted(ALLOWED_GUARDRAILS))})"
-                )
+            violation = guardrail_violation(guardrail)
+            if violation is not None:
+                violations.append(f"guardrails[{index}] {violation}")
     return violations
 
 
