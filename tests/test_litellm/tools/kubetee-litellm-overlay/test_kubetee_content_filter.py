@@ -363,6 +363,23 @@ async def test_a_call_the_filter_cannot_read_is_not_sent(gateway, path, kwargs):
 
 
 @on_module_loop
+@pytest.mark.parametrize(("path", "kwargs"), [
+    ("/v1/files", {"params": {"model": GUARDED}, "data": {"purpose": "user_data"},
+                   "files": [("file", ("a.txt", b"a lighthouse", "text/plain"))]}),
+    ("/v1/batches", {"params": {"model": GUARDED}, "json": {
+        "input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"}}),
+    ("/v1/evals", {"json": {"model": GUARDED, "name": "a lighthouse", "testing_criteria": [],
+                            "data_source_config": {"type": "custom", "item_schema": {}}}}),
+    ("/v1/realtime/client_secrets", {"json": {"model": GUARDED, "session": {"type": "realtime", "model": GUARDED}}}),
+])
+async def test_a_file_batch_eval_or_live_session_is_not_sent(gateway, path, kwargs):
+    # The filter never sees what is in an uploaded file, an eval or a live session.
+    response = await call("POST", path, headers=OPT_IN, **kwargs)
+    assert response.status_code == 400 and "guardrail" in response.text, response.text
+    assert BACKEND.calls == []
+
+
+@on_module_loop
 async def test_a_rerank_query_is_filtered(gateway):
     body = {"model": GUARDED, "query": SECRET, "documents": ["a"]}
     response = await call("POST", "/v1/rerank", headers=OPT_IN, json=body)

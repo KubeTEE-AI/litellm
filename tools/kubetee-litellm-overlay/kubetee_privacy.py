@@ -241,7 +241,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "with such a row gets HTTP 400 before anything is sent or billed, and a retry or fallback never reaches such "
         "a row. A model whose name ends in -tee, kubetee/auto-tee included, is never served by such a row, with or "
         "without the header. The header counts for its own request only; no key, team, user, row or config setting "
-        "replaces it or turns the check off. Reading the status of a video or downloading it needs no header. A "
+        "replaces it or turns the check off. Requests that carry only an id need no header: reading the status of a "
+        "video or downloading it, reading or deleting a file, and reading or cancelling a batch. A "
         "guardrail set on such a row runs before the row is called, or the row is not called; the content filter "
         "reads the main text of a request (messages, input, prompt), not every field. Web search tools and "
         "MCP servers are not model rows, and provider pass-through routes that name no model row are not covered.",

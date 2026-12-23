@@ -45,6 +45,12 @@ _VIDEO = {"id": "video_1", "object": "video", "status": "queued", "created_at": 
           "progress": 0, "seconds": "4", "size": "720x1280"}
 
 
+_FILE = {"id": "file-1", "object": "file", "bytes": 1, "created_at": 1, "filename": "a.jsonl", "purpose": "batch",
+         "status": "processed"}
+_BATCH = {"id": "batch_1", "object": "batch", "endpoint": "/v1/chat/completions", "input_file_id": "file-1",
+          "completion_window": "24h", "status": "validating", "created_at": 1}
+
+
 class Backend:
     """An OpenAI-shaped model backend. ``/down/...`` answers 500."""
 
@@ -92,12 +98,19 @@ class Backend:
                     self._send(200, b"audio", "audio/mpeg")
                 elif path.endswith("/content"):
                     self._send(200, b"mp4-bytes", "video/mp4")
+                elif "/files" in path:
+                    self._send(200, json.dumps(_FILE).encode())
+                elif "/batches" in path:
+                    self._send(200, json.dumps(_BATCH).encode())
                 elif "/videos" in path:
                     self._send(200, json.dumps(_VIDEO).encode())
                 else:
                     self._send(404, b'{"error": {"message": "no such route"}}')
 
             def do_GET(self) -> None:  # noqa: N802  # the base class's name
+                self._answer(b"")
+
+            def do_DELETE(self) -> None:  # noqa: N802  # the base class's name
                 self._answer(b"")
 
             def do_POST(self) -> None:  # noqa: N802  # the base class's name

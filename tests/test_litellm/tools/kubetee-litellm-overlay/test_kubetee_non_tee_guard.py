@@ -372,6 +372,101 @@ def test_a_realtime_websocket_needs_the_header():
     assert [path.partition("?")[0] for _, path, _ in BACKEND.calls] == ["/v1/realtime"]
 
 
+# ---------------------------------------------------------------- files, batches, evals: no router attempt
+
+
+def _file_id(model: str, kind: str = "file") -> str:
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    return encode_file_id_with_model(file_id=f"{kind}-1", model=model, id_type=kind)
+
+
+def _upload(how: str, model: str) -> dict:
+    """An upload naming its model in the query, a header or the form."""
+    request = {"files": [("file", ("a.txt", PROMPT.encode(), "text/plain"))], "data": {"purpose": "user_data"}}
+    if how == "query":
+        return {**request, "params": {"model": model}}
+    if how == "header":
+        return {**request, "headers": {"x-litellm-model": model}}
+    return {**request, "data": {**request["data"], "model": model}}
+
+
+def _batch(how: str, model: str) -> dict:
+    """A batch naming its model in the input file's id, the query, a header or the body."""
+    body = {"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"}
+    if how == "file id":
+        return {"json": {**body, "input_file_id": _file_id(model)}}
+    if how == "query":
+        return {"json": body, "params": {"model": model}}
+    if how == "header":
+        return {"json": body, "headers": {"x-litellm-model": model}}
+    return {"json": {**body, "model": model}}
+
+
+def _eval(how: str, model: str) -> dict:
+    return {"json": {"model": model, "name": PROMPT, "data_source_config": {"type": "custom", "item_schema": {}},
+                     "testing_criteria": []}}
+
+
+DIRECT = [
+    *(pytest.param("/v1/files", _upload, how, id=f"file-{how}") for how in ("query", "header", "form")),
+    *(pytest.param("/v1/batches", _batch, how, id=f"batch-{how}") for how in ("file id", "query", "header", "body")),
+    pytest.param("/v1/evals", _eval, "body", id="eval"),
+]
+
+
+async def _direct(path: str, build, how: str, model: str, headers: dict | None = None):
+    request = build(how, model)
+    return await call("POST", path, headers={**request.pop("headers", {}), **(headers or {})}, **request)
+
+
+@on_module_loop
+@pytest.mark.parametrize(("path", "build", "how"), DIRECT)
+async def test_a_call_with_the_rows_credentials_needs_the_header(path, build, how):
+    refused = await _direct(path, build, how, OUTSIDE)
+    assert refused.status_code == 400 and HEADER in refused.text, refused.text
+    assert BACKEND.calls == []
+    await _direct(path, build, how, OUTSIDE, OPT_IN)
+    assert [method for method, _, _ in BACKEND.calls] == ["POST"]
+
+
+@on_module_loop
+@pytest.mark.parametrize(("path", "build", "how"), DIRECT)
+async def test_a_tee_name_on_an_outside_row_gets_no_direct_call(path, build, how):
+    response = await _direct(path, build, how, MISTAGGED, OPT_IN)
+    assert response.status_code >= 400, response.text
+    assert BACKEND.calls == []
+
+
+@on_module_loop
+@pytest.mark.parametrize(("path", "build", "how"), DIRECT)
+async def test_a_direct_call_to_a_tee_row_needs_no_header(path, build, how):
+    await _direct(path, build, how, TEE)
+    assert [method for method, _, _ in BACKEND.calls] == ["POST"]
+
+
+@on_module_loop
+@pytest.mark.parametrize(("path", "build", "how"), DIRECT)
+async def test_a_direct_call_to_a_mixed_group_is_refused(path, build, how):
+    response = await _direct(path, build, how, MIXED)
+    assert response.status_code == 400 and HEADER in response.text, response.text
+    assert BACKEND.calls == []
+
+
+@on_module_loop
+@pytest.mark.parametrize(("method", "path"), [
+    ("GET", f"/v1/files/{_file_id(OUTSIDE)}"),
+    ("GET", f"/v1/files/{_file_id(OUTSIDE)}/content"),
+    ("DELETE", f"/v1/files/{_file_id(OUTSIDE)}"),
+    ("GET", f"/v1/batches/{_file_id(OUTSIDE, 'batch')}"),
+    ("POST", f"/v1/batches/{_file_id(OUTSIDE, 'batch')}/cancel"),
+], ids=["file", "file content", "file delete", "batch", "batch cancel"])
+async def test_a_file_or_batch_that_exists_needs_no_header(method, path):
+    # These send an id and no content.
+    await call(method, path)
+    assert len(BACKEND.calls) == 1 and BACKEND.calls[0][0] == method
+
+
 # ---------------------------------------------------------------- video polls and downloads
 
 

@@ -16,7 +16,7 @@ row's ``tee`` tag matches the provider's own TEE listing. The ``-tee`` suffix is
 not the signal: it is a name, and anyone who can add a row can type it. Every
 other row, one with no tag or an unreadable one included, is not TEE.
 
-Three checks:
+Four checks:
 
 - **The request** (``ProxyLogging.pre_call_hook``, which every model route of
   the proxy calls after authentication and before routing). When any row of the
@@ -33,6 +33,12 @@ Three checks:
   ``route_count``). Token counting, live sessions and one pass-through ask the
   router only for a row and then call its provider themselves:
   ``/v1/messages/count_tokens`` sends the whole prompt that way.
+- **A row's credentials** (``RouterRegistry.credentials``). File uploads, batches
+  and vector-store files take the credentials of the row named in the query, a
+  header, the form or a file id, and call its provider with no router attempt.
+  Only a request that can carry content is checked: reading or deleting a file
+  or batch, and cancelling a batch, send an id. Evals read the row in another
+  way and hide an error raised there, so the request check covers them.
 
 A request for a model whose name ends in ``-tee`` (``kubetee/auto-tee`` too) is
 never served by a non-TEE row, with or without the header: the name promises a
@@ -64,6 +70,7 @@ import functools
 import importlib
 import logging
 import os
+import re
 from collections.abc import Iterable, Mapping
 from contextvars import ContextVar
 from typing import Any, Final
@@ -78,18 +85,26 @@ NO_CONTENT_CALLS: Final = frozenset({"avideo_status", "video_status", "avideo_co
 _CHAT_KIND: Final = "chat"
 # LiteLLM reads a transcription's answer for a guardrail, not its request.
 _FILTER_READS_ANSWER_ONLY: Final = frozenset({"transcription", "atranscription"})
+# Calls that send content with a row's parameters and no router attempt (``route_llm_request``).
+_DIRECT_CALLS: Final = frozenset({"acreate_eval", "aupdate_eval", "acreate_run"})
+_READ_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+# Writes that send no content to a row's provider: cancelling a batch, and the admin's credential store.
+_NO_CONTENT_WRITES: Final = re.compile(r"/batches/[^/]+/cancel/?$|^/credentials(/|$)")
 # A router row picks another group's row; it is never called itself.
 _ROUTER_MODEL_PREFIX: Final = "auto_router/"
 
 PROXY_MODULE: Final = "litellm.proxy.proxy_server"
 PROXY_UTILS_MODULE: Final = "litellm.proxy.utils"
 ROUTER_CORE_MODULE: Final = "litellm.router_rust.core"
+ROUTER_API_MODULE: Final = "litellm.router_api"
 _MARKER: Final = "_kubetee_non_tee_guard"
 
 logger = logging.getLogger("kubetee.non_tee_guard")
 
 # Whether the request being served carries the header. Unset: no request, so no opt-in.
 _ALLOWED: ContextVar[bool] = ContextVar("kubetee_allow_non_tee", default=False)
+# Whether the request being served can carry content. Unset: no request.
+_CARRIES_CONTENT: ContextVar[bool] = ContextVar("kubetee_carries_content", default=False)
 # The guardrails of non-TEE rows that ran before this request was routed.
 _RAN: ContextVar[frozenset[str]] = ContextVar("kubetee_row_guardrails_ran", default=frozenset())
 
@@ -99,6 +114,11 @@ def header_opts_in(headers: Iterable[tuple[bytes, bytes]]) -> bool:
     name: Final = HEADER.lower().encode("latin-1")
     values: Final = [value.strip() for key, value in headers if key.lower() == name]
     return bool(values) and all(value == OPT_IN for value in values)
+
+
+def carries_content(method: str, path: str) -> bool:
+    """False only for a request known to send no content to a model's provider."""
+    return method.upper() not in _READ_METHODS and _NO_CONTENT_WRITES.search(path) is None
 
 
 class AllowNonTeeMiddleware:
@@ -113,9 +133,11 @@ class AllowNonTeeMiddleware:
             return
         allowed: Final = _ALLOWED.set(header_opts_in(scope.get("headers") or ()))
         ran: Final = _RAN.set(frozenset())
+        content: Final = _CARRIES_CONTENT.set(carries_content(scope.get("method") or "", scope.get("path") or ""))
         try:
             await self.app(scope, receive, send)
         finally:
+            _CARRIES_CONTENT.reset(content)
             _RAN.reset(ran)
             _ALLOWED.reset(allowed)
 
@@ -184,8 +206,11 @@ class NonTeeFallbackRefused(Exception):
 
 
 def _named_rows(router: Any, model: str, team_id: object) -> list[Mapping[str, Any]]:
+    return _registry_rows(router.registry(), model, team_id)
+
+
+def _registry_rows(registry: Any, model: str, team_id: object) -> list[Mapping[str, Any]]:
     """Every row the router could serve ``model`` from: its group (alias and wildcard too) or the one row it is."""
-    registry: Final = router.registry()
     rows: Final = list(registry.deployments(model, source="all") or [])
     if isinstance(team_id, str) and team_id:
         rows.extend(registry.deployments(model, source="all", team_id=team_id) or [])
@@ -294,6 +319,8 @@ def install_request_check(module: Any) -> None:
         skipped: Final = kw.get("skip_guardrails", args[1] if len(args) > 1 else False)
         if not skipped:
             _RAN.set(_RAN.get() | (names - _unread_filters(call_type) if names else names))
+        if getattr(call_type, "value", call_type) in _DIRECT_CALLS:
+            check_direct_call(checked, team_id)
         # The image route takes the prompt back from ``messages``, but a guardrail masks ``prompt``.
         if call_type == "image_generation" and isinstance(checked, dict) and checked.get("prompt") != prompt:
             checked["messages"] = [{"role": "user", "content": checked["prompt"]}]
@@ -411,6 +438,39 @@ def check_picked(requested: object, row: object) -> None:
         raise guardrail_missed(group)
 
 
+def check_direct_call(data: object, team_id: object) -> None:
+    """Check every row a request names, for a call that takes the row's parameters and skips the router."""
+    from litellm.proxy import proxy_server
+
+    router: Final = proxy_server.llm_router
+    if router is None or not isinstance(data, Mapping):
+        return
+    for model in _named_models(data):
+        for row in _named_rows(router, model, team_id):
+            check_picked(model, row)
+
+
+def install_credentials_check(module: Any) -> None:
+    registry_class: Final = module.RouterRegistry
+    original: Final = registry_class.credentials
+    if getattr(original, _MARKER, False):
+        return
+
+    @functools.wraps(original)
+    def credentials(self: Any, id: str, *, team_id: str | None = None, **kw: Any) -> Any:
+        found: Final = original(self, id, team_id=team_id, **kw)
+        if found is None or not _CARRIES_CONTENT.get():
+            return found
+        # The row the credentials belong to, and the rest of its group: a mixed group is refused as a whole.
+        owner: Final = self._router._core_get_credential_deployment(model_id=id, team_id=team_id)
+        for row in (owner.model_dump() if owner is not None else None, *_registry_rows(self, id, team_id)):
+            check_picked(id, row)
+        return found
+
+    setattr(credentials, _MARKER, True)
+    registry_class.credentials = credentials
+
+
 def install_select_check(module: Any) -> None:
     core_class: Final = module.RustCore
     original: Final = core_class.select
@@ -474,6 +534,7 @@ def install_on_import() -> None:
 
     after_import(ROUTER_CORE_MODULE, install_attempt_check)
     after_import(ROUTER_CORE_MODULE, install_select_check)
+    after_import(ROUTER_API_MODULE, install_credentials_check)
     after_import(PROXY_UTILS_MODULE, install_request_check)
     after_import(PROXY_MODULE, install_proxy)
 
@@ -481,6 +542,7 @@ def install_on_import() -> None:
 def assert_installed(app: Any | None = None) -> None:
     """Fail unless every check and the middleware is on the real modules of this process."""
     core: Final = importlib.import_module(ROUTER_CORE_MODULE)
+    api: Final = importlib.import_module(ROUTER_API_MODULE)
     utils: Final = importlib.import_module(PROXY_UTILS_MODULE)
     proxy: Final = importlib.import_module(PROXY_MODULE)
     target: Final = proxy.app if app is None else app
@@ -488,6 +550,7 @@ def assert_installed(app: Any | None = None) -> None:
         ("attempt check", getattr(core._Driver.attempt, _MARKER, False)),
         ("attempt check (sync)", getattr(core._Driver.attempt_sync, _MARKER, False)),
         ("picked-row check", getattr(core.RustCore.select, _MARKER, False)),
+        ("credentials check", getattr(api.RouterRegistry.credentials, _MARKER, False)),
         ("token count check", getattr(proxy.route_count, _MARKER, False)),
         ("request check", getattr(utils.ProxyLogging.pre_call_hook, _MARKER, False)),
         ("opt-in middleware", any(m.cls is AllowNonTeeMiddleware for m in target.user_middleware)),
