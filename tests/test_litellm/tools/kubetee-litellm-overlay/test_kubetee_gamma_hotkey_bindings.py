@@ -465,6 +465,10 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     chutes_image = ModuleType("kubetee_chutes_image")
     chutes_image.install_on_import = lambda: None
     monkeypatch.setitem(sys.modules, "kubetee_chutes_image", chutes_image)
+    # Nor is the fake proxy LiteLLM's: the non-TEE guard patches the real router and proxy only.
+    non_tee_guard = ModuleType("kubetee_non_tee_guard")
+    non_tee_guard.install_on_import = lambda: None
+    monkeypatch.setitem(sys.modules, "kubetee_non_tee_guard", non_tee_guard)
     factory_calls = []
     _configure_factory(monkeypatch, _valid_provider_bindings(), factory_calls)
 
@@ -479,7 +483,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
     # The custom-code refusal, the metrics identity, the connection-setting refusal, the video fixes, the privacy
-    # invariants and the client error text install themselves on every start; record that sitecustomize asks,
+    # invariants, the client error text and the non-TEE row check install themselves on every start; record that sitecustomize asks,
     # without hooking this process (their own tests cover what they install).
     installs = []
     for name in (
@@ -490,6 +494,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_chutes_image",
         "kubetee_privacy",
         "kubetee_error_text",
+        "kubetee_non_tee_guard",
         "kubetee_skill_download_gate",
     ):
         stub = ModuleType(name)
@@ -508,6 +513,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_chutes_image",
         "kubetee_privacy",
         "kubetee_error_text",
+        "kubetee_non_tee_guard",
         "kubetee_skill_download_gate",
     ]
 

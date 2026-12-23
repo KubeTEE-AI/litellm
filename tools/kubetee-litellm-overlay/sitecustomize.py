@@ -108,6 +108,14 @@ from kubetee_error_text import install_on_import as _install_error_text  # noqa:
 
 _install_error_text()
 
+# Always on: a row that is not in a TEE is called only when the request carries
+# X-KubeTEE-Allow-Non-TEE: 1, checked on the request and on every router attempt
+# (kubetee_non_tee_guard). No key, team or config setting stands in for the
+# header. kubetee-entrypoint.sh asserts it.
+import kubetee_non_tee_guard  # noqa: E402
+
+kubetee_non_tee_guard.install_on_import()
+
 # Opt-in btauth/1 (Gamma V1.3). Only a gateway with KUBETEE_GAMMA_AUTH_FACTORY
 # set loads it, and only once litellm.proxy.proxy_server is imported in this
 # process: the middleware then verifies btauth/1 and injects the hotkey's

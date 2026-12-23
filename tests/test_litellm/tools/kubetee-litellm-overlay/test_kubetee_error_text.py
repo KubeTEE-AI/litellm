@@ -960,7 +960,8 @@ _REAL_BACKEND_PROBE = textwrap.dedent(
     def row(group, kind):
         return {"model_name": group, "model_info": {"id": f"row-{kind}"},
                 "litellm_params": {"model": "hosted_vllm/org/backend-model-x",
-                                   "api_base": f"http://127.0.0.1:{port}/{kind}/v1", "api_key": "x"}}
+                                   "api_base": f"http://127.0.0.1:{port}/{kind}/v1", "api_key": "x",
+                                   "tags": ["tee"]}}
     proxy_server.llm_router = Router(
         model_list=[row("g-bad", "bad"), row("g-ctx", "ctx"), row("g-rl", "rl"), row("g-down", "down"),
                     row("g-stream", "stream"), row("g-ok", "ok"), row("g-fb", "down"), row("g-okstream", "okstream")],
