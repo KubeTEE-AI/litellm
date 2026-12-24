@@ -27,6 +27,7 @@ import asyncio
 import base64
 import dataclasses
 import datetime
+import gc
 import hashlib
 import json
 import logging
@@ -34,6 +35,7 @@ import ssl
 import sys
 import threading
 import types
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -1043,6 +1045,75 @@ async def test_a_row_that_only_claims_the_binding_is_not_admitted():
     assert (await admit(admissions, source.instances[0])).outcome == "report_data_binding_mismatch"
 
 
+def with_rows(source: Any, change: Any) -> Any:
+    """The source's answer with its rows changed by ``change(rows)``."""
+    async def fetch(chute_id: str, nonce: str) -> bytes:
+        answer = json.loads(await source(chute_id, nonce))
+        return json.dumps({**answer, "evidence": change(answer["evidence"])}).encode()
+    return fetch
+
+
+FORGED = {"signature": base64.b64encode(bytes(256)).decode()}
+
+
+@pytest.mark.parametrize("junk_first", [True, False])
+async def test_a_junk_row_that_claims_the_key_does_not_refuse_the_genuine_one(junk_first):
+    source = Evidence(instances=1)
+
+    def beside(rows: list[Any]) -> list[Any]:
+        junk = [{**rows[0], **FORGED}] * 20  # they fail before their quote is verified, so they cost none of the cap
+        return junk + rows if junk_first else rows + junk
+    admissions = admissions_for(with_rows(source, beside))
+    assert (await admit(admissions, source.instances[0])).ok and evidence.outcome_counts() == {"admitted": 1}
+
+
+async def test_the_quote_verifications_one_check_may_cost_are_bounded():
+    source, verified = Evidence(instances=1), []
+
+    async def refuses(raw: bytes) -> evidence.Quote:
+        verified.append(raw)
+        raise evidence.Rejected("quote_invalid", "from the quote library")
+    admissions = admissions_for(with_rows(source, lambda rows: rows * 50), verify_quote=refuses)
+    assert (await admit(admissions, source.instances[0])).outcome == "quote_invalid"
+    assert len(verified) == evidence.MAX_QUOTES_PER_KEY == 4
+
+
+async def test_with_no_passing_row_the_genuine_rows_failure_is_the_one_reported():
+    source = Evidence(instances=1)
+    source.vm_16 = False
+    admissions = admissions_for(with_rows(source, lambda rows: [{**rows[0], **FORGED}, *rows]))
+    assert (await admit(admissions, source.instances[0])).outcome == "vm_version_below_minimum"
+
+    async def no_collateral(_: bytes) -> evidence.Quote:
+        raise evidence.Rejected("collateral_unavailable", "from the quote library")
+    admissions = admissions_for(with_rows(source, lambda rows: [{**rows[0], **FORGED}, *rows]), verify_quote=no_collateral)
+    assert (await admit(admissions, source.instances[0])).outcome == "collateral_unavailable"
+
+
+@pytest.mark.parametrize("what", ["collateral_unavailable", "image_digests_unavailable"])
+async def test_an_answer_that_could_not_be_judged_is_used_again_without_asking_the_guests(what):
+    source, clock = Evidence(), Clock(support.time_now())
+    down = True
+
+    async def verifier(raw: bytes) -> evidence.Quote:
+        if down and what == "collateral_unavailable":
+            raise evidence.Rejected(what, "from the quote library")
+        return await support.shell_quote_verifier(raw)
+    admissions = admissions_for(source, clock, verify_quote=verifier)
+    check = admissions.digests.check
+
+    async def digests(*args: Any) -> None:
+        if down and what == "image_digests_unavailable":
+            raise evidence.Rejected(what, "image digest fetch status 503")
+        await check(*args)
+    admissions.digests.check = digests
+    assert await outcomes_together(admissions, source.instances) == [what] * 3
+    down = False
+    clock.advance(evidence.RETRY_FIRST + 1)  # sooner than the chute may be asked again
+    assert evidence.RETRY_FIRST + 1 < FLOOR
+    assert await outcomes_together(admissions, source.instances) == ["admitted"] * 3 and len(source.asked) == 1
+
+
 async def test_a_replayed_answer_over_another_nonce_admits_nothing():
     source = Evidence()
     recorded = await source(CHUTE_ID, NONCE)
@@ -1442,10 +1513,11 @@ async def test_evidence_calls_are_bounded_per_minute_and_in_flight_over_all_chut
 async def test_the_answers_held_are_bounded_in_number_and_age(chute, monkeypatch):
     source, clock, admissions = chute
     monkeypatch.setattr(evidence, "MAX_ANSWERS", 2)
+    alive = answers_alive(monkeypatch)
     for index in range(4):
         await admit(admissions, source.instances[0], chute_id=chute_number(index))
     held = [chute_id for chute_id, item in admissions._chutes.items() if item.answer is not None]
-    assert held == [chute_number(2), chute_number(3)]
+    assert held == [chute_number(2), chute_number(3)] and len(alive()) == 2
     # An instance discovery names later is checked on the answer held while it is no older than ANSWER_KEPT.
     clock.advance(evidence.ANSWER_KEPT)
     await admit(admissions, source.instances[1], chute_id=chute_number(3))
@@ -1453,6 +1525,68 @@ async def test_the_answers_held_are_bounded_in_number_and_age(chute, monkeypatch
     clock.advance(1)
     await admit(admissions, source.instances[2], chute_id=chute_number(3))
     assert len(source.asked) == 5
+
+
+def answers_alive(monkeypatch) -> Any:
+    """What is left in memory of the answers parsed from now on, whoever holds them."""
+    seen: list[Any] = []
+    parse = evidence.parse_answer
+
+    def watched(*args: Any) -> evidence.Answer:
+        answer = parse(*args)
+        seen.append(weakref.ref(answer))
+        return answer
+    monkeypatch.setattr(evidence, "parse_answer", watched)
+    return lambda: [answer for answer in (reference() for reference in seen) if answer is not None]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_an_answer_let_go_leaves_memory(refused, monkeypatch):
+    """Without a garbage collection: nothing may hold it, not a finished task and not a caught exception."""
+    source, clock = Evidence(instances=1), Clock(support.time_now())
+    if refused:
+        source.changes["instance-0"] = {"workload": None}
+    else:  # rows that name no chute serve all thirty
+        source.vm_16 = False
+        support.allow_platform_only(monkeypatch)
+    admissions, alive = admissions_for(source, clock, per_minute=100), answers_alive(monkeypatch)
+    gc.collect()
+    gc.disable()
+    try:
+        for index in range(30):
+            assert (await admit(admissions, source.instances[0], chute_id=chute_number(index))).ok is not refused
+        await settle(admissions)
+        await asyncio.sleep(0)
+        assert len(source.asked) == 30 and len(alive()) == evidence.MAX_ANSWERS == 8
+        assert admissions._calls == set() and all(item.task is None for item in admissions._chutes.values())
+        # Past their age all of them go, on a use of one chute that needs no evidence itself.
+        clock.advance(evidence.ANSWER_KEPT + 1)
+        await admit(admissions, source.instances[0], wait=False, chute_id=chute_number(0))
+        if not refused:
+            assert alive() == [] and len(source.asked) == 30
+        else:
+            assert all(answer.asked_at >= clock() for answer in alive())
+        await settle(admissions)
+    finally:
+        gc.enable()
+
+
+async def test_a_call_that_is_never_made_costs_nothing_of_the_minute(monkeypatch):
+    source, clock, failing = Evidence(instances=1), Clock(support.time_now()), Source(PUBLISHED)
+    source.vm_16 = False  # rows that name no chute serve them all
+    support.allow_platform_only(monkeypatch)
+    failing.failure = evidence.Rejected("measurements_unavailable", "measurement list fetch status 503")
+    admissions = admissions_for(source, clock, per_minute=2, listed=evidence.PublishedList(failing, clock=clock))
+    (instance,) = source.instances
+    assert (await admit(admissions, instance, chute_id=chute_number(0))).outcome == "measurements_unavailable"
+    clock.advance(evidence.REFERENCE_REFETCH - 5)
+    for index in range(1, 6):  # the outage is still on for every other chute; none of them asks its guests
+        assert (await admit(admissions, instance, chute_id=chute_number(index))).outcome == "measurements_unavailable"
+    failing.failure = None
+    clock.advance(10)
+    assert (await admit(admissions, instance, chute_id=chute_number(6))).ok
+    assert (await admit(admissions, instance, chute_id=chute_number(7))).ok and len(source.asked) == 2
+    assert (await admit(admissions, instance, chute_id=chute_number(8))).outcome == "evidence_pending"  # the bound holds
 
 
 async def test_concurrent_uses_share_one_evidence_call_per_chute(chute):
@@ -1654,6 +1788,22 @@ async def test_an_evidence_request_that_fails_is_an_outcome(network, status, exp
     with pytest.raises(evidence.Rejected) as raised:
         await evidence.fetch_chute_evidence(CHUTE_ID, NONCE)
     assert raised.value.outcome == expected and expected in evidence.OUTCOMES
+
+
+async def test_no_cookie_set_on_the_authenticated_discovery_reaches_the_keyless_evidence_request(monkeypatch):
+    requests: list[httpx.Request] = []
+
+    async def sets_a_cookie(_transport: Any, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={}, request=request, headers=[
+            ("set-cookie", "session=SECRET; Path=/; Secure; HttpOnly"), ("set-cookie", "all=SECRET; Domain=chutes.ai; Path=/")])
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", sets_a_cookie)
+    for _ in range(2):
+        await evidence.get(f"{evidence.API_ORIGIN}/e2e/instances/{CHUTE_ID}", headers={"authorization": f"Bearer {API_KEY}"})
+        await evidence.fetch_chute_evidence(CHUTE_ID, NONCE)
+    assert [("authorization" in item.headers, "cookie" in item.headers) for item in requests] == [(True, False), (False, False)] * 2
+    assert not list(evidence.client().cookies.jar)
+    await evidence.aclose()
 
 
 async def test_an_evidence_call_ends_at_its_deadline_however_slowly_the_answer_comes(network, monkeypatch):
