@@ -353,6 +353,31 @@ def test_the_provider_field_and_the_host_spelling_do_not_get_around_it(params):
         redpill_tee.refuse_router_row(own_row("local", **params)["litellm_params"], {"id": "own-id"})
 
 
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"api_base": OWN_BACKEND.replace(".kubetee.ai", ".kubetee.ai.")},
+        {"api_base": "os.environ/OWN_BACKEND_URL"},
+        {"api_base": "https://api.anthropic.com", "base_url": OWN_BACKEND},
+    ],
+)
+def test_no_other_way_to_write_the_address_gets_around_it(monkeypatch, params):
+    monkeypatch.setenv("OWN_BACKEND_URL", OWN_BACKEND)
+    with pytest.raises(ValueError, match="cannot use the anthropic provider"):
+        redpill_tee.refuse_router_row(own_row("anthropic/local", **params)["litellm_params"], {"id": "own-id"})
+
+
+def test_an_address_left_to_a_stored_credential_is_refused_for_a_rust_client_provider():
+    """The credential may point anywhere, now or after an edit; the row's own api_base wins over it."""
+    params = {"litellm_credential_name": "stored", "api_base": None}
+    for model in ("anthropic/local", "azure_ai/local"):
+        with pytest.raises(ValueError, match="must write its own api_base"):
+            redpill_tee.refuse_router_row(own_row(model, **params)["litellm_params"], {"id": "own-id"})
+    redpill_tee.refuse_router_row(own_row("hosted_vllm/local", **params)["litellm_params"], {"id": "own-id"})
+    own_address = own_row("anthropic/local", litellm_credential_name="stored", api_base="https://api.anthropic.com")
+    redpill_tee.refuse_router_row(own_address["litellm_params"], {"id": "own-id"})
+
+
 @pytest.mark.parametrize("model", ["openai/local", "hosted_vllm/local"])
 def test_the_python_client_providers_stay_allowed_on_an_own_backend(model):
     assert ids(Router(model_list=[own_row(model)])) == {"own-id"}

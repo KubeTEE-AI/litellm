@@ -75,6 +75,8 @@ an admin write, the router's build):
   transcription, every OCR provider). That client does not use Python's TLS, so
   neither the east-west client certificate nor the backend key check applies to
   it, and `LITELLM_RUST` does not turn it off. Use `hosted_vllm/` or `openai/`;
+  Such a row that names a stored credential must also write its own
+  `api_base`: the credential could hold a backend address, now or after an edit;
 - any row with `silent_model`. LiteLLM sends a copy of each request to the
   groups it names, so a prompt for a `-tee` model could reach a row that is not
   TEE.

@@ -214,10 +214,23 @@ RUST_CLIENT_PROVIDERS: Final = frozenset(
 OWN_BACKEND_SUFFIX: Final = ".inference.kubetee.ai"  # kubetee_attestation._KUBETEE_INFERENCE_SUFFIX
 
 
+def _names_own_backend(address: object) -> bool:
+    """Whether an address, or the variable an ``os.environ/`` pointer names, is one of KubeTEE's own backends."""
+    if isinstance(address, str) and address.startswith("os.environ/"):
+        address = os.environ.get(address.removeprefix("os.environ/"))
+    host = _host(address)
+    return host is not None and host.lower().rstrip(".").endswith(OWN_BACKEND_SUFFIX)
+
+
 def refuse_rust_client_row(values: Mapping) -> None:
-    """Refuse a row that points a provider of LiteLLM's Rust client at one of KubeTEE's own backends."""
-    host = _host(values.get("api_base") or values.get("base_url"))
-    if host is None or not host.lower().endswith(OWN_BACKEND_SUFFIX):
+    """Refuse a row that points a provider of LiteLLM's Rust client at one of KubeTEE's own backends.
+
+    A stored credential can hold the address, and can be edited after the row is checked, so a row of such a
+    provider that names one writes its own ``api_base``: LiteLLM takes from a credential only what the row lacks.
+    """
+    own_backend = _names_own_backend(values.get("api_base")) or _names_own_backend(values.get("base_url"))
+    address_in_credential = bool(values.get("litellm_credential_name")) and not values.get("api_base")
+    if not own_backend and not address_in_credential:
         return
     model = values.get("model")
     named = {values.get("custom_llm_provider"), model.split("/", 1)[0] if isinstance(model, str) else None}
@@ -229,6 +242,11 @@ def refuse_rust_client_row(values: Mapping) -> None:
         except Exception:  # noqa: BLE001, S110  # a model name without a known provider: LiteLLM refuses it itself
             pass
     refused = sorted(name for name in named if isinstance(name, str) and name.lower() in RUST_CLIENT_PROVIDERS)
+    if refused and not own_backend:
+        raise ValueError(
+            f"a deployment of the {refused[0]} provider that uses a stored credential must write its own api_base: "
+            "the credential could name a KubeTEE backend, which LiteLLM's client for this provider must not call"
+        )
     if refused:
         raise ValueError(
             f"a deployment on a KubeTEE backend cannot use the {refused[0]} provider: LiteLLM calls it with a client "
