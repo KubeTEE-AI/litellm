@@ -12,6 +12,7 @@ import bittensor as bt
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.testclient import TestClient
 
@@ -2263,6 +2264,144 @@ async def test_balance_only_answers_get():
     response = await call(native_application(fixture), "POST", "/gamma/balance?hotkey=x")
 
     assert response.status_code == 405
+
+
+# The onboarding page on kubetee.ai signs in the visitor's browser -----------------------------------
+
+WEB_ORIGIN = {"Origin": "https://kubetee.ai"}
+
+
+def cors_headers(response):
+    return {name: value for name, value in response.headers.items() if name.startswith("access-control-")}
+
+
+@pytest.mark.asyncio
+async def test_web_page_can_read_its_signed_balance_and_new_key():
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    balance = await signed_call(
+        fixture, app, "GET", balance_target(fixture.caller.ss58_address), extra_headers=WEB_ORIGIN
+    )
+    fixture.now_ns += 1
+    key = await signed_call(fixture, app, "POST", "/key/generate", b'{"key_alias":"web"}', extra_headers=WEB_ORIGIN)
+
+    for response in (balance, key):
+        assert response.status_code == 200, response.text
+        assert cors_headers(response) == {"access-control-allow-origin": "https://kubetee.ai"}
+        assert response.headers["vary"] == "Origin"
+    assert "origin" not in fixture.forwarded[0].headers
+
+
+@pytest.mark.asyncio
+async def test_web_page_can_read_why_it_was_refused():
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    target = balance_target(fixture.caller.ss58_address)
+    unsigned = await call(app, "GET", target, headers=WEB_ORIGIN)
+    badly_signed = await call(
+        app,
+        "POST",
+        "/key/generate",
+        content=b"{}",
+        headers={**fixture.headers("POST", "/key/generate", b"{}"), "X-Bittensor-Signature": "00", **WEB_ORIGIN},
+    )
+    fixture.reconciler_response = httpx.Response(429, json={"error": {"code": "limit_reached"}})
+    limited = await signed_call(fixture, app, "POST", "/key/generate", b"{}", extra_headers=WEB_ORIGIN)
+
+    assert [unsigned.status_code, badly_signed.status_code, limited.status_code] == [401, 401, 429]
+    for response in (unsigned, badly_signed, limited):
+        assert response.headers.get_list("access-control-allow-origin") == ["https://kubetee.ai"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "origin",
+    [
+        None,
+        "null",
+        "http://kubetee.ai",
+        "https://kubetee.ai:8443",
+        "https://kubetee.ai.evil.test",
+        "https://www.kubetee.ai",
+        "https://llm.kubetee.ai",
+        "https://KUBETEE.ai",
+    ],
+)
+async def test_no_other_origin_gets_cors(origin):
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    target = balance_target(fixture.caller.ss58_address)
+    extra = {"Origin": origin} if origin else {}
+    balance = await signed_call(fixture, app, "GET", target, extra_headers=extra)
+    fixture.now_ns += 1
+    key = await signed_call(fixture, app, "POST", "/key/generate", b"{}", extra_headers=extra)
+    preflight = await call(app, "OPTIONS", target, headers=extra)
+
+    assert [balance.status_code, key.status_code, preflight.status_code] == [200, 200, 405]
+    assert [cors_headers(response) for response in (balance, key, preflight)] == [{}, {}, {}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/key/list"),
+        ("POST", "/key/update"),
+        ("POST", "/key/block"),
+        ("POST", "/key/unblock"),
+        ("POST", "/key/delete"),
+        ("POST", "/team/new"),
+        ("POST", "/headers"),
+    ],
+)
+async def test_web_page_reads_no_other_signed_route(method, path):
+    fixture = SignedGatewayFixture()
+    response = await signed_call(fixture, native_application(fixture), method, path, b"", extra_headers=WEB_ORIGIN)
+
+    assert cors_headers(response) == {}
+
+
+@pytest.mark.asyncio
+async def test_balance_preflight_allows_the_signature_headers_and_nothing_else():
+    fixture = SignedGatewayFixture()
+    preflight = await call(
+        native_application(fixture),
+        "OPTIONS",
+        "/gamma/balance?hotkey=x",
+        headers={
+            **WEB_ORIGIN,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization,x-bittensor-hotkey",
+        },
+    )
+
+    assert preflight.status_code == 204
+    assert preflight.content == b""
+    assert cors_headers(preflight) == {
+        "access-control-allow-origin": "https://kubetee.ai",
+        "access-control-allow-methods": "GET",
+        "access-control-allow-headers": (
+            "x-bittensor-hotkey, x-bittensor-nonce, x-bittensor-receiver, x-bittensor-signature, x-bittensor-version"
+        ),
+    }
+    assert fixture.verifications == []
+
+
+@pytest.mark.asyncio
+async def test_unsigned_key_generate_keeps_only_litellms_own_cors_header():
+    """LiteLLM answers it with its own CORS layer; a second header would make browsers refuse the reply."""
+    native = FastAPI()
+
+    @native.post("/key/generate")
+    async def generate():
+        return JSONResponse({"native": True})
+
+    native.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+    app = GammaHotkeyMiddleware(native, **middleware_options(SignedGatewayFixture()))
+    response = await call(app, "POST", "/key/generate", content=b"{}", headers=WEB_ORIGIN)
+
+    assert response.json() == {"native": True}
+    assert response.headers.get_list("access-control-allow-origin") == ["*"]
 
 
 # Discovery documents ----------------------------------------------------------------------------

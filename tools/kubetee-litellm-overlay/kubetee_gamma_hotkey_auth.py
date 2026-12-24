@@ -24,7 +24,9 @@ caller credential header is removed, and then
 
 The gateway also serves ``GET /gamma/balance`` (read from the caller's own
 native ``/team/info``), ``GET /gamma/services.json``, ``GET
-/gamma/openapi.json`` and ``GET /gamma/pricing.json``. There is no account lookup, balance pre-check or body cap
+/gamma/openapi.json`` and ``GET /gamma/pricing.json``. A browser page on
+https://kubetee.ai, and on no other origin, may read the replies to a signed
+``GET /gamma/balance`` and ``POST /key/generate``. There is no account lookup, balance pre-check or body cap
 here: LiteLLM's own limits apply.
 """
 
@@ -114,6 +116,11 @@ PUBLIC_HUBS: Mapping[str, str] = {
 }
 _PRICING_TTL_SECONDS = 60.0
 _CORS_HEADERS = {"access-control-allow-origin": "*"}
+# kubetee.ai/start signs btauth/1 in the visitor's browser. That page, and no other origin, may read the
+# replies of the two signed routes it calls. A constant: no setting can widen it without a new image.
+_WEB_ORIGIN = b"https://kubetee.ai"
+_WEB_ROUTES = frozenset({("GET", _BALANCE_PATH), ("POST", "/key/generate")})
+_WEB_ORIGIN_HEADERS = ((b"access-control-allow-origin", _WEB_ORIGIN), (b"vary", b"Origin"))
 _MAPPED_STATUSES = frozenset({401, 402})
 _MAX_MAPPED_ERROR_BYTES = 64 * 1024
 _BUDGET_TEXT = re.compile(r"Budget has been exceeded!|^ExceededBudget:|exceeded budget for model=")
@@ -384,6 +391,23 @@ def _native_response_send(send: Send) -> Send:
     return native_send
 
 
+def _is_web_origin(scope: Scope) -> bool:
+    return [value for name, value in scope.get("headers", []) if name == b"origin"] == [_WEB_ORIGIN]
+
+
+def _web_page_send(scope: Scope, send: Send) -> Send:
+    """Let the onboarding page read this reply, refusals included; any other request keeps ``send`` as it is."""
+    if scope["type"] != "http" or (scope["method"], scope["path"]) not in _WEB_ROUTES or not _is_web_origin(scope):
+        return send
+
+    async def web_send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            message = {**message, "headers": [*message.get("headers", []), *_WEB_ORIGIN_HEADERS]}
+        await send(message)
+
+    return web_send
+
+
 def _wire_target(scope: Scope) -> str:
     raw_path = scope.get("raw_path") or scope["path"].encode("utf-8")
     query = scope.get("query_string", b"")
@@ -560,7 +584,7 @@ class GammaHotkeyMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope["path"].startswith("/gamma/"):
-            await self._gamma_route(scope, receive, send)
+            await self._gamma_route(scope, receive, _web_page_send(scope, send))
             return
         headers = scope.get("headers", [])
         if scope["type"] not in ("http", "websocket") or not any(
@@ -568,6 +592,8 @@ class GammaHotkeyMiddleware:
         ):
             await self.app(scope, receive, send)
             return
+        # Only signed requests: LiteLLM puts its own CORS header on what it answers itself.
+        send = _web_page_send(scope, send)
         authenticated = await self._authenticate(scope, receive, send)
         if authenticated is None:
             return
@@ -676,6 +702,20 @@ class GammaHotkeyMiddleware:
             return
         if path != _BALANCE_PATH:
             await _failure(404, "not_found", scope, send)
+            return
+        if method == "OPTIONS" and _is_web_origin(scope):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 204,
+                    "headers": [
+                        *_WEB_ORIGIN_HEADERS,
+                        (b"access-control-allow-methods", b"GET"),
+                        (b"access-control-allow-headers", b", ".join(sorted(_BT_REQUIRED_HEADERS))),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": b""})
             return
         if method != "GET":
             await _failure(405, "method_not_allowed", scope, send, {"allow": "GET"})
