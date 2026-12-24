@@ -42,13 +42,20 @@
 # normally. avideo_content is covered by the same rule — content of an
 # unresolvable id hits the same fallback path.
 #
-# Antigravity subscription relay (2026-12-24, LiteLLM 1.115.0): upstream mounts
-# /antigravity/code-assist/* on the first request that names it. The relay sends
-# the caller's prompt to Google with the caller's own Google token: no model
-# row, no attestation, no "-tee" rule and no callback of this gateway sees it.
-# It has no setting to turn it off. remove_antigravity_routes empties the
-# module's router right after it is imported (sitecustomize registers it), so
-# the paths answer 404 for every key; assert_installed checks the real app.
+# Relays on the caller's own subscription (2026-12-24, LiteLLM 1.115.0):
+# upstream mounts /antigravity/code-assist/* (Google), /backend-api/codex/*
+# (ChatGPT, for the Codex CLI) and /cursor-cli/* (Cursor, for its CLI) on the
+# first request that names them. Each sends the caller's prompt to that provider
+# with the caller's own sign-in: no model row, no attestation and no "-tee" rule
+# applies to it. None has a setting to turn it off. remove_relay_routes empties
+# each module's router right after it is imported (sitecustomize registers it),
+# so the paths answer 404 with or without a key. The Codex module's functions
+# stay: user_api_key_auth imports them for the native Codex path, which it only
+# reads as a dependency of a mounted route. LiteLLMRoutes' path lists only
+# classify a path for a key's permissions; they mount nothing.
+# hide_relay_descriptions keeps the relays out of /openapi.json, where LiteLLM
+# lists the features it has not loaded. assert_installed checks the real app.
+# Codex CLI users reach our models through POST /v1/responses.
 #
 # How: CustomLogger.async_pre_call_hook fires inside
 # base_process_llm_request BEFORE provider routing, with a call_type unique
@@ -79,6 +86,7 @@
 # with a 400. A row without a mode could be anything, so its group is left to
 # the router.
 
+import functools
 import importlib
 import threading
 from typing import Any
@@ -99,30 +107,54 @@ _BLOCKED_CALL_TYPES = frozenset({"avideo_list"})
 # pod (east-west-only CA trust). 404 these before routing instead.
 _VIDEO_POLL_CALL_TYPES = frozenset({"avideo_status", "avideo_content"})
 
-ANTIGRAVITY_MODULE = "litellm.proxy.pass_through_endpoints.antigravity_subscription"
-_ANTIGRAVITY_PATH = "antigravity"
+LAZY_FEATURES_MODULE = "litellm.proxy._lazy_features"
+RELAY_MODULES = (
+    "litellm.proxy.pass_through_endpoints.antigravity_subscription",
+    "litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints",
+    "litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
+)
+_RELAY_PATHS = ("/antigravity", "/backend-api/codex", "/cursor-cli")
 
 
-def remove_antigravity_routes(module: Any) -> None:
+def remove_relay_routes(module: Any) -> None:
     """Leave the module's router empty: LiteLLM includes it in the app after this has run."""
     if not isinstance(module.router, APIRouter):
-        raise RuntimeError(f"kubetee_route_guard: {ANTIGRAVITY_MODULE}.router is not an APIRouter")
+        raise RuntimeError(f"kubetee_route_guard: {module.__name__}.router is not an APIRouter")
     module.router = APIRouter()
 
 
+def hide_relay_descriptions(module: Any) -> None:
+    """Keep the relays out of the API description, where LiteLLM lists each feature it has not loaded."""
+    inject = module.inject_lazy_stubs
+
+    @functools.wraps(inject)
+    def inject_lazy_stubs(schema: dict, loaded_modules: Any, *args: Any, **kwargs: Any) -> dict:
+        return inject(schema, frozenset(loaded_modules) | frozenset(RELAY_MODULES), *args, **kwargs)
+
+    module.inject_lazy_stubs = inject_lazy_stubs
+
+
+def _relay_paths(paths: Any) -> list:
+    return sorted({path for path in paths if any(relay in path for relay in _RELAY_PATHS)})
+
+
 def assert_installed(app: Any) -> None:
-    """Fail unless the app, with every lazily mounted route on it, serves no Antigravity path.
+    """Fail unless the app, with every lazily mounted route on it, serves and describes no subscription relay.
 
     Mounts the lazy routes on ``app`` (as kubetee_client_tls.assert_route_list does): call it in the process that
     runs the start checks, not in a serving one.
     """
-    features = importlib.import_module("litellm.proxy._lazy_features")
-    if not any(feature.module_path == ANTIGRAVITY_MODULE for feature in features.LAZY_FEATURES):
-        raise RuntimeError(f"kubetee_route_guard: LiteLLM no longer mounts {ANTIGRAVITY_MODULE}; read its new place")
+    features = importlib.import_module(LAZY_FEATURES_MODULE)
+    moved = [name for name in RELAY_MODULES if all(feature.module_path != name for feature in features.LAZY_FEATURES)]
+    if moved:
+        raise RuntimeError(f"kubetee_route_guard: LiteLLM no longer mounts {', '.join(moved)}; read its new place")
     features.register_all_features(app)
-    served = sorted({path for route in app.routes if _ANTIGRAVITY_PATH in (path := str(getattr(route, "path", "")))})
+    served = _relay_paths(str(getattr(route, "path", "")) for route in app.routes)
     if served:
         raise RuntimeError(f"kubetee_route_guard: the app serves {served}")
+    described = _relay_paths(features.inject_lazy_stubs({}, frozenset()).get("paths", {}))
+    if described:
+        raise RuntimeError(f"kubetee_route_guard: the API description lists {described}")
 
 
 _RULES_LOCK = threading.Lock()

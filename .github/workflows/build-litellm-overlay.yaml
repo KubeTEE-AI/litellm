@@ -469,7 +469,10 @@ jobs:
           grep -q '^kubetee_privacy.install_on_import()$' sitecustomize.py
           grep -qxF '/app/.venv/bin/python -m kubetee_privacy "$@"' kubetee-entrypoint.sh
           grep -qF 'kubetee_privacy.assert_installed()' kubetee-entrypoint.sh
-          # The Antigravity relay stays off the app and the verification-stream guard is in place.
+          # The Antigravity, Codex and Cursor CLI relays stay off the app and the verification-stream guard is in place.
+          for relay in antigravity_subscription codex_passthrough_endpoints cursor_cli_passthrough_endpoints; do
+            grep -qF "_after_import(\"litellm.proxy.pass_through_endpoints.${relay}\", _remove_relay_routes)" sitecustomize.py
+          done
           grep -qF 'kubetee_route_guard.assert_installed(_app)' kubetee-entrypoint.sh
           grep -qF 'kubetee_attestation.assert_installed()' kubetee-entrypoint.sh
           grep -q 'PRIVACY_INVARIANTS_VERSION' kubetee_privacy.py

@@ -5,9 +5,14 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.util
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -53,35 +58,73 @@ def test_non_video_callbacks_are_not_intercepted():
 
 
 
-# --- the Antigravity relay ---------------------------------------------------
+# --- the relays on a caller's own subscription (Antigravity, Codex, Cursor CLI) ---
 
 _FRESH = """
-import sys
+import json, sys
 sys.path.insert(0, sys.argv[1])
 {before}
 from fastapi.testclient import TestClient
-from litellm.proxy.proxy_server import app
+from litellm.proxy import _lazy_features, proxy_server
+app = proxy_server.app
+RELAYS = ("/antigravity", "/backend-api/codex", "/cursor-cli")
+report = {{}}
+# Before any request: what the API description says of the features that are not loaded yet.
+report["described"] = sorted(p for p in proxy_server.get_openapi_schema()["paths"] if p.startswith(RELAYS))
 client = TestClient(app, raise_server_exceptions=False)
+# The config is not loaded here, and without a master key LiteLLM asks nobody for one.
+key = proxy_server.master_key = "sk-relay-test"
+callers = {{
+    "no key": {{}},
+    "bearer key": {{"Authorization": "Bearer " + key}},
+    "own sign-in and key": {{"Authorization": "Bearer own-subscription", "x-litellm-api-key": "Bearer " + key}},
+}}
 calls = [
     ("GET", "/antigravity/code-assist/status"),
     ("POST", "/antigravity/code-assist/v1internal:streamGenerateContent"),
     ("GET", "/antigravity/code-assist/v1internal/operations/op-1"),
+    ("GET", "/backend-api/codex/models"),
+    ("POST", "/backend-api/codex/responses"),
+    ("POST", "/cursor-cli/agent.v1.AgentService/Run"),
 ]
-print("statuses", [client.request(method, path, json={{}} if method == "POST" else None).status_code for method, path in calls])
+def status(method, path, headers):
+    body = {{"model": "m", "input": "x", "messages": []}} if method == "POST" else None
+    return client.request(method, path, json=body, headers=headers).status_code
+report["relays"] = {{
+    caller: {{path: status(method, path, headers) for method, path in calls}} for caller, headers in callers.items()
+}}
+# The admin route that loads a feature by name does not bring a relay back.
+for name in ("antigravity_subscription", "codex_passthrough", "cursor_cli_passthrough"):
+    client.post("/lazy/warm/" + name, headers=callers["bearer key"])
+report["after warm"] = {{path: status(method, path, callers["own sign-in and key"]) for method, path in calls}}
+standard = ("/v1/responses", "/responses", "/v1/chat/completions", "/chat/completions")
+report["standard"] = {{
+    caller: {{path: status("POST", path, callers[caller]) for path in standard}} for caller in ("no key", "bearer key")
+}}
+report["standard mounted"] = sorted(
+    {{
+        route.path
+        for route in app.routes
+        if getattr(route, "path", None) in standard and "POST" in (getattr(route, "methods", None) or ())
+    }}
+)
+# user_api_key_auth imports these from the relay's module: only its routes go.
+from litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints import (
+    native_chatgpt_model, native_turn_serves_through_litellm, routes_to_litellm,
+)
 import kubetee_route_guard
 try:
     kubetee_route_guard.assert_installed(app)
 except RuntimeError as error:
-    print("refused", error)
+    report["check"] = str(error)
 else:
-    print("asserted")
+    report["check"] = "asserted"
+print("REPORT " + json.dumps(report))
 """
 
 
-def _fresh_proxy(before: str) -> str:
-    import os
-    import subprocess
-
+@functools.cache
+def _fresh_proxy(before: str) -> dict:
     result = subprocess.run(
         [sys.executable, "-c", _FRESH.format(before=before), str(module_path.parent)],
         capture_output=True,
@@ -91,26 +134,68 @@ def _fresh_proxy(before: str) -> str:
         check=False,
     )
     assert result.returncode == 0, result.stderr[-4000:]
-    return result.stdout
+    line = next(line for line in result.stdout.splitlines() if line.startswith("REPORT "))
+    return json.loads(line.removeprefix("REPORT "))
 
 
-def test_the_antigravity_relay_is_never_mounted():
-    """In the image's import order the lazily mounted relay answers 404 on each of its paths, and the check passes."""
-    out = _fresh_proxy("import sitecustomize")
-    assert "statuses [404, 404, 404]" in out, out
-    assert "asserted" in out.splitlines(), out
+def test_the_relays_answer_404_with_and_without_a_key():
+    """In the image's import order each lazily mounted relay answers 404 on each of its paths, and the check passes."""
+    report = _fresh_proxy("import sitecustomize")
+    assert set(report["relays"]) == {"no key", "bearer key", "own sign-in and key"}
+    for caller, statuses in report["relays"].items():
+        assert set(statuses.values()) == {404}, (caller, statuses)
+    assert set(report["after warm"].values()) == {404}, report["after warm"]
+    assert report["check"] == "asserted"
 
 
-def test_without_the_removal_the_antigravity_relay_is_served_and_the_check_refuses():
-    out = _fresh_proxy("")
-    assert "404" not in next(line for line in out.splitlines() if line.startswith("statuses")), out
-    assert "refused kubetee_route_guard: the app serves ['/antigravity/code-assist/status'" in out, out
+def test_the_api_description_does_not_list_the_relays():
+    assert _fresh_proxy("import sitecustomize")["described"] == []
 
 
-def test_the_check_refuses_a_base_that_moved_the_relay(monkeypatch):
+def test_the_standard_routes_are_untouched():
+    """The same paths are mounted, ask for a key and answer the same with and without the overlay."""
+    with_removal, without = _fresh_proxy("import sitecustomize"), _fresh_proxy("")
+    standard = ["/chat/completions", "/responses", "/v1/chat/completions", "/v1/responses"]
+    assert with_removal["standard mounted"] == without["standard mounted"] == standard
+    assert with_removal["standard"] == without["standard"]
+    assert with_removal["standard"]["no key"] == dict.fromkeys(standard, 401)
+    # Past the key check: no row is named "m".
+    assert with_removal["standard"]["bearer key"] == dict.fromkeys(standard, 400)
+
+
+def test_without_the_removal_the_relays_are_served_and_the_check_refuses():
+    report = _fresh_proxy("")
+    for caller, statuses in report["relays"].items():
+        assert 404 not in statuses.values(), (caller, statuses)
+    assert {path.split("/")[1] for path in report["described"]} == {"antigravity", "backend-api", "cursor-cli"}
+    assert report["check"].startswith("kubetee_route_guard: the app serves ['/antigravity/code-assist/status'")
+    assert "/backend-api/codex/{endpoint}" in report["check"]
+    assert "/cursor-cli/{endpoint:path}" in report["check"]
+
+
+@pytest.mark.parametrize("moved", route_guard.RELAY_MODULES)
+def test_the_check_refuses_a_base_that_moved_a_relay(monkeypatch, moved):
     from litellm.proxy import _lazy_features
 
-    kept = tuple(f for f in _lazy_features.LAZY_FEATURES if f.module_path != route_guard.ANTIGRAVITY_MODULE)
+    kept = tuple(f for f in _lazy_features.LAZY_FEATURES if f.module_path != moved)
     monkeypatch.setattr(_lazy_features, "LAZY_FEATURES", kept)
-    with pytest.raises(RuntimeError, match="no longer mounts"):
+    with pytest.raises(RuntimeError, match=f"no longer mounts .*{moved}"):
         route_guard.assert_installed(None)
+
+
+def test_the_check_refuses_a_description_that_lists_a_relay():
+    """The routes are gone but LiteLLM's description of unloaded features was not patched."""
+    before = """
+import kubetee_import_hooks, kubetee_route_guard
+for name in kubetee_route_guard.RELAY_MODULES:
+    kubetee_import_hooks.after_import(name, kubetee_route_guard.remove_relay_routes)
+"""
+    report = _fresh_proxy(before)
+    assert set(report["relays"]["no key"].values()) == {404}
+    listed = "kubetee_route_guard: the API description lists ['/antigravity/code-assist/status'"
+    assert report["check"].startswith(listed)
+
+
+def test_a_module_without_a_router_is_refused():
+    with pytest.raises(RuntimeError, match="some.relay.router is not an APIRouter"):
+        route_guard.remove_relay_routes(SimpleNamespace(__name__="some.relay", router=None))

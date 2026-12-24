@@ -105,6 +105,9 @@ What it does (``INVARIANTS`` below is the versioned list):
    The generic pass-through, which makes its own id, no longer hands the
    body's id to its callbacks under ``litellm_params``. A client's value is
    ignored, not refused.
+8. LiteLLM's relays on a caller's own subscription (Antigravity, Codex and
+   Cursor CLI) are not served. ``kubetee_route_guard`` removes their routes and
+   asserts it; the rule is listed here with the others.
 
 Nothing here touches billing, cost, Prometheus metrics, attestation or the
 response stream: the scrubs run on logging copies after the call, add no
@@ -140,7 +143,7 @@ from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
-PRIVACY_INVARIANTS_VERSION: Final = 6
+PRIVACY_INVARIANTS_VERSION: Final = 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +271,12 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "_LITELLM_GATEWAY_SUPERVISED set. Those names, and LITELLM_LENS_* and LENS_GATEWAY_SECRET (the export of "
         "requests to a Lens tracing service), are refused in the environment and in the config's "
         "environment_variables, and ignored when stored in the database.",
+    ),
+    Invariant(
+        "subscription-relays",
+        "LiteLLM's routes that relay a caller's request to an outside provider on the caller's own subscription are "
+        "not served: /antigravity/code-assist/* (Google), /backend-api/codex/* (ChatGPT) and /cursor-cli/* (Cursor) "
+        "answer 404 with or without a key.",
     ),
 )
 

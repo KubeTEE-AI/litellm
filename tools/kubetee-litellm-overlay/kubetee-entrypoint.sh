@@ -55,9 +55,10 @@ fi
 # Chutes, sayGM, Phala), with a probe row the router must refuse on its build paths,
 # the Chutes image provider (kubetee_chutes_image) registered with its handler,
 # and the refusal of connection settings in a request (kubetee_client_tls),
-# with its list of report routes checked on the app, the Antigravity relay
-# routes absent from the app (kubetee_route_guard), and the guard that keeps a
-# verification stream on its provider (kubetee_attestation).
+# with its list of report routes checked on the app, the Antigravity, Codex and
+# Cursor CLI relay routes absent from the app and its API description
+# (kubetee_route_guard), and the guard that keeps a verification stream on its
+# provider (kubetee_attestation).
 /app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_chutes_image; kubetee_chutes_image.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app); import kubetee_route_guard; kubetee_route_guard.assert_installed(_app); import kubetee_attestation; kubetee_attestation.assert_installed()'
 # An unreadable KUBETEE_REDPILL_RECEIPTS (off|observe|enforce, default observe),
 # or the removed KUBETEE_REDPILL_RECEIPTS_ENFORCE, stops the start here.

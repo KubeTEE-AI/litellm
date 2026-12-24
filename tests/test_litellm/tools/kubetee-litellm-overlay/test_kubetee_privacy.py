@@ -179,6 +179,7 @@ def test_invariants_are_versioned_and_named():
         "startup-config",
         "stored-content-features",
         "python-request-path",
+        "subscription-relays",
     ]
     assert all(invariant.statement.endswith(".") for invariant in privacy.INVARIANTS)
 
