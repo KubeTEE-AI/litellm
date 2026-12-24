@@ -1,0 +1,339 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
+"""The TDX quote check of RedPill's gateway attestation (kubetee_redpill_receipts.check_quote), with the pinned
+library on the real quote RedPill's gateway served on 2026-12-17 and Intel's collateral for its platform.
+
+Every verification runs at a fixed time inside the collateral's validity: no network, and nothing ages.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import hashlib
+import json
+import logging
+import statistics
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+OVERLAY = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay"
+sys.path.insert(0, str(OVERLAY))
+
+import kubetee_redpill_receipts as receipts  # noqa: E402
+import kubetee_tdx_quote as tq  # noqa: E402
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures/redpill_aci"
+META = json.loads((FIXTURES / "exchanges.json").read_text())
+NONCE = META["nonce"]
+ATTESTATION = (FIXTURES / "attestation.json").read_bytes()
+COLLATERAL = json.dumps(json.loads((FIXTURES / "collateral.json").read_text())["collateral"])
+AT = 1_798_160_400.0  # 2026-12-25T01:00:00Z, inside the collateral's validity
+FIRST = META["exchanges"][0]
+RECEIPT = (FIXTURES / "receipts" / FIRST["receipt"]).read_bytes()
+SERVED_AT = json.loads(RECEIPT)["served_at"]
+MR_TD_AT = 48 + 136  # inside the TD report body, away from REPORTDATA
+
+
+class Source:
+    """A collateral source: serves the committed collateral, or fails while ``down``."""
+
+    def __init__(self) -> None:
+        self.down = False
+        self.calls = 0
+
+    async def __call__(self, raw_quote: bytes) -> str:
+        self.calls += 1
+        if self.down:
+            raise ConnectionError("collateral source unreachable")
+        return COLLATERAL
+
+
+def collateral(source: Source | None = None, clock=lambda: AT) -> tq.CollateralCache:
+    return tq.CollateralCache(fetch=source or Source(), clock=clock)
+
+
+def parsed(body: bytes = ATTESTATION, at: float = AT) -> receipts.GatewayAttestation:
+    return receipts.verify_attestation(body, NONCE, at)
+
+
+def forged(offset: int = MR_TD_AT) -> bytes:
+    """The real document with one bit of its quote changed outside REPORTDATA: the byte checks still pass."""
+    document = json.loads(ATTESTATION)
+    quote = bytearray.fromhex(document["attestation"]["evidence"]["quote"])
+    quote[offset] ^= 1
+    document["attestation"]["evidence"]["quote"] = quote.hex()
+    return json.dumps(document).encode()
+
+
+async def check(gateway: receipts.GatewayAttestation, cache: tq.CollateralCache | None = None) -> receipts.QuoteCheck:
+    return await receipts.check_quote(gateway.raw_quote, gateway.report_data, AT, cache or collateral())
+
+
+@pytest.fixture(autouse=True)
+def default_policy(monkeypatch):
+    monkeypatch.delenv(receipts.TCB_POLICY_ENV, raising=False)
+    monkeypatch.delenv(tq.COLLATERAL_URL_ENV, raising=False)
+
+
+# --- the quote cases ----------------------------------------------------------------------------------------
+
+async def test_the_real_quote_verifies_under_the_default_policy():
+    result = await check(parsed())
+    assert result.outcome == receipts.QUOTE_VERIFIED == "quote_verified_workload_unchecked"
+    assert result.reason == "TCB UpToDate, evaluation 20, 0 advisories; workload identity not checked"
+
+
+@pytest.mark.parametrize("offset", [MR_TD_AT, 48 + 472, 48 + 120, 48 + 584 + 4 + 10],
+                         ids=["mrtd", "rtmr3", "debug-attribute", "signature"])
+async def test_a_changed_quote_that_passes_the_byte_checks_is_invalid(offset):
+    result = await check(parsed(forged(offset)))
+    assert result.outcome == receipts.QUOTE_INVALID
+    assert result.reason.startswith("quote_invalid: ")
+
+
+async def test_a_quote_shell_that_only_carries_the_binding_is_invalid():
+    """What the module accepted before: any bytes shaped like a TDX v4 quote with the right REPORTDATA."""
+    document = json.loads(ATTESTATION)
+    shell = bytearray(1000)
+    shell[0:2], shell[4:8] = (4).to_bytes(2, "little"), (0x81).to_bytes(4, "little")
+    shell[receipts.TDX_V4_REPORT_DATA] = parsed().report_data
+    document["attestation"]["evidence"]["quote"] = shell.hex()
+    assert (await check(parsed(json.dumps(document).encode()))).outcome == receipts.QUOTE_INVALID
+
+
+async def test_reportdata_is_compared_as_the_verified_quote_states_it():
+    result = await receipts.check_quote(parsed().raw_quote, bytes(64), AT, collateral())
+    assert result.outcome == receipts.QUOTE_INVALID and "REPORTDATA of the verified quote" in result.reason
+
+
+async def test_a_platform_outside_the_policy_is_its_own_outcome(monkeypatch):
+    monkeypatch.setenv(receipts.TCB_POLICY_ENV, '{"min_tcb_evaluation_data_number": 21}')
+    result = await check(parsed())
+    assert result.outcome == receipts.QUOTE_TCB_REFUSED and result.reason.startswith("tcb_policy: ")
+
+
+async def test_an_unreachable_collateral_source_leaves_the_quote_unchecked():
+    source = Source()
+    source.down = True
+    result = await check(parsed(), collateral(source))
+    assert result.outcome == receipts.QUOTE_UNCHECKED and result.reason.startswith("collateral_unavailable: ")
+
+
+async def test_expired_collateral_leaves_the_quote_unchecked():
+    late = AT + 31 * 86_400
+    gateway = parsed()
+    result = await receipts.check_quote(gateway.raw_quote, gateway.report_data, late, collateral(clock=lambda: late))
+    assert result.outcome == receipts.QUOTE_UNCHECKED and result.reason.startswith("collateral_expired: ")
+
+
+async def test_a_missing_or_broken_library_leaves_the_quote_unchecked(monkeypatch):
+    def missing() -> Any:
+        raise ImportError("dcap_qvl")
+    monkeypatch.setattr(tq, "library", missing)
+    assert await check(parsed()) == receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "the TDX quote library is not installed")
+
+    def broken() -> Any:
+        raise OSError("SECRET-PATH")
+    monkeypatch.setattr(tq, "library", broken)
+    result = await check(parsed())
+    assert result.outcome == receipts.QUOTE_UNCHECKED and "SECRET-PATH" not in result.reason
+
+
+@pytest.mark.parametrize(("shared", "expected"), [
+    ("quote_invalid", receipts.QUOTE_INVALID), ("td_debug", receipts.QUOTE_INVALID),
+    ("td_attributes", receipts.QUOTE_INVALID), ("tcb_policy", receipts.QUOTE_TCB_REFUSED),
+    ("collateral_unavailable", receipts.QUOTE_UNCHECKED), ("collateral_expired", receipts.QUOTE_UNCHECKED),
+    ("an outcome added later", receipts.QUOTE_INVALID),
+])
+async def test_every_refusal_of_the_shared_module_has_a_case_here(monkeypatch, shared, expected):
+    async def refuse(*_: Any) -> Any:
+        raise tq.QuoteRejected(shared, "text")
+    monkeypatch.setattr(tq, "verify", refuse)
+    assert await check(parsed()) == receipts.QuoteCheck(expected, f"{shared}: text")
+
+
+async def test_redpill_collateral_is_kept_apart_from_the_backends_cache(monkeypatch):
+    monkeypatch.setattr(receipts, "_collateral", None)
+    own = receipts._own_collateral(tq)
+    assert isinstance(own, tq.CollateralCache) and own is not tq.COLLATERAL and receipts._own_collateral(tq) is own
+
+
+async def test_the_librarys_work_is_too_short_to_need_another_process():
+    """The library holds the GIL while it verifies, so its time is time the event loop waits."""
+    gateway, cache = parsed(), collateral()
+    await check(gateway, cache)  # the first run imports the library and loads the collateral
+    seconds = []
+    for _ in range(15):
+        start = time.perf_counter()
+        assert (await check(gateway, cache)).outcome == receipts.QUOTE_VERIFIED
+        seconds.append(time.perf_counter() - start)
+    assert statistics.median(seconds) < 0.025, seconds
+
+
+# --- the attestation cache and a request's outcome ------------------------------------------------------------
+
+def attestation_cache(body: bytes, source: Source | None = None, clock=lambda: float(SERVED_AT - 1)) -> receipts.AttestationCache:
+    """A cache whose fetch serves ``body`` for any nonce, and that verifies quotes for real, at ``AT``."""
+    material = collateral(source)
+
+    async def serve(_: str) -> bytes:
+        return body
+
+    async def verify(raw_quote: bytes, expected: bytes, _now: float) -> receipts.QuoteCheck:
+        return await receipts.check_quote(raw_quote, expected, AT, material)
+
+    return receipts.AttestationCache(fetch=serve, clock=clock, quote_check=verify)
+
+
+@pytest.fixture(autouse=True)
+def recorded_nonce(monkeypatch):
+    monkeypatch.setattr(receipts.secrets, "token_hex", lambda size: NONCE)
+
+
+class Exchange(receipts.Capture):
+    """The recorded exchange; its response bytes are not in the fixtures, their hash is."""
+
+    @property
+    def response_sha256(self) -> str:
+        return FIRST["response_sha256"]
+
+
+def exchange(**overrides: Any) -> receipts.Capture:
+    return Exchange(**{**dict(endpoint=FIRST["endpoint"], model=FIRST["model"], stream=FIRST["stream"],
+                              request_sha256=FIRST["request_sha256"], sent_at=SERVED_AT - 2.0, status=200,
+                              receipt_id=FIRST["receipt_id"], connection_spki_sha256=META["tls_spki_sha256"],
+                              completed=True), **overrides})
+
+
+async def receipt(_id: str, _key: str) -> bytes:
+    return RECEIPT
+
+
+async def outcome(cache: receipts.AttestationCache, **overrides: Any) -> str:
+    return (await receipts.verify_capture(exchange(**overrides), "k", cache, receipt, clock=lambda: SERVED_AT + 1.0))[0]
+
+
+async def test_the_three_quote_cases_of_a_request_whose_receipt_passes():
+    down = Source()
+    down.down = True
+    assert await outcome(attestation_cache(ATTESTATION)) == "receipt_and_quote_verified_workload_unchecked"
+    assert await outcome(attestation_cache(forged())) == "quote_invalid"
+    assert await outcome(attestation_cache(ATTESTATION, down)) == "receipt_verified_quote_unverified"
+
+
+async def test_a_platform_the_policy_refuses_names_the_request_too(monkeypatch):
+    monkeypatch.setenv(receipts.TCB_POLICY_ENV, '{"min_tcb_evaluation_data_number": 21}')
+    assert await outcome(attestation_cache(ATTESTATION)) == "quote_tcb_refused"
+
+
+async def test_a_receipt_failure_is_reported_whatever_the_quote_says():
+    for body in (ATTESTATION, forged()):
+        assert await outcome(attestation_cache(body), request_sha256="0" * 64) == "request_hash_mismatch"
+
+
+async def test_one_attestation_is_checked_once_and_leaves_one_log_line(caplog):
+    source = Source()
+    cache = attestation_cache(ATTESTATION, source)
+    with caplog.at_level(logging.INFO, logger="kubetee.redpill_receipts"):
+        for _ in range(3):
+            assert await outcome(cache) == receipts.PASSED
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("redpill gateway quote:")]
+    assert lines == ["redpill gateway quote: outcome=quote_verified_workload_unchecked reason=TCB UpToDate, "
+                     "evaluation 20, 0 advisories; workload identity not checked mode=observe"]
+    assert source.calls == 1
+
+
+async def test_an_unverified_quote_is_tried_again_after_a_minute_a_verified_one_after_the_ttl():
+    now = [float(SERVED_AT)]
+    results = iter([receipts.QUOTE_UNCHECKED, receipts.QUOTE_INVALID, receipts.QUOTE_VERIFIED, receipts.QUOTE_VERIFIED])
+    fetched: list[float] = []
+
+    async def serve(_: str) -> bytes:
+        fetched.append(now[0] - SERVED_AT)
+        return ATTESTATION
+
+    async def verify(*_: Any) -> receipts.QuoteCheck:
+        return receipts.QuoteCheck(next(results), "text")
+
+    cache = receipts.AttestationCache(fetch=serve, clock=lambda: now[0], quote_check=verify)
+    for offset in (0, 59, 60, 119, 120, 419, 420):
+        now[0] = SERVED_AT + offset
+        await cache.get()
+    assert fetched == [0, 60, 120, 420]
+
+
+# --- enforce ------------------------------------------------------------------------------------------------
+
+class Body:
+    """A recorded stream with a content event and the events enforce holds back."""
+
+    EVENTS = [b'data: {"choices":[{"delta":{"content":"A"}}]}\n\n', b'data: {"usage":{"total_tokens":3}}\n\n', b"data: [DONE]\n\n"]
+
+    async def __aiter__(self):
+        for event in self.EVENTS:
+            yield event
+
+    async def aclose(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("found", [receipts.QUOTE_VERIFIED, receipts.QUOTE_UNCHECKED, receipts.QUOTE_INVALID,
+                                   receipts.QUOTE_TCB_REFUSED])
+async def test_enforce_lets_only_a_verified_quote_through(found):
+    """An unchecked quote refuses like an invalid one: a collateral outage fails closed."""
+    gateway = dataclasses.replace(parsed(at=SERVED_AT - 1), quote=receipts.QuoteCheck(found, "text"))
+    cache = attestation_cache(ATTESTATION)
+    cache._value = gateway
+    stream = receipts.EnforcedStream(Body(), exchange(), lambda capture: receipts.verify_capture(  # type: ignore[arg-type]
+        capture, "k", cache, receipt, clock=lambda: SERVED_AT + 1.0))
+    passed: list[bytes] = []
+    if found == receipts.QUOTE_VERIFIED:
+        async for event in stream:
+            passed.append(event)
+        assert passed == Body.EVENTS
+        return
+    with pytest.raises(receipts.ReceiptVerificationFailed):
+        async for event in stream:
+            passed.append(event)
+    assert passed == Body.EVENTS[:1]
+
+
+# --- settings -----------------------------------------------------------------------------------------------
+
+def test_the_policy_setting_is_checked_at_start_and_named_in_the_refusal(monkeypatch):
+    monkeypatch.delenv(receipts.REMOVED_ENV, raising=False)
+    monkeypatch.setenv(receipts.MODE_ENV, "observe")
+    assert receipts.tcb_policy() == tq.TcbPolicy()
+    monkeypatch.setenv(receipts.TCB_POLICY_ENV, '{"allow_status": ["UpToDate", "OutOfDate"], "platform_grace_period_s": 86400}')
+    assert receipts.tcb_policy().allow_status == ("UpToDate", "OutOfDate")
+    assert receipts.assert_from_env() == "KUBETEE_REDPILL_RECEIPTS=observe"
+    for bad in ('{"allow_status": ["Revoked"]}', "{", '{"nope": 1}'):
+        monkeypatch.setenv(receipts.TCB_POLICY_ENV, bad)
+        with pytest.raises(ValueError, match=receipts.TCB_POLICY_ENV):
+            receipts.assert_from_env()
+    monkeypatch.setenv(receipts.MODE_ENV, "off")
+    assert receipts.assert_from_env() == "KUBETEE_REDPILL_RECEIPTS=off"  # nothing reads the policy
+
+
+def test_enforce_does_not_start_without_the_pinned_library(monkeypatch):
+    monkeypatch.delenv(receipts.REMOVED_ENV, raising=False)
+    monkeypatch.setenv(receipts.MODE_ENV, "enforce")
+    assert receipts.assert_from_env() == "KUBETEE_REDPILL_RECEIPTS=enforce"
+
+    def missing() -> Any:
+        raise ImportError("dcap_qvl")
+    monkeypatch.setattr(tq, "library", missing)
+    with pytest.raises(ImportError):
+        receipts.assert_from_env()
+    monkeypatch.setenv(receipts.MODE_ENV, "observe")
+    assert receipts.assert_from_env() == "KUBETEE_REDPILL_RECEIPTS=observe"  # recorded as unchecked instead
+
+
+def test_the_collateral_fixture_is_for_the_platform_of_the_quote():
+    assert json.loads(json.loads(COLLATERAL)["tcb_info"])["fmspc"] == "20A06F000000"
+    assert hashlib.sha256(parsed().raw_quote).hexdigest() == hashlib.sha256(
+        bytes.fromhex(json.loads(ATTESTATION)["attestation"]["evidence"]["quote"])).hexdigest()
