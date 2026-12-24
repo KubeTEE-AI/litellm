@@ -181,7 +181,8 @@ async def test_the_admin_api_creates_or_refuses_it(gateway, monkeypatch, setting
 
     deleted = []
 
-    async def add(guardrail, prisma_client):
+    async def add(guardrail, prisma_client, *, activated_mounted_class=None):
+        assert activated_mounted_class is None
         return {**guardrail, "guardrail_id": "g-2"}
 
     async def delete(prisma_client, where):
@@ -328,7 +329,7 @@ async def test_the_answer_is_streamed_without_the_filters_stream_hook(gateway, m
 
 # ---------------------------------------------------------------- where LiteLLM does not run it, or the filter does not look
 #
-# Known limits of LiteLLM 1.112.9, stated in README.md. The overlay does not change them; a test that fails here
+# Known limits of LiteLLM 1.115.0, stated in README.md. The overlay does not change them; a test that fails here
 # after a base update means the README is out of date.
 
 

@@ -117,7 +117,7 @@ async def _post_token_endpoint(
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
     )
-    from litellm.proxy._experimental.mcp_server.oauth_utils import (  # noqa: PLC0415
+    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415
         post_mcp_oauth_endpoint,
         should_follow_mcp_oauth_redirects,
         validate_mcp_oauth_endpoint,

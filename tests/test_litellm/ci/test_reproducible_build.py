@@ -193,7 +193,7 @@ class DockerfileTests(unittest.TestCase):
         )
 
     def test_only_litellm_itself_depends_on_pypdf(self) -> None:
-        # The pin is a new major: another library in the base that needs pypdf would meet it untested.
+        # Another library in the base that needs pypdf would meet the pinned release untested.
         packages = (_REPO_ROOT / "uv.lock").read_text(encoding="utf-8").split("[[package]]")
         users = {re.search(r'(?m)^name = "(.+)"', block).group(1) for block in packages if '{ name = "pypdf"' in block}
         self.assertEqual(users, {"litellm"})

@@ -32,7 +32,7 @@ A row served by it:
   (``CustomPricingLiteLLMParams``); the admin API drops pricing keys from ``model_info`` on every
   write (``without_server_derived_pricing``), so a price there is never stored.
 
-Billing: base 1.112.9 hands a custom provider's edit its call before the edit's pre-call logging,
+Billing: base 1.115.0 hands a custom provider's edit its call before the edit's pre-call logging,
 so on the proxy an edit's logging object never learned its deployment and the edit cost $0, with
 no model group on the spend-log row. The handler fills it in (``log_edit_call``), so an edit is
 charged the row's ``output_cost_per_image`` like a generation.
@@ -370,7 +370,7 @@ _ROUTER_METADATA_FIELDS: Final = ("metadata", "litellm_metadata")
 
 def log_edit_call(logging_obj: Any, model: str, optional_params: Mapping[str, Any] | None,
                   body: Mapping[str, Any]) -> None:
-    """Give an edit's logging object its deployment, as base 1.112.9 does for a built-in provider.
+    """Give an edit's logging object its deployment, as base 1.115.0 does for a built-in provider.
 
     ``litellm.images.main.image_edit`` hands a provider in ``litellm._custom_providers`` its call
     before the edit's pre-call ``update_from_kwargs`` (``image_generation`` makes that call before
@@ -541,7 +541,7 @@ def install_on_import() -> None:
     after_import("litellm", register)
 
 
-# The CustomLLM methods LiteLLM calls, with the keyword names it calls them with (base 1.112.9,
+# The CustomLLM methods LiteLLM calls, with the keyword names it calls them with (base 1.115.0,
 # litellm/images/main.py). A base that renames one stops the start instead of failing each call.
 _CALLED_WITH: Final = {
     "aimage_generation": ("model", "prompt", "api_key", "api_base", "model_response", "optional_params",

@@ -1,4 +1,8 @@
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -15,6 +19,7 @@ import type { Organization } from "@/components/networking";
 import type { ModelActivityData } from "@/components/UsagePage/types";
 import * as networking from "@/components/networking";
 import { STACKED_USAGE_PALETTE } from "@/components/shared/charts";
+import { EMPTY_DAILY_ACTIVITY_METADATA, fetchDailyActivityPages } from "@/components/UsagePage/dailyActivityApi";
 import { OTHER_COLOR } from "./overview/overviewData";
 import UsagePage from "./UsagePageView";
 import type ClientUsagePanel from "./ClientUsagePanel";
@@ -251,6 +256,11 @@ vi.mock("@/components/EntityUsageExport", () => ({
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
   AriaUsageTrigger: () => <a href="/aria">Ask Aria</a>,
+}));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures", () => ({
+  useSpendReconciliationEnabled: vi.fn(() => true),
+  usePromptCacheAlertsEnabled: vi.fn(() => true),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -696,6 +706,27 @@ describe("UsagePage", () => {
     expect(overview().queryByText("1,450")).not.toBeInTheDocument();
   });
 
+  it("shows spend from the unpaged fallback when the range exceeds the automatic page limit", async () => {
+    const unpaged = {
+      results: [],
+      metadata: { ...EMPTY_DAILY_ACTIVITY_METADATA, total_spend: 125.75, total_api_requests: 1500 },
+    };
+    mockUserDailyActivityAggregatedCall.mockImplementation(() =>
+      fetchDailyActivityPages(async (page) =>
+        page === undefined
+          ? unpaged
+          : {
+              results: [],
+              metadata: { ...EMPTY_DAILY_ACTIVITY_METADATA, page, total_pages: 106, has_more: true },
+            },
+      ),
+    );
+
+    renderWithProviders(<UsagePage {...defaultProps} />);
+
+    expect(await overview().findByText("$0.0838")).toBeInTheDocument();
+  });
+
   it("should stop showing the previous range's totals while a new range is in flight", async () => {
     // The request tiles read the gateway counts and fall through to the
     // spend-derived ones. Withholding a superseded gateway result is only worth
@@ -782,6 +813,39 @@ describe("UsagePage", () => {
     expect(screen.queryByText("425,151")).not.toBeInTheDocument();
     expect(screen.queryByTestId("gateway-requests-by-endpoint")).not.toBeInTheDocument();
   });
+
+  it.each([
+    { reconciliation: true, promptCaching: true },
+    { reconciliation: false, promptCaching: false },
+    { reconciliation: true, promptCaching: false },
+    { reconciliation: false, promptCaching: true },
+  ])("shows each experimental cost view only under its own flag: %j", async ({ reconciliation, promptCaching }) => {
+    vi.mocked(useSpendReconciliationEnabled).mockReturnValue(reconciliation);
+    vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+    renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?tab=reconciliation" });
+
+    expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute(
+      "aria-selected",
+      String(!reconciliation),
+    );
+    expect(screen.getByRole("tab", { name: "Errors" })).toBeInTheDocument();
+    expect(screen.queryAllByRole("tab", { name: /Prompt Caching/ })).toHaveLength(promptCaching ? 1 : 0);
+    expect(screen.queryAllByRole("tab", { name: /Provider Cost Reconciliation/ })).toHaveLength(reconciliation ? 1 : 0);
+    vi.mocked(useSpendReconciliationEnabled).mockReturnValue(true);
+    vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+  });
+
+  it.each([{ promptCaching: true }, { promptCaching: false }])(
+    "shows the low cache hit banner on Overview only under the prompt cache flag: %j",
+    async ({ promptCaching }) => {
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+      renderWithProviders(<UsagePage {...defaultProps} />);
+
+      expect(await screen.findByText("Top Virtual Keys")).toBeInTheDocument();
+      expect(screen.queryAllByText(/Prompt caching alert: 1 model/)).toHaveLength(promptCaching ? 1 : 0);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+    },
+  );
 
   it("should not request deployment-wide gateway counts for a non-admin", async () => {
     mockUseAuthorized.mockReturnValue(nonAdminSession);

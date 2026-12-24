@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,7 +27,7 @@ from litellm.proxy.utils import (
     enqueue_spend_logs,
     update_spend,
 )
-from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeDatabaseFailure, RustSpendLogWriter
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure, RustSpendLogWriter
 
 _UNREACHABLE: Final = "postgresql://litellm:secret@db.invalid:5432/proxy?pool_timeout=1"
 _REFUSED: Final = "postgresql://litellm:secret@127.0.0.1:1/proxy?pool_timeout=1"
@@ -62,7 +63,7 @@ class FailingWriter:
     async def flush(
         self, limit: int, retention: object, *, disable_spend_logs: bool = False, disable_error_logs: bool = False
     ) -> list[dict[str, object]]:
-        error = NativeDatabaseFailure("connection refused")
+        error = RustDatabaseFailure("connection refused")
         setattr(error, "failed_spend_log_pass", limit)
         raise error
 
@@ -94,8 +95,8 @@ class WritingWriter:
         return None
 
 
-async def _unreachable_database(url: str = _UNREACHABLE) -> NativeDatabase:
-    return await NativeDatabase.connect(
+async def _unreachable_database(url: str = _UNREACHABLE) -> RustDatabase:
+    return await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
         await DatabaseEndpoint.resolve(url, 1),
         None,
@@ -106,8 +107,9 @@ def _proxy_logging(*, parked: bool = False) -> MagicMock:
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.failure_handler = AsyncMock()
     proxy_logging_obj.db_spend_update_writer.db_update_spend_transaction_handler = AsyncMock()
-    buffer: Final = proxy_logging_obj.db_spend_update_writer.redis_update_buffer
-    buffer.redis_cache = MagicMock() if parked else None
+    buffer: Final = MagicMock(spec=RedisUpdateBuffer())
+    proxy_logging_obj.db_spend_update_writer.redis_update_buffer = buffer
+    buffer.buffer = MagicMock() if parked else None
     buffer.get_spend_logs_from_redis_buffer = AsyncMock(return_value=[])
     buffer.store_spend_logs_in_redis = AsyncMock(return_value=parked)
     return proxy_logging_obj
@@ -262,13 +264,24 @@ async def test_installing_moves_python_rows_ahead_and_uninstalling_moves_them_ba
 @pytest.mark.asyncio
 async def test_an_outage_raises_a_native_failure_and_requeues_the_pass_at_the_head() -> None:
     client: Final = FakePrismaClient()
-    writer: Final = await install_rust_spend_log_writer(client, await _unreachable_database(_REFUSED), _LEDGER_ON)
+    caller_context: Final[ContextVar[str | None]] = ContextVar("spend_log_flush_context", default=None)
+    observed_contexts: Final[set[str | None]] = set()  # mutable-ok: records the context across retry events
+    database: Final = await RustDatabase.connect(
+        MagicMock(record=lambda *_: observed_contexts.add(caller_context.get())),
+        await DatabaseEndpoint.resolve(_REFUSED, 1),
+        None,
+    )
+    writer: Final = await install_rust_spend_log_writer(client, database, _LEDGER_ON)
     proxy_logging_obj: Final = _proxy_logging()
     rows: Final = [_charged("a"), _row("b")]
     await enqueue_spend_logs(client, rows)
 
-    with pytest.raises(NativeDatabaseFailure) as failure:
-        await update_spend(client, None, proxy_logging_obj)
+    token = caller_context.set("spend-log-flush")
+    try:
+        with pytest.raises(RustDatabaseFailure) as failure:
+            await update_spend(client, None, proxy_logging_obj)
+    finally:
+        caller_context.reset(token)
     await asyncio.sleep(0)
     requeued: Final = await dequeue_spend_logs(client, 10)
     await uninstall_rust_spend_log_writer(client)
@@ -278,6 +291,7 @@ async def test_an_outage_raises_a_native_failure_and_requeues_the_pass_at_the_he
     assert failure.value.kind == "unreachable"
     assert requeued == rows
     assert proxy_logging_obj.failure_handler.await_count == 1
+    assert observed_contexts == {"spend-log-flush"}
 
 
 @pytest.mark.asyncio
@@ -288,7 +302,7 @@ async def test_a_failed_pass_is_parked_in_redis_when_the_buffer_is_on(parked: bo
 
     with (
         patch.object(RedisUpdateBuffer, "should_commit_spend_updates_to_redis", return_value=True),
-        pytest.raises(NativeDatabaseFailure),
+        pytest.raises(RustDatabaseFailure),
     ):
         await flush_in_rust(writer, FakePrismaClient(), proxy_logging_obj, 2)  # type: ignore[arg-type]
     await asyncio.sleep(0)

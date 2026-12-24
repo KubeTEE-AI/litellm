@@ -177,6 +177,9 @@ def test_invariants_are_versioned_and_named():
         "call-id-generated",
         "guardrail-types",
         "startup-config",
+        "stored-content-features",
+        "python-request-path",
+        "subscription-relays",
     ]
     assert all(invariant.statement.endswith(".") for invariant in privacy.INVARIANTS)
 
@@ -189,7 +192,7 @@ def test_installed_before_litellm_imports_binds_every_importer():
     script = (
         "import sys; sys.path.insert(0, sys.argv[1]); import kubetee_privacy as p; p.install_on_import(); "
         "from litellm.proxy import proxy_server; p.assert_installed(); "
-        "import litellm.cost_calculator as c, litellm.integrations.datadog.datadog_llm_obs as d; "
+        "import litellm.cost.shared.response_costs as c, litellm.integrations.datadog.datadog_llm_obs as d; "
         "assert getattr(c.should_redact_message_logging, '_kubetee_privacy', False); "
         "assert getattr(d.should_redact_message_logging, '_kubetee_privacy', False); print('ok')"
     )
@@ -380,6 +383,7 @@ RECORDED_ROW_METADATA_KEYS = sorted(
     [
         "actor_agent_id",
         "additional_usage_values",
+        "agent_actor_chain",
         "agent_execution_mode",
         "applied_guardrails",
         "attempted_fallbacks",
@@ -405,6 +409,7 @@ RECORDED_ROW_METADATA_KEYS = sorted(
         "litellm_call_id",
         "litellm_gateway_injected_cache",
         "litellm_overhead_time_ms",
+        "litellm_previous_response_ids",
         "litellm_roi_estimator",
         "max_retries",
         "mcp_tool_call_metadata",
@@ -482,6 +487,7 @@ def test_guardrail_and_vector_store_text_is_scrubbed():
             "eval_information": {"score": 1, "reasoning": guarded},
             "requester_custom_headers": {"x-trace": guarded},
             "requester_metadata": {"note": guarded},
+            "litellm_previous_response_ids": [guarded],
             "headers": {DISABLE_HEADER: "true"},
             "user_api_key_alias": "kept",
         }
@@ -759,6 +765,42 @@ def test_guardrails_of_other_types_cannot_be_created_at_runtime():
             handler.initialize_guardrail({"guardrail_name": "g", "litellm_params": {"guardrail": kind}}, source="db")
     assert handler.IN_MEMORY_GUARDRAILS == {}
     assert privacy._is_marked(InMemoryGuardrailHandler.initialize_guardrail)
+
+
+def test_a_mounted_guardrail_class_cannot_be_used():
+    """The path that activates a class the config mounts, from the admin API or a database row, never builds one."""
+    from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+
+    handler = InMemoryGuardrailHandler()
+    guardrail = {"guardrail_name": "g", "litellm_params": {"guardrail": "my_module.MyGuardrail", "mode": "pre_call"}}
+    with pytest.raises(ValueError, match="kubetee_privacy: guardrail type 'my_module.MyGuardrail' is not allowed"):
+        handler.prepare_mounted_guardrail(guardrail)
+    with pytest.raises(ValueError, match="kubetee_privacy: guardrail type 'my_module.MyGuardrail' is not allowed"):
+        handler.install_mounted_guardrail("g-1", guardrail, object())
+    with pytest.raises(ValueError, match="custom_guardrail_classes"):
+        handler.register_mounted_classes(("my_module.MyGuardrail",), "/app/config.yaml")
+    handler.register_mounted_classes((), "/app/config.yaml")  # what the proxy calls without the setting
+    assert handler.IN_MEMORY_GUARDRAILS == {}
+
+
+def test_every_way_the_registry_adds_a_guardrail_callback_is_guarded():
+    """Read from the pinned source: a new method of the handler that registers a callback fails here."""
+    import ast
+
+    from litellm.proxy.guardrails import guardrail_registry
+
+    tree = ast.parse(Path(guardrail_registry.__file__).read_text(encoding="utf-8"))
+    (handler,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "InMemoryGuardrailHandler"]
+    adding = {
+        method.name
+        for method in handler.body
+        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(node, ast.Attribute) and node.attr == "add_litellm_callback" for node in ast.walk(method)
+        )
+    }
+    # The first two run inside initialize_guardrail.
+    assert adding == {"_create_callbacks", "initialize_custom_guardrail", "install_mounted_guardrail"}
 
 
 def test_legacy_guardrails_and_settings_callbacks_load_only_allowed_names(monkeypatch, caplog):
@@ -1165,7 +1207,7 @@ def _calls_through_the_rust_spend_log_writer(
     from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
     from litellm.proxy.hooks.rust_spend_logger import spend_logger
     from litellm.proxy.utils import PrismaClient
-    from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeSpendCounters
+    from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, SpendCounters
 
     post_write: list[dict] = []
     current: dict[str, dict | None] = {"tool": None}
@@ -1185,7 +1227,7 @@ def _calls_through_the_rust_spend_log_writer(
 
     async def run() -> list[tuple[list[dict], list[dict]]]:
         monkeypatch.setattr(PrismaClient, "spend_log_queue_bytes", 0)
-        database = await NativeDatabase.connect(
+        database = await RustDatabase.connect(
             ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
             await DatabaseEndpoint.resolve("postgresql://litellm:unused@db.invalid:5432/proxy?pool_timeout=1", 1),
             None,
@@ -1194,7 +1236,7 @@ def _calls_through_the_rust_spend_log_writer(
         writer = await install_rust_spend_log_writer(client, database, {"use_spend_logs_ledger": True})
         assert writer is not None
         handle = proxy_server.spend_counter_store.handle
-        assert isinstance(handle, NativeSpendCounters)
+        assert isinstance(handle, SpendCounters)
         monkeypatch.setattr(proxy_server, "prisma_client", client)
         monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
         monkeypatch.setattr(proxy_server.proxy_logging_obj.slack_alerting_instance, "alerting", [])
@@ -1410,6 +1452,8 @@ def test_litellm_loggers_never_emit_below_info(caplog):
 REQUIRED_PINS = {
     "general_settings": {
         "disable_requester_ip_address_logging": True,
+        "enable_new_chat_ui": False,
+        "artifacts_enabled": False,
     },
     "litellm_settings": {
         "success_callback": [],
@@ -1466,6 +1510,8 @@ def test_staging_pins_and_unsafe_values():
     missing = [v.split(" must ")[0] for v in privacy.config_violations(config)]
     assert missing == [
         "litellm_settings.json_logs_include_request",
+        "general_settings.enable_new_chat_ui",
+        "general_settings.artifacts_enabled",
         "litellm_settings.custom_prometheus_metadata_labels",
     ]
     for section, key, value in (
@@ -1574,6 +1620,12 @@ def test_good_config_holds_every_invariant(tmp_path):
             {**GOOD, "guardrails": [{"guardrail_name": "g", "litellm_params": {"guardrail": "lakera_v2"}}]},
             "guardrails[0]",
         ),
+        (_with("general_settings", "enable_new_chat_ui", True), "enable_new_chat_ui"),
+        (_with("general_settings", "artifacts_enabled", True), "artifacts_enabled"),
+        ({**GOOD, "custom_guardrail_classes": ["my_guardrail.MyGuardrail"]}, "custom_guardrail_classes"),
+        ({**GOOD, "environment_variables": {"LITELLM_RUST_FIRST": "true"}}, "LITELLM_RUST_FIRST"),
+        ({**GOOD, "environment_variables": {"LITELLM_LENS_URL": "https://lens"}}, "LITELLM_LENS_URL"),
+        ({**GOOD, "environment_variables": ["LITELLM_RUST_FIRST=true"]}, "environment_variables"),
     ],
 )
 def test_config_breaking_an_invariant_is_refused_by_name(config, setting):
@@ -1599,11 +1651,152 @@ def test_config_breaking_an_invariant_is_refused_by_name(config, setting):
         ({"CONFIG_FILE_PATH": "/elsewhere.yaml"}, [], "CONFIG_FILE_PATH"),
         ({"WORKER_CONFIG": "/elsewhere.yaml"}, [], "WORKER_CONFIG"),
         ({"LITELLM_CONFIG_BUCKET_NAME": "bucket"}, [], "LITELLM_CONFIG_BUCKET_NAME"),
+        ({"LITELLM_RUST_FIRST": "true"}, [], "LITELLM_RUST_FIRST"),
+        ({"LITELLM_RUST_FIRST": "false"}, [], "LITELLM_RUST_FIRST"),
+        ({"_LITELLM_GATEWAY_SUPERVISED": "{}"}, [], "_LITELLM_GATEWAY_SUPERVISED"),
+        ({"LITELLM_LENS_URL": "https://lens"}, [], "LITELLM_LENS_URL"),
+        ({"LITELLM_LENS_SERVICE_TOKEN": "x"}, [], "LITELLM_LENS_SERVICE_TOKEN"),
+        ({"litellm_lens_public_url": "x"}, [], "litellm_lens_public_url"),
+        ({"LENS_GATEWAY_SECRET": "x"}, [], "LENS_GATEWAY_SECRET"),
     ],
 )
 def test_environment_breaking_an_invariant_is_refused(environ, argv, needle):
     violations = privacy.environment_violations(environ, argv)
     assert violations and needle in violations[0]
+
+
+REFUSED_NAMES = [
+    "LITELLM_RUST_FIRST",
+    "_LITELLM_GATEWAY_SUPERVISED",
+    "LITELLM_LENS_URL",
+    "LITELLM_LENS_SERVICE_TOKEN",
+    "LENS_GATEWAY_SECRET",
+]
+
+
+@pytest.mark.parametrize("name", REFUSED_NAMES + ["litellm_lens_url"])
+def test_a_refused_variable_stored_in_the_database_never_reaches_the_environment(name, monkeypatch, caplog):
+    """LiteLLM sets the database's environment_variables in the process, after the startup check has run."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("KUBETEE_TEST_VARIABLE", raising=False)
+    monkeypatch.setattr(privacy, "_VARIABLES_REPORTED", set())
+    stored = {name: "https://lens.example", "KUBETEE_TEST_VARIABLE": "kept"}
+    config = ProxyConfig()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        config._load_environment_variables({"environment_variables": dict(stored)})
+        assert os.environ.pop("KUBETEE_TEST_VARIABLE") == "kept" and name not in os.environ
+        for write in (config.decrypt_and_set_db_env_variables, config._decrypt_and_set_db_env_variables):
+            assert write(dict(stored), return_original_value=True) == {"KUBETEE_TEST_VARIABLE": "kept"}
+            assert os.environ.pop("KUBETEE_TEST_VARIABLE") == "kept" and name not in os.environ
+    reports = [record.getMessage() for record in caplog.records if name in record.getMessage()]
+    assert len(reports) == 1 and "lens.example" not in reports[0]
+
+
+def test_the_rust_gateway_starts_only_from_the_variables_the_check_refuses():
+    """The one place LiteLLM decides to put its Rust gateway in front reads two variables, and both are refused.
+
+    With it in front, a request it admits is authenticated, routed and logged in Rust, so none of the measured
+    Python code sees it. The variables, the readers of the decision and the binary's users are read from the
+    pinned source: a base that adds another way in fails here.
+    """
+    import re
+
+    import litellm
+    from litellm.proxy.rust_forward import mode
+
+    assert mode.rust_forward_mode({}) is mode.Mode.DISABLED
+    assert mode.rust_forward_mode({mode.SWITCH_ENV: "true"}) is mode.Mode.SUPERVISOR
+    assert not mode.served_behind_rust_gateway({})
+    assert privacy.refused_variable(mode.SWITCH_ENV) and privacy.refused_variable(mode.SUPERVISED_ENV)
+    source = Path(mode.__file__).read_text(encoding="utf-8")
+    assert set(re.findall(r'^[A-Z_]+_ENV: Final = "([^"]+)"', source, re.M)) == {mode.SWITCH_ENV, mode.SUPERVISED_ENV}
+    assert set(re.findall(r"environ\.get\((\w+)\)", source)) == {"SUPERVISED_ENV"}
+    assert re.findall(r"validation_alias=(\w+)", source) == ["SWITCH_ENV"]
+
+    root = Path(litellm.__file__).parent
+    texts = {
+        str(path.relative_to(root)): path.read_text(encoding="utf-8", errors="replace")
+        for path in root.rglob("*.py")
+        if "test" not in path.name
+    }
+    deciders = {name for name, text in texts.items() if "rust_forward_mode(" in text}
+    # cli/main.py is the client command line, which the image's package leaves out.
+    assert deciders - {"cli/main.py"} == {
+        "proxy/rust_forward/mode.py",
+        "proxy/proxy_cli.py",
+        "runtime/gateway/launch.py",  # the gateway component: refused by proxy_arguments
+    }
+    supervisors = {name for name, text in texts.items() if re.search(r"\bsupervise\(", text)}
+    assert supervisors <= deciders | {"proxy/rust_forward/supervisor/__init__.py"}
+    binary = {name for name, text in texts.items() if "litellm-gateway" in text}
+    assert all(name.startswith("proxy/rust_forward/") for name in binary), binary
+
+
+def test_the_lens_export_needs_a_refused_variable():
+    """Whatever ``general_settings.tracing`` says, LiteLLM exports to Lens only with the service's URL and token."""
+    from litellm.integrations.lens.remote import LensConnection
+
+    with pytest.raises(ValueError, match="LITELLM_LENS_URL"):
+        LensConnection.from_env({"LITELLM_LENS_SERVICE_TOKEN": "t" * 40})
+    with pytest.raises(ValueError, match="LITELLM_LENS_SERVICE_TOKEN"):
+        LensConnection.from_env({"LITELLM_LENS_URL": "https://lens"})
+    assert privacy.refused_variable("LITELLM_LENS_URL") and privacy.refused_variable("LITELLM_LENS_SERVICE_TOKEN")
+
+
+@pytest.mark.parametrize("key", ["enable_new_chat_ui", "artifacts_enabled"])
+async def test_a_saved_ui_setting_cannot_turn_on_a_pinned_storage_feature(key, monkeypatch):
+    """The config's false is read before the setting an administrator saved in the database."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.artifacts import service
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints import proxy_setting_endpoints as endpoints
+
+    async def saved_cached():
+        return {key: True}
+
+    async def saved_primary(prisma_client):
+        return {key: True}
+
+    monkeypatch.setattr(endpoints, "get_ui_settings_cached", saved_cached)
+    monkeypatch.setattr(endpoints, "ui_settings_from_primary", saved_primary)
+
+    async def enabled(general: dict) -> bool:
+        monkeypatch.setattr(proxy_server, "general_settings", general)
+        if key == "enable_new_chat_ui":
+            return await endpoints.new_chat_ui_enabled()
+        resolved = await service.resolve_artifact_settings(object(), general)
+        assert SettingsStore is not None
+        return isinstance(resolved, service.ArtifactSettings)
+
+    assert await enabled({}) is True  # what an administrator could do without the pin
+    assert await enabled({key: False}) is False
+
+
+def test_the_routes_of_the_pinned_storage_features_follow_the_setting():
+    """Every Chat route depends on the setting, and every artifact handler that reads or stores content asks it."""
+    import ast
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.artifacts import endpoints
+    from litellm.proxy.chat_endpoints import CHAT_PREFIX, require_new_chat_ui
+
+    chat = [route for route in proxy_server.app.routes if getattr(route, "path", "").startswith(CHAT_PREFIX)]
+    assert len(chat) >= 4
+    for route in chat:
+        assert require_new_chat_ui in [dependency.call for dependency in route.dependant.dependencies], route.path
+
+    handlers = [
+        node
+        for node in ast.parse(Path(endpoints.__file__).read_text(encoding="utf-8")).body
+        if isinstance(node, ast.AsyncFunctionDef) and any("router." in ast.unparse(d) for d in node.decorator_list)
+    ]
+    ungated = {node.name for node in handlers if "_enabled(" not in ast.unparse(node)}
+    paths = {
+        node.name: ast.unparse(node.decorator_list[0]) for node in handlers if node.name in ungated
+    }
+    assert all("sharing_limit" in decorator for decorator in paths.values()), paths
 
 
 def test_config_path_is_the_one_litellm_loads(tmp_path):
@@ -2277,3 +2470,52 @@ def test_the_pinned_team_hook_and_team_endpoints_pass_the_install_checks():
 
     assert privacy.team_hook_problems(inspect.unwrap(auth_utils.enforce_output_token_estimates_are_admin_only)) == []
     assert privacy.team_write_problems(team_endpoints) == []
+
+
+# --- background jobs of a pass-through (LiteLLM 1.115.0) ---------------------
+
+
+def test_the_row_kept_for_a_background_job_holds_no_caller_text():
+    import httpx
+    from litellm.proxy.pass_through_endpoints.background_response_creator import background_response_creator
+
+    now = datetime.datetime.now(timezone.utc)
+    call = LiteLLMLoggingObj(
+        model="gpt-x", messages=[], stream=False, call_type="pass_through_endpoint", start_time=now,
+        litellm_call_id="call-1", function_id="f",
+    )
+    call.model_call_details["litellm_params"] = {
+        "metadata": {
+            "requester_metadata": {"note": "SECRET-TEXT"},
+            "requester_ip_address": "203.0.113.9",
+            "user_agent": "a" * 5000,
+            "user_api_key_team_id": "team-1",
+        }
+    }
+    creator = background_response_creator(
+        call, "resp_1", httpx.URL("https://api.example.com/v1/responses"), "gpt-x", "openai", now
+    )
+    kept = creator.model_dump_json()
+    assert "SECRET-TEXT" not in kept and "203.0.113.9" not in kept
+    assert len(creator.context.metadata["user_agent"]) == privacy.USER_AGENT_MAX_CHARS
+    assert creator.context.metadata["user_api_key_team_id"] == "team-1"
+
+
+def test_no_header_or_key_setting_can_switch_an_overlay_logger_off(monkeypatch):
+    """1.115.0 honours a key's ``litellm_disabled_callbacks`` again: only LiteLLM's own named loggers can match."""
+    import kubetee_attestation
+    import kubetee_route_guard
+    from litellm_enterprise.enterprise_callbacks.callback_controls import EnterpriseCallbackControls
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    for logger in (kubetee_attestation.kubetee_attestation_logger, kubetee_route_guard.kubetee_route_guard_logger):
+        names = [
+            type(logger).__name__.lower(), type(logger).__module__, "customlogger", "custom_logger",
+            f"{type(logger).__module__}.{type(logger).__name__}".lower(),
+            f"{type(logger).__module__}.{type(logger).__module__}_logger",
+        ]
+        assert not EnterpriseCallbackControls.is_callback_disabled_dynamically(
+            logger,
+            {"proxy_server_request": {"headers": {"x-litellm-disable-callbacks": ",".join(names)}}},
+            {"litellm_disabled_callbacks": names},
+        )

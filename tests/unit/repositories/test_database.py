@@ -10,7 +10,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR
 from litellm.repositories.database import Database, refuse_unreachable
-from litellm.rust_bridge._native import NativeDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 
 WRITER_URL: Final = "postgresql://litellm:secret@db.invalid:5432/proxy?connection_limit=3"
 READER_URL: Final = "postgresql://reader:secret@replica.invalid:5432/proxy?connection_limit=3"
@@ -151,8 +151,8 @@ def _rust_pool(ping: AsyncMock) -> MagicMock:
     return MagicMock(health_check=ping)
 
 
-def _rust_failure(message: str, *, tls_rejected: bool = False) -> NativeDatabaseFailure:
-    failure: Final = NativeDatabaseFailure(message)
+def _rust_failure(message: str, *, tls_rejected: bool = False) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(message)
     failure.unavailable = True
     failure.tls_rejected = tls_rejected
     return failure
@@ -165,7 +165,7 @@ async def test_boot_refuses_an_unreachable_rust_pool(caplog: pytest.LogCaptureFi
 
     with (
         caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name),
-        pytest.raises(NativeDatabaseFailure) as refused,
+        pytest.raises(RustDatabaseFailure) as refused,
     ):
         await refuse_unreachable(database, raise_unless_tolerated=_raise)
     assert refused.value is failure
@@ -209,7 +209,7 @@ async def test_boot_refuses_a_rust_pool_whose_tls_handshake_fails_even_when_outa
 
     with (
         caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name),
-        pytest.raises(NativeDatabaseFailure) as refused,
+        pytest.raises(RustDatabaseFailure) as refused,
     ):
         await refuse_unreachable(database, raise_unless_tolerated=lambda _: None)
 

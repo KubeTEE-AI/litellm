@@ -3041,13 +3041,33 @@ class KubeTEEAttestationLogger(CustomLogger):
 # Singleton instance (instantiated once; __init__ mounts the route).
 kubetee_attestation_logger = KubeTEEAttestationLogger()
 
-try:
-    from litellm.router_rust.invoke import streaming as _router_streaming
 
-    if not install_verified_stream_guard(_router_streaming):
-        logger.error("kubetee: verified-stream guard not installed (no StreamAttempt)")
-except Exception:  # noqa: BLE001  # no Rust router in this process: nothing to guard
-    logger.exception("kubetee: verified-stream guard not installed")
+def _require_verified_stream_guard() -> None:
+    """Install the guard, or fail the import: without it a verification stream could continue on another provider.
+
+    LiteLLM loads this module as a configured callback, so a base that moved ``StreamAttempt`` stops the start
+    (kubetee-entrypoint.sh runs ``assert_installed`` before it) instead of serving with the guarantee missing.
+    """
+    try:
+        from litellm.router_rust.invoke import streaming
+
+        installed = install_verified_stream_guard(streaming)
+    except (ImportError, AttributeError) as error:
+        raise RuntimeError(f"kubetee_attestation: verified-stream guard not installed: {error}") from error
+    if not installed:
+        raise RuntimeError("kubetee_attestation: verified-stream guard not installed: no StreamAttempt")
+
+
+def assert_installed() -> None:
+    """Fail unless the stream recovery LiteLLM runs is the guarded one, in every entry it has."""
+    from litellm.router_rust.invoke import streaming
+
+    for name in ("fallback", "fallback_sync", "retry"):
+        if not getattr(getattr(streaming.StreamAttempt, name, None), _STREAM_PATCH_MARK, False):
+            raise RuntimeError(f"kubetee_attestation: StreamAttempt.{name} is not guarded in pid {os.getpid()}")
+
+
+_require_verified_stream_guard()
 
 try:
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing as _Processing

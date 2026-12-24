@@ -186,7 +186,7 @@ def entra_idp(sm_secret_value: str) -> Iterator[EntraIdp]:
         return _entra_reply(idp_box[0], request)
 
     with wire_server(handler) as wire:
-        idp: Final = EntraIdp(wire=wire, expected_secret=sm_secret_value)
+        idp = EntraIdp(wire=wire, expected_secret=sm_secret_value)
         idp_box.append(idp)
         yield idp
 
@@ -220,26 +220,6 @@ def fallback_store() -> Iterator[SecretStore]:
 
 
 @pytest.fixture(scope="module")
-def missing_secret_proxy(
-    fallback_store: SecretStore,
-    entra_idp: EntraIdp,
-    gateway_module: Gateway,
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[OwnedProxy]:
-    directory: Final = tmp_path_factory.mktemp("msft-sso-missing-secret")
-    config: Final = _write_sm_config(directory, disable_password_login=True)
-    with owned_proxy_process(
-        gateway_module,
-        directory,
-        _base_entra_env(entra_idp.wire.url, fallback_store.wire.url),
-        config=config,
-        remove_environment=("MICROSOFT_CLIENT_SECRET", "GOOGLE_CLIENT_ID", "GENERIC_CLIENT_ID", "PROXY_BASE_URL"),
-        workers=2,
-    ) as owned:
-        yield owned
-
-
-@pytest.fixture(scope="module")
 def fallback_entra_idp(env_fallback_secret_value: str) -> Iterator[EntraIdp]:
     idp_box: list[EntraIdp] = []
 
@@ -247,7 +227,7 @@ def fallback_entra_idp(env_fallback_secret_value: str) -> Iterator[EntraIdp]:
         return _entra_reply(idp_box[0], request)
 
     with wire_server(handler) as wire:
-        idp: Final = EntraIdp(wire=wire, expected_secret=env_fallback_secret_value)
+        idp = EntraIdp(wire=wire, expected_secret=env_fallback_secret_value)
         idp_box.append(idp)
         yield idp
 
@@ -328,18 +308,24 @@ def test_microsoft_sso_password_login_gate_recognizes_secret_manager_secret(
 
 
 def test_microsoft_sso_reports_missing_when_absent_from_secret_manager_and_env(
-    missing_secret_proxy: OwnedProxy,
+    sm_proxy: OwnedProxy,
+    sm_store: SecretStore,
+    sm_secret_value: str,
 ) -> None:
-    readiness: Final = missing_secret_proxy.gateway.request("GET", "/sso/readiness")
-    assert readiness.status_code == 503, readiness.text
-    detail: Final = JSON_OBJECT.validate_json(readiness.content)["detail"]
-    assert isinstance(detail, Mapping), readiness.text
-    assert detail["missing_environment_variables"] == ["MICROSOFT_CLIENT_SECRET"], readiness.text
+    sm_store.secrets.pop("MICROSOFT_CLIENT_SECRET", None)
+    try:
+        readiness: Final = sm_proxy.gateway.request("GET", "/sso/readiness")
+        assert readiness.status_code == 503, readiness.text
+        detail: Final = JSON_OBJECT.validate_json(readiness.content)["detail"]
+        assert isinstance(detail, Mapping), readiness.text
+        assert detail["missing_environment_variables"] == ["MICROSOFT_CLIENT_SECRET"], readiness.text
 
-    with httpx.Client(follow_redirects=False, trust_env=False, timeout=30) as browser:
-        login: Final = browser.get(f"{_proxy_url(missing_secret_proxy.gateway)}/sso/key/generate")
-    assert login.status_code == 500, f"{login.status_code} {login.text}"
-    assert "MICROSOFT_CLIENT_SECRET" in login.text
+        with httpx.Client(follow_redirects=False, trust_env=False, timeout=30) as browser:
+            login: Final = browser.get(f"{_proxy_url(sm_proxy.gateway)}/sso/key/generate")
+        assert login.status_code == 500, f"{login.status_code} {login.text}"
+        assert "MICROSOFT_CLIENT_SECRET" in login.text
+    finally:
+        sm_store.secrets["MICROSOFT_CLIENT_SECRET"] = sm_secret_value
 
 
 def test_microsoft_sso_falls_back_to_process_env_when_secret_manager_misses(

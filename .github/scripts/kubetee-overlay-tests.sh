@@ -286,7 +286,7 @@ install_dependencies() {
     cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"
     # The quote verification library of kubetee_tdx_quote.py, at the image's pin.
     cat tools/kubetee-litellm-overlay/backend_pin/requirements.txt >> "$DEPS/requirements.txt"
-    # The pypdf the image runs, instead of the older one in the base.
+    # The pypdf the image runs, instead of the base's own.
     cat tools/kubetee-litellm-overlay/pypdf_pin/requirements.txt >> "$DEPS/requirements.txt"
     docker run --rm \
       --user 0:0 \

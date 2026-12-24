@@ -2,11 +2,11 @@
 # Copyright (c) 2026 KubeTEE AI LTD
 """The image's pypdf (pypdf_pin/) and every LiteLLM code path that imports it.
 
-The base declares pypdf<7.0 and the overlay installs 7.x, so these tests run the
+The overlay installs a later pypdf than the base ships, so these tests run the
 base's own code on the pinned release: the token counter
 (litellm_core_utils/token_counter.py) and the RAG text extraction
 (rag/ingestion/file_parsers/pdf_parser.py). kubetee-overlay-tests.sh installs the
-pin for them. The expected numbers are those of the base's own pypdf 6.21.4.
+pin for them. The expected numbers were taken with pypdf 6.21.4, on the 1.112.9 base.
 """
 
 from __future__ import annotations

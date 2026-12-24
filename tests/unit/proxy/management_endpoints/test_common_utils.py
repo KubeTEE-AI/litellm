@@ -27,6 +27,7 @@ from litellm.proxy._types import (
     Member,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management_endpoints.common_utils import (
     _has_non_empty_value,
     _org_admin_can_invite_user,
@@ -35,9 +36,9 @@ from litellm.proxy.management_endpoints.common_utils import (
     check_require_trace_id_caller_permission,
     set_object_metadata_field,
     update_metadata_fields,
+    upsert_budget_and_membership,
     user_api_key_has_admin_view,
     user_has_admin_privileges,
-    upsert_budget_and_membership,
 )
 from litellm.types.utils import BudgetConfig
 
@@ -53,10 +54,10 @@ from litellm.types.utils import BudgetConfig
 async def test_shared_default_clone_keeps_inheriting_updated_team_model_caps(
     budget_patch: dict[str, object],
 ) -> None:
+    from litellm.proxy._types import LiteLLM_TeamMembership
     from litellm.proxy.auth.user_api_key_auth import _load_team_member_default_model_budget
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.redis.stores.auth_cache import AuthObject
-    from litellm.proxy._types import LiteLLM_TeamMembership
 
     source_caps = {"claude-sonnet-4-6": {"max_budget": 3.0, "budget_duration": "1d"}}
     default_caps = {"claude-sonnet-4-6": {"max_budget": 1.0, "budget_duration": "1d"}}
@@ -1218,6 +1219,54 @@ class TestUserHasAdminPrivilegesGuard:
         assert result is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["team", "organization"])
+@pytest.mark.parametrize(
+    "target_id, role, allowed",
+    [
+        ("member", LitellmUserRoles.INTERNAL_USER, True),
+        ("member", LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, True),
+        ("member", LitellmUserRoles.PROXY_ADMIN, False),
+        ("member", LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, False),
+        ("default_user_id", None, False),
+    ],
+)
+async def test_invitation_respects_current_target_role(
+    scope: str, target_id: str, role: LitellmUserRoles | None, allowed: bool
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    def user(user_id: str, org_role: LitellmUserRoles) -> LiteLLM_UserTable:
+        timestamp = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        membership = LiteLLM_OrganizationMembershipTable(
+            user_id=user_id, organization_id="org", user_role=org_role, created_at=timestamp, updated_at=timestamp
+        )
+        return LiteLLM_UserTable(
+            user_id=user_id,
+            teams=["team"] if scope == "team" else [],
+            organization_memberships=[membership] if scope == "organization" else [],
+        )
+
+    caller = UserAPIKeyAuth(user_id="manager", user_role=LitellmUserRoles.INTERNAL_USER)
+    manager = user("manager", LitellmUserRoles.ORG_ADMIN)
+    member = user(target_id, LitellmUserRoles.INTERNAL_USER)
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.user("manager"), value=manager, model_type=LiteLLM_UserTable)
+    await cache.async_set_cache(key=AuthObject.user(target_id), value=member, model_type=LiteLLM_UserTable)
+    target = member.model_copy(update={"user_role": role})
+    team = LiteLLM_TeamTable(team_id="team", members_with_roles=[Member(user_id="manager", role="admin")])
+    client = MagicMock()
+    client.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+
+    with patch(  # test-quality-ok: the database read boundary
+        "litellm.proxy.auth.auth_checks.UserRepository.resolve_for_auth", AsyncMock(return_value=target)
+    ):
+        assert await admin_can_invite_user(target_id, caller, client, cache) is allowed
+        proxy_admin = UserAPIKeyAuth(user_id="operator", user_role=LitellmUserRoles.PROXY_ADMIN)
+        assert await admin_can_invite_user(target_id, proxy_admin, client, cache) is True
+
+
 class TestAdminCanInviteUserGuard:
     @pytest.mark.asyncio
     async def test_no_user_lookup_when_prisma_is_none(self):
@@ -1559,6 +1608,40 @@ def test_validate_team_model_max_budget_is_license_gated_only_when_set() -> None
             model_max_budget={"gpt-4o": BudgetConfig(max_budget=1.0, budget_duration="1d")}, premium_user=False
         )
     assert exc.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("routes", "stored"),
+    [
+        (["/watsonx"], ["/watsonx"]),
+        (["/langfuse/"], ["/langfuse"]),
+        (["/fal_ai/fal-ai/flux/"], ["/fal_ai/fal-ai/flux"]),
+        (["/watsonx/", "/langfuse/api/public/"], ["/watsonx", "/langfuse/api/public"]),
+    ],
+)
+def test_granting_only_proxy_credential_pass_through_routes_needs_no_license(routes, stored, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    updated_kv = {"allowed_passthrough_routes": routes}
+
+    update_metadata_fields(updated_kv)
+
+    assert updated_kv == {"metadata": {"allowed_passthrough_routes": stored}}
+    assert all(
+        RouteChecks.check_passthrough_route_access(
+            route=f"{grant}/api", user_api_key_dict=UserAPIKeyAuth(metadata=updated_kv["metadata"])
+        )
+        for grant in stored
+    )
+
+
+@pytest.mark.parametrize("routes", [["/watsonx", "/my-endpoint"], ["/watsonxyz"], ["/anthropic"], "/watsonx"])
+def test_granting_any_other_pass_through_route_still_needs_a_license(routes, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        update_metadata_fields({"allowed_passthrough_routes": routes})
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
 
 
 

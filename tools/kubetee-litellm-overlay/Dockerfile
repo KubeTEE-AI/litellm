@@ -32,8 +32,8 @@
 #     no path is left whose content depends on the order wheels install in;
 #   - nothing here reads the clock, the network beyond hash-pinned wheels, or
 #     an unpinned image.
-ARG BASE_TAG=1.112.9
-ARG BASE_DIGEST=sha256:ce8b88299038cd2edeead957e7dd93612b3598e6b33b41be98d85f91998f0ff9
+ARG BASE_TAG=1.115.0
+ARG BASE_DIGEST=sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
 FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 
 # The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
@@ -42,12 +42,11 @@ USER root
 
 # CVE-2026-107494, CVE-2026-124709 (OpenSSL) and CVE-2026-143941, -143942,
 # -143943, -143948 (Node.js): from 1.112.7 the base already ships the fixed
-# packages; 1.112.9 has openssl-4.0 4.0.4-r6 with the 4.0.4-r0 libcrypto/libssl
-# and nodejs-26 26.15.1-r0, so the
-# apk backports are gone. Re-adding them would pin older releases than the base
+# packages; 1.115.0 has openssl-4.0 4.0.5_git20261222-r0 with the 4.0.4-r0
+# libcrypto/libssl and nodejs-26 26.15.1-r0, so the apk backports are gone. Re-adding them would pin older releases than the base
 # has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 
-# CVE-2026-136270 (glibc): the 1.112.9 base ships glibc-2.44, ld-linux-2.44,
+# CVE-2026-136270 (glibc): the 1.115.0 base ships glibc-2.44, ld-linux-2.44,
 # libcrypt1-2.44 and glibc-2.44-locale-posix at 2.44-r31; the fix is in 2.44-r34.
 # They are upgraded together to 2.44-r38, the newest release in wolfi. apk
 # verifies each package with the image's own wolfi signing keys; then
@@ -86,7 +85,7 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 # which its .pth appends after base site-packages like the SDK's, with the same
 # install check. Only a gateway that sets KUBETEE_BACKEND_PIN imports it.
 #
-# The step first replaces the base's pypdf 6.21.4 (CVE-2026-150312) with the
+# The step first replaces the base's pypdf 7.2.0 with the
 # hash-pinned release in pypdf_pin/requirements.txt, which gives the reasons. No
 # --target here: an appended copy would never be imported, because the base's
 # site-packages come first. uv removes the old release from the venv, and
@@ -169,9 +168,7 @@ COPY --chmod=0644 backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   only for the guest-minted Kubernetes metrics identity, verified against
 #   the cluster's service-account signing keys. No LiteLLM key in a Secret.
 # kubetee_import_hooks.py: the after-import finder they use.
-# kubetee_videos.py: always on; POST /v1/videos is billed from the deployment's
-#   own litellm_params price (upstream drops it on the create path and logs $0),
-#   and repeated input_references uploads reach the hosted_vllm (vLLM-Omni)
+# kubetee_videos.py: always on; repeated input_references uploads reach the hosted_vllm (vLLM-Omni)
 #   backend as one file part each, in order, instead of an UploadFile repr.
 # kubetee_skill_download_gate.py: always on; Skills Hub archive/content
 #   downloads need a LiteLLM key or btauth/1, the Hub list stays public.
