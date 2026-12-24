@@ -228,7 +228,7 @@ These are the inputs the build downloads, each pinned in the commit:
 | Base image `ghcr.io/berriai/litellm` | digest, `BASE_DIGEST` in the Dockerfile | GHCR |
 | `uv` binary, `ghcr.io/astral-sh/uv` | tag and digest, in the Dockerfile | GHCR |
 | BuildKit, `moby/buildkit` | tag and digest, in `build-image.sh` | Docker Hub |
-| Wheels | SHA-256 of each file, in `gamma_hotkey_sdk/requirements.txt` and `backend_pin/requirements.txt` | PyPI |
+| Wheels | SHA-256 of each file, in `gamma_hotkey_sdk/requirements.txt`, `backend_pin/requirements.txt` and `pypdf_pin/requirements.txt` (replaces the base's pypdf 7.2.0, for its later security fixes) | PyPI |
 | wolfi packages (glibc 2.44, for CVE-2026-136270) | version and APKINDEX checksum, in the Dockerfile's `apk` step, checked by `apk_pins/check_apk_pins.py` after apk has verified the wolfi signature | `packages.wolfi.dev`, `apk.cgr.dev` |
 
 Nothing in the build reads the clock or an input that is not in this table,

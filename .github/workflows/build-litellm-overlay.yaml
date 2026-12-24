@@ -455,6 +455,9 @@ jobs:
           grep -qF 'kubetee_backend_pin.assert_from_env()' kubetee-entrypoint.sh
           grep -q '^dcap-qvl==0.7.1 ' backend_pin/requirements.txt
           grep -q 'uv pip install --target /opt/kubetee-backend-pin' Dockerfile
+          # The base's pypdf is replaced by the hash-pinned release (pypdf_pin/requirements.txt says why).
+          grep -q '^pypdf==7.4.2 ' pypdf_pin/requirements.txt
+          grep -q 'kubetee-check-pypdf.py' Dockerfile
           # Video create pricing and repeated input_references: copied, installed, asserted.
           grep -q 'COPY.*kubetee_videos' Dockerfile
           grep -q '^kubetee_videos.install_on_import()$' sitecustomize.py
@@ -987,6 +990,24 @@ jobs:
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'for p in glibc-2.44=2.44-r38 ld-linux-2.44=2.44-r38 libcrypt1-2.44=2.44-r38 glibc-2.44-locale-posix=2.44-r38; do apk info -e "$p" || exit 1; done; echo "CVE-2026-136270 fixed: glibc 2.44-r38 from the overlay step"'
+          # The pinned pypdf is the only copy and the one imported, and LiteLLM's token
+          # counter prices a blank US Letter page with it (0 text + 1534 rendered).
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            -v "$PWD/tools/kubetee-litellm-overlay/pypdf_pin:/pypdf_pin:ro" \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -I -B /pypdf_pin/check_install.py /app/.venv/lib/python3.13/site-packages /pypdf_pin/requirements.txt
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "
+          import base64, io, pypdf
+          from litellm.litellm_core_utils.token_counter import _count_inline_pdf_tokens
+          writer, raw = pypdf.PdfWriter(), io.BytesIO()
+          writer.add_blank_page(612, 792)
+          writer.write(raw)
+          tokens = _count_inline_pdf_tokens('data:application/pdf;base64,' + base64.b64encode(raw.getvalue()).decode(), len)
+          assert tokens == 1534, tokens
+          print('pypdf', pypdf.__version__, 'reads a PDF through the token counter')
+          "
           # CVE-2026-136270 is reached through set-user-ID and set-group-ID programs.
           # The image has none (the base has none, and nothing here adds one); a
           # later base or package that brings one stops the build here.
