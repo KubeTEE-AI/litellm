@@ -17,6 +17,7 @@ import base64
 import datetime
 import gzip
 import ipaddress
+import itertools
 import json
 import logging
 import re
@@ -1174,8 +1175,11 @@ async def test_enforce_stops_using_an_instance_whose_measurement_chutes_withdraw
     monkeypatch.setattr(evidence, "ADMISSIONS", admissions)
     chutes.evidence_rows = {"instance-2": {"registers": support.registers(PUBLISHED[7])}}  # another 1.6.0 host class
     link = transport(e2ee.ENFORCE, discovery=e2ee.Discovery(clock=clock))
-    for _ in range(12):
-        assert (await send(link))[0].status_code == 200
+    turns = itertools.count()
+    with monkeypatch.context() as draw:  # each instance in turn: 12 random draws miss one of the three in 2 runs of 100
+        draw.setattr(e2ee.secrets, "randbelow", lambda size: next(turns) % size)
+        for _ in range(12):
+            assert (await send(link))[0].status_code == 200
     await checked()
     assert set(chutes.invoked) == {"instance-0", "instance-1", "instance-2"} and chutes.calls["measurements"] == 1
     # Chutes withdraws the image two of the three run. Once the list has been read again, at the latest one age
