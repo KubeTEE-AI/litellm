@@ -367,6 +367,17 @@ def test_no_other_way_to_write_the_address_gets_around_it(monkeypatch, params):
         redpill_tee.refuse_router_row(own_row("anthropic/local", **params)["litellm_params"], {"id": "own-id"})
 
 
+@pytest.mark.parametrize("address", [OWN_BACKEND, "os.environ/OWN_BACKEND_URL"])
+def test_the_bedrock_endpoint_field_is_an_address_too(monkeypatch, address):
+    monkeypatch.setenv("OWN_BACKEND_URL", OWN_BACKEND)
+    row = own_row("bedrock/anthropic.claude-sonnet-4-5", api_base=None, aws_bedrock_runtime_endpoint=address)
+    assert ids(Router(model_list=[row, OTHER_ROW], ignore_invalid_deployments=True)) == {"other-id"}
+    with pytest.raises(ValueError, match="cannot use the bedrock provider"):
+        redpill_tee.refuse_router_row(row["litellm_params"], {"id": "own-id"})
+    elsewhere = {**row["litellm_params"], "aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-east-1.amazonaws.com"}
+    redpill_tee.refuse_router_row(elsewhere, {"id": "own-id"})
+
+
 def test_an_address_left_to_a_stored_credential_is_refused_for_a_rust_client_provider():
     """The credential may point anywhere, now or after an edit; the row's own api_base wins over it."""
     params = {"litellm_credential_name": "stored", "api_base": None}

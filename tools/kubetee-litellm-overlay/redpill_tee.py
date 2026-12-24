@@ -226,9 +226,12 @@ def refuse_rust_client_row(values: Mapping) -> None:
     """Refuse a row that points a provider of LiteLLM's Rust client at one of KubeTEE's own backends.
 
     A stored credential can hold the address, and can be edited after the row is checked, so a row of such a
-    provider that names one writes its own ``api_base``: LiteLLM takes from a credential only what the row lacks.
+    provider that names one writes its own ``api_base``: LiteLLM takes from a credential only what the row lacks,
+    and ``api_base`` wins over every other address. The addresses LiteLLM reads from the pod's environment are
+    not checked here: the measured policy pins that environment.
     """
-    own_backend = _names_own_backend(values.get("api_base")) or _names_own_backend(values.get("base_url"))
+    # Every field, not a list of names: Bedrock also takes its address from aws_bedrock_runtime_endpoint.
+    own_backend = any(_names_own_backend(value) for value in values.values())
     address_in_credential = bool(values.get("litellm_credential_name")) and not values.get("api_base")
     if not own_backend and not address_in_credential:
         return
