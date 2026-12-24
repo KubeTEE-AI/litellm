@@ -462,7 +462,8 @@ jobs:
           grep -q 'COPY.*kubetee_videos' Dockerfile
           grep -q '^kubetee_videos.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_videos.assert_installed()' kubetee-entrypoint.sh
-          grep -q 'video_generation_handler' kubetee_videos.py
+          grep -q '^def _all_reference_uploads(' kubetee_videos.py
+          grep -q '^def _keeping_response_headers(' kubetee_videos.py
           grep -q 'transform_video_create_request' kubetee_videos.py
           # Privacy invariants: copied, installed, config-checked and asserted.
           grep -q 'COPY.*kubetee_privacy' Dockerfile
