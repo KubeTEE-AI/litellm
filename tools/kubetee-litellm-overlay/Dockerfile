@@ -85,27 +85,11 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 # dependencies), hash-pinned, into its own target /opt/kubetee-backend-pin,
 # which its .pth appends after base site-packages like the SDK's, with the same
 # install check. Only a gateway that sets KUBETEE_BACKEND_PIN imports it.
-#
-# The step first replaces the base's pypdf 6.21.4 (CVE-2026-150312) with the
-# hash-pinned release in pypdf_pin/requirements.txt, which gives the reasons. No
-# --target here: an appended copy would never be imported, because the base's
-# site-packages come first. uv removes the old release from the venv, and
-# pypdf_pin/check_install.py fails the build unless the pinned one is the only
-# copy and the one Python imports.
-COPY --chmod=0644 pypdf_pin/requirements.txt /tmp/pypdf-pin-requirements.txt
 COPY --chmod=0644 gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
 COPY --chmod=0644 backend_pin/requirements.txt /tmp/backend-pin-requirements.txt
 RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
     --mount=type=bind,source=gamma_hotkey_sdk/check_install.py,target=/usr/local/bin/kubetee-check-install.py \
-    --mount=type=bind,source=pypdf_pin/check_install.py,target=/usr/local/bin/kubetee-check-pypdf.py \
-    uv pip install --python /app/.venv/bin/python \
-      --no-cache \
-      --require-hashes --no-deps \
-      --requirement /tmp/pypdf-pin-requirements.txt \
-    && /app/.venv/bin/python -I -B /usr/local/bin/kubetee-check-pypdf.py \
-      /app/.venv/lib/python3.13/site-packages /tmp/pypdf-pin-requirements.txt \
-    && rm -f /tmp/pypdf-pin-requirements.txt \
-    && uv pip install --target /opt/kubetee-backend-pin \
+    uv pip install --target /opt/kubetee-backend-pin \
       --python /app/.venv/bin/python \
       --no-cache \
       --require-hashes --no-deps \
