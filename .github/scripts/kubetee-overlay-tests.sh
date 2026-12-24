@@ -192,6 +192,9 @@ spec() {
         # Real proxy app and router against a local backend, with the overlay's sitecustomize hooks.
         test_kubetee_client_tls.py|test_kubetee_client_tls_scan.py)
           NET=off ;;
+        # Real proxy app and router against a local backend, with the content filter on a row.
+        test_kubetee_content_filter.py)
+          NET=off ;;
         # Fixture receipts and synthetic exchanges; the real router path with the network replaced.
         test_kubetee_redpill_receipts.py)
           NET=off ;;
