@@ -75,8 +75,21 @@ import kubetee_client_tls  # noqa: E402
 
 kubetee_client_tls.install_on_import()
 
-# Always on: the video create call is billed from its deployment's own price, and
-# repeated input_references uploads reach the vLLM-Omni backend as file parts, and
+# Always on: the routes that relay a caller's prompt to Google on the caller's
+# Antigravity subscription are never mounted (kubetee_route_guard, imported only
+# when LiteLLM loads them: it needs LiteLLM). kubetee-entrypoint.sh asserts it.
+from kubetee_import_hooks import after_import as _after_import  # noqa: E402
+
+
+def _remove_antigravity_routes(module):
+    import kubetee_route_guard
+
+    kubetee_route_guard.remove_antigravity_routes(module)
+
+
+_after_import("litellm.proxy.pass_through_endpoints.antigravity_subscription", _remove_antigravity_routes)
+
+# Always on: repeated input_references uploads reach the vLLM-Omni backend as file parts, and
 # the video download keeps the headers the gateway set (kubetee_videos).
 # kubetee-entrypoint.sh asserts it.
 import kubetee_videos  # noqa: E402

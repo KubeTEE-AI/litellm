@@ -55,6 +55,12 @@ def load():
     logger = SimpleNamespace(CustomLogger=type("CustomLogger", (), {}))
     sys.modules["litellm.integrations"] = logger
     sys.modules["litellm.integrations.custom_logger"] = logger
+    # The module refuses to load without the stream recovery class it guards.
+    attempt = type("StreamAttempt", (), {name: lambda self, *args: None for name in ("fallback", "fallback_sync", "retry")})
+    invoke = SimpleNamespace(streaming=SimpleNamespace(StreamAttempt=attempt))
+    sys.modules["litellm.router_rust"] = SimpleNamespace(invoke=invoke)
+    sys.modules["litellm.router_rust.invoke"] = invoke
+    sys.modules["litellm.router_rust.invoke.streaming"] = invoke.streaming
     class _StubHTTPException(Exception):
         # A faithful fastapi.HTTPException stand-in: it must accept the
         # (status_code=..., detail=..., headers=...) call shape (the 429 raise

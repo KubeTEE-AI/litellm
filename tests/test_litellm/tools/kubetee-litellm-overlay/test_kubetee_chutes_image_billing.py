@@ -4,7 +4,7 @@
 
 The staging gate on 2026-12-20 found generations charged the row's ``output_cost_per_image`` and
 edits charged $0, with no ``x-litellm-response-cost`` header and a spend-log row without a model
-group. The proxy makes the call's logging object from the request alone; base 1.112.9 then fills in
+group. The proxy makes the call's logging object from the request alone; base 1.115.0 then fills in
 the deployment (its pricing, ``model_info`` and the router's metadata) in each image function's own
 pre-call logging, which ``image_edit`` skips for a custom provider. ``kubetee_chutes_image`` fills
 it in for its own edits.

@@ -42,6 +42,14 @@
 # normally. avideo_content is covered by the same rule — content of an
 # unresolvable id hits the same fallback path.
 #
+# Antigravity subscription relay (2026-12-24, LiteLLM 1.115.0): upstream mounts
+# /antigravity/code-assist/* on the first request that names it. The relay sends
+# the caller's prompt to Google with the caller's own Google token: no model
+# row, no attestation, no "-tee" rule and no callback of this gateway sees it.
+# It has no setting to turn it off. remove_antigravity_routes empties the
+# module's router right after it is imported (sitecustomize registers it), so
+# the paths answer 404 for every key; assert_installed checks the real app.
+#
 # How: CustomLogger.async_pre_call_hook fires inside
 # base_process_llm_request BEFORE provider routing, with a call_type unique
 # to the list route ("avideo_list" — distinct from "avideo_generation" used
@@ -71,10 +79,11 @@
 # with a 400. A row without a mode could be anything, so its group is left to
 # the router.
 
+import importlib
 import threading
 from typing import Any
 
-from fastapi import HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from litellm.integrations.custom_logger import CustomLogger
 
 # call_types blocked for ALL keys (admin included). Blocklist, not
@@ -89,6 +98,32 @@ _BLOCKED_CALL_TYPES = frozenset({"avideo_list"})
 # transformation targets https://api.openai.com — unreachable from the TDX
 # pod (east-west-only CA trust). 404 these before routing instead.
 _VIDEO_POLL_CALL_TYPES = frozenset({"avideo_status", "avideo_content"})
+
+ANTIGRAVITY_MODULE = "litellm.proxy.pass_through_endpoints.antigravity_subscription"
+_ANTIGRAVITY_PATH = "antigravity"
+
+
+def remove_antigravity_routes(module: Any) -> None:
+    """Leave the module's router empty: LiteLLM includes it in the app after this has run."""
+    if not isinstance(module.router, APIRouter):
+        raise RuntimeError(f"kubetee_route_guard: {ANTIGRAVITY_MODULE}.router is not an APIRouter")
+    module.router = APIRouter()
+
+
+def assert_installed(app: Any) -> None:
+    """Fail unless the app, with every lazily mounted route on it, serves no Antigravity path.
+
+    Mounts the lazy routes on ``app`` (as kubetee_client_tls.assert_route_list does): call it in the process that
+    runs the start checks, not in a serving one.
+    """
+    features = importlib.import_module("litellm.proxy._lazy_features")
+    if not any(feature.module_path == ANTIGRAVITY_MODULE for feature in features.LAZY_FEATURES):
+        raise RuntimeError(f"kubetee_route_guard: LiteLLM no longer mounts {ANTIGRAVITY_MODULE}; read its new place")
+    features.register_all_features(app)
+    served = sorted({path for route in app.routes if _ANTIGRAVITY_PATH in (path := str(getattr(route, "path", "")))})
+    if served:
+        raise RuntimeError(f"kubetee_route_guard: the app serves {served}")
+
 
 _RULES_LOCK = threading.Lock()
 

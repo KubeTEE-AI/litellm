@@ -51,3 +51,66 @@ def test_well_formed_video_id_lacks_any_backend_contact():
 def test_non_video_callbacks_are_not_intercepted():
     hook({"model": "test"}, "acompletion")
 
+
+
+# --- the Antigravity relay ---------------------------------------------------
+
+_FRESH = """
+import sys
+sys.path.insert(0, sys.argv[1])
+{before}
+from fastapi.testclient import TestClient
+from litellm.proxy.proxy_server import app
+client = TestClient(app, raise_server_exceptions=False)
+calls = [
+    ("GET", "/antigravity/code-assist/status"),
+    ("POST", "/antigravity/code-assist/v1internal:streamGenerateContent"),
+    ("GET", "/antigravity/code-assist/v1internal/operations/op-1"),
+]
+print("statuses", [client.request(method, path, json={{}} if method == "POST" else None).status_code for method, path in calls])
+import kubetee_route_guard
+try:
+    kubetee_route_guard.assert_installed(app)
+except RuntimeError as error:
+    print("refused", error)
+else:
+    print("asserted")
+"""
+
+
+def _fresh_proxy(before: str) -> str:
+    import os
+    import subprocess
+
+    result = subprocess.run(
+        [sys.executable, "-c", _FRESH.format(before=before), str(module_path.parent)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    return result.stdout
+
+
+def test_the_antigravity_relay_is_never_mounted():
+    """In the image's import order the lazily mounted relay answers 404 on each of its paths, and the check passes."""
+    out = _fresh_proxy("import sitecustomize")
+    assert "statuses [404, 404, 404]" in out, out
+    assert "asserted" in out.splitlines(), out
+
+
+def test_without_the_removal_the_antigravity_relay_is_served_and_the_check_refuses():
+    out = _fresh_proxy("")
+    assert "404" not in next(line for line in out.splitlines() if line.startswith("statuses")), out
+    assert "refused kubetee_route_guard: the app serves ['/antigravity/code-assist/status'" in out, out
+
+
+def test_the_check_refuses_a_base_that_moved_the_relay(monkeypatch):
+    from litellm.proxy import _lazy_features
+
+    kept = tuple(f for f in _lazy_features.LAZY_FEATURES if f.module_path != route_guard.ANTIGRAVITY_MODULE)
+    monkeypatch.setattr(_lazy_features, "LAZY_FEATURES", kept)
+    with pytest.raises(RuntimeError, match="no longer mounts"):
+        route_guard.assert_installed(None)

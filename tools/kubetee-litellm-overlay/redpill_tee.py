@@ -200,8 +200,56 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
 build_redpill_tee_client = build_public_upstream_client
 
 
+# Providers for which LiteLLM sends a call with its own Rust HTTP client, inside this process: native Messages
+# (litellm/rust_bridge/catalog.py, RULES), Bedrock transcription, and every OCR provider
+# (rust/crates/inference-ocr/src/provider_config.rs). ``LITELLM_RUST`` does not turn it off. That client builds its
+# TLS from its own library, so a connection it opens never meets ``ssl.create_default_context``: no east-west client
+# certificate, and no check of the backend's key against its verified evidence (kubetee_backend_pin).
+RUST_CLIENT_PROVIDERS: Final = frozenset(
+    {
+        "anthropic", "azure_ai", "bedrock", "bedrock_mantle", "vertex_ai",
+        "aws_textract", "cohere", "mistral", "nace", "reducto",
+    }
+)
+OWN_BACKEND_SUFFIX: Final = ".inference.kubetee.ai"  # kubetee_attestation._KUBETEE_INFERENCE_SUFFIX
+
+
+def refuse_rust_client_row(values: Mapping) -> None:
+    """Refuse a row that points a provider of LiteLLM's Rust client at one of KubeTEE's own backends."""
+    host = _host(values.get("api_base") or values.get("base_url"))
+    if host is None or not host.lower().endswith(OWN_BACKEND_SUFFIX):
+        return
+    model = values.get("model")
+    named = {values.get("custom_llm_provider"), model.split("/", 1)[0] if isinstance(model, str) else None}
+    if isinstance(model, str):
+        from litellm import get_llm_provider
+
+        try:
+            named.add(get_llm_provider(model=model, custom_llm_provider=values.get("custom_llm_provider"))[1])
+        except Exception:  # noqa: BLE001, S110  # a model name without a known provider: LiteLLM refuses it itself
+            pass
+    refused = sorted(name for name in named if isinstance(name, str) and name.lower() in RUST_CLIENT_PROVIDERS)
+    if refused:
+        raise ValueError(
+            f"a deployment on a KubeTEE backend cannot use the {refused[0]} provider: LiteLLM calls it with a client "
+            "the gateway's connection checks do not cover. Use hosted_vllm/ or openai/."
+        )
+
+
+def refuse_mirror_row(values: Mapping) -> None:
+    """Refuse ``silent_model``: LiteLLM sends a copy of every request to the groups it names, in the background.
+
+    The copy runs under the other group's name, so a prompt for a "-tee" model could reach a row that is not TEE
+    without ``kubetee_attestation.refuse_non_tee_row`` seeing a "-tee" group, and the caller would never know.
+    """
+    if values.get("silent_model") is not None:
+        raise ValueError("silent_model is refused: it sends a copy of the request to another model group")
+
+
 def validate_public_upstream_deployment(params: Mapping | Any, model_info: Mapping | Any = None) -> None:
     values = effective_params(params)
+    refuse_rust_client_row(values)
+    refuse_mirror_row(values)
     info = dict(values.get("model_info") or {})
     if model_info:
         info.update(effective_params(model_info))
@@ -382,7 +430,7 @@ def refuse_router_row(litellm_params: Any, model_info: Any) -> None:
     validate_redpill_deployment(values, model_info or {})
 
 
-# Where LiteLLM's Rust router core validates each deployment it builds (upstream v1.112.x):
+# Where LiteLLM's Rust router core validates each deployment it builds (upstream v1.115.0):
 # ``HostRegistry._build_validate(self, build, index, step)``. Every registration reaches it:
 # ``Router(model_list=...)`` and ``set_model_list`` (``build.path == "create"``, the entry from
 # ``HostRegistry._build_entry``), and ``add_deployment`` and ``apply(ChangeSet(upsert=[...]))``

@@ -242,7 +242,7 @@ MAX_HEADER_VALUE: Final = 1024
 # server or an agent: no header is set from it, and no model is called. A path under one of these.
 HEADER_NAME_LIST_ROUTES: Final[tuple[str, ...]] = ("/v1/agents", "/v1/mcp/server", "/mcp-rest/test")
 # The routes where ``api_key`` is the route's own parameter: the key filter of a usage or spend
-# report. Each is a literal path of the pinned base (v1.112.9) whose handler declares ``api_key``
+# report. Each is a literal path of the pinned base (v1.115.0) whose handler declares ``api_key``
 # and calls no model; ``assert_installed`` checks that on the loaded app, and the overlay tests
 # fail when the base adds a route that declares one of the names and is not classified there.
 _ACTIVITY_OWNERS: Final = ("agent", "customer", "end_user", "organization", "tag", "team", "user")

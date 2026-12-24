@@ -316,3 +316,87 @@ def test_a_moved_upstream_seam_stops_activation(monkeypatch, change):
         monkeypatch.setattr(registry, "_Build", dataclasses.make_dataclass("_Build", [("path", str)]))
     with pytest.raises(RuntimeError, match="redpill_tee: upstream"):
         redpill_tee.apply_redpill_tee_trust()
+
+
+# -- rows LiteLLM would serve with its own Rust client ------------------------------------------
+
+OWN_BACKEND = "https://glm-1.inference.kubetee.ai:8443/v1"
+RUST_MODELS = [
+    "anthropic/local", "azure_ai/local", "bedrock/local", "bedrock_mantle/local", "vertex_ai/local",
+    "aws_textract/local", "cohere/local", "mistral/local", "nace/local", "reducto/local", "claude-sonnet-4-5",
+]
+
+
+def own_row(model: str, **params: object) -> dict:
+    return {
+        "model_name": "local/own", "model_info": {"id": "own-id"},
+        "litellm_params": {"model": model, "api_base": OWN_BACKEND, "api_key": "sk-backend", **params},
+    }
+
+
+@pytest.mark.parametrize("model", RUST_MODELS)
+def test_a_rust_client_provider_is_refused_on_an_own_backend(model):
+    router = Router(model_list=[own_row(model), OTHER_ROW], ignore_invalid_deployments=True)
+    assert ids(router) == {"other-id"}
+    with pytest.raises(ValueError, match="client the gateway's connection checks do not cover"):
+        router.model_list = [own_row(model)]
+    with pytest.raises(ValueError, match="cannot use the"):
+        redpill_tee.validate_public_upstream_deployment(own_row(model)["litellm_params"], {"id": "own-id"})
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"custom_llm_provider": "anthropic"}, {"api_base": OWN_BACKEND.upper().replace("HTTPS", "https"), "custom_llm_provider": "vertex_ai"}],
+)
+def test_the_provider_field_and_the_host_spelling_do_not_get_around_it(params):
+    with pytest.raises(ValueError, match="cannot use the"):
+        redpill_tee.refuse_router_row(own_row("local", **params)["litellm_params"], {"id": "own-id"})
+
+
+@pytest.mark.parametrize("model", ["openai/local", "hosted_vllm/local"])
+def test_the_python_client_providers_stay_allowed_on_an_own_backend(model):
+    assert ids(Router(model_list=[own_row(model)])) == {"own-id"}
+
+
+def test_a_rust_client_provider_elsewhere_is_left_alone():
+    row = own_row("anthropic/claude-sonnet-4-5", api_base="https://api.anthropic.com")
+    assert ids(Router(model_list=[row])) == {"own-id"}
+
+
+@pytest.mark.parametrize("target", ["shadow", ["shadow"], ""])
+def test_a_row_that_mirrors_its_requests_is_refused(target):
+    row = own_row("openai/local", silent_model=target)
+    assert ids(Router(model_list=[row, OTHER_ROW], ignore_invalid_deployments=True)) == {"other-id"}
+    with pytest.raises(ValueError, match="silent_model is refused"):
+        redpill_tee.validate_redpill_config({"model_list": [row]})
+
+
+def test_the_own_backend_suffix_is_the_gateways_own():
+    import kubetee_attestation
+
+    assert redpill_tee.OWN_BACKEND_SUFFIX == kubetee_attestation._KUBETEE_INFERENCE_SUFFIX
+
+
+def test_every_provider_the_base_sends_through_rust_is_listed():
+    """Read from the pinned base: one that moves another provider or route to its Rust client fails here."""
+    from litellm.rust_bridge import catalog
+    from litellm.rust_bridge.configuration import Rollout
+    from litellm.rust_bridge.ocr.entrypoints import NATIVE_OCR_HEALTH_CHECK_DOCUMENT
+    from litellm.types.utils import LlmProviders
+
+    in_rust = [rule for rule in catalog.RULES if rule.rollout is not Rollout.PYTHON_ONLY]
+    assert {rule.route.value for rule in in_rust} == {"ocr", "messages", "transcription"}
+    named = set().union(*(rule.providers or () for rule in in_rust))
+    assert [rule.route.value for rule in in_rust if rule.providers is None] == ["ocr"]
+
+    ocr_document = NATIVE_OCR_HEALTH_CHECK_DOCUMENT.load()
+    assert ocr_document is not None
+    ocr = set()
+    for provider in LlmProviders:
+        try:
+            ocr_document("detect-document-text", provider.value)
+        except Exception:  # noqa: BLE001, S112  # no OCR in the Rust client for this provider
+            continue
+        ocr.add(provider.value)
+    assert {"mistral", "aws_textract"} <= ocr
+    assert named | ocr == redpill_tee.RUST_CLIENT_PROVIDERS

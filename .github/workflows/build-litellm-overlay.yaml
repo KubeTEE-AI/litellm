@@ -466,6 +466,9 @@ jobs:
           grep -q '^kubetee_privacy.install_on_import()$' sitecustomize.py
           grep -qxF '/app/.venv/bin/python -m kubetee_privacy "$@"' kubetee-entrypoint.sh
           grep -qF 'kubetee_privacy.assert_installed()' kubetee-entrypoint.sh
+          # The Antigravity relay stays off the app and the verification-stream guard is in place.
+          grep -qF 'kubetee_route_guard.assert_installed(_app)' kubetee-entrypoint.sh
+          grep -qF 'kubetee_attestation.assert_installed()' kubetee-entrypoint.sh
           grep -q 'PRIVACY_INVARIANTS_VERSION' kubetee_privacy.py
           # Error text cleanup: copied, installed and asserted on the real app.
           grep -q 'COPY.*kubetee_error_text' Dockerfile
@@ -617,6 +620,7 @@ jobs:
           assert 'DISTINCT ON (\"model_name\")' in __import__('litellm.proxy.db.health_check_latest', fromlist=['x']).LATEST_HEALTH_CHECKS_SQL
           assert hasattr(kubetee_route_guard, 'kubetee_route_guard_logger')
           assert hasattr(kubetee_attestation, 'kubetee_attestation_logger')
+          kubetee_attestation.assert_installed()
           # sitecustomize (imported above) refuses operator custom code.
           import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
           kubetee_code_guard.assert_installed()
@@ -972,6 +976,11 @@ jobs:
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'for p in openssl-4.0=4.0.5_git20261222-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4 libraries from the base"'
+          # From 1.115.0 the base builds the libssl.so.3 and libcrypto.so.3 that Prisma loads from source, so no
+          # apk entry names their version and a scanner cannot see it. 3.5.10 is the release with both fixes.
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'import ctypes; lib = ctypes.CDLL("/usr/lib/libcrypto.so.3"); lib.OpenSSL_version.restype = ctypes.c_char_p; found = lib.OpenSSL_version(0).decode(); assert found.startswith("OpenSSL 3.5.10 "), found; print("CVE-2026-107494 and CVE-2026-124709 fixed:", found)'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'apk info -e "nodejs-26=26.15.1-r0" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.1-r0 from the base"'

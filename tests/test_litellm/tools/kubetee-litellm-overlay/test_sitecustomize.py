@@ -29,6 +29,9 @@ def _no_import_hooks(monkeypatch):
         stub = ModuleType(name)
         stub.install_on_import = lambda: None
         monkeypatch.setitem(sys.modules, name, stub)
+    hooks = ModuleType("kubetee_import_hooks")
+    hooks.after_import = lambda module_name, callback: None
+    monkeypatch.setitem(sys.modules, "kubetee_import_hooks", hooks)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
 
 

@@ -495,11 +495,17 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         stub = ModuleType(name)
         stub.install_on_import = lambda name=name: installs.append(name)
         monkeypatch.setitem(sys.modules, name, stub)
+    # The Antigravity relay routes are the one patch sitecustomize registers itself.
+    hooked = []
+    hooks = ModuleType("kubetee_import_hooks")
+    hooks.after_import = lambda module_name, callback: hooked.append(module_name)
+    monkeypatch.setitem(sys.modules, "kubetee_import_hooks", hooks)
     before = list(sys.meta_path)
 
     runpy.run_path(str(OVERLAY / "sitecustomize.py"))
 
     assert sys.meta_path == before
+    assert hooked == ["litellm.proxy.pass_through_endpoints.antigravity_subscription"]
     assert installs == [
         "kubetee_code_guard",
         "kubetee_metrics_auth",

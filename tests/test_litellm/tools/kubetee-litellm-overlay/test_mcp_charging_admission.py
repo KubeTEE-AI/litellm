@@ -167,7 +167,7 @@ def test_startup_fails_when_admission_stops_consulting_the_wrapped_helpers(monke
 
 
 def test_startup_fails_when_admission_binds_the_charge_helper_at_import_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.mcp_server import cost_calculator
+    from litellm.cost.tools import mcp as cost_calculator
 
     monkeypatch.setattr(
         auth_checks,

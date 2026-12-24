@@ -129,7 +129,6 @@ def _parts(request: httpx.Request) -> list[tuple[str, str | None, str | None, by
 
 @pytest.fixture
 def installed():
-    videos.install_handler(handler_module)
     videos.install_hosted_vllm(hosted_vllm_module)
     videos.install_endpoints(endpoints_module)
     yield
@@ -138,9 +137,7 @@ def installed():
 @pytest.fixture
 def upstream(monkeypatch):
     """The unpatched upstream functions, for the tests that pin the bug."""
-    handler_cls = handler_module.BaseLLMHTTPHandler
     for owner, name in (
-        (handler_cls, "video_generation_handler"),
         (HostedVLLMVideoConfig, "transform_video_create_request"),
         (endpoints_module, "read_request_body"),
     ):
@@ -200,11 +197,12 @@ FORM = {"model": MODEL, "prompt": "a cat on a couch", "seconds": str(SECONDS), "
 # --- billing -----------------------------------------------------------------
 
 
-async def test_upstream_bills_zero_for_a_litellm_params_price(upstream, gateway):
+async def test_upstream_bills_the_deployment_price(upstream, gateway):
+    """Until 1.112 a price on the deployment's litellm_params was billed as 0 and this overlay carried it over."""
     response = await _create(FORM)
 
     assert response.status_code == 200, response.text
-    assert await _logged_cost(gateway.capture) == 0.0
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * SECONDS)
 
 
 async def test_create_is_billed_from_the_deployment_price(installed, gateway):
@@ -220,24 +218,6 @@ async def test_a_caller_cannot_send_its_own_price(installed, gateway):
     assert response.status_code == 401
     assert "output_cost_per_video_per_second is not allowed in request body" in response.text
     assert gateway.backend.requests == []
-
-
-def test_a_call_without_a_router_deployment_is_untouched():
-    logging_obj = SimpleNamespace(
-        litellm_params={"metadata": {}}, get_router_model_id=lambda: None, custom_pricing=False
-    )
-
-    assert videos.carry_deployment_pricing(logging_obj) is False
-    assert logging_obj.litellm_params == {"metadata": {}}
-    assert logging_obj.custom_pricing is False
-
-
-def test_an_unpriced_deployment_is_untouched(monkeypatch):
-    monkeypatch.setitem(litellm.model_cost, "unpriced-row", {"mode": "video_generation", "litellm_provider": "x"})
-    logging_obj = SimpleNamespace(litellm_params={}, get_router_model_id=lambda: "unpriced-row", custom_pricing=False)
-
-    assert videos.carry_deployment_pricing(logging_obj) is False
-    assert logging_obj.custom_pricing is False
 
 
 # --- input_references --------------------------------------------------------
@@ -259,7 +239,7 @@ async def test_upstream_sends_the_repr_of_one_upload(upstream, gateway):
     assert len(references) == 1
     assert references[0][1] is None
     assert references[0][3].startswith(b"UploadFile(filename='frame.png'")
-    assert await _logged_cost(gateway.capture) == 0.0
+    assert await _logged_cost(gateway.capture) == pytest.approx(RATE * SECONDS)
 
 
 async def test_repeated_input_references_are_sent_as_files_in_order(installed, gateway):
@@ -552,7 +532,6 @@ async def test_a_2k_size_is_sent_and_billed_for_seconds(installed, gateway):
 
 
 async def test_without_the_refusal_a_15_second_clip_is_billed_4_seconds(upstream, gateway):
-    videos.install_handler(handler_module)  # price the call; the create transform stays upstream's
     form = {key: value for key, value in FORM.items() if key != "seconds"}
     response = await _create({**form, "extra_params": json.dumps({"duration": 15})})
 
@@ -868,10 +847,10 @@ def test_injected_headers_never_replace_the_downloads_own():
 
 
 def test_install_is_idempotent_and_asserted(installed):
-    handler = handler_module.BaseLLMHTTPHandler.video_generation_handler
+    transform = HostedVLLMVideoConfig.transform_video_create_request
     videos.install_on_import()
 
-    assert handler_module.BaseLLMHTTPHandler.video_generation_handler is handler
+    assert HostedVLLMVideoConfig.transform_video_create_request is transform
     videos.assert_installed()
 
 

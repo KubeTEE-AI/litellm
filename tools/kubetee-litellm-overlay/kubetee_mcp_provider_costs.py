@@ -492,15 +492,15 @@ def _response_priced(cost_info: object) -> bool:
 def _install_response_priced_admission() -> None:
     """Keep provider-invoiced MCP servers under the budget check.
 
-    LiteLLM 1.112 skips the budget check for an MCP tool call it classifies as free
+    LiteLLM (since 1.112) skips the budget check for an MCP tool call it classifies as free
     (``auth_checks.is_zero_cost_mcp_tool_call``) and only knows static prices. Without
     this, an exhausted key or team could keep calling Firecrawl and Desearch, whose
     cost arrives in the response. Both patched names are resolved at call time:
     ``mcp_server_charges_for_tool_calls`` through a function-local import and
     ``_server_free_price_for`` as a module global of ``auth_checks``.
     """
+    from litellm.cost.tools import mcp as cost_calculator
     from litellm.proxy.auth import auth_checks
-    from litellm.proxy.mcp_server import cost_calculator
 
     original_charges: Final = cost_calculator.mcp_server_charges_for_tool_calls
     if not getattr(original_charges, "_kubetee_response_priced", False):

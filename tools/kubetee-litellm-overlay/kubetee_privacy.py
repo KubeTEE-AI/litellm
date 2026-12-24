@@ -85,6 +85,13 @@ What it does (``INVARIANTS`` below is the versioned list):
    owned by the config and the database cannot change it, so the check
    requires an explicit literal safe value for each setting the database
    could otherwise turn on (a string such as ``os.environ/X`` is refused).
+   Two of those keep request content out of the database: LiteLLM's Chat with
+   saved conversations (``enable_new_chat_ui``) and its artifacts
+   (``artifacts_enabled``) are pinned off. The variables of
+   ``refused_variable`` are refused in the environment and in the config, and
+   dropped when the database stores one: they put LiteLLM's Rust gateway in
+   front of the Python proxy, where requests it admits never reach the code
+   measured here, or turn on the export to the Lens tracing service.
 7. The gateway generates the id of every call. LiteLLM takes ``litellm_call_id``
    from the client's ``x-litellm-call-id`` header (up to 256 characters) and,
    on routes that hand the body on as it came, from the body. The id is stored
@@ -133,7 +140,7 @@ from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
-PRIVACY_INVARIANTS_VERSION: Final = 5
+PRIVACY_INVARIANTS_VERSION: Final = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +162,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "namespaced name, server name, cost info, logo, auth mode, server resource and MCP session id), no error message text or "
         "traceback, no guardrail or eval text, no vector-store query or results, and no requester IP, client "
         "headers or client metadata echo. The client's User-Agent header value is kept, cut to 512 characters, as "
-        "the user_agent field and as LiteLLM's automatic request tag (request_tags).",
+        "the user_agent field and as LiteLLM's automatic request tag (request_tags). The metadata kept in the "
+        "database to bill a provider's background job later is scrubbed the same way.",
     ),
     Invariant(
         "message-redaction",
@@ -226,7 +234,7 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "guardrail-types",
         "Only guardrails that run inside the gateway (types tool_permission and litellm_content_filter) can be "
         "created, whether from the config, the database or the admin API; a guardrail type that sends the request "
-        "to an outside service is refused. The content filter is created only with mode pre_call and these "
+        "to an outside service is refused, and so is a guardrail class loaded from a file (custom_guardrail_classes). The content filter is created only with mode pre_call and these "
         "settings: default_on, patterns, blocked_words, severity_threshold, and categories (category, enabled, "
         "action, severity_threshold). Any other setting is refused, image_model, the rerouting settings and rule "
         "files among them, so the filter calls no model or service and reads no rule file named in a setting. The "
@@ -245,6 +253,21 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "content exporter (callback or guardrail outside the allowlist, default team or key settings that name a "
         "logging integration, legacy guardrails, prompt storage mode, verbose or debug logging, tracing, or "
         "LITELLM_OTEL_V2 in any letter case, which turns key and team logging settings into trace destinations).",
+    ),
+    Invariant(
+        "stored-content-features",
+        "LiteLLM's features that store what a user sends in the gateway's database are off: Chat with saved "
+        "conversations (general_settings.enable_new_chat_ui) and artifacts (general_settings.artifacts_enabled) must "
+        "be false in the config, or the gateway does not start, and a setting saved in the database or the admin "
+        "interface cannot turn them on. Their endpoints answer 404.",
+    ),
+    Invariant(
+        "python-request-path",
+        "Every request is served by the Python proxy that carries these patches. LiteLLM's Rust gateway, which can "
+        "answer a request without it, never runs in front: the gateway does not start with LITELLM_RUST_FIRST or "
+        "_LITELLM_GATEWAY_SUPERVISED set. Those names, and LITELLM_LENS_* and LENS_GATEWAY_SECRET (the export of "
+        "requests to a Lens tracing service), are refused in the environment and in the config's "
+        "environment_variables, and ignored when stored in the database.",
     ),
 )
 
@@ -265,6 +288,7 @@ EMPTY_JSON: Final = "{}"
 _MARKER: Final = "_kubetee_privacy"
 
 SPEND_TRACKING_MODULE: Final = "litellm.proxy.spend_tracking.spend_tracking_utils"
+BACKGROUND_JOBS_MODULE: Final = "litellm.interactions.background_cost_polling"
 RUST_ROWS_MODULE: Final = "litellm.proxy.spend_tracking.rust_spend_log_rows"
 LEGACY_ROWS_MODULE: Final = "litellm.proxy.spend_tracking.legacy_spend_log_rows"
 REDACT_MODULE: Final = "litellm.litellm_core_utils.redact_messages"
@@ -331,8 +355,16 @@ _VECTOR_STORE_KEPT: Final = frozenset({"vector_store_id", "custom_llm_provider",
 # same value LiteLLM writes as the request tag. Both are cut to USER_AGENT_MAX_CHARS.
 USER_AGENT_MAX_CHARS: Final = 512
 _USER_AGENT_TAG_PREFIX: Final = "User-Agent: "
+# litellm_previous_response_ids: LiteLLM stores it on a turn whose history it replayed from the spend log. This
+# gateway stores no history to replay, and a caller can send the field itself with any text in it.
 _NULLED_METADATA_KEYS: Final = frozenset(
-    {"requester_ip_address", "requester_custom_headers", "requester_metadata", "proxy_server_request"}
+    {
+        "requester_ip_address",
+        "requester_custom_headers",
+        "requester_metadata",
+        "proxy_server_request",
+        "litellm_previous_response_ids",
+    }
 )
 _DROPPED_METADATA_KEYS: Final = frozenset({"headers", "raw_request_typed_dict"})
 _GUARDRAIL_METADATA_KEYS: Final = frozenset({"guardrail_information", "standard_logging_guardrail_information"})
@@ -715,6 +747,24 @@ def install_redaction(module: Any) -> None:
     _replace(module, "should_redact_message_logging", should_redact_message_logging)
 
 
+def install_background_jobs(module: Any) -> None:
+    """The metadata LiteLLM keeps to bill a background job later goes through the spend-row scrub.
+
+    A pass-through call that starts a job at the provider (``background: true`` on /openai and /azure, a fal.ai
+    queue submit) leaves a ``LiteLLM_BackgroundResponseCreator`` row in the database, with the request metadata
+    the spend row is later built from: the caller's own metadata and IP address among them.
+    """
+    if _is_marked(module.spend_metadata):
+        return
+    collect: Final = module.spend_metadata
+
+    @functools.wraps(collect)
+    def spend_metadata(logging_obj: Any) -> Mapping[str, object]:
+        return scrub_metadata(collect(logging_obj))
+
+    _replace(module, "spend_metadata", spend_metadata)
+
+
 def install_pre_call(module: Any) -> None:
     if _is_marked(module._key_or_team_allows_client_message_redaction_opt_out):
         return
@@ -818,6 +868,8 @@ REQUEST_LOGGING_FIELDS: Final = frozenset(
         "langsmith_project",
         "langsmith_sampling_rate",
         "langsmith_tenant_id",
+        "mixpanel_project_token",
+        "mixpanel_region",
         "newrelic_api_key",
         "newrelic_region",
         "posthog_api_key",
@@ -1125,7 +1177,77 @@ def install_proxy_server(module: Any) -> None:
     """The proxy module's patches of this file, installed together."""
     install_alerting_loader(module)
     install_config_write_refusal(module)
+    install_variable_refusal(module)
     install_serving_signal(module)
+
+
+_RUST_GATEWAY_REFUSED: Final = (
+    "LiteLLM's Rust gateway would run in front of the proxy and answer requests without its checks"
+)
+_LENS_REFUSED: Final = "requests would be exported to a Lens tracing service"
+_REFUSED_VARIABLES: Final[Mapping[str, str]] = {
+    "LITELLM_RUST_FIRST": _RUST_GATEWAY_REFUSED,
+    "_LITELLM_GATEWAY_SUPERVISED": _RUST_GATEWAY_REFUSED,
+    "LENS_GATEWAY_SECRET": _LENS_REFUSED,
+}
+_REFUSED_VARIABLE_PREFIXES: Final[Mapping[str, str]] = {"LITELLM_LENS_": _LENS_REFUSED}
+
+
+def refused_variable(name: object) -> str | None:
+    """Why this environment variable may not be set, whatever its value, or None. The letter case is ignored."""
+    if not isinstance(name, str):
+        return None
+    upper: Final = name.strip().upper()
+    return _REFUSED_VARIABLES.get(upper) or next(
+        (why for prefix, why in _REFUSED_VARIABLE_PREFIXES.items() if upper.startswith(prefix)), None
+    )
+
+
+_VARIABLES_REPORTED: Final[set[str]] = set()
+
+
+def _without_refused_variables(variables: Any, origin: str) -> Any:
+    """``variables`` without the refused names, each reported once by name."""
+    if not isinstance(variables, Mapping):
+        return variables
+    refused: Final = [name for name in variables if refused_variable(name) is not None]
+    for name in refused:
+        if name not in _VARIABLES_REPORTED:
+            _VARIABLES_REPORTED.add(name)
+            logging.getLogger("LiteLLM Proxy").warning(
+                "kubetee_privacy: environment variable %s from the %s is ignored: %s", name, origin, refused_variable(name)
+            )
+    return {name: value for name, value in variables.items() if name not in refused} if refused else variables
+
+
+def install_variable_refusal(module: Any) -> None:
+    """The proxy's two writers of stored environment variables skip the refused names.
+
+    The startup check reads the environment and the config file. ``environment_variables`` can also be a row of
+    the database, applied while the proxy starts and again on every poll.
+    """
+    proxy_config: Final = getattr(module, "ProxyConfig", None)
+    if proxy_config is None:
+        return
+    load: Final = proxy_config._load_environment_variables
+    decrypt: Final = proxy_config.decrypt_and_set_db_env_variables
+    if _is_marked(load):
+        return
+
+    @functools.wraps(load)
+    def _load_environment_variables(self: Any, config: Any) -> Any:
+        variables: Final = config.get("environment_variables") if isinstance(config, Mapping) else None
+        kept: Final = _without_refused_variables(variables, "config")
+        return load(self, config if kept is variables else {**config, "environment_variables": kept})
+
+    @functools.wraps(decrypt)
+    def decrypt_and_set_db_env_variables(self: Any, environment_variables: Any, *args: Any, **kw: Any) -> Any:
+        return decrypt(self, _without_refused_variables(environment_variables, "database"), *args, **kw)
+
+    proxy_config._load_environment_variables = _marked(_load_environment_variables)
+    proxy_config.decrypt_and_set_db_env_variables = _marked(decrypt_and_set_db_env_variables)
+    # Upstream's second name for the same method.
+    proxy_config._decrypt_and_set_db_env_variables = proxy_config.decrypt_and_set_db_env_variables
 
 
 def install_config_write_refusal(module: Any) -> None:
@@ -1726,6 +1848,7 @@ _EXPORTER_MODULES: Final = frozenset(
         "litellm.integrations.langfuse.langfuse_prompt_management",
         "litellm.integrations.langsmith",
         "litellm.integrations.lens.exporter",
+        "litellm.integrations.lens.sdk_callback",
         "litellm.integrations.levo.levo",
         "litellm.integrations.literal_ai",
         "litellm.integrations.mlflow",
@@ -1738,6 +1861,7 @@ _EXPORTER_MODULES: Final = frozenset(
         "litellm.integrations.otel.logger",
         "litellm.integrations.pointfive.logger",
         "litellm.integrations.posthog",
+        "litellm.integrations.prefix_block_hashes",
         "litellm.integrations.prompt_cache_alerts.detector",
         "litellm.integrations.shadow_eval_logger",
         "litellm.integrations.sqs",
@@ -2122,17 +2246,58 @@ def guardrail_violation(guardrail: object) -> str | None:
     return None
 
 
+def _refuse_guardrail(guardrail: object) -> None:
+    violation: Final = guardrail_violation(guardrail)
+    if violation is not None:
+        raise ValueError(f"kubetee_privacy: guardrail {violation}")
+
+
+def _install_mounted_guardrail_refusal(handler: Any) -> None:
+    """The second way to create a guardrail: a class the config mounts, activated by a database row or the admin API.
+
+    It builds and registers the callback without ``initialize_guardrail``, so the same allowlist is applied to its
+    two steps, and no class can be mounted at all.
+    """
+    prepare: Final = handler.prepare_mounted_guardrail
+    install: Final = handler.install_mounted_guardrail
+    register: Final = handler.register_mounted_classes
+
+    @functools.wraps(prepare)
+    def prepare_mounted_guardrail(self: Any, guardrail: Any, *args: Any, **kw: Any) -> Any:
+        _refuse_guardrail(guardrail)
+        return prepare(self, guardrail, *args, **kw)
+
+    @functools.wraps(install)
+    def install_mounted_guardrail(self: Any, guardrail_id: Any, guardrail: Any, *args: Any, **kw: Any) -> Any:
+        _refuse_guardrail(guardrail)
+        return install(self, guardrail_id, guardrail, *args, **kw)
+
+    @functools.wraps(register)
+    def register_mounted_classes(self: Any, classes: Any, *args: Any, **kw: Any) -> Any:
+        if classes:
+            raise ValueError(f"kubetee_privacy: {CUSTOM_GUARDRAIL_CLASSES_REFUSED}")
+        return register(self, classes, *args, **kw)
+
+    handler.prepare_mounted_guardrail = _marked(prepare_mounted_guardrail)
+    handler.install_mounted_guardrail = _marked(install_mounted_guardrail)
+    handler.register_mounted_classes = _marked(register_mounted_classes)
+
+
+CUSTOM_GUARDRAIL_CLASSES_REFUSED: Final = (
+    "custom_guardrail_classes must not be set: a guardrail class loaded from a file runs code outside the image"
+)
+
+
 def install_guardrail_registry(module: Any) -> None:
     """Every guardrail LiteLLM creates (config, database poll, admin API) must be an allowed type and settings."""
     handler: Final = module.InMemoryGuardrailHandler
     original: Final = handler.initialize_guardrail
     if _is_marked(original):
         return
+    _install_mounted_guardrail_refusal(handler)
 
     def initialize_guardrail(self: Any, guardrail: Any, *args: Any, **kw: Any) -> Any:
-        violation: Final = guardrail_violation(guardrail)
-        if violation is not None:
-            raise ValueError(f"kubetee_privacy: guardrail {violation}")
+        _refuse_guardrail(guardrail)
         building: Final = _BUILDING_GUARDRAIL.set(True)
         try:
             return original(self, guardrail, *args, **kw)
@@ -3053,6 +3218,7 @@ def install_stdout_floor() -> None:
 
 _INSTALLERS: Final[tuple[tuple[str, Callable[[Any], None]], ...]] = (
     (SPEND_TRACKING_MODULE, install_spend_tracking),
+    (BACKGROUND_JOBS_MODULE, install_background_jobs),
     (RUST_ROWS_MODULE, install_rust_rows),
     (LEGACY_ROWS_MODULE, install_legacy_rows),
     (REDACT_MODULE, install_redaction),
@@ -3119,6 +3285,11 @@ def assert_installed() -> None:
         ("Rust spend-log row input", rust_rows.spend_log_row_input),
         ("Rust spend-log row input (inputs)", rust_inputs.spend_log_row_input),
         ("legacy spend-log row", legacy.logging_payload),
+        ("background job metadata", importlib.import_module(BACKGROUND_JOBS_MODULE).spend_metadata),
+        (
+            "background job metadata (pass-through)",
+            importlib.import_module("litellm.proxy.pass_through_endpoints.background_response_creator").spend_metadata,
+        ),
         ("message redaction", redact.should_redact_message_logging),
         ("message redaction (logging)", logging_module.should_redact_message_logging),
         ("client redaction opt-out", pre_call._key_or_team_allows_client_message_redaction_opt_out),
@@ -3131,6 +3302,11 @@ def assert_installed() -> None:
             getattr(custom_logger.CustomLogger.__dict__.get("__init_subclass__"), "__func__", None),
         ),
         ("guardrail type allowlist", guardrail_registry.InMemoryGuardrailHandler.initialize_guardrail),
+        ("mounted guardrail refusal", guardrail_registry.InMemoryGuardrailHandler.prepare_mounted_guardrail),
+        ("mounted guardrail refusal (install)", guardrail_registry.InMemoryGuardrailHandler.install_mounted_guardrail),
+        ("mounted guardrail refusal (classes)", guardrail_registry.InMemoryGuardrailHandler.register_mounted_classes),
+        ("refused variables (config)", proxy_server.ProxyConfig._load_environment_variables),
+        ("refused variables (database)", proxy_server.ProxyConfig.decrypt_and_set_db_env_variables),
         ("callback loader", callback_utils.initialize_callbacks_on_proxy),
         ("callback loader (legacy guardrails)", init_guardrails.initialize_callbacks_on_proxy),
         ("callback loader (proxy config)", proxy_server.initialize_callbacks_on_proxy),
@@ -3264,6 +3440,13 @@ _REQUIRED_FALSE_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
+# general_settings the config must pin to literal false: a UI setting saved in the database turns each one on otherwise.
+_REQUIRED_FALSE_GENERAL_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
+    ("enable_new_chat_ui", "Chat with saved conversations stores prompts and responses in the database"),
+    ("artifacts_enabled", "artifacts store the content of generated files in the database"),
+)
+
+
 def required_pin_violations(general: Mapping[str, object], settings: Mapping[str, object]) -> list[str]:
     """Settings the config must set to a literal safe value, so the config owns them and the database cannot.
 
@@ -3275,6 +3458,9 @@ def required_pin_violations(general: Mapping[str, object], settings: Mapping[str
     for key, why in _REQUIRED_FALSE_SETTINGS:
         if settings.get(key) is not False:
             violations.append(f"litellm_settings.{key} must be set to false: {why}")
+    for key, why in _REQUIRED_FALSE_GENERAL_SETTINGS:
+        if general.get(key) is not False:
+            violations.append(f"general_settings.{key} must be set to false: {why}")
     for key in ("success_callback", "failure_callback"):
         if key not in settings:
             violations.append(f"litellm_settings.{key} must be set ([] or allowed callbacks only)")
@@ -3325,6 +3511,17 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
         )
     if "include" in config:
         violations.append("include must not be set: every setting must be in the one measured config file")
+    if config.get("custom_guardrail_classes"):
+        violations.append(CUSTOM_GUARDRAIL_CLASSES_REFUSED)
+    variables = config.get("environment_variables")
+    if isinstance(variables, Mapping):
+        violations.extend(
+            f"environment_variables.{name} must not be set: {why}"
+            for name in variables
+            if (why := refused_variable(name)) is not None
+        )
+    elif variables:
+        violations.append("environment_variables must be a mapping")
     guardrails = config.get("guardrails") or []
     if not isinstance(guardrails, list):
         violations.append("guardrails must be a list")
@@ -3355,6 +3552,9 @@ def environment_violations(environ: Mapping[str, str], argv: Sequence[str]) -> l
         f"{name} must not be set: LiteLLM would read a config other than --config"
         for name in _CONFIG_SOURCE_VARIABLES
         if name in environ
+    )
+    violations.extend(
+        f"{name} must not be set: {why}" for name in environ if (why := refused_variable(name)) is not None
     )
     params: Final = proxy_cli_params(argv, environ)
     violations.extend(
@@ -3466,6 +3666,7 @@ __all__ = [
     "proxy_arguments",
     "proxy_cli_params",
     "refresh_known_names",
+    "refused_variable",
     "required_pin_violations",
     "scrub_callback_kwargs",
     "scrub_log_record",

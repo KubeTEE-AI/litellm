@@ -152,9 +152,7 @@ COPY --chmod=0644 backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   only for the guest-minted Kubernetes metrics identity, verified against
 #   the cluster's service-account signing keys. No LiteLLM key in a Secret.
 # kubetee_import_hooks.py: the after-import finder they use.
-# kubetee_videos.py: always on; POST /v1/videos is billed from the deployment's
-#   own litellm_params price (upstream drops it on the create path and logs $0),
-#   and repeated input_references uploads reach the hosted_vllm (vLLM-Omni)
+# kubetee_videos.py: always on; repeated input_references uploads reach the hosted_vllm (vLLM-Omni)
 #   backend as one file part each, in order, instead of an UploadFile repr.
 # kubetee_skill_download_gate.py: always on; Skills Hub archive/content
 #   downloads need a LiteLLM key or btauth/1, the Hub list stays public.
