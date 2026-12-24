@@ -231,10 +231,37 @@ async def outcome(cache: receipts.AttestationCache, **overrides: Any) -> str:
     return (await receipts.verify_capture(exchange(**overrides), "k", cache, receipt, clock=lambda: SERVED_AT + 1.0))[0]
 
 
-async def test_the_three_quote_cases_of_a_request_whose_receipt_passes():
+CONSISTENT = receipts.EvidenceCheck(receipts.EVIDENCE_CONSISTENT, "app 00; compared with no published value")
+
+
+@pytest.fixture
+def consistent_evidence(monkeypatch):
+    """The evidence check's part is in test_kubetee_redpill_evidence.py."""
+    async def consistent(*_: Any) -> receipts.EvidenceCheck:
+        return CONSISTENT
+    monkeypatch.setattr(receipts, "check_evidence", consistent)
+
+
+async def test_the_recorded_gateway_does_not_pass_because_it_served_no_image_measurement(caplog):
+    """The whole path on real bytes. dstack 0.5.15 did not serve what the OS image check needs; 0.6.7 does."""
+    with caplog.at_level(logging.INFO, logger="kubetee.redpill_receipts"):
+        assert await outcome(attestation_cache(ATTESTATION)) == "evidence_unchecked"
+    assert ("redpill gateway evidence: outcome=evidence_unchecked reason=the evidence carries no measurement of its OS "
+            "image mode=observe") in [r.getMessage() for r in caplog.records]
+
+
+async def test_a_contradiction_in_the_evidence_names_the_request():
+    """The verified registers reach the evidence check: a changed compose file no longer fits them."""
+    document = json.loads(ATTESTATION)
+    document["attestation"]["evidence"]["app_compose"] += " "
+    assert await outcome(attestation_cache(json.dumps(document).encode())) == "evidence_contradictory"
+
+
+async def test_the_quote_cases_of_a_request_whose_receipt_passes(consistent_evidence):
     down = Source()
     down.down = True
-    assert await outcome(attestation_cache(ATTESTATION)) == "receipt_and_quote_verified_workload_unchecked"
+    assert await outcome(attestation_cache(ATTESTATION)) == (
+        "receipt_and_quote_verified_evidence_consistent_workload_not_compared")
     assert await outcome(attestation_cache(forged())) == "quote_invalid"
     assert await outcome(attestation_cache(ATTESTATION, down)) == "quote_unchecked"
 
@@ -255,7 +282,7 @@ async def test_a_receipt_failure_is_reported_whatever_the_quote_says():
         assert await outcome(attestation_cache(body), request_sha256="0" * 64) == "request_hash_mismatch"
 
 
-async def test_one_attestation_is_checked_once_and_leaves_one_log_line(caplog):
+async def test_one_attestation_is_checked_once_and_leaves_one_log_line_per_check(caplog, consistent_evidence):
     source = Source()
     cache = attestation_cache(ATTESTATION, source)
     with caplog.at_level(logging.INFO, logger="kubetee.redpill_receipts"):
@@ -264,10 +291,13 @@ async def test_one_attestation_is_checked_once_and_leaves_one_log_line(caplog):
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("redpill gateway quote:")]
     assert lines == ["redpill gateway quote: outcome=quote_verified_workload_unchecked reason=TCB UpToDate, "
                      "evaluation 20, 0 advisories; workload identity not checked mode=observe"]
+    assert [r.getMessage() for r in caplog.records if "gateway evidence:" in r.getMessage()] == [
+        "redpill gateway evidence: outcome=evidence_consistent_workload_not_compared reason=app 00; compared with no "
+        "published value mode=observe"]
     assert source.calls == 1
 
 
-async def test_an_unverified_quote_is_tried_again_after_a_minute_a_verified_one_after_the_ttl():
+async def test_an_unverified_quote_is_tried_again_after_a_minute_a_verified_one_after_the_ttl(consistent_evidence):
     now = [float(SERVED_AT)]
     results = iter([receipts.QUOTE_UNCHECKED, receipts.QUOTE_INVALID, receipts.QUOTE_VERIFIED, receipts.QUOTE_VERIFIED])
     fetched: list[float] = []
@@ -318,14 +348,14 @@ async def test_each_retry_in_a_collateral_outage_asks_the_collateral_source_agai
     assert all(60 <= later - earlier < 66 for earlier, later in zip(attestations, attestations[1:]))
 
 
-async def test_an_earlier_keyset_with_an_unverified_quote_is_attested_again_too():
+async def test_an_earlier_keyset_with_an_unverified_quote_is_attested_again_too(consistent_evidence):
     """Two replicas with a keyset each: the one that is not current must not keep an unchecked quote until its
     ``valid_until``. When RedPill no longer answers with it, the attempts stay a minute apart."""
     now = [float(SERVED_AT)]
     first = parsed(at=SERVED_AT)
     earlier = dataclasses.replace(first, quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"),
-                                  quote_checked_at=float(SERVED_AT))
-    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64,
+                                  checked_at=float(SERVED_AT))
+    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64, evidence=CONSISTENT,
                                   quote=receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text"))
     answers = {"rotated": True}
     fetched: list[float] = []
@@ -350,14 +380,14 @@ async def test_an_earlier_keyset_with_an_unverified_quote_is_attested_again_too(
     assert await cache.for_keyset(earlier.keyset_digest) is earlier  # the attempt failed: the kept one still answers
     answers["rotated"] = False
     now[0] = SERVED_AT + 100
-    assert (await cache.for_keyset(earlier.keyset_digest)).quote.outcome == receipts.QUOTE_VERIFIED
+    assert (await cache.for_keyset(earlier.keyset_digest)).check is CONSISTENT
     assert fetched == [60, 100]
 
 
-async def test_a_keyset_redpill_rotated_away_from_costs_one_attempt_a_minute():
+async def test_a_keyset_redpill_rotated_away_from_costs_one_attempt_a_minute(consistent_evidence):
     now = [float(SERVED_AT)]
     gone = dataclasses.replace(parsed(at=SERVED_AT), keyset_digest="sha256:" + "2" * 64,
-                               quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"), quote_checked_at=float(SERVED_AT))
+                               quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"), checked_at=float(SERVED_AT))
     fetched: list[float] = []
 
     async def serve(_: str) -> bytes:
@@ -375,6 +405,24 @@ async def test_a_keyset_redpill_rotated_away_from_costs_one_attempt_a_minute():
     assert fetched == [0, 60, 120, 180, 240]
 
 
+async def test_evidence_that_does_not_pass_is_tried_again_after_a_minute():
+    now, fetched = [float(SERVED_AT)], []
+
+    async def serve(_: str) -> bytes:
+        fetched.append(now[0] - SERVED_AT)
+        return ATTESTATION
+
+    async def verify(*_: Any) -> receipts.QuoteCheck:
+        return receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text")
+
+    cache = receipts.AttestationCache(fetch=serve, clock=lambda: now[0], quote_check=verify)
+    for offset in (0, 59, 60):
+        now[0] = SERVED_AT + offset
+        assert (await cache.get()).check is receipts.EVIDENCE_NOT_YET_CHECKED  # no registers: nothing to check against
+    assert fetched == [0, 60]
+    assert cache._value is not None and cache._value.document is None  # not kept after its check
+
+
 # --- enforce ------------------------------------------------------------------------------------------------
 
 class Body:
@@ -390,17 +438,20 @@ class Body:
         pass
 
 
-@pytest.mark.parametrize("found", [receipts.QUOTE_VERIFIED, receipts.QUOTE_UNCHECKED, receipts.QUOTE_INVALID,
-                                   receipts.QUOTE_TCB_REFUSED])
-async def test_enforce_lets_only_a_verified_quote_through(found):
-    """An unchecked quote refuses like an invalid one: a collateral outage fails closed."""
-    gateway = dataclasses.replace(parsed(at=SERVED_AT - 1), quote=receipts.QuoteCheck(found, "text"))
+@pytest.mark.parametrize(("quote", "evidence"), [
+    (receipts.QUOTE_VERIFIED, receipts.EVIDENCE_CONSISTENT), (receipts.QUOTE_VERIFIED, receipts.EVIDENCE_CONTRADICTORY),
+    (receipts.QUOTE_VERIFIED, receipts.EVIDENCE_UNCHECKED), (receipts.QUOTE_UNCHECKED, receipts.EVIDENCE_CONSISTENT),
+    (receipts.QUOTE_INVALID, receipts.EVIDENCE_CONSISTENT), (receipts.QUOTE_TCB_REFUSED, receipts.EVIDENCE_CONSISTENT)])
+async def test_enforce_lets_only_a_verified_quote_with_consistent_evidence_through(quote, evidence):
+    """What could not be checked refuses like what failed: a collateral outage fails closed."""
+    gateway = dataclasses.replace(parsed(at=SERVED_AT - 1), quote=receipts.QuoteCheck(quote, "text"),
+                                  evidence=receipts.EvidenceCheck(evidence, "text"))
     cache = attestation_cache(ATTESTATION)
     cache._value = gateway
     stream = receipts.EnforcedStream(Body(), exchange(), lambda capture: receipts.verify_capture(  # type: ignore[arg-type]
         capture, "k", cache, receipt, clock=lambda: SERVED_AT + 1.0))
     passed: list[bytes] = []
-    if found == receipts.QUOTE_VERIFIED:
+    if (quote, evidence) == (receipts.QUOTE_VERIFIED, receipts.EVIDENCE_CONSISTENT):
         async for event in stream:
             passed.append(event)
         assert passed == Body.EVENTS

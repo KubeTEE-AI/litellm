@@ -28,16 +28,22 @@ What it checks, per request on a RedPill row (chat completions, completions, emb
 
 What it does NOT check, and says so in every recorded outcome:
 
-- The workload's identity: the gateway's measurements (MRTD/RTMRs), its event log, its app id and the on-chain
-  compose allow-list. A verified quote proves that the keyset was attested inside some genuine TDX guest on an
-  accepted platform, not that this guest runs RedPill's gateway or any published code: whoever can run a TDX
-  guest passes. The success outcome is therefore ``receipt_and_quote_verified_workload_unchecked``.
+- Which workload the quote is from. After the quote, the rest of the evidence is checked against it
+  (``kubetee_redpill_evidence``: event log, compose file, app id, OS image, KMS custody of the receipt key), but
+  what it names is compared with no value RedPill published, nor with the on-chain compose allow-list. Consistent
+  evidence proves that the keyset was attested by a genuine TDX guest that runs what the evidence describes, not
+  that this is RedPill's gateway: whoever can run a TDX guest can produce such evidence for their own code. The
+  success outcome therefore ends in ``workload_not_compared``.
 - The upstream session (``GET /v1/aci/sessions/{id}``): the model machine's evidence is RedPill's gateway's
   statement (``upstream.verified``), not re-verified here.
 
-What the quote check adds to the outcome of a request whose receipt passed every check of point 2:
+What the checks of the attestation add to the outcome of a request whose receipt passed every check of point 2:
 
-- ``receipt_and_quote_verified_workload_unchecked``: the quote verified. The only outcome enforce lets through.
+- ``receipt_and_quote_verified_evidence_consistent_workload_not_compared``: the quote verified and the evidence
+  agrees with it and with itself. The only outcome enforce lets through.
+- ``evidence_contradictory``: the quote verified, but parts of the evidence cannot both be true.
+- ``evidence_unchecked``: the quote verified, but the evidence is incomplete, has a form this module does not know,
+  or a library is missing. It says nothing about the evidence.
 - ``quote_invalid``: a signature, certificate, attribute (DEBUG included) or REPORTDATA check of the quote failed.
 - ``quote_tcb_refused``: a genuine quote from a platform the TCB policy does not accept.
 - ``quote_unchecked``: the quote could not be checked: Intel's collateral could not be fetched or had expired, or
@@ -46,11 +52,12 @@ What the quote check adds to the outcome of a request whose receipt passed every
 ``receipt_verified_quote_unverified``, the pass of the images before the quote check, is retired: this module never
 emits it, so during a rolling update that label still means what it meant.
 
-Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}`` and writes one
-log line. An attestation whose quote did not verify is replaced by a new one at the first receipt that needs it
-``QUOTE_RETRY_AFTER`` seconds after that check ended. The same holds for an earlier keyset kept for long streams,
-with one limit: RedPill chooses the keyset it answers with, so a keyset it has rotated away from cannot be attested
-again and keeps the result it had.
+Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}`` and, once the
+quote verified, ``kubetee_redpill_gateway_evidence_checks_total{outcome}``, with one log line each; the second names
+the app id, compose hash, commit, OS image and KMS root, all public values. An attestation that did not pass both
+is replaced by a new one at the first receipt that needs it ``QUOTE_RETRY_AFTER`` seconds after its checks ended. The
+same holds for an earlier keyset kept for long streams, with one limit: RedPill chooses the keyset it answers with,
+so a keyset it has rotated away from cannot be attested again and keeps the result it had.
 
 Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
 ``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
@@ -67,13 +74,13 @@ enforce, because its answer is returned to the caller.
   or the stream has ended. Every outcome increments a counter and writes one log line with model, outcome and
   reason only (no prompt, no response text, no key, no receipt body). The quote is verified in that same
   background task; the library's own work is about a millisecond per attestation (it holds the GIL, so a worker
-  thread would not free the event loop).
+  thread would not free the event loop). The evidence check is pure Python and runs in a worker thread.
 - Enforce: the request asks RedPill for attested serving (``provider.aci_verified: true``). A non-stream answer is
   held until its receipt verifies; a failure becomes a 502 with ``x-should-retry: false`` and a fixed body. A
   stream passes its content events at once but withholds the first event that carries a non-null ``usage``, every
   event after it, and ``[DONE]`` until the receipt verifies; a failure ends the stream with an error instead.
-  Every outcome of a 200 answer other than ``receipt_and_quote_verified_workload_unchecked`` refuses, also a quote
-  that could not be checked: fail closed. Collateral already in memory carries a running gateway through an outage
+  Every outcome of a 200 answer other than the success outcome above refuses, also a quote or evidence that could
+  not be checked: fail closed. Collateral already in memory carries a running gateway through an outage
   of its source for up to 7 days (never past Intel's own validity); a gateway that starts during the outage has
   none and refuses every RedPill answer until the source is back. Letting those answers through instead would let
   anyone who can block the collateral source switch the quote check off.
@@ -109,7 +116,7 @@ MAX_STREAM_SECONDS: Final = 3_600  # the RedPill rows' timeout: the longest a re
 SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
 ATTESTATION_RETRY_AFTER: Final = 30  # a failed attestation fetch is not retried for this long
 RECEIPT_FETCH_DELAYS: Final = (0.0, 0.25, 1.0)  # a receipt can lag the last byte by a moment
-QUOTE_RETRY_AFTER: Final = 60  # an attestation whose quote did not verify is replaced this long after the check
+QUOTE_RETRY_AFTER: Final = 60  # an attestation whose quote or evidence did not pass is replaced this long after the check
 FETCH_TIMEOUT: Final = httpx.Timeout(10.0)
 MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
@@ -173,7 +180,7 @@ def tcb_policy() -> Any:
 def assert_from_env() -> str:
     """Raise unless the settings are readable; run by kubetee-entrypoint.sh before LiteLLM starts.
 
-    Enforce also needs the pinned quote library: without it every answer would be refused.
+    Enforce also needs the pinned quote and key custody libraries: without them every answer would be refused.
     """
     if os.environ.get(REMOVED_ENV) is not None:
         raise RuntimeError(f"{REMOVED_ENV} was replaced by {MODE_ENV}=off|observe|enforce; unset it")
@@ -184,6 +191,8 @@ def assert_from_env() -> str:
         shared.collateral_url()
         if value == "enforce":
             shared.assert_library()
+            import kubetee_redpill_evidence
+            kubetee_redpill_evidence.assert_library()
     return f"{MODE_ENV}={value}"
 
 
@@ -201,16 +210,20 @@ def _passes_as_probe(enforce: bool) -> bool:
     return kind == SERVER_PROBE or (kind == CALLER_PROBE and not enforce)
 
 # Outcomes: one counter each. Only the first is a pass; it names what was not checked.
-PASSED: Final = "receipt_and_quote_verified_workload_unchecked"
+PASSED: Final = "receipt_and_quote_verified_evidence_consistent_workload_not_compared"
 QUOTE_UNCHECKED: Final = "quote_unchecked"  # the quote could not be checked
 QUOTE_INVALID: Final = "quote_invalid"
 QUOTE_TCB_REFUSED: Final = "quote_tcb_refused"
+EVIDENCE_CONTRADICTORY: Final = "evidence_contradictory"
+EVIDENCE_UNCHECKED: Final = "evidence_unchecked"  # the quote verified; its evidence could not be checked
 NOT_APPLICABLE: Final = "not_applicable_status"  # RedPill answered an error status: no receipt is expected
 OUTCOMES: Final = (
     PASSED,
     QUOTE_UNCHECKED,
     QUOTE_INVALID,
     QUOTE_TCB_REFUSED,
+    EVIDENCE_CONTRADICTORY,
+    EVIDENCE_UNCHECKED,
     NOT_APPLICABLE,
     "not_covered",  # a request the transport cannot capture (sync client, an endpoint without receipts)
     "unexpected_status",  # a success status other than 200, or a redirect: no receipt is checked for it
@@ -234,9 +247,12 @@ OUTCOMES: Final = (
     "verifier_backlog",
     "verifier_error",
 )
-# What a check of the gateway's quote found, and the outcome it gives a request whose receipt passed.
+# What a check of the gateway's quote, then of its evidence, found, and the outcome each gives a request whose receipt
+# passed. The evidence is checked only under a verified quote.
 QUOTE_VERIFIED: Final = "quote_verified_workload_unchecked"
-_REQUEST_OUTCOMES: Final = {QUOTE_VERIFIED: PASSED, QUOTE_UNCHECKED: QUOTE_UNCHECKED,
+EVIDENCE_CONSISTENT: Final = "evidence_consistent_workload_not_compared"
+_REQUEST_OUTCOMES: Final = {EVIDENCE_CONSISTENT: PASSED, EVIDENCE_CONTRADICTORY: EVIDENCE_CONTRADICTORY,
+                            EVIDENCE_UNCHECKED: EVIDENCE_UNCHECKED, QUOTE_UNCHECKED: QUOTE_UNCHECKED,
                             QUOTE_INVALID: QUOTE_INVALID, QUOTE_TCB_REFUSED: QUOTE_TCB_REFUSED}
 
 _log: Final = logging.getLogger("kubetee.redpill_receipts")
@@ -315,30 +331,30 @@ def outcome_counts() -> dict[str, int]:
     return dict(_counts)
 
 
-def _quote_counter() -> Any:
+def _check_counter(name: str, what: str) -> Any:
     try:
         from prometheus_client import REGISTRY
         from prometheus_client import Counter as PromCounter
     except ImportError:
         return None
-    name = "kubetee_redpill_gateway_quote_checks"
     existing = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{name}_total")
     if existing is not None:
         return existing
-    return PromCounter(name, "Checks of the TDX quote in RedPill's gateway attestation, by outcome.", ("outcome",))
+    return PromCounter(name, f"Checks of the {what} in RedPill's gateway attestation, by outcome.", ("outcome",))
 
 
-_prometheus_quote: Final = _quote_counter()
+_prometheus_quote: Final = _check_counter("kubetee_redpill_gateway_quote_checks", "TDX quote")
+_prometheus_evidence: Final = _check_counter("kubetee_redpill_gateway_evidence_checks", "evidence")
 
 
-def _record_quote(check: QuoteCheck) -> None:
-    if _prometheus_quote is not None:
+def _record_check(what: str, counter: Any, check: QuoteCheck | EvidenceCheck, good: str) -> None:
+    if counter is not None:
         try:
-            _prometheus_quote.labels(outcome=check.outcome).inc()
+            counter.labels(outcome=check.outcome).inc()
         except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
             pass
-    level = logging.INFO if check.outcome == QUOTE_VERIFIED else logging.WARNING
-    _log.log(level, "redpill gateway quote: outcome=%s reason=%s mode=%s", check.outcome, check.reason, _MODE)
+    level = logging.INFO if check.outcome == good else logging.WARNING
+    _log.log(level, "redpill gateway %s: outcome=%s reason=%s mode=%s", what, check.outcome, check.reason, _MODE)
 
 
 # --- strict JSON and RFC 8785 ---------------------------------------------------------------------------------
@@ -429,13 +445,23 @@ def sha256_hex(data: bytes) -> str:
 
 @dataclass(frozen=True)
 class QuoteCheck:
-    """What checking the gateway's quote found: a key of ``_REQUEST_OUTCOMES`` and fixed or library text."""
+    """What checking the gateway's quote found: a ``QUOTE_`` outcome, fixed or library text, and the registers."""
+
+    outcome: str
+    reason: str
+    registers: dict[str, str] | None = field(default=None, repr=False, compare=False)  # only of a verified quote
+
+
+@dataclass(frozen=True)
+class EvidenceCheck:
+    """What checking the evidence against a verified quote found: an ``EVIDENCE_`` outcome and fixed text."""
 
     outcome: str
     reason: str
 
 
 NOT_YET_CHECKED: Final = QuoteCheck(QUOTE_UNCHECKED, "the TDX quote was not checked")
+EVIDENCE_NOT_YET_CHECKED: Final = EvidenceCheck(EVIDENCE_UNCHECKED, "the evidence was not checked")
 
 
 @dataclass(frozen=True)
@@ -448,22 +474,29 @@ class GatewayAttestation:
     valid_until: float
     raw_quote: bytes = field(default=b"", repr=False)
     report_data: bytes = b""  # what the quote's REPORTDATA must be
+    document: dict[str, Any] | None = field(default=None, repr=False, compare=False)  # dropped once it is checked
     quote: QuoteCheck = NOT_YET_CHECKED
-    quote_checked_at: float = 0.0  # when the check that found ``quote`` ended
+    evidence: EvidenceCheck = EVIDENCE_NOT_YET_CHECKED
+    checked_at: float = 0.0  # when the checks that found ``quote`` and ``evidence`` ended
     first_attested_at: float | None = None  # earliest fresh attestation of this keyset by this cache
+
+    @property
+    def check(self) -> QuoteCheck | EvidenceCheck:
+        """What decides a request whose receipt passed: the quote, and the evidence once the quote verified."""
+        return self.evidence if self.quote.outcome == QUOTE_VERIFIED else self.quote
 
     @property
     def current_since(self) -> float:
         return self.attested_at if self.first_attested_at is None else self.first_attested_at
 
-    def quote_retry_due(self, now: float) -> bool:
-        """The quote did not verify, and long enough ago to try again.
+    def retry_due(self, now: float) -> bool:
+        """The quote or its evidence did not pass, and long enough ago to try again.
 
-        Counted from the end of the check: a collateral fetch that failed during it is then past its own retry pause
+        Counted from the end of the checks: a collateral fetch that failed during it is then past its own retry pause
         (``COLLATERAL_RETRY_S``), so every new attestation also asks for the collateral again.
         """
-        return (self.quote.outcome != QUOTE_VERIFIED
-                and now - max(self.attested_at, self.quote_checked_at) >= QUOTE_RETRY_AFTER)
+        return (self.check.outcome != EVIDENCE_CONSISTENT
+                and now - max(self.attested_at, self.checked_at) >= QUOTE_RETRY_AFTER)
 
 
 
@@ -548,7 +581,7 @@ def verify_attestation(body: bytes, nonce_hex: str, now: float) -> GatewayAttest
     return GatewayAttestation(
         keyset_digest=digest, receipt_keys=receipt_keys, tls_spki_sha256=tls, not_after=not_after,
         attested_at=now, valid_until=min(now + GATEWAY_TTL, float(not_after)),
-        raw_quote=bytes.fromhex(evidence["quote"]), report_data=expected,
+        raw_quote=bytes.fromhex(evidence["quote"]), report_data=expected, document=attestation,
     )
 
 
@@ -587,7 +620,26 @@ async def check_quote(raw_quote: bytes, expected: bytes, now: float, collateral:
     if verified.report_data != expected:
         return QuoteCheck(QUOTE_INVALID, "REPORTDATA of the verified quote does not bind the keyset and nonce")
     return QuoteCheck(QUOTE_VERIFIED, f"TCB {verified.tcb_status}, evaluation {verified.tcb_evaluation_data_number}, "
-                                      f"{len(verified.advisory_ids)} advisories; workload identity not checked")
+                                      f"{len(verified.advisory_ids)} advisories; workload identity not checked",
+                      verified.registers())
+
+
+async def check_evidence(document: dict[str, Any] | None, registers: dict[str, str] | None) -> EvidenceCheck:
+    """Check the attestation's evidence against the registers of its verified quote. Raises only on cancellation."""
+    if document is None or registers is None:
+        return EVIDENCE_NOT_YET_CHECKED
+    try:
+        import kubetee_redpill_evidence as evidence
+        found = await asyncio.to_thread(evidence.check, document, registers)
+    except ImportError:
+        return EvidenceCheck(EVIDENCE_UNCHECKED, "the evidence module is not installed")
+    except evidence.Contradiction as contradiction:
+        return EvidenceCheck(EVIDENCE_CONTRADICTORY, str(contradiction))
+    except evidence.Incomplete as incomplete:
+        return EvidenceCheck(EVIDENCE_UNCHECKED, str(incomplete))
+    except Exception as error:  # noqa: BLE001 -- not a verdict on the evidence
+        return EvidenceCheck(EVIDENCE_UNCHECKED, f"evidence check failed ({type(error).__name__})")
+    return EvidenceCheck(EVIDENCE_CONSISTENT, f"{found.describe()}; compared with no published value")
 
 
 # --- receipt --------------------------------------------------------------------------------------------------
@@ -928,8 +980,8 @@ class AttestationCache:
                 # once per UNKNOWN_KEYSET_REFRESH seconds); a fresh attestation of that keyset replaces the kept one.
                 current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
                 earlier = self._retained(named)
-            elif named != current.keyset_digest and earlier is not None and earlier.quote_retry_due(self._clock()):
-                # Its quote did not verify. RedPill may answer with this keyset again (replicas) or no longer have it
+            elif named != current.keyset_digest and earlier is not None and earlier.retry_due(self._clock()):
+                # Its quote or evidence did not pass. RedPill may answer with this keyset again (replicas) or no longer have it
                 # (a rotation); the pause holds the attempts to one a minute either way.
                 current = await self.get(refresh_older_than=QUOTE_RETRY_AFTER)
                 earlier = self._retained(named)
@@ -954,7 +1006,7 @@ class AttestationCache:
             self._lock = asyncio.Lock()
         async with self._lock:
             now = self._clock()
-            if self._value is not None and now < self._value.valid_until and not self._value.quote_retry_due(now) and (
+            if self._value is not None and now < self._value.valid_until and not self._value.retry_due(now) and (
                     refresh_older_than is None or now - self._value.attested_at < refresh_older_than):
                 return self._value
             if self._failure is not None and now < self._retry_at:
@@ -967,8 +1019,12 @@ class AttestationCache:
                 _refresh_failed()
                 raise
             check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
-            _record_quote(check)
-            value = replace(value, quote=check, quote_checked_at=self._clock())
+            _record_check("quote", _prometheus_quote, check, QUOTE_VERIFIED)
+            evidence = EVIDENCE_NOT_YET_CHECKED
+            if check.outcome == QUOTE_VERIFIED:
+                evidence = await check_evidence(value.document, check.registers)
+                _record_check("evidence", _prometheus_evidence, evidence, EVIDENCE_CONSISTENT)
+            value = replace(value, quote=check, evidence=evidence, document=None, checked_at=self._clock())
             previous = self._attested.get(value.keyset_digest)
             if previous is not None and now < _kept_until(previous):
                 value = replace(value, first_attested_at=previous.current_since)
@@ -1090,7 +1146,7 @@ async def verify_capture(capture: Capture, api_key: str, attestations: Attestati
         return rejected.outcome, rejected.reason
     except Exception as error:  # noqa: BLE001 -- observe mode never lets the verifier reach the request
         return "verifier_error", type(error).__name__
-    return _REQUEST_OUTCOMES[gateway.quote.outcome], gateway.quote.reason
+    return _REQUEST_OUTCOMES[gateway.check.outcome], gateway.check.reason
 
 
 # --- background verification (observe) -----------------------------------------------------------------------
