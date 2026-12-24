@@ -204,6 +204,11 @@ def attestation_cache(body: bytes, source: Source | None = None, clock=lambda: f
 
 
 @pytest.fixture(autouse=True)
+def no_session_check(monkeypatch):
+    monkeypatch.setattr(receipts.SESSIONS, "note", lambda session_id: None)
+
+
+@pytest.fixture(autouse=True)
 def recorded_nonce(monkeypatch):
     monkeypatch.setattr(receipts.secrets, "token_hex", lambda size: NONCE)
 

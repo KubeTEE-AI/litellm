@@ -34,8 +34,14 @@ What it does NOT check, and says so in every recorded outcome:
   evidence proves that the keyset was attested by a genuine TDX guest that runs what the evidence describes, not
   that this is RedPill's gateway: whoever can run a TDX guest can produce such evidence for their own code. The
   success outcome therefore ends in ``workload_not_compared``.
-- The upstream session (``GET /v1/aci/sessions/{id}``): the model machine's evidence is RedPill's gateway's
-  statement (``upstream.verified``), not re-verified here.
+- The model machine behind RedPill. Its evidence and what it proves are RedPill's gateway's statement
+  (``upstream.verified``), not re-verified here. Only the integrity of the record is checked, apart from the
+  request: the receipt signs a ``session_id``, which is the SHA-256 of the JCS form of the session record. After a
+  receipt verified, a background task reads that record (``GET /v1/aci/sessions/{id}``, public, no key), once per
+  session, and recomputes the id and the digest of the evidence in it (``SessionRecords``). A match says which
+  record RedPill committed to, not that its claims are true. The result never changes a request's outcome, in
+  enforce either: ``kubetee_redpill_session_record_checks_total{outcome}`` and one log line per check, with
+  ``session_record_matches``, ``session_record_mismatch`` or ``session_record_unchecked`` (no statement).
 
 What the checks of the attestation add to the outcome of a request whose receipt passed every check of point 2:
 
@@ -88,6 +94,7 @@ enforce, because its answer is returned to the caller.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import contextvars
 import hashlib
@@ -98,7 +105,7 @@ import re
 import secrets
 import ssl
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
@@ -122,7 +129,11 @@ MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
 DRAIN_SECONDS: Final = 2.0
 MAX_PENDING: Final = 512  # background verifications in flight; beyond it an outcome is recorded, not run
-FETCH_CONCURRENCY: Final = 32  # receipt fetches at once; the fetch client's pool has one more for the attestation
+FETCH_CONCURRENCY: Final = 32  # receipt fetches at once; the pool has room for the attestation and sessions too
+SESSION_CONCURRENCY: Final = 2  # session record checks at once: each holds a document of up to MAX_DOCUMENT_BYTES
+SESSION_CHECKS_PER_MINUTE: Final = 30  # RedPill chooses the session ids, so their number needs a bound of its own
+SESSION_RETRY_AFTER: Final = 300  # a session record that did not match is read again after this long
+MAX_SESSIONS: Final = 512  # session results kept; the oldest goes first (73 current sessions on 2026-12-24)
 FETCH_QUEUE_SECONDS: Final = 60.0  # a receipt fetch waits this long for a slot, then records fetch_queue_full
 SSE_DONE_TAIL: Final = re.compile(rb"(?:^|\n)data: ?\[DONE\]\s*$")  # SSE allows "data:" with or without a space
 TDX_QUOTE_V4: Final = 4
@@ -208,6 +219,11 @@ PROBE: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar("kubet
 def _passes_as_probe(enforce: bool) -> bool:
     kind = PROBE.get()
     return kind == SERVER_PROBE or (kind == CALLER_PROBE and not enforce)
+
+# What the check of a session record found. Never the outcome of a request.
+SESSION_MATCHES: Final = "session_record_matches"
+SESSION_MISMATCH: Final = "session_record_mismatch"
+SESSION_UNCHECKED: Final = "session_record_unchecked"
 
 # Outcomes: one counter each. Only the first is a pass; it names what was not checked.
 PASSED: Final = "receipt_and_quote_verified_evidence_consistent_workload_not_compared"
@@ -331,7 +347,7 @@ def outcome_counts() -> dict[str, int]:
     return dict(_counts)
 
 
-def _check_counter(name: str, what: str) -> Any:
+def _check_counter(name: str, text: str) -> Any:
     try:
         from prometheus_client import REGISTRY
         from prometheus_client import Counter as PromCounter
@@ -340,21 +356,25 @@ def _check_counter(name: str, what: str) -> Any:
     existing = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{name}_total")
     if existing is not None:
         return existing
-    return PromCounter(name, f"Checks of the {what} in RedPill's gateway attestation, by outcome.", ("outcome",))
+    return PromCounter(name, text, ("outcome",))
 
 
-_prometheus_quote: Final = _check_counter("kubetee_redpill_gateway_quote_checks", "TDX quote")
-_prometheus_evidence: Final = _check_counter("kubetee_redpill_gateway_evidence_checks", "evidence")
+_prometheus_quote: Final = _check_counter(
+    "kubetee_redpill_gateway_quote_checks", "Checks of the TDX quote in RedPill's gateway attestation, by outcome.")
+_prometheus_evidence: Final = _check_counter(
+    "kubetee_redpill_gateway_evidence_checks", "Checks of the evidence in RedPill's gateway attestation, by outcome.")
+_prometheus_session: Final = _check_counter(
+    "kubetee_redpill_session_record_checks", "Checks of the session records RedPill's receipts name, by outcome.")
 
 
-def _record_check(what: str, counter: Any, check: QuoteCheck | EvidenceCheck, good: str) -> None:
+def _record_check(what: str, counter: Any, check: QuoteCheck | EvidenceCheck | SessionCheck, good: str) -> None:
     if counter is not None:
         try:
             counter.labels(outcome=check.outcome).inc()
         except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
             pass
     level = logging.INFO if check.outcome == good else logging.WARNING
-    _log.log(level, "redpill gateway %s: outcome=%s reason=%s mode=%s", what, check.outcome, check.reason, _MODE)
+    _log.log(level, "redpill %s: outcome=%s reason=%s mode=%s", what, check.outcome, check.reason, _MODE)
 
 
 # --- strict JSON and RFC 8785 ---------------------------------------------------------------------------------
@@ -455,6 +475,14 @@ class QuoteCheck:
 @dataclass(frozen=True)
 class EvidenceCheck:
     """What checking the evidence against a verified quote found: an ``EVIDENCE_`` outcome and fixed text."""
+
+    outcome: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SessionCheck:
+    """What checking a session record found: a ``SESSION_`` outcome and text without request content."""
 
     outcome: str
     reason: str
@@ -794,7 +822,7 @@ def _current() -> _Fetcher:
     if _fetcher is None or _fetcher.loop is not loop or _fetcher.client.is_closed:
         if _fetcher is not None and _fetcher.loop is not loop:
             _close_replaced(_fetcher)
-        pool = FETCH_CONCURRENCY + 1
+        pool = FETCH_CONCURRENCY + SESSION_CONCURRENCY + 1
         _fetcher = _Fetcher(loop, httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(
                 verify=_FETCH_SSL, limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool)),
@@ -1019,11 +1047,11 @@ class AttestationCache:
                 _refresh_failed()
                 raise
             check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
-            _record_check("quote", _prometheus_quote, check, QUOTE_VERIFIED)
+            _record_check("gateway quote", _prometheus_quote, check, QUOTE_VERIFIED)
             evidence = EVIDENCE_NOT_YET_CHECKED
             if check.outcome == QUOTE_VERIFIED:
                 evidence = await check_evidence(value.document, check.registers)
-                _record_check("evidence", _prometheus_evidence, evidence, EVIDENCE_CONSISTENT)
+                _record_check("gateway evidence", _prometheus_evidence, evidence, EVIDENCE_CONSISTENT)
             value = replace(value, quote=check, evidence=evidence, document=None, checked_at=self._clock())
             previous = self._attested.get(value.keyset_digest)
             if previous is not None and now < _kept_until(previous):
@@ -1042,6 +1070,99 @@ def _kept_until(attestation: GatewayAttestation) -> float:
 
 
 ATTESTATIONS: Final = AttestationCache()
+
+
+# --- the session record a receipt names (background only) -----------------------------------------------------
+
+async def fetch_session(session_id: str) -> tuple[int, bytes]:
+    return await _get(f"/v1/aci/sessions/{session_id}")
+
+
+def check_session(session_id: str, body: bytes) -> SessionCheck:
+    """Whether ``body`` is the record ``session_id`` names, and holds the evidence its digest names."""
+    try:
+        document = parse_json(body)
+        named = sha256_hex(jcs(document))
+    except (ValueError, RecursionError):
+        return SessionCheck(SESSION_UNCHECKED, "the session record is not JSON this gateway can canonicalize")
+    if named != session_id:
+        return SessionCheck(SESSION_MISMATCH, "the served record is not the one the receipt names")
+    try:
+        if document["api_version"] != API_VERSION:
+            return SessionCheck(SESSION_UNCHECKED, "the session record has another version than aci/1")
+        media, marker, data = document["evidence"]["data"].partition(";base64,")
+        if not (media.startswith("data:") and marker):
+            raise ValueError("not a base64 data URI")
+        evidence = base64.b64decode(data, validate=True)
+        stated = document["evidence"]["digest"]
+    except (LookupError, TypeError, ValueError, AttributeError):
+        return SessionCheck(SESSION_UNCHECKED, "the session record's evidence is missing or malformed")
+    if stated != "sha256:" + sha256_hex(evidence):
+        return SessionCheck(SESSION_MISMATCH, "the record's evidence is not the one its digest names")
+    names = (document.get("upstream_name"), document.get("verifier_id"))
+    upstream, verifier = (name if isinstance(name, str) and MODEL_LABEL.fullmatch(name) else "unknown" for name in names)
+    return SessionCheck(SESSION_MATCHES, f"session {session_id}, upstream {upstream}, verifier {verifier}; "
+                                         "its claims are RedPill's, not checked")
+
+
+class SessionRecords:
+    """Checks each session record once, in the background, within bounds; a request never waits for it.
+
+    A session over a bound is not queued: the next receipt that names it starts its check.
+    """
+
+    def __init__(self, fetch: Callable[[str], Awaitable[tuple[int, bytes]]] = fetch_session,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._fetch = fetch
+        self._clock = clock
+        self._retry_at: dict[str, float] = {}  # session id: when it may be checked again (never, once it matched)
+        self._running: set[str] = set()
+        self._started: deque[float] = deque(maxlen=SESSION_CHECKS_PER_MINUTE)
+
+    def clear(self) -> None:
+        self._retry_at.clear()
+        self._running.clear()
+        self._started.clear()
+
+    def note(self, session_id: str) -> None:
+        """A verified receipt names this session: start its check if it is due. Returns at once."""
+        now = self._clock()
+        if session_id in self._running or now < self._retry_at.get(session_id, now):
+            return
+        if len(self._running) >= SESSION_CONCURRENCY or (
+                len(self._started) == SESSION_CHECKS_PER_MINUTE and now - self._started[0] < 60):
+            return
+        self._running.add(session_id)
+        if _in_background(lambda: self._run(session_id)):
+            self._started.append(now)
+        else:
+            self._running.discard(session_id)
+
+    async def _run(self, session_id: str) -> None:
+        try:
+            check = await self._check(session_id)
+            self._retry_at.pop(session_id, None)
+            while len(self._retry_at) >= MAX_SESSIONS:
+                self._retry_at.pop(next(iter(self._retry_at)))
+            # The id is a hash of the record, so a match holds for good.
+            matched = check.outcome == SESSION_MATCHES
+            self._retry_at[session_id] = float("inf") if matched else self._clock() + SESSION_RETRY_AFTER
+            _record_check("session record", _prometheus_session, check, SESSION_MATCHES)
+        finally:
+            self._running.discard(session_id)
+
+    async def _check(self, session_id: str) -> SessionCheck:
+        try:
+            status, body = await self._fetch(session_id)
+            if status != 200:
+                return SessionCheck(SESSION_UNCHECKED, f"session record fetch status {status}")
+            # Up to tens of milliseconds of pure Python for the largest records: not on the event loop.
+            return await asyncio.to_thread(check_session, session_id, body)
+        except Exception as error:  # noqa: BLE001 -- not a verdict on the record
+            return SessionCheck(SESSION_UNCHECKED, f"session record check failed ({type(error).__name__})")
+
+
+SESSIONS: Final = SessionRecords()
 
 
 # --- capture --------------------------------------------------------------------------------------------------
@@ -1137,11 +1258,12 @@ async def verify_capture(capture: Capture, api_key: str, attestations: Attestati
             return "receipt_malformed", "x-receipt-id has an unexpected form"
         body = await (receipt_fetch or fetch_receipt)(capture.receipt_id, api_key)
         gateway = await (attestations or ATTESTATIONS).for_keyset(_named_keyset(body))
-        verify_receipt(body, gateway, Expectation(
+        receipt = verify_receipt(body, gateway, Expectation(
             receipt_id=capture.receipt_id, endpoint=capture.endpoint, model=capture.model,
             request_sha256=capture.request_sha256, response_sha256=capture.response_sha256,
             connection_spki_sha256=capture.connection_spki_sha256, sent_at=capture.sent_at, now=clock(),
         ))
+        SESSIONS.note(receipt.session_id)
     except Rejected as rejected:
         return rejected.outcome, rejected.reason
     except Exception as error:  # noqa: BLE001 -- observe mode never lets the verifier reach the request
