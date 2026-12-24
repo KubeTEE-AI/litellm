@@ -478,5 +478,3 @@ async def test_a_refusal_on_these_routes_returns_its_headers_and_message(gateway
     # Some of these handlers put the whole 429 body in the message, others its message alone.
     assert message in response.json()["error"]["message"]
     assert gateway.calls == []
-
-
