@@ -435,6 +435,35 @@ def test_a_client_keeps_a_bounded_list_of_keys_through_many_replacements():
     assert {pod.key.kid for pod in world.pods} <= set(client.keys)
 
 
+def test_a_client_stops_after_a_fixed_number_of_new_keys_for_one_request():
+    """A middle that shows one genuine key-unknown answer after another cannot make the client loop."""
+    world = World(("pod-a",))
+    posts: list[str] = []
+
+    async def hostile_middle(scope, receive, send):
+        if scope["method"] == "POST":
+            # Every request lands on an instance the client has never seen: a true envelope, a new key.
+            fresh = world.replace(0)
+            posts.append(fresh.key.kid)
+            await fresh.app(scope, receive, send)
+        else:
+            await world.pods[0].app(scope, receive, send)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=hostile_middle)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as http:
+            client = s.E2EEClient(http, world.root.public, clock=world.clock, max_keys=4)
+            with pytest.raises(s.ClientRefusal, match="no pod accepted the request"):
+                await client.chat(CHAT, attempts=6)
+            return client
+
+    client = run(scenario())
+    assert len(posts) == 6  # the request was sent six times and no more
+    assert len(client.keys) <= client.max_keys
+    # Nothing ran: every instance answered before it decrypted anything.
+    assert all(pod.seen == [] for pod in world.pods)
+
+
 def test_a_miss_without_a_nonce_says_how_to_get_the_attestation_and_mints_nothing():
     world = World()
     document, _ = world.seal(CHAT, 0)

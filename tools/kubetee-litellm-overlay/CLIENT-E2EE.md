@@ -151,12 +151,46 @@ bound to that nonce, with its key in `keyset.e2ee_keys`:
 }
 ```
 
-The client checks that envelope as above, against the nonce it sent with that
-request, adds the key to its set, and sends the request again with a new
-content key, wrapped to every key it holds. With three instances a client
-reaches all of them after at most two such answers; after that a request costs
-one round trip wherever it lands. When instances are replaced, the client learns
-each new key the same way on the first request that reaches it.
+**What a client must check on a 409 before it adds the key.** The same as for
+a first attestation, all of it; nothing is skipped because a request is already
+under way, and the 409 status, its headers and its `error` member prove
+nothing:
+
+1. The envelope's `nonce`, and the `nonce` in its binding statement, are the
+   nonce the client sent in `X-KubeTEE-E2EE-Nonce` **with that request**. The
+   client makes a new nonce for every request it sends and accepts an envelope
+   for that one only, so an envelope recorded earlier cannot be shown again.
+2. The keyset digest over the served `keyset`, and the report data that binds
+   the TLS key, the nonce and the keyset digest (steps 2 and 3 above).
+3. The hardware report: its signature and the vendor certificate chain, the
+   launch measurement and the guest policy against the published signed
+   reference values, and the init data against HOST_DATA (step 4 above).
+4. The key entry in the keyset that this report binds: exactly one, with the
+   purpose, key type and suite of this format, a key id that is the hash of
+   the key, and the `domain` of the gateway the client means to reach (step 5
+   above).
+
+Only then does the client add the key to its set and send the request again,
+with a new content key and a new nonce, wrapped to every key it holds. A 409
+whose envelope fails any of these checks is not a reason to try again: the
+client adds nothing, stops, and reports that the answer did not verify. It
+never encrypts to a key that reached it any other way.
+
+With three instances a client reaches all of them after at most two such
+answers; after that a request costs one round trip wherever it lands. When
+instances are replaced, the client learns each new key the same way on the
+first request that reaches it.
+
+**A client limits how many keys it accepts for one request.** The application
+in the middle chooses which instance, and so which answer, the client sees. It
+cannot forge an envelope, but while there are more instances than the client
+holds keys for (or while instances are being replaced) it can show one genuine
+409 after another, and a client that follows them without limit never has its
+request run. A client therefore accepts at most a fixed number of new keys for
+one request (5 is enough for a gateway of three instances that is being
+replaced meanwhile; the clients in this repository's tests send one request at
+most 6 times) and then fails the call. The limit is per request, and separate
+from the size of the key set below.
 
 Without the nonce header (or when the instance cannot make its attestation) the
 answer carries `attestation_error` in place of `attestation`; the client then
@@ -405,11 +439,22 @@ passed, and refuses the same document again with `kubetee_e2ee_replay`.
 
 The limits, stated plainly:
 
-- The record is per gateway process. Someone who holds a captured request
-  document **and** a valid API key can have each other instance run it once
-  more within the window. It costs the key's owner one more call. The answer is
-  encrypted under the original `K`, which the replayer does not have, so a
-  replay reveals nothing.
+- **Who can replay.** The request document is not bound to an API key. A
+  replay is an ordinary call under the `Authorization` header it is sent with,
+  so it takes two things: a captured request document and a valid API key. In
+  the case this format is made for, the party that has both is the holder of
+  the `Authorization` header: the application in the middle, which relayed the
+  document and adds the key (or someone who took both from it). Without a
+  valid key a replay runs nothing: it is answered with an encrypted 401.
+- **How often, and who pays.** The record is per gateway process. Inside the
+  window a document runs at most once on each process: once as the original
+  request, and at most once more on every other process (and on a process that
+  restarted meanwhile). Each replay that runs is billed, and counted against
+  the limits and the budget, of **the API key that sent it**, like any other
+  call of that key.
+- **What a replay gives.** Nothing to read: the answer is encrypted under the
+  original `K`, which the replayer does not have. It costs the sending key one
+  more call each time.
 - A document is remembered whatever its outcome, a refused API key included. A
   client that sends again, for any reason, builds a new document with a new
   `K`.
