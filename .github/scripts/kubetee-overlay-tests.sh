@@ -21,8 +21,8 @@
 # BASE_REPOSITORY and DEFAULT_BASE_DIGEST come from the workflow env in CI and
 # default to the Dockerfile's pinned base. Test dependencies go to
 # KUBETEE_TEST_DEPS: a fresh /tmp directory in CI, and locally a cache that is
-# reused while uv.lock, pyproject.toml, the Gamma SDK and backend pin
-# requirements, the base digest and the uv image are unchanged.
+# reused while uv.lock, pyproject.toml, the Gamma SDK, backend pin and pypdf
+# pin requirements, the base digest and the uv image are unchanged.
 set -euo pipefail
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -92,6 +92,7 @@ groups_of() {
 all_groups() {
   echo upstream-unit-filtered
   echo upstream-unit-selected
+  echo upstream-unit-pdf
   for path in "$OVERLAY_DIR"/test_*.py; do
     groups_of "${path##*/}"
   done
@@ -120,6 +121,12 @@ spec() {
                /tests/unit/test_router/test_router.py::test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_name
                /tests/unit/proxy/common_utils/test_reset_budget_job.py
                /tests/unit/repositories/test_unit_of_work.py) ;;
+    # The base's own PDF tests, on the pypdf the image pins.
+    upstream-unit-pdf)
+      NET=off
+      WORKDIR=/tests/unit
+      TARGETS=(/tests/unit/litellm_core_utils/test_token_counter.py)
+      KEXPR="pdf" ;;
     overlay:test_*.py|overlay:test_*.py@*/*)
       local file="${1#overlay:}" part=""
       if [ "$file" != "${file%@*}" ]; then part="${file##*@}"; file="${file%@*}"; fi
@@ -195,6 +202,9 @@ spec() {
         # Real proxy app and router against a local backend, with the content filter on a row.
         test_kubetee_content_filter.py)
           NET=off ;;
+        # The base's PDF code on the pinned pypdf; no request leaves the process.
+        test_kubetee_pypdf_pin.py)
+          NET=off ;;
         # Fixture receipts and synthetic exchanges; the real router path with the network replaced.
         test_kubetee_redpill_receipts.py)
           NET=off ;;
@@ -253,7 +263,8 @@ install_dependencies() {
   local key
   key="$({ echo "kubetee-overlay-test-deps 1 $BASE $UV_IMAGE"
            cat uv.lock pyproject.toml tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt \
-             tools/kubetee-litellm-overlay/backend_pin/requirements.txt; } | sha256)"
+             tools/kubetee-litellm-overlay/backend_pin/requirements.txt \
+             tools/kubetee-litellm-overlay/pypdf_pin/requirements.txt; } | sha256)"
   if [ -d "$DEPS/test-deps" ] && [ "$(cat "$DEPS/.kubetee-key" 2>/dev/null)" = "$key" ]; then
     echo "test dependencies: reusing $DEPS"
   else
@@ -275,6 +286,8 @@ install_dependencies() {
     cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"
     # The quote verification library of kubetee_tdx_quote.py, at the image's pin.
     cat tools/kubetee-litellm-overlay/backend_pin/requirements.txt >> "$DEPS/requirements.txt"
+    # The pypdf the image runs, instead of the older one in the base.
+    cat tools/kubetee-litellm-overlay/pypdf_pin/requirements.txt >> "$DEPS/requirements.txt"
     docker run --rm \
       --user 0:0 \
       -v "$DEPS/uv:/usr/local/bin/uv:ro" \
