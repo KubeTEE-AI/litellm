@@ -199,6 +199,9 @@ spec() {
         # Real proxy app and router against a local backend, with the overlay's sitecustomize hooks.
         test_kubetee_client_tls.py|test_kubetee_client_tls_scan.py)
           NET=off ;;
+        # Real proxy app and router against a local backend, with the content filter on a row.
+        test_kubetee_content_filter.py)
+          NET=off ;;
         # The base's PDF code on the pinned pypdf; no request leaves the process.
         test_kubetee_pypdf_pin.py)
           NET=off ;;
