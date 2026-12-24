@@ -1,0 +1,1596 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
+"""Client-to-gateway encryption (``kubetee_client_e2ee``, ``kubetee-e2ee/1``).
+
+The clients here are written apart from the module (``client_e2ee_support``, and
+``client_e2ee_webcrypto.mjs`` on WebCrypto under Node): they seal what the
+gateway opens and open what it seals. Pods are the real middleware, each with
+its own key, behind the real error text middleware.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import client_e2ee_support as s  # noqa: E402
+
+gateway = s.gateway
+OVERLAY = s.OVERLAY
+NOW = 1_766_620_800.0
+MESSAGES = [{"role": "user", "content": "the secret plan is 4711"}]
+CHAT = {"model": "m1", "messages": MESSAGES}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = NOW
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class World:
+    """Three pods behind a load balancer, one hardware root, one clock."""
+
+    def __init__(self, names: tuple[str, ...] = ("pod-a", "pod-b", "pod-c")) -> None:
+        self.clock = Clock()
+        self.root = s.TestRoot()
+        self.pods = s.new_pods(self.root, self.clock, names)
+        self.lb = s.LoadBalancer(self.pods)
+
+    def http(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.lb), base_url="http://gateway.test")
+
+    def client(self, http: httpx.AsyncClient) -> s.E2EEClient:
+        return s.E2EEClient(http, self.root.public, clock=self.clock)
+
+    def keys(self, *indexes: int) -> dict[str, bytes]:
+        return {self.pods[i].key.kid: self.pods[i].key.spki[len(s.SPKI_PREFIX) :] for i in indexes}
+
+    def seal(self, payload: Any = CHAT, *indexes: int, ts: float | None = None) -> tuple[bytes, bytes]:
+        return s.seal_request(json.dumps(payload).encode(), self.keys(*indexes), ts=str(int(ts or self.clock.now)))
+
+    def replace(self, index: int) -> s.Pod:
+        """A pod is replaced: a new instance with a new key takes its place."""
+        self.pods[index] = s.Pod(f"{self.pods[index].name}-new", self.root, self.clock)
+        return self.pods[index]
+
+
+def run(coroutine: Any) -> Any:
+    return asyncio.run(coroutine)
+
+
+def refusal_code(response: s.RawResponse) -> str:
+    assert response.header("x-kubetee-e2ee") is None
+    error = response.json()["error"]
+    assert response.header("x-kubetee-e2ee-error") == error["code"]
+    # The fixed text of the code, untouched by the error text middleware around the pod.
+    assert (response.status, error["message"]) == gateway.REFUSALS[error["code"]]
+    assert error["type"] == "kubetee_e2ee_error"
+    return error["code"]
+
+
+# --- the setting ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, False), ("off", False), ("on", True)])
+def test_the_setting_is_on_only_when_it_says_on(value, expected):
+    assert gateway.enabled({} if value is None else {gateway.MODE_ENV: value}) is expected
+
+
+@pytest.mark.parametrize("value", ["", "1", "true", "ON", "enforce", " on"])
+def test_any_other_value_of_the_setting_is_an_error(value):
+    with pytest.raises(RuntimeError, match="must be on or off"):
+        gateway.enabled({gateway.MODE_ENV: value})
+
+
+@pytest.mark.parametrize("value", [None, "off"])
+def test_off_installs_nothing_and_lists_no_key(monkeypatch, value):
+    monkeypatch.delenv(gateway.MODE_ENV, raising=False)
+    if value is not None:
+        monkeypatch.setenv(gateway.MODE_ENV, value)
+    app = FastAPI()
+    before = list(sys.meta_path)
+    assert gateway.install(app) is False
+    gateway.install_on_import("a.module.that.is.never.imported")
+    assert sys.meta_path == before
+    assert app.user_middleware == []
+    assert gateway.assert_installed(app) == "client E2EE off"
+    assert gateway.keyset_entry(s.DOMAIN) is None
+    assert gateway.main() == 0
+
+
+def test_off_refuses_an_application_that_carries_the_middleware(monkeypatch):
+    from starlette.middleware import Middleware
+
+    monkeypatch.delenv(gateway.MODE_ENV, raising=False)
+    app = FastAPI()
+    app.user_middleware.append(Middleware(gateway.ClientE2EEMiddleware))
+    with pytest.raises(RuntimeError, match="although KUBETEE_CLIENT_E2EE is not on"):
+        gateway.assert_installed(app)
+
+
+# --- requests that do not opt in are untouched ----------------------------------------------------
+
+
+def test_a_request_without_the_content_type_gets_the_same_objects():
+    """Not a copy: the very ``scope``, ``receive`` and ``send`` reach the application."""
+    got: list[tuple[Any, Any, Any]] = []
+
+    async def application(scope, receive, send):
+        got.append((scope, receive, send))
+
+    middleware = gateway.ClientE2EEMiddleware(application, key=lambda: pytest.fail("no key is read"))
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        return None
+
+    scopes = [
+        {"type": "http", "method": "POST", "path": s.PATH, "headers": [(b"content-type", b"application/json")]},
+        {"type": "http", "method": "POST", "path": s.PATH, "headers": []},
+        {"type": "http", "method": "POST", "path": s.PATH, "headers": [(b"content-type", b"application/kubetee-e2ee")]},
+        {"type": "http", "method": "GET", "path": "/v1/models", "headers": [(b"accept", s.CONTENT_TYPE.encode())]},
+        {"type": "websocket", "path": "/v1/realtime", "headers": [(b"content-type", s.CONTENT_TYPE.encode())]},
+        {"type": "lifespan"},
+    ]
+    for scope in scopes:
+        run(middleware(scope, receive, send))
+    assert len(got) == len(scopes)
+    for scope, (seen_scope, seen_receive, seen_send) in zip(scopes, got, strict=True):
+        assert seen_scope is scope and seen_receive is receive and seen_send is send
+
+
+PLAIN_REQUESTS = {
+    "an answer": ({"content-type": "application/json", "authorization": f"Bearer {s.API_KEY}"}, CHAT),
+    "an answer with a proof": (
+        {"content-type": "application/json", "authorization": f"Bearer {s.API_KEY}", "x-kubetee-proof": "1"},
+        CHAT,
+    ),
+    "a stream": ({"content-type": "application/json", "authorization": f"Bearer {s.API_KEY}"}, {**CHAT, "stream": True}),
+    "an error": ({"content-type": "application/json", "authorization": f"Bearer {s.API_KEY}"}, {**CHAT, "model": "boom"}),
+    "a wrong key": ({"content-type": "application/json", "authorization": "Bearer nope"}, CHAT),
+    "a body that is not a chat": ({"content-type": "application/json", "authorization": f"Bearer {s.API_KEY}"}, ["x"]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PLAIN_REQUESTS))
+def test_a_plain_request_is_answered_byte_for_byte_the_same_with_the_feature_on_and_off(name):
+    headers, payload = PLAIN_REQUESTS[name]
+    clock, root = Clock(), s.TestRoot()
+    answers = []
+    for e2ee in (False, True):
+        pod = s.Pod("pod-a", root, clock, e2ee=e2ee)
+        answers.append(run(s.call_asgi(pod.app, headers=headers, body=json.dumps(payload).encode())))
+        assert len(pod.seen) == 1
+    off, on = answers
+    assert (off.status, off.headers, off.chunks) == (on.status, on.headers, on.chunks)
+
+
+def test_with_the_feature_off_an_encrypted_request_just_reaches_the_application():
+    """Off means not installed: the document is one more body the application cannot read as a chat."""
+    world = World()
+    pod = s.Pod("pod-off", world.root, world.clock, e2ee=False)
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document))
+    assert response.status == 400 and response.header("x-kubetee-e2ee") is None
+    assert pod.seen[0]["body"] == document
+
+
+# --- round trips ------------------------------------------------------------------------------------
+
+
+def test_a_chat_goes_out_encrypted_and_comes_back_encrypted():
+    world = World()
+
+    async def scenario():
+        async with world.http() as http:
+            return await world.client(http).chat(CHAT, headers={"x-kubetee-proof": "1", "accept-encoding": "gzip"})
+
+    result = run(scenario())
+    opened = result.opened
+    assert opened.status == opened.http_status == 200
+    assert json.loads(opened.body)["choices"][0]["message"]["content"] == "echo: the secret plan is 4711"
+    assert opened.content_type == "application/json"
+    # What the application behind the middleware got: a plain chat request.
+    served = next(pod for pod in world.pods if pod.key.kid == opened.kid)
+    seen = served.seen[-1]
+    assert json.loads(seen["body"]) == CHAT
+    assert seen["headers"]["content-type"] == "application/json"
+    assert seen["headers"]["content-length"] == str(len(seen["body"]))
+    assert seen["headers"]["authorization"] == f"Bearer {s.API_KEY}"
+    assert seen["headers"]["x-kubetee-proof"] == "1"
+    assert "accept-encoding" not in seen["headers"]
+    assert not any(name.startswith("x-kubetee-e2ee") for name in seen["headers"])
+    # The proof digests are hashes of the plaintext: they travel inside, and say what a plain call's would.
+    # So does every header that is not on the short list of routing and billing headers.
+    assert opened.sealed_headers == {
+        "x-kubetee-proof-mode": "request-bound",
+        "x-kubetee-proof-digest": s.kubetee_proof.request_digest(MESSAGES, "m1"),
+        "x-kubetee-pod": served.name,
+        "x-litellm-semantic-filter-tools": "tool-from-the-request",
+        "x-some-later-header": "derived from the content",
+    }
+    clear = opened.clear_headers
+    assert not set(opened.sealed_headers) & set(clear)
+    assert clear["content-type"] == s.CONTENT_TYPE
+    assert clear["x-kubetee-e2ee"] == s.VERSION and clear["x-kubetee-e2ee-key-id"] == opened.kid
+    # Routing and billing stay readable for the application in the middle; the backend's address is dropped.
+    assert set(clear) == {
+        "content-type",
+        "content-length",
+        "x-kubetee-e2ee",
+        "x-kubetee-e2ee-key-id",
+        "x-litellm-call-id",
+        "x-litellm-model-group",
+        "x-litellm-model-id",
+        "x-litellm-response-cost",
+        "x-ratelimit-remaining-requests",
+    }
+    assert clear["x-litellm-model-group"] == "m1" and clear["x-litellm-response-cost"] == "0.000123"
+
+
+def test_a_stream_comes_back_as_encrypted_events_and_decrypts_to_the_same_stream():
+    world = World()
+    payload = {**CHAT, "stream": True}
+
+    async def scenario():
+        async with world.http() as http:
+            return await world.client(http).chat(payload)
+
+    opened = run(scenario()).opened
+    assert opened.content_type == "text/event-stream; charset=utf-8"
+    assert opened.clear_headers["content-type"] == "text/event-stream; charset=utf-8"
+    assert opened.body == b"".join(s.chat_stream_chunks("m1", "echo: the secret plan is 4711".split(" ")))
+
+
+@pytest.mark.parametrize("name", ["an answer", "a stream", "an error", "a wrong key", "a body that is not a chat"])
+def test_the_decrypted_answer_is_the_plain_answer(name):
+    """Same status, same body, same proof and routing headers as the plain call: error text is cleaned first."""
+    headers, payload = PLAIN_REQUESTS[name]
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    plain = run(s.call_asgi(pod.app, headers=headers, body=json.dumps(payload).encode()))
+    document, content_key = world.seal(payload, 0)
+    raw = run(s.call_asgi(pod.app, headers={**headers, "content-type": s.CONTENT_TYPE}, body=document))
+    assert raw.status == plain.status
+    if (plain.header("content-type") or "").startswith("text/event-stream"):
+        meta, body, _ = s.open_stream_response(raw.body, content_key)
+    else:
+        meta, body, _ = s.open_json_response(raw.body, content_key)
+    assert meta["status"] == plain.status and body == plain.body
+    assert meta["content_type"] == plain.header("content-type")
+    for name_ in ("x-litellm-call-id", "x-litellm-model-group", "x-litellm-response-cost"):
+        assert raw.header(name_) == plain.header(name_)
+    assert raw.header("x-litellm-model-api-base") is None
+    if name == "an error":
+        assert b"BadRequestError" not in body and b"backend said no" in body
+    # Everything else the plain answer carries in headers is inside the encrypted part, with the same values.
+    for sealed_name, value in meta["headers"].items():
+        assert plain.header(sealed_name) == value and raw.header(sealed_name) is None
+
+
+@pytest.mark.parametrize("size", [100, s.kubetee_error_text.BUFFER_MAX + 1, 3 * s.kubetee_error_text.BUFFER_MAX])
+def test_the_outer_error_text_middleware_passes_an_encrypted_error_answer_of_any_size(size):
+    """It buffers error bodies up to 1 MiB and replaces larger ones; an encrypted one holds nothing to clean."""
+    encrypted = json.dumps({"v": s.VERSION, "kid": "ab" * 32, "salt": "c2FsdA", "meta": "bWV0YQ", "data": "A" * size}).encode()
+
+    def application(content_type: bytes):
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", content_type)]})
+            await send({"type": "http.response.body", "body": encrypted[: size // 2], "more_body": True})
+            await send({"type": "http.response.body", "body": encrypted[size // 2 :], "more_body": False})
+
+        return s.kubetee_error_text.ErrorTextMiddleware(app)
+
+    passed = run(s.call_asgi(application(s.CONTENT_TYPE.encode()), headers={}, body=b"{}"))
+    assert passed.status == 400 and passed.body == encrypted
+    assert passed.header("content-type") == s.CONTENT_TYPE
+    # The same bytes as plain JSON are an error body like any other: rewritten, and replaced when too large.
+    plain = run(s.call_asgi(application(b"application/json"), headers={}, body=b"{}"))
+    if size > s.kubetee_error_text.BUFFER_MAX:
+        assert plain.body != encrypted and b"request_id" in plain.body and len(plain.body) < 1000
+
+
+def test_what_leaves_the_gateway_holds_no_plaintext_and_is_padded():
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    for payload in (CHAT, {**CHAT, "stream": True}, {**CHAT, "model": "boom"}):
+        document, content_key = world.seal(payload, 0)
+        raw = run(s.call_asgi(pod.app, headers=s.e2ee_headers(**{"x-kubetee-proof": "1"}), body=document))
+        wire = raw.body + b"".join(k + v for k, v in raw.headers)
+        for secret in (b"4711", b"secret plan", b"echo", b"request-bound", content_key, content_key.hex().encode()):
+            assert secret not in wire and secret not in document
+        if payload.get("stream"):
+            events = [json.loads(block[6:]) for block in raw.body.split(b"\n\n") if block]
+            records = [s.unb64u(events[0]["meta"])] + [s.unb64u(event["d"]) for event in events[1:]]
+            assert [event["t"] for event in events] == ["start", *["data"] * (len(events) - 2), "end"]
+            # One token per event: without padding each event's length would show its token's length.
+            assert len({len(record) for record in records[1:-1]}) == 1
+        else:
+            body = raw.json()
+            assert set(body) == {"v", "kid", "salt", "meta", "data"}
+            records = [s.unb64u(body["meta"]), s.unb64u(body["data"])]
+        assert all((len(record) - 16) % gateway.PAD_BLOCK == 0 for record in records)
+
+
+def test_each_response_has_its_own_salt_and_keys():
+    world = World(("pod-a",))
+    salts = set()
+    for _ in range(3):
+        document, _ = world.seal(CHAT, 0)
+        salts.add(run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document)).json()["salt"])
+    assert len(salts) == 3
+
+
+# --- three pods ---------------------------------------------------------------------------------------
+
+
+def test_the_pod_that_gets_the_request_is_not_the_one_that_gave_the_key():
+    world = World()
+
+    async def scenario():
+        async with world.http() as http:
+            client = world.client(http)
+            world.lb.script.extend([0, 1, 2, 2])  # key from a; request to b (miss), to c (miss), to c
+            first = await client.chat(CHAT)
+            world.lb.script.extend([0, 1, 2])
+            later = [await client.chat(CHAT) for _ in range(3)]
+            return client, first, later
+
+    client, first, later = run(scenario())
+    kids = [pod.key.kid for pod in world.pods]
+    assert first.attempts == 3 and first.learned == kids and first.opened.kid == kids[2]
+    assert [result.attempts for result in later] == [1, 1, 1]
+    assert [result.opened.kid for result in later] == kids
+    assert set(client.keys) == set(kids)
+    # A miss mints one attestation on the pod that missed, bound to the nonce of that request; nothing else does.
+    assert [len(pod.mints) for pod in world.pods] == [1, 1, 1]
+    # The pods that missed never ran the request.
+    assert [len([seen for seen in pod.seen if seen["path"] == s.PATH]) for pod in world.pods] == [1, 1, 2]
+
+
+def test_one_pod_is_replaced():
+    world = World()
+
+    async def scenario():
+        async with world.http() as http:
+            client = world.client(http)
+            world.lb.script.extend([0, 1, 2, 0])
+            await client.chat(CHAT)
+            old = world.pods[1].key.kid
+            new = world.replace(1)
+            world.lb.script.extend([1, 1, 0, 2, 1])
+            results = [await client.chat(CHAT) for _ in range(4)]
+            return client, old, new, results
+
+    client, old, new, results = run(scenario())
+    assert [result.attempts for result in results] == [2, 1, 1, 1]
+    assert results[0].learned == [new.key.kid] and results[0].opened.kid == new.key.kid
+    assert old in client.keys and new.key.kid in client.keys  # the dead key is still named; no pod holds it
+    assert len(new.mints) == 1
+
+
+def test_all_pods_are_replaced():
+    world = World()
+
+    async def scenario():
+        async with world.http() as http:
+            client = world.client(http)
+            world.lb.script.extend([0, 1, 2, 0])
+            await client.chat(CHAT)
+            old = set(client.keys)
+            for index in range(3):
+                world.replace(index)
+            results = [await client.chat({**CHAT, "stream": index % 2 == 1}) for index in range(6)]
+            return client, old, results
+
+    client, old, results = run(scenario())
+    new = {pod.key.kid for pod in world.pods}
+    assert not old & new
+    assert sum(result.attempts - 1 for result in results) == 3  # one miss per new pod, then none
+    assert [result.attempts for result in results[3:]] == [1, 1, 1]
+    assert new <= set(client.keys)
+    assert all(result.opened.status == 200 for result in results)
+
+
+def test_a_client_keeps_a_bounded_list_of_keys_through_many_replacements():
+    world = World()
+
+    async def scenario():
+        async with world.http() as http:
+            client = world.client(http)
+            for _ in range(5):
+                for index in range(3):
+                    world.replace(index)
+                for _ in range(4):
+                    assert (await client.chat(CHAT)).opened.status == 200
+            return client
+
+    client = run(scenario())
+    assert len(client.keys) <= client.max_keys <= gateway.MAX_RECIPIENTS
+    assert {pod.key.kid for pod in world.pods} <= set(client.keys)
+
+
+def test_a_miss_without_a_nonce_says_how_to_get_the_attestation_and_mints_nothing():
+    world = World()
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(world.pods[1].app, headers=s.e2ee_headers(), body=document))
+    assert response.status == 409 and refusal_code(response) == gateway.CODE_KEY_UNKNOWN
+    assert "attestation" not in response.json() and "X-KubeTEE-E2EE-Nonce" in response.json()["attestation_error"]
+    for bad in ("zz" * 32, "ab" * 31, "ab" * 33):
+        response = run(s.call_asgi(world.pods[1].app, headers=s.e2ee_headers(bad), body=document))
+        assert "attestation" not in response.json()
+    assert world.pods[1].mints == [] and world.pods[1].seen == []
+
+
+def test_a_miss_whose_attestation_cannot_be_made_still_answers_the_refusal():
+    world = World()
+
+    async def broken(nonce: str):
+        raise RuntimeError("the attestation agent is down: secret detail")
+
+    world.pods[1].middleware.attest = broken
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(world.pods[1].app, headers=s.e2ee_headers(s.random_nonce()), body=document))
+    assert response.status == 409 and response.json()["attestation_error"] == "attestation unavailable"
+    assert b"secret detail" not in response.body
+
+
+def test_the_attestation_in_a_miss_is_bound_to_the_nonce_of_that_request():
+    world = World()
+    document, _ = world.seal(CHAT, 0)
+    nonce = s.random_nonce()
+    response = run(s.call_asgi(world.pods[2].app, headers=s.e2ee_headers(nonce.upper()), body=document))
+    envelope = response.json()["attestation"]
+    assert world.pods[2].mints == [nonce]
+    kid, public = s.verify_envelope(envelope, nonce, world.root.public)
+    assert kid == world.pods[2].key.kid and public == world.pods[2].key.spki[len(s.SPKI_PREFIX) :]
+    assert response.header("cache-control") == "no-store"
+
+
+# --- what must fail --------------------------------------------------------------------------------------
+
+
+def test_a_request_sealed_to_a_key_no_pod_holds_is_never_decrypted():
+    world = World()
+    stranger = X25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    document, _ = s.seal_request(json.dumps(CHAT).encode(), {s.kid_of(stranger): stranger}, ts=str(int(NOW)))
+    for pod in world.pods:
+        response = run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document))
+        assert response.status == 409 and refusal_code(response) == gateway.CODE_KEY_UNKNOWN
+        assert pod.seen == []
+
+
+def test_a_request_that_names_a_pod_key_but_is_wrapped_to_another_is_refused():
+    world = World()
+    stranger = X25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    document, _ = s.seal_request(json.dumps(CHAT).encode(), {world.pods[0].key.kid: stranger}, ts=str(int(NOW)))
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    assert response.status == 400 and refusal_code(response) == gateway.CODE_DECRYPT
+    assert world.pods[0].seen == []
+
+
+def _flip(text: str, index: int = 10) -> str:
+    raw = bytearray(s.unb64u(text))
+    raw[index] ^= 0x01
+    return s.b64u(bytes(raw))
+
+
+def _altered(document: bytes, change) -> bytes:
+    parsed = json.loads(document)
+    change(parsed)
+    return json.dumps(parsed, separators=(",", ":")).encode()
+
+
+ALTERATIONS = {
+    "a bit of the ciphertext": lambda d: d.__setitem__("ct", _flip(d["ct"])),
+    "the last bit of the tag": lambda d: d.__setitem__("ct", _flip(d["ct"], -1)),
+    "a bit of the wrapped key": lambda d: d["recipients"][0].__setitem__("wk", _flip(d["recipients"][0]["wk"], 40)),
+    "a bit of the sender key": lambda d: d["recipients"][0].__setitem__("wk", _flip(d["recipients"][0]["wk"], 3)),
+    "the time": lambda d: d.__setitem__("ts", str(int(d["ts"]) + 1)),
+    "the ciphertext cut short": lambda d: d.__setitem__("ct", s.b64u(s.unb64u(d["ct"])[:-1])),
+}
+
+
+@pytest.mark.parametrize("name", sorted(ALTERATIONS))
+def test_an_altered_request_is_refused_and_never_reaches_the_application(name):
+    world = World(("pod-a",))
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=_altered(document, ALTERATIONS[name])))
+    assert response.status == 400 and refusal_code(response) == gateway.CODE_DECRYPT
+    assert world.pods[0].seen == []
+    assert b"4711" not in response.body
+
+
+def test_a_request_for_another_path_or_method_does_not_decrypt():
+    """The method and path are bound into the ciphertext."""
+    world = World(("pod-a",))
+    key = world.pods[0].key
+    for method, path in (("PUT", s.PATH), ("POST", "/v1/completions")):
+        document, _ = s.seal_request(json.dumps(CHAT).encode(), world.keys(0), ts=str(int(NOW)), method=method, path=path)
+        with pytest.raises(gateway.E2EEError, match=gateway.CODE_DECRYPT):
+            gateway.open_request(document, key, method="POST", path=s.PATH, now=NOW)
+
+
+def test_a_replayed_request_is_refused_by_the_process_that_saw_it():
+    world = World()
+    document, content_key = world.seal(CHAT, 0, 1)
+    first = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    again = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    assert first.status == 200 and s.open_json_response(first.body, content_key)[0]["status"] == 200
+    assert again.status == 400 and refusal_code(again) == gateway.CODE_REPLAY
+    assert len(world.pods[0].seen) == 1
+    # The stated limit: another process has its own record, so the replay runs there once, and only once.
+    other = run(s.call_asgi(world.pods[1].app, headers=s.e2ee_headers(), body=document))
+    assert other.status == 200 and other.json()["salt"] != first.json()["salt"]
+    assert refusal_code(run(s.call_asgi(world.pods[1].app, headers=s.e2ee_headers(), body=document))) == gateway.CODE_REPLAY
+    # Past the window the same document is refused as stale, wherever it lands.
+    world.clock.now += gateway.MAX_SKEW_S + 1
+    late = run(s.call_asgi(world.pods[2].app, headers=s.e2ee_headers(), body=document))
+    assert refusal_code(late) == gateway.CODE_STALE
+
+
+def test_a_document_is_accepted_once_whatever_its_outcome():
+    """Also after a 401: a 401 can come from the model provider, after the request was sent on."""
+    world = World(("pod-a",))
+    document, content_key = world.seal(CHAT, 0)
+    denied = run(s.call_asgi(world.pods[0].app, headers={**s.e2ee_headers(), "authorization": "Bearer nope"}, body=document))
+    assert denied.status == 401 and s.open_json_response(denied.body, content_key)[0]["status"] == 401
+    again = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    assert refusal_code(again) == gateway.CODE_REPLAY and len(world.pods[0].seen) == 1
+    # The client sends a new document, with a new content key.
+    fresh, fresh_key = world.seal(CHAT, 0)
+    accepted = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=fresh))
+    assert s.open_json_response(accepted.body, fresh_key)[0]["status"] == 200
+
+
+@pytest.mark.parametrize("query", ["model=another-model", "api-version=2024-01-01", "x"])
+def test_an_encrypted_request_with_a_query_string_is_refused(query):
+    """On this route the query can name the model: the application in the middle could change what is asked."""
+    world = World(("pod-a",))
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document, query=query))
+    assert response.status == 400 and refusal_code(response) == gateway.CODE_MALFORMED
+    assert world.pods[0].seen == [] and len(world.pods[0].middleware.seen) == 0
+    # A plain request keeps its query string, as today.
+    plain = run(
+        s.call_asgi(
+            world.pods[0].app,
+            headers={"content-type": "application/json", "authorization": f"Bearer {s.API_KEY}"},
+            body=json.dumps(CHAT).encode(),
+            query=query,
+        )
+    )
+    assert plain.status == 200 and len(world.pods[0].seen) == 1
+
+
+@pytest.mark.parametrize("offset", [-gateway.MAX_SKEW_S - 1, gateway.MAX_SKEW_S + 1])
+def test_a_request_outside_the_time_window_is_refused_with_the_server_time(offset):
+    world = World(("pod-a",))
+    document, _ = world.seal(CHAT, 0, ts=NOW + offset)
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    assert response.status == 400 and refusal_code(response) == gateway.CODE_STALE
+    assert response.json()["server_time"] == str(int(NOW))
+    assert world.pods[0].seen == []
+
+
+@pytest.mark.parametrize("offset", [-gateway.MAX_SKEW_S, 0, gateway.MAX_SKEW_S])
+def test_a_request_inside_the_time_window_is_accepted(offset):
+    world = World(("pod-a",))
+    document, _ = world.seal(CHAT, 0, ts=NOW + offset)
+    assert run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document)).status == 200
+
+
+def _document(**changes: Any) -> bytes:
+    base = {"v": s.VERSION, "ts": str(int(NOW)), "recipients": [{"kid": "ab" * 32, "wk": s.b64u(bytes(80))}], "ct": s.b64u(bytes(64))}
+    base.update(changes)
+    return json.dumps({key: value for key, value in base.items() if value is not ...}).encode()
+
+
+MALFORMED = {
+    "not JSON": b"\x00\x01 not json",
+    "an array": b"[]",
+    "no version": _document(v=...),
+    "an extra member": _document(extra="x"),
+    "no ciphertext": _document(ct=...),
+    "a number as time": _document(ts=int(NOW)),
+    "a signed time": _document(ts="-5"),
+    "a time with a leading zero": _document(ts="0123"),
+    "no recipient": _document(recipients=[]),
+    "seventeen recipients": _document(recipients=[{"kid": f"{i:064x}", "wk": s.b64u(bytes(80))} for i in range(17)]),
+    "a recipient with an extra member": _document(recipients=[{"kid": "ab" * 32, "wk": s.b64u(bytes(80)), "x": "y"}]),
+    "an upper-case key id": _document(recipients=[{"kid": "AB" * 32, "wk": s.b64u(bytes(80))}]),
+    "a short key id": _document(recipients=[{"kid": "ab" * 31, "wk": s.b64u(bytes(80))}]),
+    "the same key id twice": _document(recipients=[{"kid": "ab" * 32, "wk": s.b64u(bytes(80))}] * 2),
+    "a wrapped key of the wrong length": _document(recipients=[{"kid": "ab" * 32, "wk": s.b64u(bytes(79))}]),
+    "padded base64": _document(ct=s.b64u(bytes(64)) + "=="),
+    "standard base64": _document(ct="+/+/" * 16),
+    "a ciphertext shorter than a tag": _document(ct=s.b64u(bytes(16))),
+    "a ciphertext that is not text": _document(ct=7),
+}
+
+
+@pytest.mark.parametrize("name", sorted(MALFORMED))
+def test_a_document_that_is_not_the_format_is_refused(name):
+    world = World(("pod-a",))
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=MALFORMED[name]))
+    assert response.status == 400 and refusal_code(response) == gateway.CODE_MALFORMED
+    assert world.pods[0].seen == []
+
+
+def test_another_version_is_named_as_such():
+    world = World(("pod-a",))
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=_document(v="kubetee-e2ee/2")))
+    assert response.status == 400 and refusal_code(response) == gateway.CODE_VERSION
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/v1/embeddings"), ("POST", "/chat/completions"), ("POST", "/v1/responses"), ("PUT", s.PATH), ("POST", "/key/generate")],
+)
+def test_an_encrypted_request_on_another_route_is_refused(method, path):
+    world = World(("pod-a",))
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(world.pods[0].app, method=method, path=path, headers=s.e2ee_headers(), body=document))
+    assert response.status == 415 and refusal_code(response) == gateway.CODE_ROUTE
+    assert world.pods[0].seen == []
+
+
+def test_a_compressed_document_is_refused():
+    world = World(("pod-a",))
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(**{"content-encoding": "gzip"}), body=document))
+    assert refusal_code(response) == gateway.CODE_MALFORMED
+
+
+def test_a_document_over_the_size_limit_is_refused_before_and_while_it_is_read():
+    key = gateway.PodKey.from_private(X25519PrivateKey.generate())
+    reached: list[int] = []
+
+    async def application(scope, receive, send):
+        reached.append(1)
+
+    middleware = gateway.ClientE2EEMiddleware(application, key=lambda: key, clock=Clock(), max_envelope=1000)
+    declared = run(s.call_asgi(middleware, headers=s.e2ee_headers(**{"content-length": "1001"}), body=b"{}"))
+    streamed = run(s.call_asgi(middleware, headers=s.e2ee_headers(), body_chunks=[b"x" * 600, b"x" * 600]))
+    for response in (declared, streamed):
+        assert response.status == 413 and refusal_code(response) == gateway.CODE_TOO_LARGE
+    assert reached == []
+
+
+def test_a_document_sent_in_pieces_is_read_whole():
+    world = World(("pod-a",))
+    document, content_key = world.seal(CHAT, 0)
+    pieces = [document[i : i + 97] for i in range(0, len(document), 97)]
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body_chunks=pieces))
+    assert s.open_json_response(response.body, content_key)[0]["status"] == 200
+
+
+def test_every_refusal_is_fixed_text():
+    for code, (status, text) in gateway.REFUSALS.items():
+        assert code.startswith("kubetee_e2ee_") and 400 <= status < 500 and "{" not in text and "%" not in text
+
+
+# --- a key that is not in the attested keyset ----------------------------------------------------------
+
+
+def _envelope(world: World, index: int, nonce: str) -> dict[str, Any]:
+    return run(world.pods[index].attest(nonce, e2ee=True))
+
+
+def test_the_client_accepts_the_key_of_a_true_envelope():
+    world = World()
+    nonce = s.random_nonce()
+    kid, _ = s.verify_envelope(_envelope(world, 0, nonce), nonce, world.root.public)
+    assert kid == world.pods[0].key.kid
+
+
+def _swap_key(envelope: dict[str, Any]) -> None:
+    attacker = gateway.PodKey.from_private(X25519PrivateKey.generate())
+    envelope["keyset"]["e2ee_keys"] = [attacker.keyset_entry(s.DOMAIN)]
+
+
+def _swap_key_and_digest(envelope: dict[str, Any]) -> None:
+    _swap_key(envelope)
+    digest = "sha256:" + __import__("hashlib").sha256(s.jcs(envelope["keyset"]).encode()).hexdigest()
+    envelope["bindings"]["keyset_digest"] = digest
+    statement = json.loads(envelope["bindings"]["report_data_statement"])
+    statement["keyset_digest"] = digest
+    statement["context"] = statement["context"].rsplit("/", 1)[0] + "/" + digest
+    envelope["bindings"]["report_data_statement"] = json.dumps(statement)
+
+
+def _swap_key_keep_key_id(envelope: dict[str, Any]) -> None:
+    attacker = gateway.PodKey.from_private(X25519PrivateKey.generate())
+    envelope["keyset"]["e2ee_keys"][0]["pkix_pubkey_b64url"] = s.b64u(attacker.spki)
+
+
+FORGERIES = {
+    "the key swapped in the keyset": (_swap_key, "keyset is not the one the report commits"),
+    "the key swapped and the digest recomputed": (_swap_key_and_digest, "report data is not the binding"),
+    "the key swapped under the same key id": (_swap_key_keep_key_id, "keyset is not the one the report commits"),
+    "the key removed": (lambda e: e["keyset"].__setitem__("e2ee_keys", []), "keyset is not the one the report commits"),
+    "the evidence removed": (lambda e: e.pop("evidence"), "not complete"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(FORGERIES))
+def test_the_client_refuses_a_key_that_the_report_does_not_commit(name):
+    world = World()
+    nonce = s.random_nonce()
+    envelope = _envelope(world, 0, nonce)
+    change, reason = FORGERIES[name]
+    change(envelope)
+    with pytest.raises(s.ClientRefusal, match=reason):
+        s.verify_envelope(envelope, nonce, world.root.public)
+
+
+def test_the_client_refuses_an_envelope_made_for_another_nonce():
+    world = World()
+    with pytest.raises(s.ClientRefusal, match="not bound to this client's nonce"):
+        s.verify_envelope(_envelope(world, 0, s.random_nonce()), s.random_nonce(), world.root.public)
+
+
+def test_the_client_refuses_an_envelope_signed_by_another_root():
+    """An application in the middle that makes its own key and its own 'attestation' gets nowhere."""
+    world, attacker = World(), World()
+    nonce = s.random_nonce()
+    with pytest.raises(s.ClientRefusal, match="not signed by the hardware root"):
+        s.verify_envelope(_envelope(attacker, 0, nonce), nonce, world.root.public)
+
+
+def test_the_client_refuses_a_key_listed_for_another_gateway_name():
+    """A true envelope of another deployment the same hardware root signs is not this gateway's key."""
+    world = World()
+    nonce = s.random_nonce()
+    with pytest.raises(s.ClientRefusal, match="another gateway name"):
+        s.verify_envelope(_envelope(world, 0, nonce), nonce, world.root.public, "other-gateway.example")
+
+
+def test_the_key_id_beside_the_records_is_only_a_hint():
+    """The header and the outer ``kid`` can be changed on the path; the client uses the one in the meta record."""
+    world = World()
+    document, content_key = world.seal(CHAT, 0)
+    raw = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    forged = _altered(raw.body, lambda d: d.__setitem__("kid", "ff" * 32))
+    meta, _, kid = s.open_json_response(forged, content_key)
+    assert kid == meta["kid"] == world.pods[0].key.kid
+
+    async def scenario():
+        async with world.http() as http:
+            client = world.client(http)
+            world.lb.script.extend([0, 0])
+            return await client.chat(CHAT)
+
+    assert run(scenario()).opened.kid == world.pods[0].key.kid
+
+
+def test_the_client_refuses_an_envelope_without_the_key():
+    world = World()
+    nonce = s.random_nonce()
+    with pytest.raises(s.ClientRefusal, match="lists no client E2EE key"):
+        s.verify_envelope(run(world.pods[0].attest(nonce, e2ee=False)), nonce, world.root.public)
+
+
+def test_an_application_in_the_middle_cannot_make_the_client_encrypt_to_its_key():
+    """It answers the miss itself, with an envelope for its own key: the client stops, and has sent it nothing readable."""
+    world, attacker = World(), World()
+    sent: list[bytes] = []
+
+    async def middle(scope, receive, send):
+        if scope["path"] == s.PATH:
+            body = (await receive())["body"]
+            sent.append(body)
+            headers = {bytes(k).decode(): bytes(v).decode() for k, v in scope["headers"]}
+            envelope = await attacker.pods[0].attest(headers["x-kubetee-e2ee-nonce"], e2ee=True)
+            answer = json.dumps({"error": {"code": gateway.CODE_KEY_UNKNOWN}, "attestation": envelope}).encode()
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 409,
+                    "headers": [(b"content-type", b"application/json"), (b"x-kubetee-e2ee-error", gateway.CODE_KEY_UNKNOWN.encode())],
+                }
+            )
+            await send({"type": "http.response.body", "body": answer})
+            return
+        await world.lb(scope, receive, send)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=middle), base_url="http://app.test") as http:
+            client = world.client(http)
+            with pytest.raises(s.ClientRefusal, match="not signed by the hardware root"):
+                await client.chat(CHAT)
+            return client
+
+    client = run(scenario())
+    assert attacker.pods[0].key.kid not in client.keys
+    assert len(sent) == 1
+    assert {entry["kid"] for entry in json.loads(sent[0])["recipients"]} <= {pod.key.kid for pod in world.pods}
+
+
+# --- an answer that was altered on the way back ------------------------------------------------------------
+
+
+def _stream_events(world: World) -> tuple[list[bytes], bytes]:
+    document, content_key = world.seal({**CHAT, "stream": True}, 0)
+    raw = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    return [block + b"\n\n" for block in raw.body.split(b"\n\n") if block], content_key
+
+
+def test_the_client_refuses_a_stream_that_was_cut_reordered_or_repeated():
+    world = World(("pod-a",))
+    events, content_key = _stream_events(world)
+    assert len(events) >= 6
+    s.open_stream_response(b"".join(events), content_key)
+    for name, altered in {
+        "cut before the end": events[:-1],
+        "cut to the start": events[:1],
+        "an event dropped": events[:2] + events[3:],
+        "two events swapped": events[:2] + [events[3], events[2]] + events[4:],
+        "an event repeated": events[:3] + [events[2]] + events[3:],
+        "the end marked on a middle event": events[:2] + [events[2].replace(b'"t":"data"', b'"t":"end"')],
+        "an event after the end": events + [events[2]],
+        "no start": events[1:],
+    }.items():
+        with pytest.raises(s.ClientRefusal):
+            s.open_stream_response(b"".join(altered), content_key)
+            pytest.fail(name)
+
+
+def test_the_client_refuses_an_answer_under_another_content_key_or_with_a_flipped_bit():
+    world = World(("pod-a",))
+    document, content_key = world.seal(CHAT, 0)
+    other_document, other_key = world.seal(CHAT, 0)
+    raw = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
+    other = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=other_document))
+    with pytest.raises(s.ClientRefusal):
+        s.open_json_response(raw.body, other_key)  # the answer to one request does not open with another's key
+    for member in ("meta", "data", "salt"):
+        with pytest.raises(s.ClientRefusal):
+            s.open_json_response(_altered(raw.body, lambda d, m=member: d.__setitem__(m, _flip(d[m]))), content_key)
+    # The headers of one answer cannot be put on the body of another.
+    with pytest.raises(s.ClientRefusal):
+        s.open_json_response(_altered(raw.body, lambda d: d.__setitem__("meta", other.json()["meta"])), content_key)
+
+
+def test_an_application_that_dies_in_the_middle_of_a_stream_leaves_a_stream_the_client_refuses():
+    world = World(("pod-a",))
+    world.pods[0].cut_stream_after = 2
+    document, content_key = world.seal({**CHAT, "stream": True}, 0)
+    raw = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document, crash_ok=True))
+    assert raw.status == 200 and b'"t":"end"' not in raw.body
+    with pytest.raises(s.ClientRefusal, match="was cut"):
+        s.open_stream_response(raw.body, content_key)
+
+
+def test_nothing_but_a_start_and_body_chunks_leaves_an_encrypted_request():
+    key = gateway.PodKey.from_private(X25519PrivateKey.generate())
+
+    async def application(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.pathsend", "path": "/etc/hostname"})
+
+    middleware = gateway.ClientE2EEMiddleware(application, key=lambda: key, clock=Clock())
+    document, _ = s.seal_request(b"{}", {key.kid: key.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(NOW)))
+    with pytest.raises(RuntimeError, match="a start and body chunks only"):
+        run(s.call_asgi(middleware, headers=s.e2ee_headers(), body=document))
+
+
+# --- logs -----------------------------------------------------------------------------------------------
+
+
+def test_logs_hold_no_plaintext_no_key_and_no_nonce(caplog):
+    world = World()
+    caplog.set_level(logging.DEBUG)
+    nonce = s.random_nonce()
+    document, content_key = world.seal({**CHAT, "model": "boom"}, 0)
+    run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(nonce), body=document))
+    run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(nonce), body=document))  # a replay
+    run(s.call_asgi(world.pods[1].app, headers=s.e2ee_headers(nonce), body=document))  # a miss
+    run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(nonce), body=_altered(document, ALTERATIONS["the time"])))
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    refusals = [record.getMessage() for record in caplog.records if "kubetee_client_e2ee" in record.getMessage()]
+    assert refusals == [
+        f"kubetee_client_e2ee refused code={code}"
+        for code in (gateway.CODE_REPLAY, gateway.CODE_KEY_UNKNOWN, gateway.CODE_DECRYPT)
+    ]
+    private = world.pods[0].key.private.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    for secret in ("4711", "secret plan", content_key.hex(), s.b64u(content_key), nonce, private.hex(), s.b64u(private)):
+        assert secret not in text
+
+
+# --- small parts ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("size", [0, 1, 254, 255, 256, 257, 511, 512, 1000])
+def test_padding_fills_to_the_block_and_comes_off_again(size):
+    content = os.urandom(size)
+    padded = gateway.pad(content)
+    assert len(padded) % gateway.PAD_BLOCK == 0 and 0 < len(padded) - size <= gateway.PAD_BLOCK
+    assert gateway.unpad(padded) == content == s.unpad(padded)
+    assert gateway.unpad(s.pad(content, 64)) == content  # a client may pad to another block
+
+
+@pytest.mark.parametrize("padded", [b"", b"\x00" * 16, b"abc", b"abc\x81\x00"])
+def test_a_plaintext_without_the_padding_mark_is_refused(padded):
+    with pytest.raises(gateway.E2EEError, match=gateway.CODE_DECRYPT):
+        gateway.unpad(padded)
+
+
+def test_content_that_ends_in_zero_bytes_survives_padding():
+    content = b"abc\x00\x00\x80\x00"
+    assert gateway.unpad(gateway.pad(content)) == content
+
+
+def test_a_record_is_sealed_once_per_number_and_never_after_the_final_one():
+    sealer = gateway.ResponseSealer(bytes(32), bytes(32))
+    records = [sealer.record(b"same"), sealer.record(b"same"), sealer.record(b"same", final=True)]
+    assert len(set(records)) == 3  # same content, three nonces
+    with pytest.raises(RuntimeError, match="final record"):
+        sealer.record(b"more")
+    nonces = {gateway.record_nonce(bytes(12), seq) for seq in range(1000)}
+    assert len(nonces) == 1000
+
+
+def test_seen_requests_expire_with_their_window_and_stay_bounded():
+    seen = gateway.SeenRequests(capacity=3)
+    assert seen.add(b"a", 100, now=10) and not seen.add(b"a", 100, now=50)
+    assert seen.add(b"a", 300, now=100)  # its window passed: the id is free again
+    assert seen.add(b"b", 100, now=100) and seen.add(b"c", 400, now=100)  # b is already stale at 100
+    assert seen.add(b"d", 400, now=120) and len(seen) == 3  # the stale one made room
+    assert not seen.add(b"a", 300, now=120) and not seen.add(b"c", 400, now=120)
+    assert seen.add(b"e", 400, now=120) and len(seen) == 3  # full of live ids: the oldest went
+
+
+def test_a_full_record_is_read_through_at_most_once_a_second():
+    """Anyone can seal a document: a flood must not make every request read the whole record."""
+
+    class Counting(dict):
+        reads = 0
+
+        def items(self):
+            type(self).reads += 1
+            return super().items()
+
+    seen = gateway.SeenRequests(capacity=50)
+    assert isinstance(seen._seen, dict)
+    for index in range(50):
+        assert seen.add(index.to_bytes(4, "big"), 1000, now=10.0)
+    before = len(seen)
+    for index in range(50, 5050):
+        assert seen.add(index.to_bytes(4, "big"), 1000, now=10.0 + (index - 50) / 5000)  # one second of flood
+    assert len(seen) == before == 50
+    assert not seen.add((5049).to_bytes(4, "big"), 1000, now=11.0)  # the newest are still there
+    assert seen._purged_at <= 11.0 and seen.add(b"late", 1000, now=11.5)
+
+
+def test_the_key_file_is_private_new_on_every_start_and_read_strictly(tmp_path):
+    path = tmp_path / "client-e2ee.key"
+    first = gateway.generate_key_file(str(path))
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and path.stat().st_size == 32
+    assert gateway.read_key_file(str(path)).kid == first.kid
+    second = gateway.generate_key_file(str(path))
+    assert second.kid != first.kid and gateway.read_key_file(str(path)).kid == second.kid
+
+    path.chmod(0o640)
+    with pytest.raises(RuntimeError, match="mode 0600"):
+        gateway.read_key_file(str(path))
+    path.chmod(0o600)
+    path.write_bytes(b"x" * 31)
+    with pytest.raises(RuntimeError, match="exactly 32 bytes"):
+        gateway.read_key_file(str(path))
+    path.write_bytes(b"x" * 33)
+    with pytest.raises(RuntimeError, match="exactly 32 bytes"):
+        gateway.read_key_file(str(path))
+
+    target = tmp_path / "elsewhere"
+    target.write_bytes(os.urandom(32))
+    target.chmod(0o600)
+    link = tmp_path / "link.key"
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        gateway.read_key_file(str(link))
+    gateway.generate_key_file(str(link))  # a link in the way is replaced, never followed
+    assert not link.is_symlink() and target.read_bytes() != link.read_bytes()
+
+
+def test_the_key_file_sits_beside_the_tls_key_unless_told_otherwise():
+    assert gateway.key_file({}) == "/etc/tls/client-e2ee.key"
+    assert gateway.key_file({"KUBETEE_TLS_DIR": "/run/tls"}) == "/run/tls/client-e2ee.key"
+    assert gateway.key_file({"KUBETEE_TLS_DIR": "/run/tls", gateway.KEY_FILE_ENV: "/run/k/e2ee"}) == "/run/k/e2ee"
+
+
+def test_the_keyset_entry_is_strings_with_the_two_fields_every_entry_has():
+    key = gateway.PodKey.from_private(X25519PrivateKey.generate())
+    entry = key.keyset_entry(s.DOMAIN)
+    assert all(isinstance(name, str) and isinstance(value, str) for name, value in entry.items())
+    assert entry["domain"] == s.DOMAIN and entry["spki_sha256"] == key.kid == s.kid_of(key.spki[12:])
+    assert entry["purpose"] == s.VERSION and entry["suite"] == s.SUITE and entry["key_type"] == "x25519"
+    assert key.spki[:12] == s.SPKI_PREFIX and s.unb64u(entry["pkix_pubkey_b64url"]) == key.spki
+    keyset = s.kubetee_binding.keyset_with_e2ee({"e2ee_keys": (), "subject": "x"}, entry)
+    assert keyset["e2ee_keys"] == (entry,) and s.kubetee_binding.keyset_digest(keyset).startswith("sha256:")
+    for broken in ({**entry, "domain": ""}, {k: v for k, v in entry.items() if k != "spki_sha256"}):
+        with pytest.raises(ValueError):
+            s.kubetee_binding.keyset_with_e2ee({}, broken)
+    with pytest.raises(TypeError):
+        s.kubetee_binding.keyset_with_e2ee({}, {**entry, "bits": 255})
+
+
+def test_main_makes_the_key_only_when_the_feature_is_on(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "client-e2ee.key"
+    monkeypatch.setenv(gateway.KEY_FILE_ENV, str(path))
+    monkeypatch.delenv(gateway.MODE_ENV, raising=False)
+    assert gateway.main() == 0 and not path.exists()
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    assert gateway.main() == 0
+    key = gateway.read_key_file(str(path))
+    out = capsys.readouterr().out
+    assert out == f"kubetee: client E2EE key made in the guest, key id {key.kid}\n"
+    private = key.private.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    assert private.hex() not in out
+    monkeypatch.setenv(gateway.MODE_ENV, "yes")
+    with pytest.raises(RuntimeError, match="must be on or off"):
+        gateway.main()
+
+
+def test_the_start_self_test_passes():
+    gateway.self_test()
+
+
+# --- the independent client against the standard ---------------------------------------------------------------
+
+
+def test_the_test_client_hpke_reproduces_rfc_9180_a_1_1():
+    """RFC 9180 appendix A.1.1 (X25519, HKDF-SHA256, AES-128-GCM), base mode, first encryption."""
+    sealed = s.hpke_seal(
+        bytes.fromhex("3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d"),
+        bytes.fromhex("4f6465206f6e2061204772656369616e2055726e"),
+        bytes.fromhex("4265617574792069732074727574682c20747275746820626561757479"),
+        ephemeral=bytes.fromhex("52c4a758a802cd8b936eceea314432798d5baf2d7e9235dc084ab1b9cfa2f736"),
+        aad=bytes.fromhex("436f756e742d30"),
+        aead_id=s.AEAD_AES_128_GCM,
+    )
+    assert sealed[:32].hex() == "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431"
+    assert sealed[32:].hex() == (
+        "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a"
+    )
+
+
+def test_the_gateway_and_the_test_client_wrap_keys_the_same_way():
+    """Each side opens the other's: the gateway uses the library's HPKE, the client its own."""
+    key = gateway.PodKey.from_private(X25519PrivateKey.generate())
+    public = key.spki[len(s.SPKI_PREFIX) :]
+    document, content_key = s.seal_request(b'{"a":1}', {key.kid: public}, ts=str(int(NOW)))
+    assert gateway.open_request(document, key, method="POST", path=s.PATH, now=NOW).content_key == content_key
+    theirs = gateway.seal_request(
+        b'{"a":1}', {key.kid: key.private.public_key()}, method="POST", path=s.PATH, ts=str(int(NOW)), content_key=content_key
+    )
+    mine = json.loads(document)
+    assert json.loads(theirs)["ct"] == mine["ct"]  # same content key, same time: the same body ciphertext
+    assert gateway.open_request(theirs, key, method="POST", path=s.PATH, now=NOW).plaintext == b'{"a":1}'
+
+
+# --- the published vector ----------------------------------------------------------------------------------------
+
+
+def _vector() -> dict[str, Any]:
+    return json.loads((s.FIXTURES / "vector.json").read_text())
+
+
+def test_the_vector_file_is_what_the_code_makes():
+    assert run(s.build_vector()) == _vector()
+
+
+def test_the_gateway_opens_the_vector_request_and_makes_the_vector_answers():
+    vector = _vector()
+    key = gateway.PodKey.from_raw(bytes.fromhex(vector["pod_private_key"]))
+    assert key.kid == vector["kid"] and s.b64u(key.spki[12:]) == vector["pod_public_key"]
+    opened = gateway.open_request(vector["request_document"].encode(), key, method="POST", path=s.PATH, now=float(vector["ts"]))
+    assert opened.plaintext.decode() == vector["request_plaintext"]
+    assert opened.content_key.hex() == vector["content_key"] and opened.request_id.hex() == vector["request_id"]
+    meta, body, kid = s.open_json_response(json.dumps(vector["response_document"]).encode(), opened.content_key)
+    assert (meta["status"], meta["headers"], body.decode(), kid) == (
+        vector["response_status"],
+        vector["response_headers"],
+        vector["response_body"],
+        vector["kid"],
+    )
+    _, stream, _ = s.open_stream_response(vector["response_stream"].encode(), bytes.fromhex(vector["stream_content_key"]))
+    assert stream.decode() == vector["stream_body"]
+
+
+def test_the_wire_format_document_quotes_the_vector():
+    text = (OVERLAY / "CLIENT-E2EE.md").read_text()
+    vector = _vector()
+    for name in ("pod_private_key", "pod_public_key", "kid", "ephemeral_private_key", "content_key", "wrapped_key",
+                 "request_key", "request_iv", "request_id", "salt", "response_key", "response_iv", "request_document"):
+        assert vector[name] in text, name
+    assert json.dumps(vector["response_document"], separators=(",", ":")) in text
+
+
+# --- WebCrypto, under Node -----------------------------------------------------------------------------------------
+
+
+def _node() -> str:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    major = int(subprocess.run([node, "--version"], capture_output=True, text=True, check=True).stdout.lstrip("v").split(".")[0])
+    if major < 20:
+        pytest.skip("the WebCrypto client needs Node 20 or later")
+    return node
+
+
+def _run_node(document: dict[str, Any]) -> dict[str, Any]:
+    result = subprocess.run(
+        [_node(), str(s.WEBCRYPTO_CLIENT)], input=json.dumps(document), capture_output=True, text=True, timeout=120, check=False
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+    output = json.loads(result.stdout)
+    assert "failed" not in output, output
+    return output
+
+
+def test_the_webcrypto_client_reproduces_the_vector_byte_for_byte():
+    vector = _vector()
+    output = _run_node({"mode": "vectors", "vector": vector})
+    assert output == {
+        "kid": vector["kid"],
+        "request_document": vector["request_document"],
+        "response_status": vector["response_status"],
+        "response_headers": vector["response_headers"],
+        "response_body": vector["response_body"],
+        "stream_body": vector["stream_body"],
+    }
+
+
+class _Server:
+    """The load balancer on a real socket, for a client that speaks HTTP."""
+
+    def __init__(self, app: Any) -> None:
+        import uvicorn
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        self.port = sock.getsockname()[1]
+        self._sock = sock
+        self._server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off", http="h11"))
+        self._thread = threading.Thread(target=self._server.run, kwargs={"sockets": [sock]}, daemon=True)
+
+    def __enter__(self) -> str:
+        self._thread.start()
+        deadline = time.time() + 30
+        while not self._server.started:
+            assert time.time() < deadline, "the test server did not start"
+            time.sleep(0.02)
+        return f"http://127.0.0.1:{self.port}"
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.should_exit = True
+        self._thread.join(timeout=30)
+        self._sock.close()
+
+
+def _real_time_world() -> World:
+    world = World()
+    world.clock = time.time  # the Node client reads the real clock
+    for pod in world.pods:
+        pod.clock = time.time
+        pod.middleware.clock = time.time
+    return world
+
+
+def test_the_webcrypto_client_does_full_round_trips_through_three_pods():
+    _node()
+    world = _real_time_world()
+    world.lb.script.extend([0, 1, 2, 2, 0, 1, 2])  # key from a; b misses, c misses, c answers; then a, b, c
+    requests = [
+        {"payload": CHAT, "headers": {"x-kubetee-proof": "1"}},
+        {"payload": {**CHAT, "stream": True}},
+        {"payload": {**CHAT, "model": "boom"}},
+        {"payload": {**CHAT, "stream": True, "messages": [{"role": "user", "content": "one two three four five six"}]}},
+    ]
+    with _Server(world.lb) as base:
+        output = _run_node(
+            {
+                "mode": "chat",
+                "base": base,
+                "root": s.b64u(world.root.public_raw),
+                "apiKey": s.API_KEY,
+                "domain": s.DOMAIN,
+                "requests": requests,
+            }
+        )
+    answer, stream, error, long_stream = output["results"]
+    kids = [pod.key.kid for pod in world.pods]
+    assert answer["attempts"] == 3 and answer["learned"] == kids and answer["kid"] == kids[2]
+    assert json.loads(answer["body"])["choices"][0]["message"]["content"] == "echo: the secret plan is 4711"
+    assert answer["sealedHeaders"]["x-kubetee-proof-digest"] == s.kubetee_proof.request_digest(MESSAGES, "m1")
+    assert answer["clearProofHeaders"] == [] and answer["modelGroup"] == "m1"
+    assert stream["attempts"] == 1 and stream["contentType"].startswith("text/event-stream")
+    assert stream["body"] == b"".join(s.chat_stream_chunks("m1", "echo: the secret plan is 4711".split(" "))).decode()
+    assert stream["pieces"] >= 7  # decrypted piece by piece as the events arrive, not once at the end
+    assert (error["status"], error["httpStatus"]) == (400, 400) and "backend said no" in error["body"]
+    assert "BadRequestError" not in error["body"]
+    assert long_stream["body"].endswith("data: [DONE]\n\n") and long_stream["attempts"] == 1
+    assert sorted(output["keys"]) == sorted(kids)
+    # The gateway application saw plaintext chats; the pods that missed saw nothing.
+    chats = [json.loads(seen["body"]) for pod in world.pods for seen in pod.seen if seen["path"] == s.PATH]
+    assert len(chats) == 4 and all(chat["messages"] for chat in chats)
+
+
+def test_the_webcrypto_client_learns_the_keys_of_replaced_pods():
+    _node()
+    world = _real_time_world()
+    for pod in world.pods:
+        pod.clock = time.time
+    with _Server(world.lb) as base:
+        document = {"mode": "chat", "base": base, "root": s.b64u(world.root.public_raw), "apiKey": s.API_KEY, "domain": s.DOMAIN}
+        # One Node process is one client: the pods are replaced between its requests by the first answer's side effect.
+        original = world.pods[0]._chat
+
+        async def replace_all_after_first(scope, receive, send):
+            await original(scope, receive, send)
+            if scope["path"] == s.PATH and not world.lb.pods[0].name.endswith("-new"):
+                for index in range(3):
+                    replaced = world.replace(index)
+                    replaced.clock = time.time
+                    replaced.middleware.clock = time.time
+
+        world.pods[0]._chat = replace_all_after_first
+        world.pods[0].middleware.inner = s.kubetee_error_text.ErrorTextMiddleware(replace_all_after_first)
+        world.lb.script.extend([0, 0])  # the key from pod a, the first chat to pod a
+        output = _run_node({**document, "requests": [{"payload": CHAT}] * 5})
+    results = output["results"]
+    assert all(result["status"] == 200 for result in results)
+    assert results[0]["attempts"] == 1
+    assert sum(result["attempts"] - 1 for result in results[1:]) == 3  # one miss per new pod
+    assert {pod.key.kid for pod in world.pods} <= set(output["keys"])
+
+
+def test_the_webcrypto_client_refuses_a_gateway_that_another_root_signed():
+    _node()
+    world, other = _real_time_world(), World()
+    with _Server(world.lb) as base:
+        output = _run_node(
+            {
+                "mode": "chat",
+                "base": base,
+                "root": s.b64u(other.root.public_raw),
+                "apiKey": s.API_KEY,
+                "domain": s.DOMAIN,
+                "requests": [{"payload": CHAT}],
+            }
+        )
+    assert output["results"] == [{"refused": "the report is not signed by the hardware root"}]
+    assert output["keys"] == [] and all(pod.seen[0]["path"] == "/v1/attestation" for pod in world.pods if pod.seen)
+
+
+def test_the_webcrypto_client_refuses_a_key_listed_for_another_gateway_name():
+    _node()
+    world = _real_time_world()
+    with _Server(world.lb) as base:
+        output = _run_node(
+            {
+                "mode": "chat",
+                "base": base,
+                "root": s.b64u(world.root.public_raw),
+                "apiKey": s.API_KEY,
+                "domain": "other-gateway.example",
+                "requests": [{"payload": CHAT}],
+            }
+        )
+    assert output["results"] == [{"refused": "the E2EE key is listed for another gateway name"}] and output["keys"] == []
+
+
+# --- on the application ----------------------------------------------------------------------------------------------
+
+
+class GammaHotkeyMiddleware:
+    """Stands where btauth/1 stands: it reads the bytes on the wire, then passes them on unchanged."""
+
+    wire: list[bytes] = []
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        message = await receive()
+        type(self).wire.append(message.get("body", b""))
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return message
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+def _application(seen: list[bytes]) -> FastAPI:
+    app = FastAPI()
+
+    @app.post(s.PATH)
+    async def chat(request: Request):
+        body = await request.body()
+        seen.append(body)
+        if json.loads(body).get("model") == "boom":
+            return JSONResponse({"error": {"message": "litellm.BadRequestError: OpenAIException - no", "code": "400"}}, 400)
+        return JSONResponse({"ok": True}, headers={"x-kubetee-proof-mode": "request-bound"})
+
+    return app
+
+
+@pytest.fixture
+def installed(monkeypatch, tmp_path):
+    """The feature on, a pod key made as the entrypoint makes it, the middlewares installed as on the gateway."""
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    monkeypatch.setenv(gateway.KEY_FILE_ENV, str(tmp_path / "client-e2ee.key"))
+    monkeypatch.setattr(gateway, "_POD_KEY", None)
+    assert gateway.main() == 0
+
+    async def attest(nonce: str):
+        # The size of a real envelope, and members an error cleaner might take for an error.
+        return {"nonce": nonce, "evidence": {"quote": "q" * 150_000}, "error": "none", "detail": {"message": "kept"}}
+
+    monkeypatch.setattr(gateway, "_attest", attest)
+    seen: list[bytes] = []
+    app = _application(seen)
+    s.kubetee_error_text.install(app)
+    assert gateway.install(app) is True
+    app.add_middleware(GammaHotkeyMiddleware)  # btauth/1 is added with add_middleware, after the others
+    GammaHotkeyMiddleware.wire = []
+    return app, seen
+
+
+def test_installed_it_sits_inside_btauth_and_the_error_text_middleware_and_the_start_check_says_so(installed):
+    app, _ = installed
+    assert gateway.install(app) is True  # twice is once
+    line = gateway.assert_installed(app)
+    assert line == f"client E2EE on, key {gateway.pod_key().kid}"
+    app.build_middleware_stack()
+    names = [middleware.cls.__name__ for middleware in app.user_middleware]
+    assert names == ["ErrorTextMiddleware", "GammaHotkeyMiddleware", "ClientE2EEMiddleware"]
+
+
+def test_installed_a_request_is_verified_on_its_wire_bytes_then_decrypted_and_answered_encrypted(installed):
+    app, seen = installed
+    key = gateway.pod_key()
+    public = {key.kid: key.spki[len(s.SPKI_PREFIX) :]}
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test") as http:
+            document, content_key = s.seal_request(json.dumps(CHAT).encode(), public, ts=str(int(time.time())))
+            ok = await http.post(s.PATH, content=document, headers=s.e2ee_headers())
+            bad_document, bad_key = s.seal_request(json.dumps({**CHAT, "model": "boom"}).encode(), public, ts=str(int(time.time())))
+            bad = await http.post(s.PATH, content=bad_document, headers=s.e2ee_headers())
+            plain = await http.post(s.PATH, json=CHAT)
+            stranger = gateway.PodKey.from_private(X25519PrivateKey.generate())
+            miss_document, _ = s.seal_request(b"{}", {stranger.kid: stranger.spki[12:]}, ts=str(int(time.time())))
+            miss = await http.post(s.PATH, content=miss_document, headers=s.e2ee_headers("ab" * 32))
+            return document, s.open_http_response(ok, content_key), s.open_http_response(bad, bad_key), plain, miss
+
+    document, ok, bad, plain, miss = run(scenario())
+    assert GammaHotkeyMiddleware.wire[0] == document  # btauth/1 saw the encrypted bytes
+    assert json.loads(seen[0]) == CHAT  # the route saw the chat
+    assert ok.status == 200 and json.loads(ok.body) == {"ok": True}
+    assert ok.sealed_headers == {"x-kubetee-proof-mode": "request-bound"}
+    assert ok.kid == key.kid
+    assert "x-kubetee-proof-mode" not in ok.clear_headers
+    assert bad.http_status == 400 and b"BadRequestError" not in bad.body and b"no" in bad.body
+    assert plain.status_code == 200 and plain.json() == {"ok": True} and plain.headers["x-kubetee-proof-mode"] == "request-bound"
+    # The refusal passes the outer error text middleware with its code and its attestation intact.
+    assert miss.status_code == 409 and miss.json()["error"]["code"] == gateway.CODE_KEY_UNKNOWN
+    assert miss.json()["attestation"] == {
+        "nonce": "ab" * 32,
+        "evidence": {"quote": "q" * 150_000},
+        "error": "none",
+        "detail": {"message": "kept"},
+    }
+    assert miss.json()["error"]["message"] == gateway.REFUSALS[gateway.CODE_KEY_UNKNOWN][1]
+    assert miss.headers["x-kubetee-e2ee-error"] == gateway.CODE_KEY_UNKNOWN
+
+
+def test_the_start_check_fails_without_the_key_out_of_order_or_twice(installed, monkeypatch, tmp_path):
+    from starlette.middleware import Middleware
+
+    app, _ = installed
+    gateway.assert_installed(app)
+    order = list(app.user_middleware)
+    by_name = {middleware.cls.__name__: middleware for middleware in order}
+    btauth, errors, e2ee = (by_name[name] for name in ("GammaHotkeyMiddleware", "ErrorTextMiddleware", "ClientE2EEMiddleware"))
+
+    for outermost_first, reason in (
+        ([e2ee, errors, btauth], "inside the error text middleware"),
+        ([btauth, e2ee, errors], "inside the error text middleware"),
+        ([errors, e2ee, btauth], "inside btauth/1"),
+        ([e2ee, btauth, errors], "inside the error text middleware"),
+    ):
+        app.user_middleware[:] = outermost_first
+        with pytest.raises(RuntimeError, match=reason):
+            gateway.assert_installed(app)
+    for accepted in ([btauth, errors, e2ee], [errors, btauth, e2ee]):
+        app.user_middleware[:] = accepted
+        gateway.assert_installed(app)
+    app.user_middleware[:] = [*order, Middleware(gateway.ClientE2EEMiddleware)]
+    with pytest.raises(RuntimeError, match="not installed"):
+        gateway.assert_installed(app)
+    app.user_middleware[:] = order
+    gateway.assert_installed(app)
+
+    monkeypatch.setattr(gateway, "_POD_KEY", None)
+    monkeypatch.setenv(gateway.KEY_FILE_ENV, str(tmp_path / "missing.key"))
+    with pytest.raises(OSError):
+        gateway.assert_installed(app)
+
+    bare = FastAPI()
+    with pytest.raises(RuntimeError, match="not installed"):
+        gateway.assert_installed(bare)
+
+
+def test_it_cannot_be_installed_on_an_application_that_has_started(monkeypatch):
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    app = FastAPI()
+    app.middleware_stack = app.build_middleware_stack()
+    with pytest.raises(RuntimeError, match="after the application has started"):
+        gateway.install(app)
+
+
+def test_install_on_import_installs_right_after_the_module_is_imported(monkeypatch, tmp_path):
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    package = tmp_path / "e2ee_probe_proxy.py"
+    package.write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    before = list(sys.meta_path)
+    try:
+        gateway.install_on_import("e2ee_probe_proxy")
+        gateway.install_on_import("e2ee_probe_proxy")
+        assert len(sys.meta_path) == len(before) + 1
+        import e2ee_probe_proxy
+
+        assert sys.meta_path == before
+        assert [m.cls for m in e2ee_probe_proxy.app.user_middleware] == [gateway.ClientE2EEMiddleware]
+        gateway.install_on_import("e2ee_probe_proxy")  # already imported: installed at once, and only once
+        assert len(e2ee_probe_proxy.app.user_middleware) == 1
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("e2ee_probe_proxy", None)
+
+
+# --- the attestation the gateway serves ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def attestation(monkeypatch, tmp_path):
+    """The real ``get_attestation_payload`` with the hardware call replaced, and a pod key in place."""
+    import kubetee_attestation as ka
+    import kubetee_ear
+
+    async def evidence(runtime_data: str) -> dict[str, str]:
+        return {"fake": "raw"}
+
+    monkeypatch.setattr(ka, "TEE_TYPE", "tdx")
+    monkeypatch.setattr(ka, "_pod_name", lambda: "pod-test")
+    monkeypatch.setattr(ka, "_aa_get_evidence", evidence)
+    monkeypatch.setattr(ka, "_hardware_evidence", lambda raw, report_data: {"quote": "QUOTE"})
+    monkeypatch.setattr(ka, "_read_tls_cert_pem", lambda: ka.kubetee_ephemeral.boot_key(ka._TLS_DOMAIN).cert_pem)
+    monkeypatch.setattr(kubetee_ear, "load_initdata_text", lambda: None)
+    monkeypatch.setattr(kubetee_ear, "load_cached_ear", lambda: None)
+    monkeypatch.setenv(gateway.KEY_FILE_ENV, str(tmp_path / "client-e2ee.key"))
+    monkeypatch.setattr(gateway, "_POD_KEY", None)
+    monkeypatch.delenv(gateway.MODE_ENV, raising=False)
+    return ka
+
+
+def test_the_default_attestation_is_the_same_with_the_feature_off_on_and_asked_while_off(attestation, monkeypatch):
+    ka = attestation
+    nonce = "ab" * 32
+
+    def envelope(**arguments: bool) -> dict[str, Any]:
+        payload = json.loads(json.dumps(run(ka.get_attestation_payload(nonce, **arguments))))
+        # The one member that differs between two calls: an ECDSA signature over the same report data.
+        assert payload["key_possession"].pop("signature_b64")
+        return payload
+
+    off = envelope()
+    asked_while_off = envelope(e2ee=True)
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    gateway.main()
+    on = envelope()
+    assert off == asked_while_off == on
+    assert off["keyset"]["e2ee_keys"] == [] and off["evidence"]["quote_report_data"]
+
+
+def test_asked_for_the_attestation_lists_the_pod_key_under_the_keyset_digest(attestation, monkeypatch):
+    ka = attestation
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    gateway.main()
+    nonce = "cd" * 32
+    plain = run(ka.get_attestation_payload(nonce))
+    asked = run(ka.get_attestation_payload(nonce, e2ee=True))
+    key = gateway.pod_key()
+    assert asked["keyset"]["e2ee_keys"] == (key.keyset_entry(ka._TLS_DOMAIN),)
+    assert {name: value for name, value in asked["keyset"].items() if name != "e2ee_keys"} == {
+        name: value for name, value in plain["keyset"].items() if name != "e2ee_keys"
+    }
+    digest = s.kubetee_binding.keyset_digest(asked["keyset"])
+    assert asked["bindings"]["keyset_digest"] == digest != plain["bindings"]["keyset_digest"]
+    statement = json.loads(asked["bindings"]["report_data_statement"])
+    assert statement["keyset_digest"] == digest and statement["context"].endswith("/" + digest) and statement["nonce"] == nonce
+    assert asked["evidence"]["quote_report_data"] != plain["evidence"]["quote_report_data"]
+    # The client's own check, apart from the signature of the hardware that this test does not have.
+    envelope = json.loads(json.dumps(asked))
+    root = s.TestRoot()
+    import base64
+
+    envelope["evidence"]["test_root_signature"] = base64.b64encode(
+        root.sign(base64.b64decode(envelope["evidence"]["quote_report_data"]))
+    ).decode()
+    kid, public = s.verify_envelope(envelope, nonce, root.public, ka._TLS_DOMAIN)
+    assert kid == key.kid and public == key.spki[12:]
+    with pytest.raises(s.ClientRefusal, match="another gateway name"):
+        s.verify_envelope(envelope, nonce, root.public, "other-" + ka._TLS_DOMAIN)
+
+
+def test_the_attestation_route_reads_e2ee_from_the_query_without_declaring_it(attestation, monkeypatch):
+    ka = attestation
+    import litellm.proxy.proxy_server as proxy_server
+
+    calls: list[tuple[str, bool]] = []
+
+    async def payload(nonce: str, *, e2ee: bool = False):
+        calls.append((nonce, e2ee))
+        return {"nonce": nonce, "e2ee": e2ee}
+
+    monkeypatch.setattr(ka, "get_attestation_payload", payload)
+    ka._mount_attestation_route()
+    route = next(route for route in proxy_server.app.routes if getattr(route, "path", None) == "/v1/attestation")
+    assert [parameter.name for parameter in route.dependant.query_params] == ["nonce"]
+
+    probe = FastAPI()
+    probe.add_api_route("/v1/attestation", route.endpoint, methods=["GET"])
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=probe), base_url="http://gateway.test") as http:
+            nonce = "ef" * 32
+            return [
+                (await http.get("/v1/attestation", params=params)).json()
+                for params in ({"nonce": nonce}, {"nonce": nonce, "e2ee": "1"}, {"nonce": nonce, "e2ee": "0"}, {"nonce": nonce, "e2ee": "true"})
+            ]
+
+    assert [answer["e2ee"] for answer in run(scenario())] == [False, True, False, False]

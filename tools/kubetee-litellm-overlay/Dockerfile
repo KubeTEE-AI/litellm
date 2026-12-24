@@ -219,6 +219,14 @@ COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 #   is imported; redpill_tee imports it for the Chutes image row contract. Always on, no package added.
 COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_image.py /app/.venv/lib/python3.13/site-packages/
 
+# kubetee_client_e2ee.py: KUBETEE_CLIENT_E2EE (off unless set to on). Client-to-gateway encryption for
+#   POST /v1/chat/completions (kubetee-e2ee/1, CLIENT-E2EE.md): a request that opts in with its content
+#   type is decrypted inside the gateway with a per-pod X25519 key made at container start, and its
+#   answer is encrypted back. The gateway then handles the plaintext as it does any request and sends it
+#   on to the model provider as before: this is not encryption to the model. No package is added: HPKE
+#   (X25519, HKDF-SHA256, AES-256-GCM) comes from the base's own cryptography.
+COPY --chmod=0644 kubetee_client_e2ee.py /app/.venv/lib/python3.13/site-packages/
+
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.
 ENTRYPOINT ["/app/docker/kubetee-entrypoint.sh"]

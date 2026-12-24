@@ -1,0 +1,511 @@
+# Client-to-gateway encryption (`kubetee-e2ee/1`)
+
+Module: `kubetee_client_e2ee.py`. Setting: `KUBETEE_CLIENT_E2EE=on` (unset or
+`off`: the feature is not installed and nothing below applies).
+
+## What this is, and what it is not
+
+A client that connects to the gateway itself needs none of this. Its TLS
+connection ends inside the gateway's TEE, on a key that the attestation binds.
+
+This format is for an application that stands between its users and the
+gateway: a server of its own that holds the API key and relays requests. That
+server can read everything it relays. With `kubetee-e2ee/1` the user's client
+(a browser, for example) encrypts the chat request to a key that exists only
+inside the gateway's TEE, and gets the answer encrypted back. The application in
+the middle relays ciphertext and adds its API key.
+
+**This is client-to-gateway encryption.** The gateway decrypts the request
+inside its TEE and handles it exactly like a plain request: authentication,
+budgets, the content filter on models that are not hosted in a TEE, usage and
+cost, the proof headers. It then sends the plaintext on to the model provider,
+over the same connection and with the same protection as for any other
+request. It is not encryption to the model, and nothing in this document says
+anything about what the model provider can read.
+
+## Summary
+
+| | |
+|---|---|
+| Route | `POST /v1/chat/completions`, non-streaming and streaming |
+| Opt-in | `Content-Type: application/kubetee-e2ee+json` on the request |
+| Gateway key | one X25519 key per gateway instance, made inside the guest at container start, listed in that instance's attestation |
+| Key wrap | HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256) `0x0020`, HKDF-SHA256 `0x0001`, AES-256-GCM `0x0002` |
+| Content | AES-256-GCM, keys from HKDF-SHA256 over a fresh 32-byte content key per request |
+| Suite name | `hpke-base-x25519-hkdf-sha256-aes-256-gcm` |
+| Browser | WebCrypto alone: `X25519`, `HKDF`, `HMAC` (SHA-256), `AES-GCM`. No library. |
+
+A request that does not carry the content type is passed on untouched, with the
+feature on or off.
+
+Notation: `||` is concatenation. `b64url` is base64url without padding
+(RFC 4648 section 5); the gateway refuses padding and the standard alphabet.
+`hex` is lower case. `HKDF(ikm, salt, info, L)` is HKDF-SHA256 extract then
+expand (RFC 5869). Text constants are ASCII without a terminator.
+
+## Gateway keys
+
+The gateway runs several instances behind one name. They share no key, and
+there is no key that an operator or a key broker gives them: **each instance
+makes its own X25519 key inside its guest when its container starts**, keeps it
+in guest memory, and loses it when the container stops. A client therefore
+holds a small set of keys, one per instance it has verified.
+
+A key is identified by its **key id**: the SHA-256, in hex, of the key's DER
+`SubjectPublicKeyInfo` (44 bytes: the 12 bytes `302a300506032b656e032100`
+followed by the 32-byte public key).
+
+### Getting a key: the attestation
+
+```
+GET /v1/attestation?nonce=<64 hex characters>&e2ee=1
+```
+
+The nonce is 32 random bytes the client makes for this call. The answer is the
+gateway's attestation envelope (`kubetee.attestation.v2`), from whichever
+instance received the call, with one entry in `keyset.e2ee_keys`:
+
+```json
+{
+  "domain": "<the gateway's name>",
+  "key_type": "x25519",
+  "pkix_pubkey_b64url": "<b64url of the 44-byte SubjectPublicKeyInfo>",
+  "purpose": "kubetee-e2ee/1",
+  "spki_sha256": "<the key id>",
+  "suite": "hpke-base-x25519-hkdf-sha256-aes-256-gcm"
+}
+```
+
+Without `e2ee=1` the envelope is byte for byte what it is today (`e2ee_keys` is
+empty), and so is its keyset digest.
+
+### What a client must check before it encrypts to a key
+
+The key is trustworthy only through the hardware report. This is the
+verification of the attestation envelope that every client of the gateway does
+(`kubetee-attestation-verifier` and the published reference values), **all of
+it**, followed by one more step for the key. In this order:
+
+1. The envelope's `nonce` is the nonce the client sent. `bindings.report_data_statement`
+   is a string that holds JSON: parse it; its `nonce` is the same nonce.
+2. `"sha256:" || hex(SHA-256(JCS(keyset)))` over the **served** `keyset` object
+   (RFC 8785; the keyset holds objects, arrays and strings only) equals
+   `bindings.keyset_digest` and the statement's `keyset_digest`, and the
+   statement's `context` ends with `"/" || keyset_digest`.
+3. The expected report data is
+   `SHA-384("kubetee.attestation.v2/ReportDataForKeyWithContext" || F(tls_spki) || F(nonce) || F(context)) || 16 zero bytes`,
+   where `F(x)` is the length of `x` as 8 big-endian bytes followed by `x`,
+   `tls_spki` is the b64url-decoded `keyset.phase6_key_attestation[0].pkix_pubkey_b64url`
+   (which equals the statement's `pkix_pubkey_b64url`), `nonce` is the 32 raw
+   nonce bytes and `context` is the statement's `context`. It must equal the
+   REPORT_DATA field **inside the hardware report** (`evidence.snp`);
+   `evidence.quote_report_data` (standard base64) is a copy for convenience and
+   proves nothing by itself.
+4. The hardware report verifies, with every check the gateway's attestation
+   requires and none left out:
+   - its signature and the vendor certificate chain up to the vendor root;
+   - the launch measurement and the guest policy, against the published
+     reference values;
+   - **the init data**: the digest of the served configuration document
+     (`evidence.vm_config.initdata_toml`), recomputed from the served bytes,
+     equals the HOST_DATA field of the report, and it is the document published
+     for the gateway release. The init data is what fixes the container image
+     and its settings. Without this check, a guest with the same firmware and
+     kernel that runs another program would pass, and that program could hold
+     the key.
+5. Only now read `keyset.e2ee_keys`: exactly one entry, with `purpose`
+   `kubetee-e2ee/1`, `key_type` `x25519`, the suite above,
+   `spki_sha256 == hex(SHA-256(SubjectPublicKeyInfo))`, and **`domain` equal to
+   the name of the gateway the client means to reach**. A browser cannot see
+   the TLS key of its connection, so the name in the attested entry is what
+   tells it that the key belongs to that gateway and not to another deployment
+   whose reports also verify.
+
+Steps 2 and 3 are what tie the key to the report: the key is inside the keyset,
+the keyset digest is inside the context, and the context is inside the report
+data that the hardware signs together with the client's own nonce. A key that
+arrives any other way (a list on a web page, a field the application in the
+middle adds, an envelope whose report does not verify) must not be used.
+
+### Several instances, and instances that are replaced
+
+A request names the key ids it is encrypted to. The instance that receives it
+may hold none of them: it is another instance than the one that gave the key,
+or the instance that gave the key was replaced. It then answers
+`409 kubetee_e2ee_key_unknown` and decrypts nothing.
+
+So that the client can go on without a second call, every encrypted request
+carries a new nonce:
+
+```
+X-KubeTEE-E2EE-Nonce: <64 hex characters>
+```
+
+and the 409 answer of the instance holds **its own** attestation envelope,
+bound to that nonce, with its key in `keyset.e2ee_keys`:
+
+```json
+{
+  "error": {"message": "...", "type": "kubetee_e2ee_error", "param": null, "code": "kubetee_e2ee_key_unknown"},
+  "attestation": { "...": "the envelope, as from GET /v1/attestation?nonce=<nonce>&e2ee=1" }
+}
+```
+
+The client checks that envelope as above, against the nonce it sent with that
+request, adds the key to its set, and sends the request again with a new
+content key, wrapped to every key it holds. With three instances a client
+reaches all of them after at most two such answers; after that a request costs
+one round trip wherever it lands. When instances are replaced, the client learns
+each new key the same way on the first request that reaches it.
+
+Without the nonce header (or when the instance cannot make its attestation) the
+answer carries `attestation_error` in place of `attestation`; the client then
+calls `GET /v1/attestation` itself.
+
+A client should keep at most 16 keys (the gateway refuses a request with more
+recipients) and drop the ones it has not seen answer for longest. The key id of
+the instance that answered is in the meta record of the response (see
+Response). The `kid` beside the records and the `X-KubeTEE-E2EE-Key-Id` header
+repeat it for the application in the middle; they are not authenticated, and a
+client does not act on them.
+
+Nothing here is authenticated by the API key: the 409 answer and the
+attestation route are answered before authentication, like
+`GET /v1/attestation` today.
+
+## Request
+
+```
+POST /v1/chat/completions
+Authorization: Bearer <API key>                (in clear; usually added by the application in the middle)
+Content-Type: application/kubetee-e2ee+json
+X-KubeTEE-E2EE-Nonce: <64 hex characters>      (recommended)
+
+{"v":"kubetee-e2ee/1","ts":"<time>","recipients":[{"kid":"<key id>","wk":"<b64url>"}],"ct":"<b64url>"}
+```
+
+The body is a JSON object with exactly these four members:
+
+| Member | Value |
+|---|---|
+| `v` | the string `kubetee-e2ee/1` |
+| `ts` | the client's time, Unix seconds, as a decimal string without sign or leading zero |
+| `recipients` | 1 to 16 objects with exactly `kid` (64 hex characters, no key id twice) and `wk` (b64url of 80 bytes) |
+| `ct` | b64url of the encrypted request |
+
+The body is sent as it is, without `Content-Encoding`, and is at most 64 MiB.
+
+**The URL has no query string.** On this route a query can name the model, so
+the gateway refuses an encrypted request that has one
+(`kubetee_e2ee_malformed`): nothing outside the ciphertext changes what the
+request asks for. The model is read from the encrypted body.
+
+To build it, the client:
+
+1. Makes the plaintext `P`: the chat request as JSON in UTF-8, exactly what it
+   would send in a plain call (`model`, `messages`, `stream`, tools, and so on).
+2. Makes a content key `K`: 32 new random bytes. **A new `K` for every request
+   document**, a second attempt included. `K` is never sent in clear and never
+   reused, because the request key and nonce below depend on `K` alone.
+3. For every gateway key it holds, with key id `kid` and public key `pk`:
+   `wk = enc || ct`, where `(enc, ct) = HPKE.SealBase(pkR = pk, info = "kubetee-e2ee/1 key " || kid, aad = "", pt = K)`.
+   `enc` is 32 bytes, `ct` is 48 bytes (`K` and the tag). Each recipient gets
+   its own HPKE encapsulation.
+4. Derives, with `Z` = 32 zero bytes:
+   - `request_key = HKDF(K, Z, "kubetee-e2ee/1 request key", 32)`
+   - `request_iv = HKDF(K, Z, "kubetee-e2ee/1 request iv", 12)`
+5. Pads `P` (see Padding) and encrypts:
+   `ct = AES-256-GCM(request_key, nonce = request_iv, aad = A, pad(P))`, tag
+   appended, with
+   `A = "kubetee-e2ee/1\nrequest\nPOST\n/v1/chat/completions\n" || ts`.
+
+The method, the path and the time are bound into the ciphertext: a request
+cannot be moved to another route, and its time cannot be changed.
+
+Members of `recipients` the receiving instance does not hold are ignored; it
+unwraps the one with its own key id.
+
+### What the gateway does with it
+
+It decrypts, and hands the application behind it a plain request: body `P`,
+`Content-Type: application/json`, the matching `Content-Length`, and every
+other request header as sent, except `Accept-Encoding` and the
+`X-KubeTEE-E2EE*` headers, which are removed. From there on nothing differs
+from a plain call.
+
+## Response
+
+The gateway chooses 32 random bytes per response, `salt`, and derives:
+
+- `response_key = HKDF(K, salt, "kubetee-e2ee/1 response key", 32)`
+- `response_iv = HKDF(K, salt, "kubetee-e2ee/1 response iv", 12)`
+
+The response is a sequence of **records**, numbered from 0. Record `i`:
+
+```
+record_i = AES-256-GCM(response_key,
+                       nonce = response_iv XOR (i as 12 big-endian bytes),
+                       aad   = "kubetee-e2ee/1\nresponse\n" || i || "\n" || ("final" | "more"),
+                       pad(content_i))            tag appended
+```
+
+`i` in the associated data is decimal without leading zeros. Exactly one record
+is `final`, and it is the last. Because `K` is new per request and `salt` is
+new per response, no key and nonce pair is ever used twice, and a response
+opens only with the `K` of its own request.
+
+Record 0 is the **meta** record, never final. Its content is JSON:
+
+```json
+{"status": 200, "content_type": "application/json", "headers": {"x-kubetee-proof-mode": "request-bound"}, "kid": "<key id>"}
+```
+
+`status` is the HTTP status, `content_type` the content type of the decrypted
+body, `headers` the response headers that are not sent in clear (see What
+stays in clear; names in lower case), and `kid` the key id of the instance that
+opened the request. The client takes these from the meta record, not from the
+HTTP response, and refuses an answer whose `kid` is not one of the keys it
+wrapped this request to.
+
+The records after it carry the body. Their contents, concatenated in order, are
+exactly the bytes the gateway would have sent as the body of a plain answer.
+
+Every answer of the application behind the encryption layer is encrypted this
+way, errors included (a wrong API key, a budget that is used up, a refused
+model, an error of the model provider). Such an answer has the real HTTP
+status, and its body is the usual error JSON, encrypted.
+
+Encrypted answers carry `X-KubeTEE-E2EE: kubetee-e2ee/1` and
+`X-KubeTEE-E2EE-Key-Id: <key id>`.
+
+### Not streaming
+
+```
+HTTP/1.1 200
+Content-Type: application/kubetee-e2ee+json
+X-KubeTEE-E2EE: kubetee-e2ee/1
+
+{"v":"kubetee-e2ee/1","kid":"<key id>","salt":"<b64url>","meta":"<b64url record 0>","data":"<b64url record 1>"}
+```
+
+Record 1 holds the whole body and is final.
+
+### Streaming
+
+When the decrypted answer is an event stream, the encrypted answer is one too
+(`Content-Type: text/event-stream`). Each event is one `data:` line with a JSON
+object, followed by an empty line:
+
+```
+data: {"t":"start","v":"kubetee-e2ee/1","kid":"<key id>","salt":"<b64url>","meta":"<b64url record 0>"}
+
+data: {"t":"data","d":"<b64url record 1>"}
+
+data: {"t":"data","d":"<b64url record 2>"}
+
+data: {"t":"end","d":"<b64url final record>"}
+```
+
+The first event is `start`. Each `data` event is the next record. The `end`
+event is the final record; its content is empty. The contents of the records
+after the meta record, concatenated, are the bytes of the plain event stream
+(`data: {...}\n\n` chunks and `data: [DONE]\n\n`), which the client then reads
+as it reads a plain stream. A record boundary is not an event boundary of the
+inner stream: the client decrypts each record as it arrives and feeds the bytes
+to its stream reader.
+
+### What a client must check on a response
+
+- Every record opens with the next number, starting at 0; an event or member it
+  does not expect, a record that does not open, or anything after the final
+  record means the answer was altered: discard all of it.
+- A stream that ends without its `end` event was cut: the client must treat the
+  answer as incomplete, whatever the inner stream said so far.
+- Anything that is not an encrypted answer that opens is **not authenticated**:
+  a refusal of the encryption layer (below), or an error from in front of it (a
+  load balancer, a size limit, an unexpected failure answered as a plain 500).
+  Anyone on the path can also make one up. A client treats it as a failed call
+  and shows nothing from it as the gateway's answer.
+- **A client never sends the request again in plain** because of such an
+  answer. An application in the middle that could trigger a plain retry by
+  forging `unsupported_version` would have the prompt.
+
+### Padding
+
+Every plaintext (the request, and every record content) is padded before
+encryption: the content, then one byte `0x80`, then zero bytes up to the next
+multiple of the block. The gateway uses a block of 256 bytes. To unpad, remove
+the trailing zero bytes and then the `0x80`; a plaintext without the `0x80` is
+refused. A client may pad its request to any block size (256 or more is
+recommended).
+
+Padding hides the exact length. It does not hide the size to within a block,
+the number of stream events, or their timing.
+
+## What stays in clear, and why
+
+| In clear | Why |
+|---|---|
+| Method and path | the route decides what the gateway does; both are bound into the ciphertext |
+| `Authorization` | the application in the middle adds it; the gateway authenticates and bills on it |
+| Other request headers | they are not part of the chat request; a client must not put secrets in them. The application in the middle can set them, and some change how the gateway handles the call (tags that choose among the instances of the named model, retries, timeouts). None can change the model or the content |
+| The four members of the request document (version, time, key ids, sizes) | needed to choose the key and to refuse old requests |
+| HTTP status | the application in the middle needs it to relay and retry; the client reads the status in the meta record |
+| Response headers for routing and billing: `x-litellm-call-id`, `x-litellm-model-group`, `x-litellm-model-id`, `x-litellm-version`, `x-litellm-response-cost*`, `x-litellm-key-*`, `x-litellm-attempted-*`, the three `x-litellm-*-duration-ms`, `x-ratelimit-*`, `retry-after` | the application in the middle bills its users and retries with them. This list is closed: a response header that is not on it is encrypted |
+| Timing, the padded sizes, the number of stream events | not hidden by any encryption of this kind |
+
+| Encrypted | |
+|---|---|
+| The whole request body | model name, messages, tools, parameters |
+| The whole response body, or every byte of the event stream | error bodies included |
+| Every other response header | in the meta record. That includes the `X-KubeTEE-Proof*` headers: their digests are hashes of the plaintext request and response without a secret, so someone who can guess a text could confirm the guess from them |
+
+The model group and the cost are in clear response headers, so the application
+in the middle learns which model a request used and, from the input and output
+cost and the public prices, its token counts. Padding does not hide what the
+cost shows. The application needs both to bill.
+
+## The signed proof (`X-KubeTEE-Proof`)
+
+A client asks for the proof as on a plain call, with the `X-KubeTEE-Proof`
+request header. The gateway computes it after decryption, on the plaintext:
+its request digest covers the chat request `P` and its response digest the
+plaintext answer, **exactly as for a plain call**, and it is signed the same
+way. The proof headers come back inside the meta record (`headers`), and a
+proof event of a stream is inside the encrypted stream. The proof says nothing
+about the encrypted form.
+
+## Refusals of the encryption layer
+
+These are the answers of the encryption layer itself. They are **not**
+encrypted and not authenticated: they are sent before a content key is known,
+or when it cannot be trusted. Each is JSON
+`{"error": {"message", "type": "kubetee_e2ee_error", "param": null, "code"}}`
+with a fixed text, the header `X-KubeTEE-E2EE-Error: <code>`, and never any
+text from the request. The object may carry more members (a `request_id`, for
+one); a client reads `code` and ignores what it does not know.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `kubetee_e2ee_malformed` | the body is not a document as specified, or the URL has a query string |
+| 400 | `kubetee_e2ee_unsupported_version` | `v` is another version |
+| 415 | `kubetee_e2ee_unsupported_route` | the content type on another route or method |
+| 413 | `kubetee_e2ee_too_large` | the document is over 64 MiB |
+| 400 | `kubetee_e2ee_stale` | `ts` is more than 300 s from the gateway's time; the answer has `server_time` (see Replay before using it) |
+| 409 | `kubetee_e2ee_key_unknown` | the instance holds none of the keys named; the answer has `attestation` or `attestation_error` |
+| 400 | `kubetee_e2ee_decrypt_failed` | the wrapped key or the ciphertext does not open (wrong key, altered document, wrong route or time) |
+| 400 | `kubetee_e2ee_replay` | the same request document was already received by this instance |
+
+## Replay
+
+A request is accepted when its `ts` is within 300 seconds of the gateway's
+time, and once: the instance remembers an identifier of each request it
+accepted (`HKDF(K, Z, "kubetee-e2ee/1 request id", 16)`) until its window has
+passed, and refuses the same document again with `kubetee_e2ee_replay`.
+
+The limits, stated plainly:
+
+- The record is per gateway process. Someone who holds a captured request
+  document **and** a valid API key can have each other instance run it once
+  more within the window. It costs the key's owner one more call. The answer is
+  encrypted under the original `K`, which the replayer does not have, so a
+  replay reveals nothing.
+- A document is remembered whatever its outcome, a refused API key included. A
+  client that sends again, for any reason, builds a new document with a new
+  `K`.
+- The record is bounded (100,000 requests per process). Anyone can seal a
+  document, so under a flood of them the oldest entries are dropped early, and
+  a dropped request could run once more within its window.
+- More than 300 seconds after its `ts`, a captured document is refused
+  everywhere.
+- `server_time` in a `stale` answer is not authenticated. A client whose clock
+  is wrong may use it to tell the user, but a client that takes its `ts` from
+  it lets whoever sent that answer choose the window in which the new document
+  is valid. A client that does so anyway accepts a correction of a few minutes
+  at most.
+
+## Limits
+
+- Client-to-gateway only. See the top of this document.
+- The application in the middle still sees: that a request was made, when, its
+  padded size, the HTTP status, the model group, the cost, and the shape of a
+  stream in time.
+- The application in the middle holds the API key and can make its own
+  requests, refuse to relay, delay, replay within the limits above, or cut a
+  stream (which the client detects). It cannot read a request or an answer, and
+  it cannot change the model, the content of a request or the content of an
+  answer without the client noticing. It can set request headers (see What
+  stays in clear).
+- X25519 is not post-quantum: someone who records traffic today and later has a
+  large quantum computer could open it. The format leaves room for it: an
+  instance can list a second key with another `suite`, and a client wraps to
+  the keys whose suite it knows.
+- A gateway key lives as long as one container. There is no key that opens
+  traffic of an earlier container.
+
+## Test vector
+
+`tests/test_litellm/tools/kubetee-litellm-overlay/fixtures/client_e2ee/vector.json`
+holds the complete vector, a stream included; the tests rebuild it, open it
+with the gateway code, and have a WebCrypto client under Node reproduce the
+request document byte for byte. Values are hex unless said otherwise. The
+random values of a real exchange (the HPKE ephemeral key, `K`, `salt`) are
+fixed here.
+
+```
+gateway private key        1a2fc600d74f01fb0e4c76c5eb97562be79f8dc54d4cc99db86a19879eef8982
+gateway public key (b64url) tE8-SQSkLAEvPEsiTjrZjP1Nrvj7gDl-_BeEjvlphCU
+key id                     a6ead5df60ed8b379a02f19c6696d6ccbd6db0ca71b5f9570f19ee6ff658a233
+
+time (ts)                  1766620800
+request plaintext P        {"model":"example-model","messages":[{"role":"user","content":"Hello"}]}
+content key K              8968b5ded485b8b297d787bf66eeb60cedd72679c3669a748cce2c53e956b256
+HPKE ephemeral private key 3b8e1cc1aff305e53ea223f6bf3d4260d1fc492a381672ec3e3e3f5805b2233b
+HPKE info                  kubetee-e2ee/1 key a6ead5df60ed8b379a02f19c6696d6ccbd6db0ca71b5f9570f19ee6ff658a233
+wk (b64url)                gN3Fa9KjOBOPGfqYinYhSJ1kFHeJGElJAIEBcuFKz1AN9W6nDR2pS0iVMwnFdmwIgA2Z1TMpXORfvRN93y_Uai0JeeDgUHSWYL1pcFm2O7s
+
+request_key                9eb43c117d4d95c301c717b58084e82c2855bd74162dd21393ba655bb479b43e
+request_iv                 5816ace3767af160b3613540
+request id                 ac6d6cd1ac353a867e6523c6bf1b5761
+request associated data    "kubetee-e2ee/1\nrequest\nPOST\n/v1/chat/completions\n1766620800"
+```
+
+Request document (the exact body):
+
+```
+{"v":"kubetee-e2ee/1","ts":"1766620800","recipients":[{"kid":"a6ead5df60ed8b379a02f19c6696d6ccbd6db0ca71b5f9570f19ee6ff658a233","wk":"gN3Fa9KjOBOPGfqYinYhSJ1kFHeJGElJAIEBcuFKz1AN9W6nDR2pS0iVMwnFdmwIgA2Z1TMpXORfvRN93y_Uai0JeeDgUHSWYL1pcFm2O7s"}],"ct":"9IVC-waDZVQwjSBbpV75PXDMkYknKSPn7nCmkvf1LlyT78b8JMi4e49nxF1_9kBYd8hnSMOuFPOHo8Jj-zXwB6Z8219LRMRqUjsfPj1nwkSKb6XI9oUVJ9PgeLvkwaJOLPLDrRpEu3e3GhIXlEa5owZtlAa7FMPBK5jOIr0ojfdz9idnSM54-wU7VvPEQrMeegjd7kqdd9xP7z5mlFbTOptS0M4Br3YTdWVV7iu2CZNZgq2qxD2Eeowfawx8FExZQlls--T0t6FvTa9AM5YYJjuI8c2X6UTTN2s2mO5PwzNsI6UEwtu9c2U2efc4AmqvQHAynSF2P7LNFVSVGwnxOEiLe0Jw4w3Gra-5f6vMqNM"}
+```
+
+Response to it, with `salt` chosen by the gateway:
+
+```
+salt                       071167a0080b6d918d3d5ccc3722c55a0acf765bdf0c4bd4f978474dd4345c0a
+response_key               73952508221a6df09ba63e861e0815ddd64d90a2355f59f5a76ea78635b1994e
+response_iv                98d0ff93e378507bec35c8ce
+status (meta)              200
+headers (meta)             {"x-kubetee-proof-mode":"request-bound"}
+body                       {"id":"chatcmpl-vector","object":"chat.completion","model":"example-model","choices":[{"index":0,"message":{"role":"assistant","content":"Hello!"},"finish_reason":"stop"}]}
+```
+
+Response document (the exact body):
+
+```
+{"v":"kubetee-e2ee/1","kid":"a6ead5df60ed8b379a02f19c6696d6ccbd6db0ca71b5f9570f19ee6ff658a233","salt":"BxFnoAgLbZGNPVzMNyLFWgrPdlvfDEvU-XhHTdQ0XAo","meta":"j2AwCqMts3pG4cTDEgAXn5-j9wuQK84psfKA0EqjLuFrvhOMOBDMzlQ8Bd0kVRLvjE3Ve53pDp3UOAj6jNW4XesT_qpz9ezCx5wk7rRrugz52m8qnQsXVpVE3dZtcUZfGVDkxh-qeGCrIDJoX2Q2rlO2kvVLhKOsu8abnaxagSXJXZ5eq0v7WF-jm6gSGysB2du2LCVNgcstVvrygYPpsBsp2DV1kk-QdljGWb803Gl0BpRysw2GFFrBC8oPOsgoUzqCV87o1omt02gLh1LM2wPItymicyINjuIVrXWyLY8LRacupuSGAUXZwXW4QPCxcyzBoxfGre5s8nvFJJrzLqlRjPOMYIDdT63YNtfx4kM","data":"0w4AuvEisLTM4BpvVjPbDqr8aY7qyp8RkMD9WcN3goVv-Kh-RiFFQTR-WUSeC2XWj9V3eynaurF3bQnsLw7MvL-YWaIIed93UKkszMwvbRFDTxPwZxOw89bJ_QovZw0P4hQiMTvakK8rCLtOKIMYd0gM4BJt1cDdvqgtJLUIFZmTmAWswO0282-u1486aoSEtDOtB9dVxKYhmKw-JvUCy6dWlC590wJ5zxUDccPABlxRxuhOvqxRpm3L4XOgbSfiQvzyq8PqkQDGARN2zv1oV2OjGZPrMNIrJJ5pJ8C8jvHAp1qIjhyx72dY-vpisGi_pm3BNhJjClDhSnspVDYWi2eM6iW3fVw4csAvDygKbxE"}
+```
+
+## Operation
+
+- `KUBETEE_CLIENT_E2EE=on` turns the feature on; it is a measured setting like
+  the others. Unset or `off`: no key is made, the middleware is not on the
+  application, `e2ee=1` is ignored. Any other value stops the start.
+- The key file is `client-e2ee.key` in the TLS directory (`KUBETEE_TLS_DIR`,
+  default `/etc/tls`), or the path in `KUBETEE_CLIENT_E2EE_KEY_FILE`. It must be
+  on a volume in guest memory: 32 bytes, mode 0600, made new at every container
+  start by `kubetee-entrypoint.sh`. The start fails when the file cannot be
+  written or read.
+- At start the entrypoint checks that the middleware is on the application
+  inside btauth/1 and the error text middleware, runs a self-test of the wire
+  code, and prints `kubetee: client E2EE on, key <key id>` (or
+  `kubetee: client E2EE off`).
+- The instances need no path to each other for this, and no shared state.
+- Logs: a refusal logs its code. No request, answer, key or nonce is logged.

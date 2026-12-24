@@ -30,7 +30,8 @@ _PYTHON_C = re.compile(r"^\s*/app/\.venv/bin/python -c '([^']*)'\s*$")
 _GUARD = re.compile(r'^\s*if \[ -n "\$\{([A-Z0-9_]+)\+set\}" \]; then\s*$')
 
 # Variables that make sitecustomize register more import hooks.
-_OPT_INS = ("KUBETEE_GAMMA_AUTH_FACTORY", "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS")
+_OPT_INS = ("KUBETEE_GAMMA_AUTH_FACTORY", "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS", "KUBETEE_CLIENT_E2EE")
+_CLIENT_E2EE_KEY_STEP = "/app/.venv/bin/python -m kubetee_client_e2ee"
 _COMBINATIONS = {
     "defaults": {},
     # staging and production: btauth/1 on.
@@ -38,7 +39,16 @@ _COMBINATIONS = {
     "every opt-in": {
         "KUBETEE_GAMMA_AUTH_FACTORY": "entrypoint_test_factory:build",
         "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS": "scanner.kubetee.svc",
+        "KUBETEE_CLIENT_E2EE": "on",
     },
+    # Client-to-gateway encryption beside btauth/1, whose middleware it must sit inside.
+    "gamma and client e2ee": {
+        "KUBETEE_GAMMA_AUTH_FACTORY": "entrypoint_test_factory:build",
+        "KUBETEE_CLIENT_E2EE": "on",
+    },
+    "client e2ee alone": {"KUBETEE_CLIENT_E2EE": "on"},
+    # Set to off: the entrypoint step and the import hook run, and install nothing.
+    "client e2ee set to off": {"KUBETEE_CLIENT_E2EE": "off"},
 }
 
 _FACTORY_MODULE = textwrap.dedent("""
@@ -88,10 +98,21 @@ def test_the_entrypoint_assertion_lines_are_found():
         "kubetee_client_tls.assert_installed(_app)",
         "kubetee_route_guard.assert_installed(_app)",
         "kubetee_attestation.assert_installed()",
+        "kubetee_client_e2ee.assert_installed(_app)",
     ):
         assert call in proxy[0], call
     assert any("kubetee_code_guard.assert_installed()" in code for code in codes), codes
     assert any("assert_scanner_trust()" in code for code in codes), codes
+
+
+def test_the_entrypoint_makes_the_client_e2ee_key_before_the_proxy_is_imported():
+    """The key step is guarded by the setting and comes before the first line that imports the proxy."""
+    lines = ENTRYPOINT.read_text().splitlines()
+    step = next(index for index, raw in enumerate(lines) if raw.strip() == _CLIENT_E2EE_KEY_STEP)
+    assert _GUARD.match(lines[step - 1]).group(1) == "KUBETEE_CLIENT_E2EE"
+    assert lines[step + 1].strip() == "fi"
+    first_proxy_import = next(index for index, raw in enumerate(lines) if "litellm.proxy.proxy_server" in raw and not raw.lstrip().startswith("#"))
+    assert step < first_proxy_import
 
 
 @pytest.mark.parametrize("combination", sorted(_COMBINATIONS))
@@ -102,8 +123,17 @@ def test_every_entrypoint_assertion_passes_in_a_fresh_interpreter(tmp_path, comb
     env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), str(OVERLAY), os.environ.get("PYTHONPATH", "")])
     env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if "KUBETEE_CLIENT_E2EE" in env:
+        # The entrypoint's own step: this container's key, made before the proxy is imported.
+        env["KUBETEE_CLIENT_E2EE_KEY_FILE"] = str(tmp_path / "client-e2ee.key")
+        made = subprocess.run(
+            [sys.executable, "-m", "kubetee_client_e2ee"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120, check=False
+        )
+        assert made.returncode == 0, made.stdout[-3000:] + made.stderr[-3000:]
+        assert (tmp_path / "client-e2ee.key").exists() is (env["KUBETEE_CLIENT_E2EE"] == "on")
 
     ran = 0
+    client_e2ee = []
     for guard, code in _assertion_lines():
         if guard is not None and guard not in env:
             continue
@@ -117,5 +147,10 @@ def test_every_entrypoint_assertion_passes_in_a_fresh_interpreter(tmp_path, comb
             check=False,
         )
         assert result.returncode == 0, f"{combination}: {code}\n" + result.stdout[-3000:] + result.stderr[-3000:]
+        client_e2ee += [line for line in result.stdout.splitlines() if line.startswith("kubetee: client E2EE")]
         ran += 1
     assert ran >= 2
+    if env.get("KUBETEE_CLIENT_E2EE") == "on":
+        assert len(client_e2ee) == 1 and re.fullmatch(r"kubetee: client E2EE on, key [0-9a-f]{64}", client_e2ee[0]), client_e2ee
+    else:
+        assert client_e2ee == ["kubetee: client E2EE off"]

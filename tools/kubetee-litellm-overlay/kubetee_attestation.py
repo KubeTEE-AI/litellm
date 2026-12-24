@@ -2010,13 +2010,19 @@ async def _proof_headers(
     return out
 
 
-async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
+async def get_attestation_payload(nonce: str | None, *, e2ee: bool = False) -> dict[str, Any] | None:
     """Mint fresh AMD SEV-SNP v2 evidence for this gateway request.
 
     Zero-operator trust (v2 only): the key is generated in-guest per boot and
     the quote commits its DER SPKI, the caller nonce, and the binding context;
     the possession proof signs the quote-bound report_data under that key. No
     env toggle and no legacy v1 / SHA-512(nonce) path remains.
+
+    ``e2ee`` (``GET /v1/attestation?e2ee=1``, and the key-unknown answer of
+    kubetee_client_e2ee) lists this pod's client-to-gateway encryption key in
+    ``keyset.e2ee_keys``, so the keyset digest in the report commits it. It
+    changes nothing while KUBETEE_CLIENT_E2EE is not on, and the default
+    envelope is the same with the feature on or off.
     """
     raw_nonce = _validate_nonce(nonce)
     if raw_nonce is None:
@@ -2027,6 +2033,12 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
         _TLS_DOMAIN,
         eph.pkix_pubkey,
     )
+    if e2ee:
+        import kubetee_client_e2ee
+
+        e2ee_entry = kubetee_client_e2ee.keyset_entry(_TLS_DOMAIN)
+        if e2ee_entry is not None:
+            keyset = kubetee_binding.keyset_with_e2ee(keyset, e2ee_entry)
     binding_v2 = kubetee_binding.build_binding_v2(
         eph.pkix_pubkey, keyset, raw_nonce, _V2_CONTEXT
     )
@@ -2409,6 +2421,7 @@ def _mount_attestation_route():
     """
     from fastapi import Query
     from fastapi.responses import JSONResponse
+    from starlette.requests import Request
 
     from litellm.proxy.proxy_server import app
 
@@ -2417,9 +2430,12 @@ def _mount_attestation_route():
         if getattr(route, "path", None) == path:
             return  # already mounted (hot reload)
 
-    async def attestation_endpoint(nonce: str = Query(...)):
+    # ``e2ee=1`` is read from the query, not declared: the route's description
+    # is the same with the client E2EE feature on or off.
+    async def attestation_endpoint(nonce: str = Query(...), request: Request = None):  # type: ignore[assignment]
         try:
-            payload = await get_attestation_payload(nonce)
+            e2ee = request is not None and request.query_params.get("e2ee") == "1"
+            payload = await get_attestation_payload(nonce, e2ee=e2ee)
         except Exception as e:  # AA unreachable / quote failed
             return JSONResponse(
                 status_code=502,

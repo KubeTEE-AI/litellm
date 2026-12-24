@@ -212,6 +212,14 @@ spec() {
         # pinned library against committed collateral. Nothing leaves the container.
         test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)
           NET=off ;;
+        # Three local pods behind the real middlewares, a client from primitives and a WebCrypto client
+        # under the image's own Node, over loopback; the real proxy app for the attestation route.
+        test_kubetee_client_e2ee.py)
+          NET=off ;;
+        # Real proxy app, router, content filter and accounting with the feature on, against a local
+        # backend: each call plain and encrypted.
+        test_kubetee_client_e2ee_proxy.py)
+          NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;
       esac

@@ -119,6 +119,8 @@ CLEAN_MAX: Final = 16384
 # up to this size; a larger one passes through untouched. An error body larger
 # than this is replaced by a generic error.
 BUFFER_MAX: Final = 1 << 20
+# The content type of an answer encrypted by kubetee_client_e2ee (its CONTENT_TYPE).
+ENCRYPTED_ANSWER: Final = "application/kubetee-e2ee+json"
 # A successful body whose first BUFFER_MAX bytes show a real failure (a failed
 # Responses object, a JSON-RPC error object, a failed tool result) is buffered
 # up to this size and cleaned; beyond it, it passes and the WARNING line says so.
@@ -992,6 +994,11 @@ class ErrorTextMiddleware:
                         mode = "sse"
                         # Rewritten frames change the length; a stream is sent chunked.
                         headers = [(k, v) for k, v in headers if k.lower() != b"content-length"]
+                    elif content_type.split(";", 1)[0].strip() == ENCRYPTED_ANSWER:
+                        # An answer kubetee_client_e2ee encrypted. Its error text was cleaned by
+                        # this middleware's inner run, on the plaintext; the ciphertext holds
+                        # nothing to clean, and buffering it would replace a large one.
+                        mode = None
                     elif "json" in content_type and (status >= 400 or errors_in_200):
                         mode = "json"
                         success = status < 400
