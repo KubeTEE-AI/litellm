@@ -28,8 +28,8 @@ What it checks, per request on a RedPill row (chat completions, completions, emb
 
 What it does NOT check, and says so in every recorded outcome:
 
-- The workload's identity: the gateway's measurements (MRTD/RTMRs), its event log, its app id and the compose
-  allow-list on Base. A verified quote proves that the keyset was attested inside some genuine TDX guest on an
+- The workload's identity: the gateway's measurements (MRTD/RTMRs), its event log, its app id and the on-chain
+  compose allow-list. A verified quote proves that the keyset was attested inside some genuine TDX guest on an
   accepted platform, not that this guest runs RedPill's gateway or any published code: whoever can run a TDX
   guest passes. The success outcome is therefore ``receipt_and_quote_verified_workload_unchecked``.
 - The upstream session (``GET /v1/aci/sessions/{id}``): the model machine's evidence is RedPill's gateway's
