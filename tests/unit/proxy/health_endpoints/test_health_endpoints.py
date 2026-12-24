@@ -39,10 +39,10 @@ from litellm.proxy.health_endpoints._health_endpoints import (
 )
 from litellm.repositories.database import Database
 from litellm.router import Router
-from litellm.rust_bridge._native import NativeDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.router import RouterModelGroupAliasItem
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
-from litellm.types.utils import oauth_token_exchange_litellm_params
+from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -878,6 +878,39 @@ async def test_test_model_connection_overridden_model_probe_params_follow_the_pr
 
     assert ahealth_check.call_args.kwargs["mode"] == "embedding"
     assert "max_tokens" not in ahealth_check.call_args.kwargs["model_params"]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_probe_is_priced_by_the_deployment_not_the_request():
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "priced-claude",
+            "litellm_params": {
+                "model": "anthropic/claude-haiku-4-5",
+                "api_key": "fake-anthropic-key",
+                "input_cost_per_token": 1e-6,
+            },
+            "model_info": {"id": "priced-claude-id"},
+        }
+    )
+    with _test_connection_probe(deployment) as ahealth_check:
+        result: Final = await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={
+                "model": "anthropic/claude-haiku-4-5",
+                "input_cost_per_token": 5.0,
+                "output_cost_per_token": 5.0,
+            },
+            model_info={"id": "priced-claude-id"},
+            user_api_key_dict=UserAPIKeyAuth(user_id="test-user", token="test-token"),
+        )
+
+    probe_params: Final = ahealth_check.call_args.kwargs["model_params"]
+    assert result["status"] == "success"
+    assert probe_params["api_key"] == "fake-anthropic-key"
+    assert probe_params["input_cost_per_token"] == 1e-6
+    assert "output_cost_per_token" not in probe_params
 
 
 @pytest.mark.asyncio
@@ -3521,7 +3554,7 @@ async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachab
     prisma: Final = _connected_prisma()
     prisma.attempt_db_reconnect = AsyncMock(return_value=True)
     _forget_db_health_cache()
-    _rust_pool_ping.side_effect = NativeDatabaseFailure("connection refused")
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
 
     response: Final = Response()
     result: Final = await health_readiness(response=response, database=_database(prisma, _rust_pool_ping))
@@ -3552,7 +3585,7 @@ async def test_db_health_stays_disconnected_when_prisma_reconnects_but_the_rust_
     prisma.health_check = AsyncMock(side_effect=[httpx.ConnectError("All connection attempts failed"), None])
     prisma.attempt_db_reconnect = AsyncMock(return_value=True)
     _forget_db_health_cache()
-    _rust_pool_ping.side_effect = NativeDatabaseFailure("connection refused")
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
 
     result: Final = await _db_health_readiness_check(_database(prisma, _rust_pool_ping))
 
@@ -3611,7 +3644,7 @@ async def test_readiness_reuses_a_failed_rust_ping_briefly_then_checks_recovery(
 
     monkeypatch.setattr(_health_endpoints_module, "datetime", Clock)
     monkeypatch.setattr(_health_endpoints_module, "db_health_cache", {"status": "unknown", "last_updated": now})
-    _rust_pool_ping.side_effect = (NativeDatabaseFailure("connection refused"), None)
+    _rust_pool_ping.side_effect = (RustDatabaseFailure("connection refused"), None)
 
     database: Final = _database(_connected_prisma(), _rust_pool_ping)
     failed, cached, recovered = Response(), Response(), Response()
@@ -5445,6 +5478,24 @@ class TestConfigBaseForHealthCheck:
         base = self._base(config, {"api_base": "https://caller.example/v1"}, selected_by_id=False)
         assert "litellm_credential_name" not in base
         assert "api_key" not in base
+
+    def test_custom_pricing_fields_are_not_a_connection_override(self):
+        base = self._base(
+            self.CONFIG,
+            {"model": "openai/gpt-4o", **dict.fromkeys(CustomPricingLiteLLMParams.model_fields, 1e-9)},
+            selected_by_id=False,
+        )
+        assert base["api_key"] == "sk-configured"
+        assert base["api_base"] == "https://configured.example/v1"
+
+    def test_pricing_field_alongside_a_real_override_still_drops_credentials(self):
+        base = self._base(
+            self.CONFIG,
+            {"api_base": "https://caller.example/v1", "input_cost_per_token": 1e-9},
+            selected_by_id=False,
+        )
+        assert "api_key" not in base
+        assert "sk-configured" not in str(base)
 
     def test_stored_credential_reference_kept_when_request_sets_no_connection(self):
         """The Admin UI tests a configured model by naming it plus its stored

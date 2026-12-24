@@ -197,12 +197,12 @@ async def test_post_exchange_endpoint_rejects_unconfigured_local_urls_and_disabl
 async def test_build_token_exchanger_honors_origin_and_config_trust():
     from unittest.mock import AsyncMock, MagicMock
 
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.adapter import to_server_spec
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.result import Error, Ok
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.token_exchange_provider import (
+    from litellm.proxy.mcp_server.outbound_credentials.adapter import to_server_spec
+    from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
+    from litellm.proxy.mcp_server.outbound_credentials.token_exchange_provider import (
         build_token_exchanger,
     )
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.types import TokenExchangeConfig
+    from litellm.proxy.mcp_server.outbound_credentials.types import TokenExchangeConfig
     from litellm.types.mcp import MCPAuth, MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -277,9 +277,9 @@ async def test_build_token_exchanger_honors_origin_and_config_trust():
     ],
 )
 async def test_refused_exchange_endpoint_names_the_field_that_holds_it(configured: dict[str, str], field: str) -> None:
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.adapter import to_server_spec
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.result import Error
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.types import CredError, TokenExchangeConfig
+    from litellm.proxy.mcp_server.outbound_credentials.adapter import to_server_spec
+    from litellm.proxy.mcp_server.outbound_credentials.result import Error
+    from litellm.proxy.mcp_server.outbound_credentials.types import CredError, TokenExchangeConfig
     from litellm.types.mcp import MCPAuth, MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 

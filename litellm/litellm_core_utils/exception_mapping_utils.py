@@ -5,7 +5,7 @@ import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -39,6 +39,8 @@ from litellm.litellm_core_utils.secret_redaction import redact_string as redact_
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
 from litellm.llms.bedrock.common_utils import bedrock_model_reaches_converse_by_default
 from litellm.llms.bigmodel.common_utils import raise_bigmodel_business_error
+from litellm.llms.minimax.common_utils import minimax_safety_error
+from litellm.llms.openai.common_utils import OpenAIRejectedResendError
 from litellm.types.utils import LlmProviders
 
 from ..exceptions import (
@@ -368,7 +370,9 @@ def _decoded_openai_error(text: str) -> Mapping[str, object] | None:
         return None
     if decoded is None or decoded.get("type") == "error":
         return None
-    relayed: Final = as_str_mapping(decoded.get("error"))
+    wrapped: Final = as_str_mapping(decoded.get("error"))
+    flat: Final = decoded if decoded.get("object") == "error" else None
+    relayed: Final = flat if wrapped is None else wrapped
     return relayed if relayed is not None and isinstance(relayed.get("message"), str) else None
 
 
@@ -482,6 +486,17 @@ def _map_openai_exception(
         else normalized_message
     )
 
+    # A request the provider rejected twice is the caller's to fix, and cooling down the deployment
+    # over words the caller sent would fail other callers.
+    if isinstance(original_exception, OpenAIRejectedResendError):
+        raise BadRequestError(
+            message=f"{exception_provider} - {message}",
+            model=model,
+            llm_provider=custom_llm_provider,
+            response=response,
+            litellm_debug_info=extra_information,
+            body=body,
+        )
     if ExceptionCheckers.is_error_str_rate_limit(
         error_str, status_code=getattr(original_exception, "status_code", None)
     ):
@@ -1142,6 +1157,65 @@ def _get_bedrock_mantle_context_window_message(error_str: str) -> str | None:
     return None
 
 
+def _aws_credential_error_status(error: BaseException) -> Literal[401, 403] | None:
+    from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
+
+    if isinstance(error, BedrockMantleAuthError):
+        return 401
+    if not type(error).__module__.startswith("botocore"):
+        return None
+    from botocore.exceptions import (
+        LoginError,
+        LoginInsufficientPermissions,
+        NoCredentialsError,
+        PartialCredentialsError,
+        ProfileNotFound,
+        SSOError,
+        TokenRetrievalError,
+    )
+
+    match error:
+        case LoginInsufficientPermissions():
+            return 403
+        case (
+            LoginError()
+            | NoCredentialsError()
+            | PartialCredentialsError()
+            | ProfileNotFound()
+            | SSOError()
+            | TokenRetrievalError()
+        ):
+            return 401
+        case _:
+            return None
+
+
+def is_aws_credential_error(error: BaseException) -> bool:
+    return _aws_credential_error_status(error) is not None
+
+
+def _map_aws_credential_error(*, model: str, original_exception: _ProviderHTTPException, error_str: str) -> None:
+    if not isinstance(original_exception, BaseException):
+        return
+    match _aws_credential_error_status(original_exception):
+        case 403:
+            raise PermissionDeniedError(
+                message=f"BedrockException PermissionDeniedError - {error_str}",
+                model=model,
+                llm_provider="bedrock",
+                response=_bedrock_response_with_status(original_exception, 403),
+            )
+        case 401:
+            raise AuthenticationError(
+                message=f"BedrockException Invalid Authentication - {error_str}",
+                model=model,
+                llm_provider="bedrock",
+                response=_bedrock_response_with_status(original_exception, 401),
+            )
+        case None:
+            return
+
+
 def _map_bedrock_exception(
     *,
     model: str,
@@ -1152,6 +1226,7 @@ def _map_bedrock_exception(
     exception_provider: str,
     extra_information: str,
 ) -> None:
+    _map_aws_credential_error(model=model, original_exception=original_exception, error_str=error_str)
     if custom_llm_provider == "bedrock_mantle":
         mantle_context_window_message = _get_bedrock_mantle_context_window_message(error_str)
         if mantle_context_window_message is not None:
@@ -2246,7 +2321,7 @@ def _map_azure_exception(
     # payload in addition to string matching.
     azure_error_code: str | None = None
     try:
-        body_dict: Final = getattr(original_exception, "body", None) or {}
+        body_dict: Final[object] = getattr(original_exception, "body", None) or {}
         if isinstance(body_dict, dict):
             if isinstance(body_dict.get("error"), dict):
                 azure_error_code = body_dict["error"].get("code")
@@ -2926,7 +3001,10 @@ def exception_type(
             #################### Start of Provider Exception mapping ####################
             ################################################################################
 
-            if (
+            # The text of a twice-rejected request echoes the caller, so it must not pick the error class.
+            echoes_the_request: Final = isinstance(original_exception, OpenAIRejectedResendError)
+
+            if not echoes_the_request and (
                 isinstance(original_exception, httpx.TimeoutException)
                 or "Request Timeout Error" in error_str
                 or "Request timed out" in error_str
@@ -2946,7 +3024,7 @@ def exception_type(
                 )
 
             if (
-                custom_llm_provider == "litellm_proxy"
+                custom_llm_provider == "litellm_proxy" and not echoes_the_request
             ):  # handle special case where calling litellm proxy + exception str contains error message
                 extract_and_raise_litellm_exception(
                     response=_without_credentials(_litellm_proxy_response(mappable_exception, custom_llm_provider)),
@@ -2956,7 +3034,8 @@ def exception_type(
                     body=getattr(mappable_exception, "body", None),
                 )
             if (
-                custom_llm_provider == "openai"
+                echoes_the_request
+                or custom_llm_provider == "openai"
                 or custom_llm_provider == "text-completion-openai"
                 or custom_llm_provider == "custom_openai"
                 or custom_llm_provider in litellm.openai_compatible_providers
@@ -3139,6 +3218,10 @@ def exception_type(
                 )
             if custom_llm_provider == "bigmodel":
                 raise_bigmodel_business_error(model, f"{exception_provider} - {error_str}", original_exception)  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+            if custom_llm_provider == "minimax" and (
+                safety_error := minimax_safety_error(model, f"{exception_provider} - {error_str}", original_exception)  # pyright: ignore[reportUnknownArgumentType]  # exception_type takes untyped parameters
+            ):
+                raise safety_error
             if custom_llm_provider == "openrouter":
                 _map_openrouter_exception(
                     model=model,

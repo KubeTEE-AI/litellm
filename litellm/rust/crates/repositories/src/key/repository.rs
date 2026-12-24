@@ -57,7 +57,7 @@ impl KeyRepository {
         side: Side,
         now: SystemTime,
     ) -> Result<Option<FetchedKey>, litellm_db::Error> {
-        let mut session = self.database.session(side).await?;
+        let mut session = self.database.open_session(side).await?;
         if let Some(row) = session
             .query(DefaultSchema::SearchPath, async |db| {
                 queries::find_key_view(db, token).await
