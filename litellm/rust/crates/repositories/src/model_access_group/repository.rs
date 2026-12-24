@@ -30,6 +30,7 @@ pub struct ModelAccessGroupBudget {
     pub access_group_name: String,
     pub spend: f64,
     pub max_budget: Option<f64>,
+    pub soft_budget: Option<f64>,
     /// The group's budget row sets concurrent budget windows, which only customer hierarchies support.
     pub has_budget_windows: bool,
 }
@@ -40,7 +41,7 @@ impl ModelAccessGroupRepository {
     }
 
     /// Up to `limit` names of groups that have a budget row.
-    pub async fn names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
+    pub async fn find_names(&self, limit: i64) -> Result<Vec<String>, litellm_db::Error> {
         self.database
             .run(GROUP_NAMES, || {
                 self.database
@@ -52,7 +53,7 @@ impl ModelAccessGroupRepository {
     }
 
     /// The budgets of whichever of `names` have a budget row.
-    pub async fn budgets(
+    pub async fn find_budgets(
         &self,
         names: &[String],
     ) -> Result<Vec<ModelAccessGroupBudget>, litellm_db::Error> {
@@ -79,6 +80,7 @@ impl From<ModelAccessGroupBudgetRow> for ModelAccessGroupBudget {
             access_group_name: row.access_group_name,
             spend: row.spend,
             max_budget: row.max_budget,
+            soft_budget: row.soft_budget,
             has_budget_windows: has_budget_row
                 && row.budget_limits.as_ref().is_some_and(sets_windows),
         }

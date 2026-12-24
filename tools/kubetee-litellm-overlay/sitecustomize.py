@@ -75,8 +75,31 @@ import kubetee_client_tls  # noqa: E402
 
 kubetee_client_tls.install_on_import()
 
-# Always on: the video create call is billed from its deployment's own price, and
-# repeated input_references uploads reach the vLLM-Omni backend as file parts, and
+# Always on: the routes that relay a caller's prompt to Google, ChatGPT or Cursor
+# on the caller's own subscription are never mounted, nor listed in the API
+# description (kubetee_route_guard, imported only when LiteLLM loads them: it
+# needs LiteLLM). kubetee-entrypoint.sh asserts it.
+from kubetee_import_hooks import after_import as _after_import  # noqa: E402
+
+
+def _remove_relay_routes(module):
+    import kubetee_route_guard
+
+    kubetee_route_guard.remove_relay_routes(module)
+
+
+def _hide_relay_descriptions(module):
+    import kubetee_route_guard
+
+    kubetee_route_guard.hide_relay_descriptions(module)
+
+
+_after_import("litellm.proxy.pass_through_endpoints.antigravity_subscription", _remove_relay_routes)
+_after_import("litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints", _remove_relay_routes)
+_after_import("litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints", _remove_relay_routes)
+_after_import("litellm.proxy._lazy_features", _hide_relay_descriptions)
+
+# Always on: repeated input_references uploads reach the vLLM-Omni backend as file parts, and
 # the video download keeps the headers the gateway set (kubetee_videos).
 # kubetee-entrypoint.sh asserts it.
 import kubetee_videos  # noqa: E402

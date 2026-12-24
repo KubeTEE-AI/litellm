@@ -462,3 +462,29 @@ def test_the_proxy_rebuild_is_patched():
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 
     assert getattr(ProxyBaseLLMRequestProcessing._stream_response_headers, att._STREAM_PATCH_MARK, False)
+
+
+@pytest.mark.parametrize("missing", ["class", "module"])
+def test_a_base_without_the_stream_recovery_class_stops_the_import(monkeypatch, missing):
+    """Without StreamAttempt the guard has nothing to wrap; the module must not load as if it had."""
+    from litellm.router_rust import invoke
+    from litellm.router_rust.invoke import streaming
+
+    if missing == "class":
+        monkeypatch.delattr(streaming, "StreamAttempt")
+    else:
+        monkeypatch.delattr(invoke, "streaming")
+        monkeypatch.setitem(sys.modules, "litellm.router_rust.invoke.streaming", None)
+    with pytest.raises(RuntimeError, match="verified-stream guard not installed"):
+        att._require_verified_stream_guard()
+
+
+def test_the_start_check_requires_every_recovery_entry_to_be_guarded(monkeypatch):
+    from litellm.router_rust.invoke.streaming import StreamAttempt
+
+    att.assert_installed()
+    for name in ("fallback", "fallback_sync", "retry"):
+        with monkeypatch.context() as patch:
+            patch.setattr(StreamAttempt, name, getattr(StreamAttempt, name).__wrapped__)
+            with pytest.raises(RuntimeError, match=f"StreamAttempt.{name} is not guarded"):
+                att.assert_installed()

@@ -13,8 +13,8 @@ from typing import Final
 import pytest
 from mcp.types import CallToolResult, TextContent
 
+from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.proxy.mcp_server.cost_calculator import MCPCostCalculator
 from litellm.types.mcp import MCPPostCallResponseObject
 
 _MODULE_PATH: Final = (

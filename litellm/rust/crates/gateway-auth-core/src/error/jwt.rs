@@ -176,7 +176,15 @@ pub enum KeyError {
     Malformed { reason: String },
     #[error("{algorithm} keys cannot be verified by the gateway")]
     Unverifiable { algorithm: &'static str },
+    #[error("RSA key is {bits} bits, and FIPS mode accepts only an even number of bits")]
+    OddRsaKeySize { bits: usize },
 }
+
+/// Why `install_crypto_provider` failed: a JWT crypto provider other than the FIPS module's was installed first, so
+/// JWT signatures would be verified outside the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("another JWT crypto provider was installed before the FIPS module's")]
+pub struct OtherJwtCryptoProvider;
 
 /// The URLs a kid was looked up in, as `NoMatchingJWTPublicKeyError` names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,18 +245,8 @@ pub enum ClaimDenial {
 #[error("Authentication Error, invalid credentials")]
 pub(crate) struct InvalidCredentials;
 
-/// The client half of `ModelAccessDeniedHTTPException`, which never names the models that are allowed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "The requested model '{model}' is not available for this API key, or the model name is invalid. Check the models \
-     available to you and try again."
-)]
-pub struct ModelAccessDenied<'a> {
-    pub model: &'a str,
-}
-
 /// Each model denial's message is the internal half of `ModelAccessDeniedHTTPException`, and
-/// `ModelAccessDenied` its client half.
+/// [`ModelAccessDenied`](super::ModelAccessDenied) its client half.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RbacDenial {
     /// `enforce_rbac` is on and the token maps to no role.

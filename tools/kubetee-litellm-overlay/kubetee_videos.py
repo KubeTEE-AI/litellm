@@ -4,21 +4,7 @@
 
 Upstream gaps on the proxy path, closed here without touching core:
 
-1. Deployment pricing is invisible to the create call. ``litellm.videos.main``
-   rebuilds the call's logged ``litellm_params`` from the request parameters
-   only, so a per-second price set on the deployment's ``litellm_params``
-   (the only place the admin API keeps a price since 1.112: model_info
-   pricing is stripped on write) never marks the call as custom-priced. The
-   cost calculator then looks up the backend model name, finds the router's
-   unpriced backend registration and records 0 with "No cost information
-   found for video model ...". Before the create request is sent, this module
-   copies the deployment's own pricing fields, as the router registered them
-   under the deployment id in ``litellm.model_cost``, onto the logged
-   ``litellm_params``. Nothing from the request body is read, so a caller
-   cannot set its own price. A call without a router deployment, or whose
-   deployment has no price, is untouched.
-
-2. Repeated ``input_references`` files are lost. The proxy reads a multipart
+1. Repeated ``input_references`` files are lost. The proxy reads a multipart
    body into a plain dict, which keeps only the last value of a repeated field,
    and the hosted_vllm (vLLM-Omni) config then sends that ``UploadFile``'s
    ``repr()`` as a form string. The video endpoints' body reader is wrapped so
@@ -27,7 +13,7 @@ Upstream gaps on the proxy path, closed here without touching core:
    create request sends each one as its own ``input_references`` file part.
    Non-file values keep upstream's form-field behaviour.
 
-3. A create is billed at submission for the backend's ``seconds`` echo
+2. A create is billed at submission for the backend's ``seconds`` echo
    (``usage.duration_seconds``), which is the request's ``seconds`` or "4"
    when it is absent. The clip length MiniMax H3 generates comes from other
    fields first: ``extra_params.target.duration_seconds``, then
@@ -52,7 +38,7 @@ Upstream gaps on the proxy path, closed here without touching core:
    continuation), and text-to-video (no reference of any kind) without
    ``aspect_ratio``.
 
-4. The download drops every response header the gateway set. Upstream's
+3. The download drops every response header the gateway set. Upstream's
    ``video_content`` (``GET /v1/videos/{video_id}/content``) runs the request
    through the common processing, which puts the ``x-litellm-*`` headers and
    every callback header (``X-KubeTEE-*`` evidence and proof) on the injected
@@ -71,7 +57,7 @@ Upstream gaps on the proxy path, closed here without touching core:
    real app.
 
 sitecustomize installs the patches after their modules execute (one callback
-per module: patches 2a and 4 share the endpoints module's);
+per module: patches 1a and 3 share the endpoints module's);
 kubetee-entrypoint.sh asserts them before LiteLLM starts.
 """
 
@@ -88,7 +74,6 @@ import sys
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
-HANDLER_MODULE: Final = "litellm.llms.custom_httpx.llm_http_handler"
 HOSTED_VLLM_MODULE: Final = "litellm.llms.hosted_vllm.videos.transformation"
 ENDPOINTS_MODULE: Final = "litellm.proxy.video_endpoints.endpoints"
 FIELD: Final = "input_references"
@@ -162,68 +147,7 @@ def _content_type(filename: str, declared: str | None) -> str:
     return declared or mimetypes.guess_type(filename)[0] or _DEFAULT_CONTENT_TYPE
 
 
-# --- 1. deployment pricing on the create call --------------------------------
-
-
-def _pricing_fields() -> frozenset[str]:
-    from litellm.types.router import CustomPricingLiteLLMParams
-
-    return frozenset(CustomPricingLiteLLMParams.model_fields)
-
-
-def deployment_pricing(logging_obj: Any) -> Mapping[str, object]:
-    """The pricing fields the router registered for this call's deployment, or nothing."""
-    import litellm
-
-    get_id = getattr(logging_obj, "get_router_model_id", None)
-    model_id = get_id() if callable(get_id) else None
-    if not isinstance(model_id, str):
-        return {}
-    entry = litellm.model_cost.get(model_id)
-    if not isinstance(entry, Mapping):
-        return {}
-    return {field: entry[field] for field in _pricing_fields() if entry.get(field) is not None}
-
-
-def carry_deployment_pricing(logging_obj: Any) -> bool:
-    """Put the deployment's own prices on the logged ``litellm_params``; True if any."""
-    pricing = deployment_pricing(logging_obj)
-    if not pricing:
-        return False
-    logged = getattr(logging_obj, "litellm_params", None)
-    if not isinstance(logged, dict):
-        return False
-    logged.update(pricing)
-    details = getattr(logging_obj, "model_call_details", None)
-    if isinstance(details, dict):
-        detail_params = details.get("litellm_params")
-        if isinstance(detail_params, dict) and detail_params is not logged:
-            detail_params.update(pricing)
-    logging_obj.custom_pricing = True
-    return True
-
-
-def _priced_handler(original: Callable[..., Any]) -> Callable[..., Any]:
-    def video_generation_handler(self: Any, *args: Any, **kwargs: Any) -> Any:
-        logging_obj = kwargs.get("logging_obj")
-        if logging_obj is not None:
-            carry_deployment_pricing(logging_obj)
-        return original(self, *args, **kwargs)
-
-    video_generation_handler.__wrapped__ = original  # type: ignore[attr-defined]
-    setattr(video_generation_handler, _MARKER, True)
-    return video_generation_handler
-
-
-def install_handler(module: Any) -> None:
-    handler_cls = module.BaseLLMHTTPHandler
-    current = handler_cls.video_generation_handler
-    if getattr(current, _MARKER, False):
-        return
-    handler_cls.video_generation_handler = _priced_handler(current)
-
-
-# --- 2a. every input_references upload from the multipart body ---------------
+# --- 1a. every input_references upload from the multipart body ---------------
 
 
 async def _read_upload(upload: Any, index: int) -> ReferenceUpload:
@@ -262,14 +186,14 @@ def _all_reference_uploads(original: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def install_endpoints(module: Any) -> None:
-    """Patches 2a and 4: the one after-import callback on the endpoints module."""
+    """Patches 1a and 3: the one after-import callback on the endpoints module."""
     current = module.read_request_body
     if not getattr(current, _MARKER, False):
         module.read_request_body = _all_reference_uploads(current)
     install_content_headers(module)
 
 
-# --- 4. the download keeps the headers set on the injected response ----------
+# --- 3. the download keeps the headers set on the injected response ----------
 
 
 def with_injected_headers(result: Any, injected: Any) -> Any:
@@ -321,7 +245,7 @@ def install_content_headers(module: Any) -> None:
         route.dependant.call = wrapper
 
 
-# --- 2b. one input_references file part per reference ------------------------
+# --- 1b. one input_references file part per reference ------------------------
 
 
 def _is_file_value(value: object) -> bool:
@@ -567,7 +491,6 @@ def install_hosted_vllm(module: Any) -> None:
 # --- wiring ------------------------------------------------------------------
 
 _INSTALLERS: Final = (
-    (HANDLER_MODULE, install_handler),
     (HOSTED_VLLM_MODULE, install_hosted_vllm),
     (ENDPOINTS_MODULE, install_endpoints),
 )
@@ -597,11 +520,9 @@ def assert_installed() -> None:
     """Fail unless every patch is in place on the real modules and the proxy's download routes."""
     import importlib
 
-    handler = importlib.import_module(HANDLER_MODULE).BaseLLMHTTPHandler.video_generation_handler
     transform = importlib.import_module(HOSTED_VLLM_MODULE).HostedVLLMVideoConfig.transform_video_create_request
     reader = importlib.import_module(ENDPOINTS_MODULE).read_request_body
     for name, patched in (
-        ("video create pricing", handler),
         ("hosted_vllm input_references", transform),
         ("video endpoint input_references", reader),
     ):
@@ -613,11 +534,8 @@ def assert_installed() -> None:
 __all__ = [
     "ReferenceUpload",
     "assert_installed",
-    "carry_deployment_pricing",
-    "deployment_pricing",
     "install_content_headers",
     "install_endpoints",
-    "install_handler",
     "install_hosted_vllm",
     "install_on_import",
     "refusal",

@@ -25,7 +25,7 @@ from integration._support.process import owned_proxy_process, refused_boot_log
 
 from litellm.proxy.db.db_url_settings import translate_libpq_ssl_params
 from litellm.repositories.database import Database
-from litellm.rust_bridge._native import NativeDatabaseFailure
+from litellm.rust_bridge._rust import RustDatabaseFailure
 
 pytestmark: Final = pytest.mark.timeout(300)
 
@@ -38,7 +38,7 @@ CONFIG: Final = "model_list: []\ngeneral_settings:\n  master_key: os.environ/LIT
 Certificate: TypeAlias = Literal["named localhost", "named localhost.", "named another host", "from another authority"]
 Mode: TypeAlias = Literal["require", "verify-ca", "verify-full", "prisma strict"]
 Ciphers: TypeAlias = Literal["modern", "legacy"]
-NativePoolOutcome: TypeAlias = Literal["connects", "refuses", "refuses and names the trailing dot"]
+RustPoolOutcome: TypeAlias = Literal["connects", "refuses", "refuses and names the trailing dot"]
 
 OPENSSL_ONLY_ON_LINUX: Final = pytest.mark.skipif(
     sys.platform != "linux",
@@ -201,14 +201,14 @@ async def _prisma_connects(url: str) -> bool:
     return True
 
 
-async def _rust_pool(url: str) -> NativePoolOutcome:
+async def _rust_pool(url: str) -> RustPoolOutcome:
     database: Final = await Database.open(
         MagicMock(aclose=AsyncMock()), url, None, writer_connections=1, reader_connections=0
     )
     try:
         assert database.native is not None
         await database.native.health_check()
-    except NativeDatabaseFailure as failure:
+    except RustDatabaseFailure as failure:
         return "refuses and names the trailing dot" if TRAILING_DOT_DIAGNOSIS in str(failure) else "refuses"
     finally:
         await database.aclose()
@@ -269,7 +269,7 @@ async def test_prisma_and_the_rust_pool_judge_a_tls_database_the_documented_way(
     mode: Mode,
     ciphers: Ciphers,
     prisma_connects: bool,
-    rust_outcome: NativePoolOutcome,
+    rust_outcome: RustPoolOutcome,
 ) -> None:
     with _database_behind_tls(tmp_path, certificate, mode, ciphers) as (_, configured):
         url: Final = translate_libpq_ssl_params(configured)

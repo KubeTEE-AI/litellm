@@ -522,7 +522,7 @@ async def test_post_token_endpoint_blocks_ssrf_url_and_disables_redirects(monkey
     from unittest.mock import AsyncMock, MagicMock
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy._experimental.mcp_server.outbound_credentials import per_user_oauth_store as module
+    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store as module
 
     mock_client = AsyncMock()
     monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **_: mock_client)
@@ -551,8 +551,8 @@ async def test_per_user_oauth_refresh_honors_origin_and_config_trust(monkeypatch
     from unittest.mock import AsyncMock, MagicMock
 
     from litellm.llms.custom_httpx import http_handler
-    from litellm.proxy._experimental.mcp_server.outbound_credentials import per_user_oauth_store as module
-    from litellm.proxy._experimental.mcp_server.outbound_credentials.oauth_token_store import OAuthToken
+    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store as module
+    from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import OAuthToken
     from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
     from litellm.types.mcp import MCPAuth, MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer

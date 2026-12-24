@@ -2071,9 +2071,11 @@ async def test_the_proxy_still_fills_the_field_in_from_the_request_headers(gatew
     response, _builds, hits = await gateway.post(path, make(f"{prefix}-row"), headers=sent)
     assert response.status_code == 200, response.text
     assert hits == 1 and gateway.backend.headers[0].get("authorization") == f"Bearer {ROW_KEY}"
-    # One entry per group of providers the headers are meant for.
+    # One entry per group of providers the headers are meant for; a group may get fewer of them (LiteLLM leaves
+    # out a beta flag that GitHub Copilot does not know), never another one.
     entries = written[0] if isinstance(written[0], list) else [written[0]]
-    assert entries and all(entry["extra_headers"] == sent for entry in entries), written
+    assert entries and entries[0]["extra_headers"] == sent, written
+    assert all(entry["extra_headers"].items() <= sent.items() for entry in entries), written
 
 
 # --- the names that pick another protocol, API, stored credential or account than the deployment's ---

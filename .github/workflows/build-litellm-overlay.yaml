@@ -85,17 +85,17 @@ env:
   # (block GET /v1/videos list — global store, no per-key scoping),
   # kubetee_attestation.py (client-facing TDX attestation), sitecustomize.py
   # (east-west client cert loading).
-  # Base source: upstream tag v1.112.9. From 1.112 upstream publishes only
+  # Base source: upstream tag v1.115.0. From 1.112 upstream publishes only
   # ghcr.io/berriai/litellm (litellm-database stopped after 1.110.4).
   # The image below is the published multi-architecture index, not an amd64 child.
-  # 1.112.9 (as 1.112.7) accounts ordinary requests through the spend queues unless the
+  # 1.115.0 (as every base from 1.112.7) accounts ordinary requests through the spend queues unless the
   # deployment sets general_settings.use_spend_logs_ledger: true (1.112.2
   # treated an unset value as true). The gateway values set it explicitly.
-  UPSTREAM_COMMIT: 14fa57c7a38783bafb3f7a7cfa3793ac39de16dd
+  UPSTREAM_COMMIT: ef506e3adba5ac880e315514593d6fa479cfe146
   BASE_REPOSITORY: ghcr.io/berriai/litellm
-  DEFAULT_BASE_TAG: 1.112.9
-  # v1.112.9 multi-architecture index verified with BerriAI's cosign key.
-  DEFAULT_BASE_DIGEST: sha256:ce8b88299038cd2edeead957e7dd93612b3598e6b33b41be98d85f91998f0ff9
+  DEFAULT_BASE_TAG: 1.115.0
+  # v1.115.0 multi-architecture index verified with BerriAI's cosign key.
+  DEFAULT_BASE_DIGEST: sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
   # BerriAI/project-releaser run that signed that index.
   UPSTREAM_RELEASER_SHA: 4a1b2bc6d587ccaca0bc4b4217aeae8f66da7811
 
@@ -455,17 +455,27 @@ jobs:
           grep -qF 'kubetee_backend_pin.assert_from_env()' kubetee-entrypoint.sh
           grep -q '^dcap-qvl==0.7.1 ' backend_pin/requirements.txt
           grep -q 'uv pip install --target /opt/kubetee-backend-pin' Dockerfile
+          # The base's pypdf is replaced by the hash-pinned release (pypdf_pin/requirements.txt says why).
+          grep -q '^pypdf==7.4.2 ' pypdf_pin/requirements.txt
+          grep -q 'kubetee-check-pypdf.py' Dockerfile
           # Video create pricing and repeated input_references: copied, installed, asserted.
           grep -q 'COPY.*kubetee_videos' Dockerfile
           grep -q '^kubetee_videos.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_videos.assert_installed()' kubetee-entrypoint.sh
-          grep -q 'video_generation_handler' kubetee_videos.py
+          grep -q '^def _all_reference_uploads(' kubetee_videos.py
+          grep -q '^def _keeping_response_headers(' kubetee_videos.py
           grep -q 'transform_video_create_request' kubetee_videos.py
           # Privacy invariants: copied, installed, config-checked and asserted.
           grep -q 'COPY.*kubetee_privacy' Dockerfile
           grep -q '^kubetee_privacy.install_on_import()$' sitecustomize.py
           grep -qxF '/app/.venv/bin/python -m kubetee_privacy "$@"' kubetee-entrypoint.sh
           grep -qF 'kubetee_privacy.assert_installed()' kubetee-entrypoint.sh
+          # The Antigravity, Codex and Cursor CLI relays stay off the app and the verification-stream guard is in place.
+          for relay in antigravity_subscription codex_passthrough_endpoints cursor_cli_passthrough_endpoints; do
+            grep -qF "_after_import(\"litellm.proxy.pass_through_endpoints.${relay}\", _remove_relay_routes)" sitecustomize.py
+          done
+          grep -qF 'kubetee_route_guard.assert_installed(_app)' kubetee-entrypoint.sh
+          grep -qF 'kubetee_attestation.assert_installed()' kubetee-entrypoint.sh
           grep -q 'PRIVACY_INVARIANTS_VERSION' kubetee_privacy.py
           # Error text cleanup: copied, installed and asserted on the real app.
           grep -q 'COPY.*kubetee_error_text' Dockerfile
@@ -507,12 +517,12 @@ jobs:
           test ! -e kubetee_chutes_measurements.json
           grep -q '^DEFAULT_MIN_VM_VERSION: Final = "[0-9]*\.[0-9]*\.[0-9]*"' kubetee_chutes_evidence.py
           grep -qF 'kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)' redpill_tee.py
-          test "$BASE_TAG" = "1.112.9" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
-          test "$DEFAULT_BASE_DIGEST" = "sha256:ce8b88299038cd2edeead957e7dd93612b3598e6b33b41be98d85f91998f0ff9"
+          test "$BASE_TAG" = "1.115.0" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
+          test "$DEFAULT_BASE_DIGEST" = "sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
           grep -qxF "FROM ${BASE_REPOSITORY}@\${BASE_DIGEST}" Dockerfile
           grep -qxF 'exec /app/docker-entrypoint.sh "$@"' kubetee-entrypoint.sh
-          # The measured CRI policy pins UID/GID 0; the 1.112 base defaults to 65532.
+          # The measured CRI policy pins UID/GID 0; the base defaults to 65532.
           grep -qxF 'USER root' Dockerfile
           # Route guard must block the video list call type.
           grep -q 'avideo_list' kubetee_route_guard.py
@@ -617,6 +627,7 @@ jobs:
           assert 'DISTINCT ON (\"model_name\")' in __import__('litellm.proxy.db.health_check_latest', fromlist=['x']).LATEST_HEALTH_CHECKS_SQL
           assert hasattr(kubetee_route_guard, 'kubetee_route_guard_logger')
           assert hasattr(kubetee_attestation, 'kubetee_attestation_logger')
+          kubetee_attestation.assert_installed()
           # sitecustomize (imported above) refuses operator custom code.
           import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
           kubetee_code_guard.assert_installed()
@@ -971,13 +982,36 @@ jobs:
             -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'for p in openssl-4.0=4.0.4-r6 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4 libraries from the base"'
+            -c 'for p in openssl-4.0=4.0.5_git20261222-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4 libraries from the base"'
+          # From 1.115.0 the base builds the libssl.so.3 and libcrypto.so.3 that Prisma loads from source, so no
+          # apk entry names their version and a scanner cannot see it. 3.5.10 is the release with both fixes.
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'import ctypes; lib = ctypes.CDLL("/usr/lib/libcrypto.so.3"); lib.OpenSSL_version.restype = ctypes.c_char_p; found = lib.OpenSSL_version(0).decode(); assert found.startswith("OpenSSL 3.5.10 "), found; print("CVE-2026-107494 and CVE-2026-124709 fixed:", found)'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'apk info -e "nodejs-26=26.15.1-r0" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.1-r0 from the base"'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'for p in glibc-2.44=2.44-r38 ld-linux-2.44=2.44-r38 libcrypt1-2.44=2.44-r38 glibc-2.44-locale-posix=2.44-r38; do apk info -e "$p" || exit 1; done; echo "CVE-2026-136270 fixed: glibc 2.44-r38 from the overlay step"'
+          # The pinned pypdf is the only copy and the one imported, and LiteLLM's token
+          # counter prices a blank US Letter page with it (0 text + 1534 rendered).
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            -v "$PWD/tools/kubetee-litellm-overlay/pypdf_pin:/pypdf_pin:ro" \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -I -B /pypdf_pin/check_install.py /app/.venv/lib/python3.13/site-packages /pypdf_pin/requirements.txt
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "
+          import base64, io, pypdf
+          from litellm.litellm_core_utils.token_counter import _count_inline_pdf_tokens
+          writer, raw = pypdf.PdfWriter(), io.BytesIO()
+          writer.add_blank_page(612, 792)
+          writer.write(raw)
+          tokens = _count_inline_pdf_tokens('data:application/pdf;base64,' + base64.b64encode(raw.getvalue()).decode(), len)
+          assert tokens == 1534, tokens
+          print('pypdf', pypdf.__version__, 'reads a PDF through the token counter')
+          "
           # CVE-2026-136270 is reached through set-user-ID and set-group-ID programs.
           # The image has none (the base has none, and nothing here adds one); a
           # later base or package that brings one stops the build here.
