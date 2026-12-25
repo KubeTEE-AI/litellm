@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -30,7 +32,8 @@ _PYTHON_C = re.compile(r"^\s*/app/\.venv/bin/python -c '([^']*)'\s*$")
 _GUARD = re.compile(r'^\s*if \[ -n "\$\{([A-Z0-9_]+)\+set\}" \]; then\s*$')
 
 # Variables that make sitecustomize register more import hooks.
-_OPT_INS = ("KUBETEE_GAMMA_AUTH_FACTORY", "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS")
+_OPT_INS = ("KUBETEE_GAMMA_AUTH_FACTORY", "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS", "KUBETEE_CLIENT_E2EE")
+_CLIENT_E2EE_KEY_STEP = "/app/.venv/bin/python -m kubetee_client_e2ee"
 _COMBINATIONS = {
     "defaults": {},
     # staging and production: btauth/1 on.
@@ -38,7 +41,16 @@ _COMBINATIONS = {
     "every opt-in": {
         "KUBETEE_GAMMA_AUTH_FACTORY": "entrypoint_test_factory:build",
         "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS": "scanner.kubetee.svc",
+        "KUBETEE_CLIENT_E2EE": "on",
     },
+    # Client-to-gateway encryption beside btauth/1, whose middleware it must sit inside.
+    "gamma and client e2ee": {
+        "KUBETEE_GAMMA_AUTH_FACTORY": "entrypoint_test_factory:build",
+        "KUBETEE_CLIENT_E2EE": "on",
+    },
+    "client e2ee alone": {"KUBETEE_CLIENT_E2EE": "on"},
+    # Set to off: the entrypoint step and the import hook run, and install nothing.
+    "client e2ee set to off": {"KUBETEE_CLIENT_E2EE": "off"},
 }
 
 _FACTORY_MODULE = textwrap.dedent("""
@@ -88,22 +100,106 @@ def test_the_entrypoint_assertion_lines_are_found():
         "kubetee_client_tls.assert_installed(_app)",
         "kubetee_route_guard.assert_installed(_app)",
         "kubetee_attestation.assert_installed()",
+        "kubetee_client_e2ee.assert_installed(_app)",
     ):
         assert call in proxy[0], call
     assert any("kubetee_code_guard.assert_installed()" in code for code in codes), codes
     assert any("assert_scanner_trust()" in code for code in codes), codes
 
 
+def test_the_entrypoint_makes_the_client_e2ee_key_before_the_proxy_is_imported():
+    """The key step is guarded by the setting and comes before the first line that imports the proxy."""
+    lines = ENTRYPOINT.read_text().splitlines()
+    step = next(index for index, raw in enumerate(lines) if raw.strip() == _CLIENT_E2EE_KEY_STEP)
+    assert _GUARD.match(lines[step - 1]).group(1) == "KUBETEE_CLIENT_E2EE"
+    assert lines[step + 1].strip() == "fi"
+    first_proxy_import = next(index for index, raw in enumerate(lines) if "litellm.proxy.proxy_server" in raw and not raw.lstrip().startswith("#"))
+    assert step < first_proxy_import
+
+
+@pytest.fixture
+def memory_dir():
+    """A directory on a memory file system: /dev/shm in the container these tests run in."""
+    assert Path("/dev/shm").is_dir(), "run with .github/scripts/kubetee-overlay-tests.sh: /dev/shm is the memory file system used here"
+    path = Path(tempfile.mkdtemp(prefix="kubetee-entrypoint-", dir="/dev/shm"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _key_step(env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "kubetee_client_e2ee"], cwd=cwd, env=env, capture_output=True, text=True, timeout=120, check=False
+    )
+
+
+def _client_e2ee_env(tmp_path: Path, value: str, key_file: Path) -> dict[str, str]:
+    env = {name: item for name, item in os.environ.items() if name not in _OPT_INS}
+    env.update(
+        KUBETEE_CLIENT_E2EE=value,
+        KUBETEE_CLIENT_E2EE_KEY_FILE=str(key_file),
+        PYTHONPATH=os.pathsep.join([str(tmp_path), str(OVERLAY), os.environ.get("PYTHONPATH", "")]),
+        LITELLM_LOCAL_MODEL_COST_MAP="True",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    return env
+
+
+def _client_e2ee_assertion() -> str:
+    return next(code for _, code in _assertion_lines() if "kubetee_client_e2ee.assert_installed(_app)" in code)
+
+
+@pytest.mark.parametrize("value", ["", "1", "true", "ON", "enforce", "on "])
+def test_a_value_of_the_setting_that_is_not_on_or_off_stops_the_start(tmp_path, memory_dir, value):
+    """Both entrypoint lines that read the setting stop: the key step, and the assertion that imports the proxy."""
+    key_file = memory_dir / "client-e2ee.key"
+    env = _client_e2ee_env(tmp_path, value, key_file)
+    made = _key_step(env, tmp_path)
+    assert made.returncode != 0 and "KUBETEE_CLIENT_E2EE must be on or off" in made.stderr, made.stderr[-2000:]
+    assert not key_file.exists() and "kubetee: client E2EE" not in made.stdout
+    checked = subprocess.run(
+        [sys.executable, "-c", _client_e2ee_assertion()], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=900, check=False
+    )
+    assert checked.returncode != 0 and "KUBETEE_CLIENT_E2EE must be on or off" in checked.stderr, checked.stderr[-2000:]
+    assert "kubetee: client E2EE" not in checked.stdout
+
+
+def test_a_key_file_on_a_disk_stops_the_start(tmp_path, memory_dir):
+    """``tmp_path`` is on the container's disk. No key is made there, and a key that is there is not used."""
+    on_disk = tmp_path / "client-e2ee.key"
+    env = _client_e2ee_env(tmp_path, "on", on_disk)
+    made = _key_step(env, tmp_path)
+    assert made.returncode != 0 and "must be on a memory file system (tmpfs)" in made.stderr, made.stderr[-2000:]
+    assert not on_disk.exists()
+    # A key made where it may be, then moved to the disk: the assertion line refuses to read it.
+    in_memory = memory_dir / "client-e2ee.key"
+    assert _key_step({**env, "KUBETEE_CLIENT_E2EE_KEY_FILE": str(in_memory)}, tmp_path).returncode == 0
+    shutil.copy2(in_memory, on_disk)
+    checked = subprocess.run(
+        [sys.executable, "-c", _client_e2ee_assertion()], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=900, check=False
+    )
+    assert checked.returncode != 0 and "must be on a memory file system (tmpfs)" in checked.stderr, checked.stderr[-2000:]
+    assert "kubetee: client E2EE on" not in checked.stdout
+
+
 @pytest.mark.parametrize("combination", sorted(_COMBINATIONS))
-def test_every_entrypoint_assertion_passes_in_a_fresh_interpreter(tmp_path, combination):
+def test_every_entrypoint_assertion_passes_in_a_fresh_interpreter(tmp_path, memory_dir, combination):
     (tmp_path / "entrypoint_test_factory.py").write_text(_FACTORY_MODULE)
     env = {name: value for name, value in os.environ.items() if name not in _OPT_INS}
     env.update(_COMBINATIONS[combination])
     env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), str(OVERLAY), os.environ.get("PYTHONPATH", "")])
     env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if "KUBETEE_CLIENT_E2EE" in env:
+        # The entrypoint's own step: this container's key, made before the proxy is imported, on a
+        # memory file system as in the pod (the real check reads this container's real mount table).
+        key_file = memory_dir / "client-e2ee.key"
+        env["KUBETEE_CLIENT_E2EE_KEY_FILE"] = str(key_file)
+        made = _key_step(env, tmp_path)
+        assert made.returncode == 0, made.stdout[-3000:] + made.stderr[-3000:]
+        assert key_file.exists() is (env["KUBETEE_CLIENT_E2EE"] == "on")
 
     ran = 0
+    client_e2ee = []
     for guard, code in _assertion_lines():
         if guard is not None and guard not in env:
             continue
@@ -117,5 +213,10 @@ def test_every_entrypoint_assertion_passes_in_a_fresh_interpreter(tmp_path, comb
             check=False,
         )
         assert result.returncode == 0, f"{combination}: {code}\n" + result.stdout[-3000:] + result.stderr[-3000:]
+        client_e2ee += [line for line in result.stdout.splitlines() if line.startswith("kubetee: client E2EE")]
         ran += 1
     assert ran >= 2
+    if env.get("KUBETEE_CLIENT_E2EE") == "on":
+        assert len(client_e2ee) == 1 and re.fullmatch(r"kubetee: client E2EE on, key [0-9a-f]{64}", client_e2ee[0]), client_e2ee
+    else:
+        assert client_e2ee == ["kubetee: client E2EE off"]

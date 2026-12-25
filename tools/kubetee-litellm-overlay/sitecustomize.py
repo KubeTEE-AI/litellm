@@ -150,6 +150,16 @@ from kubetee_skill_download_gate import install_on_import as _install_skill_down
 
 _install_skill_download_gate()
 
+# Opt-in client-to-gateway encryption for chat completions
+# (kubetee_client_e2ee, KUBETEE_CLIENT_E2EE=on). Unset, the module is not even
+# imported; "off" imports it and installs nothing. It installs itself
+# innermost, inside btauth/1 and the error text middleware.
+# kubetee-entrypoint.sh makes the pod key and asserts the installation.
+if os.environ.get("KUBETEE_CLIENT_E2EE") is not None:
+    from kubetee_client_e2ee import install_on_import as _install_client_e2ee  # noqa: E402
+
+    _install_client_e2ee()
+
 # Opt-in east-west mutual TLS 1.3 for the Skills Hub scanner. Only a gateway
 # with KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS set loads it; the scan client then
 # reaches the named hosts with the east-west CA and client identity and every
