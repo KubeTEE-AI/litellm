@@ -79,6 +79,9 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 # content. The directory is removed, and check_install.py fails the build if
 # any other path is installed by several wheels with different content.
 #
+# kubetee_redpill_evidence.py also uses two packages of this target, eth-keys and
+# pycryptodome (secp256k1 recovery, Keccak-256), for RedPill's key custody check.
+#
 # The same step installs the TDX quote verification library of
 # kubetee_tdx_quote.py (dcap-qvl: one wheel, one compiled extension, no Python
 # dependencies), hash-pinned, into its own target /opt/kubetee-backend-pin,
@@ -86,6 +89,16 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 # install check. A gateway that sets KUBETEE_BACKEND_PIN imports it, and so do
 # the RedPill receipt check (on by default, observe) and the Chutes evidence
 # check, on their first quote.
+#
+# The same step installs the Sigstore verification library of
+# kubetee_redpill_release.py (sigstore and the eight packages of its closure
+# that the base lacks), hash-pinned, into /opt/kubetee-release-pin, appended
+# after base site-packages in the same way, with the same install check. The
+# RedPill receipt check imports it when it first compares RedPill's gateway
+# with a signed release. It runs offline: its keys are the file
+# kubetee_sigstore_trusted_root.json, copied next to the module below. The
+# file is the one Sigstore's TUF repository serves: the build workflow fetches
+# and verifies that one in every run and refuses a file with other bytes.
 #
 # The step first replaces the base's pypdf 7.2.0 with the
 # hash-pinned release in pypdf_pin/requirements.txt, which gives the reasons. No
@@ -96,6 +109,7 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 COPY --chmod=0644 pypdf_pin/requirements.txt /tmp/pypdf-pin-requirements.txt
 COPY --chmod=0644 gamma_hotkey_sdk/requirements.txt /tmp/gamma-hotkey-sdk-requirements.txt
 COPY --chmod=0644 backend_pin/requirements.txt /tmp/backend-pin-requirements.txt
+COPY --chmod=0644 release_pin/requirements.txt /tmp/release-pin-requirements.txt
 RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a,source=/uv,target=/usr/local/bin/uv \
     --mount=type=bind,source=gamma_hotkey_sdk/check_install.py,target=/usr/local/bin/kubetee-check-install.py \
     --mount=type=bind,source=pypdf_pin/check_install.py,target=/usr/local/bin/kubetee-check-pypdf.py \
@@ -113,6 +127,13 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476a
       --requirement /tmp/backend-pin-requirements.txt \
     && rm -f /tmp/backend-pin-requirements.txt \
     && /app/.venv/bin/python -B /usr/local/bin/kubetee-check-install.py /opt/kubetee-backend-pin \
+    && uv pip install --target /opt/kubetee-release-pin \
+      --python /app/.venv/bin/python \
+      --no-cache \
+      --require-hashes --no-deps \
+      --requirement /tmp/release-pin-requirements.txt \
+    && rm -f /tmp/release-pin-requirements.txt \
+    && /app/.venv/bin/python -B /usr/local/bin/kubetee-check-install.py /opt/kubetee-release-pin \
     && uv pip install --target /opt/kubetee-gamma-sdk \
       --python /app/.venv/bin/python \
       --no-cache \
@@ -123,6 +144,7 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476a
     && /app/.venv/bin/python -B /usr/local/bin/kubetee-check-install.py /opt/kubetee-gamma-sdk
 COPY --chmod=0644 gamma_hotkey_sdk/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-gamma-sdk.pth
 COPY --chmod=0644 backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-backend-pin.pth
+COPY --chmod=0644 release_pin/site-path.pth /app/.venv/lib/python3.13/site-packages/zzz-kubetee-release-pin.pth
 
 # kubetee_route_guard.py: blocks GET /v1/videos (global-store enumeration).
 # kubetee_attestation.py: GET /v1/attestation + inline X-KubeTEE-Nonce evidence.
@@ -206,7 +228,7 @@ COPY --chmod=0644 backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   keyset the evidence binds. report records only; the entrypoint asserts the
 #   setting and the attachment.
 COPY --chmod=0644 kubetee_backend_pin.py kubetee_tdx_quote.py /app/.venv/lib/python3.13/site-packages/
-COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
 COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 
 # kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or

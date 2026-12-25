@@ -21,7 +21,7 @@
 # BASE_REPOSITORY and DEFAULT_BASE_DIGEST come from the workflow env in CI and
 # default to the Dockerfile's pinned base. Test dependencies go to
 # KUBETEE_TEST_DEPS: a fresh /tmp directory in CI, and locally a cache that is
-# reused while uv.lock, pyproject.toml, the Gamma SDK, backend pin and pypdf
+# reused while uv.lock, pyproject.toml, the Gamma SDK, backend, release and pypdf
 # pin requirements, the base digest and the uv image are unchanged.
 set -euo pipefail
 
@@ -211,6 +211,12 @@ spec() {
         # RedPill's served quote, verified with the pinned library against committed Intel collateral.
         test_kubetee_redpill_quote.py)
           NET=off ;;
+        # RedPill's served evidence and a synthetic gateway; the image's own custody libraries.
+        test_kubetee_redpill_evidence.py)
+          NET=off ;;
+        # Synthetic releases and certificates; the pinned Sigstore library with the shipped trust root.
+        test_kubetee_redpill_release.py)
+          NET=off ;;
         # Real router and LiteLLM HTTP clients against local TLS backends; quotes verified with the
         # pinned library against committed collateral. Nothing leaves the container.
         test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)
@@ -279,6 +285,7 @@ install_dependencies() {
   key="$({ echo "kubetee-overlay-test-deps 1 $BASE $UV_IMAGE"
            cat uv.lock pyproject.toml tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt \
              tools/kubetee-litellm-overlay/backend_pin/requirements.txt \
+             tools/kubetee-litellm-overlay/release_pin/requirements.txt \
              tools/kubetee-litellm-overlay/pypdf_pin/requirements.txt; } | sha256)"
   if [ -d "$DEPS/test-deps" ] && [ "$(cat "$DEPS/.kubetee-key" 2>/dev/null)" = "$key" ]; then
     echo "test dependencies: reusing $DEPS"
@@ -295,12 +302,15 @@ install_dependencies() {
     # The export runs in the uv image too, so the host can be any platform.
     docker run --rm -v "$ROOT:/src:ro" -w /src --entrypoint /uv "$UV_IMAGE" \
       export --format requirements.txt --no-emit-project --frozen --group dev --group e2e-dev \
-      --no-hashes | grep -v -E '^litellm(-enterprise|-proxy-extras)([ =@]|$)' > "$DEPS/requirements.txt"
+      --no-hashes | grep -v -E '^(litellm(-enterprise|-proxy-extras)?|platformdirs)([ =@]|$)' > "$DEPS/requirements.txt"
     # Public signature tests use the SDK only in this isolated test target,
     # never as a native application import or core dependency.
     cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"
     # The quote verification library of kubetee_tdx_quote.py, at the image's pin.
     cat tools/kubetee-litellm-overlay/backend_pin/requirements.txt >> "$DEPS/requirements.txt"
+    # The Sigstore library of kubetee_redpill_release.py, at the image's pins; its platformdirs
+    # replaces the older one the export takes from pylint, which no test runs.
+    cat tools/kubetee-litellm-overlay/release_pin/requirements.txt >> "$DEPS/requirements.txt"
     # The pypdf the image runs, instead of the base's own.
     cat tools/kubetee-litellm-overlay/pypdf_pin/requirements.txt >> "$DEPS/requirements.txt"
     docker run --rm \
