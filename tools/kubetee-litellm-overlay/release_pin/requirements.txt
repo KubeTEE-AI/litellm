@@ -3,7 +3,7 @@
 # urllib3, email-validator, typing-extensions) is the base image's. The hashes are the PyPI sha256 of the
 # wheels, for rfc3161-client the Linux ones (glibc and musl, x86_64 and aarch64); no source archive is listed,
 # so the image never builds one. Versions read from PyPI on 2026-12-25: each is the newest stable release, except
-# sigstore-models, which sigstore 4.6.0 requires at exactly 0.0.6.
+# sigstore-models, which sigstore 4.6.0 requires at exactly 0.0.6, and securesystemslib (see its entry).
 
 # https://github.com/sigstore/sigstore-python tag v4.6.0, commit c2e3f93e0cbc27afdc2a52ed002e16a164c03c48
 sigstore==4.6.0 \
@@ -26,9 +26,11 @@ rfc8785==0.1.4 \
 # https://github.com/theupdateframework/python-tuf tag v7.0.1, commit 49eb1da48c58cf0cbb0f2e490f7ad39fbd8c1f15
 tuf==7.0.1 \
     --hash=sha256:d30434bda6e079ab303fb30d1b3006d939a10ca34783b1573d61cd9b802fa45c
-# https://github.com/secure-systems-lab/securesystemslib tag v1.6.0, commit 040b9a93d50ebfb20aa2780035b9081950e06114
-securesystemslib==1.6.0 \
-    --hash=sha256:1c1aa00f058f4851f038d409c8ca4a727db854a91f07ec3a0fa047bb93e43e0e
+# https://github.com/secure-systems-lab/securesystemslib tag v1.4.0, commit 47b0f4512fe974d6df75dbd4ad62c2642d4e5806
+# Not the newest: since 1.5.0 its import fails when a google-cloud-kms older than 3.11 is installed, and the base
+# image has 2.24.2 (LiteLLM requires <3.0). tuf imports it; the gateway uses neither to verify a bundle.
+securesystemslib==1.4.0 \
+    --hash=sha256:a0743a3d978cf26e98a70a57e3fbd5a18e0a74c20cabe615f6a55b02ef0272b3
 # https://github.com/tox-dev/platformdirs tag 4.16.0, commit 47422a946bd8ac67c1bd3a63794dcbecf594b92a
 platformdirs==4.16.0 \
     --hash=sha256:b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18
