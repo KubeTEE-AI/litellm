@@ -77,7 +77,9 @@ ciphertext, and the ciphertext is decoded in pieces. From 256 KiB a document
 is opened in a worker thread, one at a time, and a few more may wait; past
 that the layer answers ``503 kubetee_e2ee_busy``. The thread does not run
 beside the event loop (one interpreter lock): it gives the loop the lock
-between its steps, and no step is longer than a few milliseconds.
+between its steps, and no step is longer than a few milliseconds. A document
+that is refused is released before its refusal is answered: a refusal travels
+as its code, never as an exception whose traceback holds the document.
 
 Nothing here logs a request, a response, a key or a nonce; a refusal logs its
 code only.
@@ -174,9 +176,15 @@ MAX_OUTSIDE: Final = 16 * 1024
 OFF_LOOP_FROM: Final = 256 * 1024
 # One large document is opened at a time: a second thread would only take the lock from the first
 # and from the event loop. This many more may wait with their bodies in memory; the next one is
-# refused (``kubetee_e2ee_busy``), so the layer holds at most nine documents of 16 MiB.
+# refused (``kubetee_e2ee_busy``), so at most nine documents of 16 MiB are being opened or wait
+# for it. The count is of those only: a body that is still arriving is not in it, and a document
+# that was refused is released before its refusal is answered (see ``_accept``).
 OFF_LOOP_OPENERS: Final = 1
 OFF_LOOP_WAITING: Final = 8
+# A server hands over a body as it arrives, and a sender decides how: one byte at a time is one
+# message of one byte each. Pieces smaller than this are put together as they are read, so that
+# a body is never held as millions of small objects, nor joined out of them in one long step.
+READ_PIECE: Final = 64 * 1024
 # The ciphertext is decoded from base64url in pieces of this many characters (a multiple of four).
 DECODE_PIECE: Final = 256 * 1024
 # A document is searched for a byte in pieces of this many bytes.
@@ -641,8 +649,11 @@ def open_request(body: bytes | list[bytes], key: PodKey, *, method: str, path: s
 
     ``body`` may be the list of chunks as they arrived. The list is emptied
     here and each large intermediate is dropped as soon as the next one exists,
-    so a large document is not held several times over. The time and the key
-    are checked, and the content key unwrapped, before the ciphertext is decoded.
+    so a large document is not held several times over. Joining the chunks is
+    one step, as long as the list: the caller keeps the list short (the
+    middleware reads a body into pieces of ``READ_PIECE`` or more). The time and
+    the key are checked, and the content key unwrapped, before the ciphertext is
+    decoded.
 
     This runs in a worker thread for a large document, so no step of it may
     hold the interpreter lock for long: see ``_parse_document`` and
@@ -683,6 +694,23 @@ def open_request(body: bytes | list[bytes], key: PodKey, *, method: str, path: s
         _hkdf(content_key, _ZERO_SALT, _INFO_REQUEST_ID, 16),
         sent + MAX_SKEW_S + 1,
     )
+
+
+def _open_in_thread(chunks: list[bytes], key: PodKey, *, method: str, path: str, now: float) -> OpenedRequest | str:
+    """``open_request`` as the worker thread runs it: a refusal comes back as its code, not raised.
+
+    An exception carries its traceback, and the traceback the frames of the
+    opening with the document in them. Handed to the event loop it would keep a
+    refused document of 16 MiB in memory for as long as anything holds the
+    exception, and held by the frame that waits for it, until the garbage
+    collector next runs. The code holds nothing.
+    """
+    try:
+        return open_request(chunks, key, method=method, path=path, now=now)
+    except E2EEError as refusal:
+        return refusal.code
+    finally:
+        chunks.clear()
 
 
 class ResponseSealer:
@@ -879,6 +907,46 @@ class ClientE2EEMiddleware:
         if _media_type(headers) != CONTENT_TYPE:
             await self.app(scope, receive, send)
             return
+        accepted: Final = await self._accept(scope, headers, receive)
+        if isinstance(accepted, str):
+            # Nothing of the request is held here: its document went with the frames that read it.
+            # This matters for ``kubetee_e2ee_key_unknown``, whose answer waits for an attestation.
+            await self._refuse(accepted, headers, send, scope)
+            return
+        key, opened = accepted
+        inner_headers: Final = [
+            (k, v)
+            for k, v in headers
+            if k.lower() not in (b"content-type", b"content-length", b"accept-encoding", b"transfer-encoding")
+            and not k.lower().startswith(MARK_HEADER)
+        ]
+        inner_headers.append((b"content-type", b"application/json"))
+        inner_headers.append((b"content-length", str(len(opened.plaintext)).encode("ascii")))
+        delivered = False
+
+        async def plaintext_receive() -> dict[str, Any]:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": opened.plaintext, "more_body": False}
+            return await receive()
+
+        responder: Final = _EncryptedResponse(
+            send, ResponseSealer(opened.content_key, self.rng(32)), key.kid, lambda: _own_answer(scope)
+        )
+        await self.inner({**scope, "headers": inner_headers, "query_string": b""}, plaintext_receive, responder)
+
+    async def _accept(
+        self, scope: Mapping[str, Any], headers: list[tuple[bytes, bytes]], receive: Any
+    ) -> tuple[PodKey, OpenedRequest] | str:
+        """Read and open the request: the key that opened it and what it holds, or the code of its refusal.
+
+        A refusal leaves here as its code and is answered by the caller. The
+        exception that carried it ends with this frame, and with it the traceback
+        that holds the frames of the opening and the document in them: answered
+        from inside the ``except`` block, a refused document would stay in memory
+        for as long as its answer takes.
+        """
         method: Final = str(scope.get("method", ""))
         path: Final = _route_path(scope)
         try:
@@ -907,30 +975,9 @@ class ClientE2EEMiddleware:
                 raise E2EEError(CODE_STALE)
             if not self.seen.add(opened.request_id, opened.expires, now):
                 raise E2EEError(CODE_REPLAY)
+            return key, opened
         except E2EEError as refusal:
-            await self._refuse(refusal.code, headers, send, scope)
-            return
-        inner_headers: Final = [
-            (k, v)
-            for k, v in headers
-            if k.lower() not in (b"content-type", b"content-length", b"accept-encoding", b"transfer-encoding")
-            and not k.lower().startswith(MARK_HEADER)
-        ]
-        inner_headers.append((b"content-type", b"application/json"))
-        inner_headers.append((b"content-length", str(len(opened.plaintext)).encode("ascii")))
-        delivered = False
-
-        async def plaintext_receive() -> dict[str, Any]:
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": opened.plaintext, "more_body": False}
-            return await receive()
-
-        responder: Final = _EncryptedResponse(
-            send, ResponseSealer(opened.content_key, self.rng(32)), key.kid, lambda: _own_answer(scope)
-        )
-        await self.inner({**scope, "headers": inner_headers, "query_string": b""}, plaintext_receive, responder)
+            return refusal.code
 
     def _room_for_large(self) -> bool:
         return self._large < OFF_LOOP_OPENERS + OFF_LOOP_WAITING
@@ -947,15 +994,36 @@ class ClientE2EEMiddleware:
         except BaseException:
             self._large -= 1
             raise
-        work: Final = asyncio.get_running_loop().run_in_executor(
-            None, functools.partial(open_request, chunks, key, method=method, path=path, now=self.clock())
-        )
+        try:
+            work = asyncio.get_running_loop().run_in_executor(
+                None, functools.partial(_open_in_thread, chunks, key, method=method, path=path, now=self.clock())
+            )
+        except BaseException as failure:
+            # No thread took the document: the process is at a limit of threads or of memory, or it
+            # is stopping. Nothing is attached yet that would give the place and the thread back, so
+            # they are given back here. The executor may still hold the call and run it later, for
+            # nobody: it then finds an empty list.
+            chunks.clear()
+            self._large -= 1
+            self._openers.release()
+            if not isinstance(failure, Exception):
+                raise
+            _LOG.error("kubetee_client_e2ee no thread for a large document: %s", type(failure).__name__)
+            raise E2EEError(CODE_BUSY) from None
         # A thread cannot be stopped. If this request is cancelled while its document is in the
         # thread, the document stays counted and the thread stays taken until the work is done.
         work.add_done_callback(self._opened)
-        return await asyncio.shield(work)
+        try:
+            opened = await asyncio.shield(work)
+        finally:
+            # The future keeps what the thread raised, if it raised. Held by this frame it would
+            # make a cycle with the traceback, which only the garbage collector ends.
+            del work
+        if isinstance(opened, str):
+            raise E2EEError(opened)
+        return opened
 
-    def _opened(self, work: asyncio.Future[OpenedRequest]) -> None:
+    def _opened(self, work: asyncio.Future[OpenedRequest | str]) -> None:
         self._large -= 1
         self._openers.release()
         if not work.cancelled():
@@ -969,7 +1037,10 @@ class ClientE2EEMiddleware:
             if int(declared) >= OFF_LOOP_FROM and not self._room_for_large():
                 # Refused before its megabytes are read; it is checked again when they are here.
                 raise E2EEError(CODE_BUSY)
+        # Of two pieces that follow each other in ``chunks``, one is of ``READ_PIECE`` or more:
+        # there are at most twice as many pieces as the body has ``READ_PIECE``, and one.
         chunks: Final[list[bytes]] = []
+        small: Final = bytearray()
         size = 0
         while True:
             message = await receive()
@@ -979,7 +1050,12 @@ class ClientE2EEMiddleware:
             size += len(chunk)
             if size > self.max_envelope:
                 raise E2EEError(CODE_TOO_LARGE)
-            if chunk:
+            if len(chunk) < READ_PIECE:
+                small += chunk
+            if small and (len(small) >= READ_PIECE or len(chunk) >= READ_PIECE or not message.get("more_body", False)):
+                chunks.append(bytes(small))
+                small.clear()
+            if len(chunk) >= READ_PIECE:
                 chunks.append(chunk)
             if not message.get("more_body", False):
                 return chunks, size
