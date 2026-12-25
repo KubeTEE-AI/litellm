@@ -60,7 +60,7 @@ jobs:
               push:kubetee-prod|schedule:kubetee-prod) ;;
               *) echo "Unexpected publishing event" >&2; exit 1 ;;
             esac
-            tag="2.13.9-${osv_date}-${short_sha}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+            tag="2.14.0-${osv_date}-${short_sha}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           else
             test "$GITHUB_EVENT_NAME" = "pull_request"
             tag="pr-${PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -122,12 +122,12 @@ jobs:
           from importlib.metadata import version
           from pathlib import Path
           import server
-          assert version("skillspector") == "2.13.9"
+          assert version("skillspector") == "2.14.0"
           direct_url = json.loads(next(Path("/opt/venv/lib/python3.12/site-packages").glob("skillspector-*.dist-info/direct_url.json")).read_text())
-          assert direct_url["vcs_info"]["commit_id"] == "9af01233e8f77a83c230829787e243e56d5c24e7"
+          assert direct_url["vcs_info"]["commit_id"] == "507556b02a3025923859f9e6bc3b539d46ef8c4e"
           assert (Path("/opt/osv/PyPI/all.zip").stat().st_size > 0)
           assert (Path("/opt/osv/npm/all.zip").stat().st_size > 0)
-          print("SkillSpector 2.13.9 at 9af01233e8f77a83c230829787e243e56d5c24e7 and both offline OSV snapshots verified")
+          print("SkillSpector 2.14.0 at 507556b02a3025923859f9e6bc3b539d46ef8c4e and both offline OSV snapshots verified")
           '
 
       - name: Collect immutable build evidence
