@@ -79,6 +79,9 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 # content. The directory is removed, and check_install.py fails the build if
 # any other path is installed by several wheels with different content.
 #
+# kubetee_redpill_evidence.py also uses two packages of this target, eth-keys and
+# pycryptodome (secp256k1 recovery, Keccak-256), for RedPill's key custody check.
+#
 # The same step installs the TDX quote verification library of
 # kubetee_tdx_quote.py (dcap-qvl: one wheel, one compiled extension, no Python
 # dependencies), hash-pinned, into its own target /opt/kubetee-backend-pin,
@@ -206,7 +209,7 @@ COPY --chmod=0644 backend_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   keyset the evidence binds. report records only; the entrypoint asserts the
 #   setting and the attachment.
 COPY --chmod=0644 kubetee_backend_pin.py kubetee_tdx_quote.py /app/.venv/lib/python3.13/site-packages/
-COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
 COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 
 # kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or

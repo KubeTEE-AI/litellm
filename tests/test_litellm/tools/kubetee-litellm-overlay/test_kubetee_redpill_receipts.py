@@ -11,6 +11,7 @@ results, and whole exchanges whose bytes the test controls.
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import datetime
 import hashlib
@@ -43,15 +44,28 @@ NONCE = META["nonce"]
 SPKI = META["tls_spki_sha256"]
 EXCHANGES = META["exchanges"]
 QUOTE_OK = receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "TCB UpToDate; workload identity not checked")
+EVIDENCE_OK = receipts.EvidenceCheck(receipts.EVIDENCE_CONSISTENT, "app 00; compared with no published value")
 
 
 @pytest.fixture(autouse=True)
 def quote_check(monkeypatch):
-    """The synthetic quotes here are shells no library accepts: this file takes the quote as verified. What the
-    real check says of real and forged quotes is in test_kubetee_redpill_quote.py."""
+    """The synthetic quotes here are shells no library accepts: this file takes the quote as verified and its
+    evidence as consistent. The real checks are in test_kubetee_redpill_quote.py and test_kubetee_redpill_evidence.py."""
     async def verified(raw_quote: bytes, expected: bytes, now: float) -> receipts.QuoteCheck:
         return QUOTE_OK
+
+    async def consistent(document: dict | None, registers: dict | None) -> receipts.EvidenceCheck:
+        return EVIDENCE_OK
     monkeypatch.setattr(receipts, "check_quote", verified)
+    monkeypatch.setattr(receipts, "check_evidence", consistent)
+
+
+@pytest.fixture(autouse=True)
+def noted_sessions(monkeypatch) -> list[str]:
+    """The sessions handed to the background check, which would read RedPill's public records."""
+    noted: list[str] = []
+    monkeypatch.setattr(receipts.SESSIONS, "note", noted.append)
+    return noted
 
 
 def receipt_bytes(exchange: dict) -> bytes:
@@ -64,7 +78,7 @@ def served_at(exchange: dict) -> int:
 
 def attested(body: bytes, at: float) -> receipts.GatewayAttestation:
     """An attestation as the cache keeps it once its quote verified."""
-    return dataclasses.replace(receipts.verify_attestation(body, NONCE, at), quote=QUOTE_OK)
+    return dataclasses.replace(receipts.verify_attestation(body, NONCE, at), quote=QUOTE_OK, evidence=EVIDENCE_OK)
 
 
 def real_gateway(at: float) -> receipts.GatewayAttestation:
@@ -175,6 +189,7 @@ def test_real_attestation_binds_keyset_nonce_and_tls_key():
     assert set(gateway.receipt_keys) == {"dstack-kms-receipt-ed25519-v1"}
     assert gateway.valid_until == 1_797_500_000 + receipts.GATEWAY_TTL
     assert gateway.quote is receipts.NOT_YET_CHECKED  # check_quote's work: test_kubetee_redpill_quote.py
+    assert gateway.evidence is receipts.EVIDENCE_NOT_YET_CHECKED  # check_evidence's: test_kubetee_redpill_evidence.py
 
 
 def test_attestation_never_outlives_the_keyset():
@@ -316,7 +331,7 @@ async def test_a_receipt_on_a_keyset_attested_before_a_rotation_still_verifies()
     now[0] += receipts.GATEWAY_TTL + 1  # the cache refreshes onto the rotated keyset
     outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
                                             clock=lambda: now[0])
-    assert outcome == (receipts.PASSED, QUOTE_OK.reason)
+    assert outcome == (receipts.PASSED, EVIDENCE_OK.reason)
     assert (await cache.get()).keyset_digest != real.keyset_digest
     assert await cache.for_keyset(real.keyset_digest) is real
 
@@ -445,8 +460,8 @@ async def test_verify_capture_passes_a_real_exchange_and_names_what_is_not_check
     outcome, reason = await receipts.verify_capture(
         recorded_capture(FIRST), "row-key", fixed_attestations(gateway), receipt_server(receipt_bytes(FIRST), seen),
         clock=lambda: served_at(FIRST) + 1)
-    assert (outcome, reason) == (receipts.PASSED, QUOTE_OK.reason)
-    assert "verified" not in receipts.OUTCOMES and outcome.endswith("workload_unchecked")
+    assert (outcome, reason) == (receipts.PASSED, EVIDENCE_OK.reason)
+    assert "verified" not in receipts.OUTCOMES and outcome.endswith("workload_not_compared")
     assert seen == [(FIRST["receipt_id"], "row-key")]
 
 
@@ -667,7 +682,7 @@ async def test_observe_passes_the_exchange_unchanged_and_verifies_after_the_body
         verifier.gate.set()
         await receipts.drain()
     assert upstream.log == ["chunk", "chunk", "verify"]
-    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, EVIDENCE_OK.reason)]
     logged = caplog.text
     assert f"outcome={receipts.PASSED} " in logged and "model=z-ai/glm-5.3" in logged
     assert "SECRET" not in logged and "rcpt-" not in logged
@@ -685,7 +700,7 @@ async def test_observe_stream_passes_every_event_at_once_and_verifies_after_the_
         verifier.gate.set()
         await receipts.drain()
     assert seen == STREAM
-    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, EVIDENCE_OK.reason)]
 
 
 async def test_observe_records_failures_without_touching_the_response(network, recorded):
@@ -715,7 +730,7 @@ async def test_observe_stream_closed_after_done_reads_the_end_and_verifies(netwo
                 if b"[DONE]" in chunk:
                     break
         await receipts.drain()
-    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, EVIDENCE_OK.reason)]
 
 
 async def test_observe_stream_closed_in_the_middle_is_incomplete(network, recorded):
@@ -773,7 +788,7 @@ async def test_enforce_holds_a_non_stream_answer_and_adds_aci_verified(network, 
     assert response.status_code == 200 and response.content == b"".join(COMPLETION)
     assert json.loads(upstream.bodies[0]) == {**CHAT, "provider": {"aci_verified": True}}
     assert int(upstream.requests[0].headers["content-length"]) == len(upstream.bodies[0])
-    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, EVIDENCE_OK.reason)]
 
 
 async def test_enforce_refuses_a_non_stream_answer_that_does_not_verify(network, recorded):
@@ -800,7 +815,7 @@ async def test_enforce_stream_withholds_usage_and_done_until_verified(network, r
             seen.extend([chunk async for chunk in iterator])
     assert b"".join(seen) == b"".join(STREAM)
     assert seen[-1] == b"data: [DONE]\n\n"
-    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, EVIDENCE_OK.reason)]
 
 
 async def test_enforce_stream_that_does_not_verify_ends_without_usage_or_done(network, recorded):
@@ -1096,13 +1111,13 @@ async def test_failed_receipt_fetches_are_counted_by_status(monkeypatch):
 
 
 async def test_a_burst_of_receipt_fetches_queues_and_a_full_queue_is_its_own_outcome(monkeypatch):
-    """Fetches run FETCH_CONCURRENCY at a time on a pool one larger; a slot not free in time is fetch_queue_full,
+    """Fetches run FETCH_CONCURRENCY at a time on a pool with room for the attestation and sessions; a slot not free in time is fetch_queue_full,
     never receipt_fetch_failed."""
     monkeypatch.setattr(receipts, "FETCH_CONCURRENCY", 2)
     monkeypatch.setattr(receipts, "FETCH_QUEUE_SECONDS", 0.05)
     await receipts.aclose()
     fetcher = receipts._current()
-    assert fetcher.client._transport._pool._max_connections == 3
+    assert fetcher.client._transport._pool._max_connections == 2 + receipts.SESSION_CONCURRENCY + 1
     release = asyncio.Event()
     running: list[int] = []
 
@@ -1205,7 +1220,7 @@ async def test_a_failed_refresh_still_verifies_under_a_keyset_attested_when_the_
     before = receipts.refresh_failure_count()
     outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
                                             clock=lambda: now[0])
-    assert outcome == (receipts.PASSED, QUOTE_OK.reason)
+    assert outcome == (receipts.PASSED, EVIDENCE_OK.reason)
     assert receipts.refresh_failure_count() == before + 1
 
 
@@ -1241,7 +1256,7 @@ async def test_shutdown_cancels_checks_still_running_and_opens_no_client(monkeyp
 
     async def never(capture: Any, api_key: str, *args: Any, **kwargs: Any) -> tuple[str, str]:
         await stuck.wait()
-        return receipts.PASSED, QUOTE_OK.reason
+        return receipts.PASSED, EVIDENCE_OK.reason
     monkeypatch.setattr(receipts, "verify_capture", never)
     capture = receipts.Capture(endpoint="/v1/chat/completions", model="z-ai/glm-5.3", stream=False,
                                request_sha256="0" * 64, sent_at=time.time())
@@ -1325,7 +1340,7 @@ async def test_a_receipt_on_an_unknown_keyset_re_attests_once_and_is_counted_as_
     # The original keyset is still retained, so its own receipts keep verifying.
     outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
                                             clock=lambda: now[0])
-    assert outcome == (receipts.PASSED, QUOTE_OK.reason)
+    assert outcome == (receipts.PASSED, EVIDENCE_OK.reason)
 
 
 async def test_two_replicas_with_different_keysets_both_stay_attested():
@@ -1377,7 +1392,7 @@ def test_model_labels_are_capped(monkeypatch, caplog):
     monkeypatch.setattr(receipts, "_labels", set())
     caplog.set_level(logging.INFO, logger="kubetee.redpill_receipts")
     for index in range(receipts.MAX_MODEL_LABELS + 3):
-        receipts.record(f"client/model-{index}", receipts.PASSED, QUOTE_OK.reason)
+        receipts.record(f"client/model-{index}", receipts.PASSED, EVIDENCE_OK.reason)
     assert len(receipts._labels) == receipts.MAX_MODEL_LABELS
     assert caplog.text.count("model=other") == 3
 
@@ -1487,3 +1502,156 @@ def test_assert_installed_refuses_the_bypass_handler_in_enforce(monkeypatch):
     monkeypatch.setattr(receipts, "_MODE", "enforce")
     with pytest.raises(RuntimeError, match=receipts.BYPASS_ENV):
         receipts.assert_installed(redpill_tee.build_public_upstream_client, tags)
+
+
+# --- the session record a receipt names -----------------------------------------------------------------------
+
+def session_record(content: bytes = b"evidence", **changes: Any) -> tuple[str, bytes]:
+    """A record in the served format, and its id."""
+    record = {"api_version": "aci/1", "upstream_name": "phala-426", "verifier_id": "private-ai-verifier/phala-direct/v1",
+              "evidence": {"digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+                           "data": "data:multipart/mixed;boundary=b;base64," + base64.b64encode(content).decode()},
+              **changes}
+    return receipts.sha256_hex(receipts.jcs(record)), json.dumps(record, indent=1).encode()
+
+
+def sessions(answers: Any, clock: Any = lambda: 0.0) -> tuple[receipts.SessionRecords, list[str]]:
+    fetched: list[str] = []
+
+    async def fetch(session_id: str) -> tuple[int, bytes]:
+        fetched.append(session_id)
+        return await answers(session_id) if callable(answers) else answers
+    return receipts.SessionRecords(fetch=fetch, clock=clock), fetched
+
+
+def session_lines(caplog: Any) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("redpill session record:")]
+
+
+def test_a_session_record_matches_the_id_the_receipt_signs():
+    session_id, body = session_record()
+    found = receipts.check_session(session_id, body)
+    assert found == receipts.SessionCheck("session_record_matches", (
+        f"session {session_id}, upstream phala-426, verifier private-ai-verifier/phala-direct/v1; its claims are "
+        "RedPill's, not checked"))
+    named, body = session_record(upstream_name="two\nlines")
+    assert "upstream unknown," in receipts.check_session(named, body).reason
+
+
+def test_another_record_or_other_evidence_is_a_mismatch():
+    session_id, _ = session_record()
+    _, other = session_record(b"other")
+    assert receipts.check_session(session_id, other).outcome == "session_record_mismatch"
+    evidence = {"digest": "sha256:" + "0" * 64, "data": "data:application/json;base64,e30="}
+    found = receipts.check_session(*session_record(evidence=evidence))
+    assert found == receipts.SessionCheck("session_record_mismatch", "the record's evidence is not the one its digest names")
+
+
+@pytest.mark.parametrize("changes", [
+    {"api_version": "aci/2"}, {"evidence": None}, {"evidence": {"digest": "sha256:00"}},
+    {"evidence": {"digest": "sha256:00", "data": "https://example.com/e"}},
+    {"evidence": {"digest": "sha256:00", "data": "data:application/json;base64,*"}},
+])
+def test_a_record_this_gateway_does_not_know_is_unchecked(changes):
+    assert receipts.check_session(*session_record(**changes)).outcome == "session_record_unchecked"
+
+
+@pytest.mark.parametrize("body", [b"", b"not json", b'{"a":1,"a":2}', b'{"a":1.5}', b"[" * 100_000])
+def test_a_body_that_is_no_record_is_unchecked(body):
+    assert receipts.check_session("0" * 64, body).outcome == "session_record_unchecked"
+
+
+async def test_a_verified_receipt_hands_its_session_over_and_its_outcome_does_not_wait(noted_sessions):
+    named = next(event for event in json.loads(receipt_bytes(FIRST))["event_log"] if event["type"] == "upstream.verified")
+    for request_sha256, noted in ((FIRST["request_sha256"], [named["session_id"]]), ("0" * 64, [])):
+        noted_sessions.clear()
+        capture = recorded_capture(FIRST)
+        capture.request_sha256 = request_sha256
+        await receipts.verify_capture(capture, "k", fixed_attestations(real_gateway(served_at(FIRST) - 1)),
+                                      receipt_server(receipt_bytes(FIRST)), clock=lambda: served_at(FIRST) + 1)
+        assert noted_sessions == noted  # only a receipt that verified names a session
+
+
+async def test_a_matching_session_is_read_once(caplog):
+    session_id, body = session_record()
+    records, fetched = sessions((200, body))
+    with caplog.at_level(logging.INFO, logger="kubetee.redpill_receipts"):
+        for _ in range(3):
+            records.note(session_id)
+            records.note(session_id)  # already running
+            await receipts.drain()
+    assert fetched == [session_id]
+    assert len(session_lines(caplog)) == 1 and "outcome=session_record_matches" in session_lines(caplog)[0]
+
+
+@pytest.mark.parametrize("answer", [(404, b"{}"), (200, session_record(b"other")[1])])
+async def test_a_session_that_did_not_match_is_read_again_after_a_pause(answer, caplog):
+    now = [0.0]
+    records, fetched = sessions(answer, lambda: now[0])
+    for offset in (0, receipts.SESSION_RETRY_AFTER - 1, receipts.SESSION_RETRY_AFTER):
+        now[0] = float(offset)
+        records.note("0" * 64)
+        await receipts.drain()
+    assert len(fetched) == 2
+    assert all("session_record_matches" not in line for line in session_lines(caplog))
+
+
+async def test_a_failing_session_fetch_is_recorded_without_its_text(caplog):
+    async def fail(_: str) -> tuple[int, bytes]:
+        raise httpx.ReadError("secret text")
+    records, _ = sessions(fail)
+    records.note("0" * 64)
+    await receipts.drain()
+    assert session_lines(caplog) == ["redpill session record: outcome=session_record_unchecked "
+                                     "reason=session record check failed (ReadError) mode=observe"]
+
+
+async def test_session_checks_are_bounded_at_once_and_per_minute():
+    now, gate = [0.0], asyncio.Event()
+
+    async def held(_: str) -> tuple[int, bytes]:
+        await gate.wait()
+        return 404, b""
+    records, fetched = sessions(held, lambda: now[0])
+    ids = [f"{index:064x}" for index in range(100)]
+    for session_id in ids:
+        records.note(session_id)
+    await asyncio.sleep(0)
+    assert fetched == ids[:receipts.SESSION_CONCURRENCY]  # the rest is dropped, not queued
+    gate.set()
+    await receipts.drain()
+    for session_id in ids:
+        records.note(session_id)
+        await receipts.drain()
+    assert len(fetched) == receipts.SESSION_CHECKS_PER_MINUTE
+    now[0] = 60.0
+    records.note(ids[-1])
+    await receipts.drain()
+    assert len(fetched) == receipts.SESSION_CHECKS_PER_MINUTE + 1
+
+
+async def test_the_session_cache_has_a_size_cap(monkeypatch):
+    monkeypatch.setattr(receipts, "MAX_SESSIONS", 3)
+    records, _ = sessions((404, b""))
+    for index in range(5):
+        records.note(f"{index:064x}")
+        await receipts.drain()
+    assert list(records._retry_at) == [f"{index:064x}" for index in (2, 3, 4)]
+
+
+async def test_no_session_check_starts_during_shutdown(monkeypatch):
+    monkeypatch.setattr(receipts, "_stopping", True)
+    records, fetched = sessions((404, b""))
+    records.note("0" * 64)
+    assert fetched == [] and not records._running
+
+
+async def test_the_session_fetch_sends_no_key(monkeypatch):
+    seen: list = []
+
+    async def get(path: str, headers: dict | None = None) -> tuple[int, bytes]:
+        seen.append((path, headers))
+        return 404, b""
+    monkeypatch.setattr(receipts, "_get", get)
+    await receipts.fetch_session("0" * 64)
+    assert seen == [("/v1/aci/sessions/" + "0" * 64, None)]
