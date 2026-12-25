@@ -69,9 +69,15 @@ passes this module's answers as they are: this module marks them, per request,
 on an object that middleware put on the scope.
 
 A request document is at most 16 MiB and is opened before authentication (the
-API key travels beside it, and anyone can encrypt to a public key): the size is
-checked before anything is parsed, and from 256 KiB the parsing and decryption
-run in a worker thread, a few at a time.
+API key travels beside it, and anyone can encrypt to a public key). What a
+document can cost is bounded before any of it is parsed: its size, the number
+of its strings and the size of everything in it but the ciphertext, each found
+in one pass over the bytes. The JSON parser reads at most 16 KiB, never the
+ciphertext, and the ciphertext is decoded in pieces. From 256 KiB a document
+is opened in a worker thread, one at a time, and a few more may wait; past
+that the layer answers ``503 kubetee_e2ee_busy``. The thread does not run
+beside the event loop (one interpreter lock): it gives the loop the lock
+between its steps, and no step is longer than a few milliseconds.
 
 Nothing here logs a request, a response, a key or a nonce; a refusal logs its
 code only.
@@ -82,6 +88,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import functools
 import hashlib
 import importlib.abc
 import importlib.machinery
@@ -155,12 +162,23 @@ _FRAMING_HEADERS: Final = frozenset({b"content-length", b"content-encoding", b"t
 # it; 16 MiB of document carries about 12 MiB of chat JSON. The limit is checked before anything is
 # parsed: a document is opened before authentication, and anyone can encrypt to a public key.
 MAX_ENVELOPE: Final = 16 * 1024 * 1024
-# A document of this size or more is parsed and decrypted in a worker thread, so megabytes of JSON,
-# base64 and AES do not hold the event loop. Below it the work is done in place: a thread hop per
-# request would tie small requests to whatever else occupies the default executor.
+# Everything in a document but the characters of its ciphertext: the largest valid one without
+# white space is about 3 KiB (sixteen recipients). This is what the JSON parser is given.
+MAX_OUTSIDE: Final = 16 * 1024
+# A document of this size or more is opened in a worker thread. The thread shares the interpreter
+# lock with the event loop, so it does not run beside it: what it gives is that the loop gets the
+# lock between the steps of the work, and each step (a search of the document, the decoding of one
+# piece of ciphertext, the decryption) is a few milliseconds at most. Below this size the whole work
+# is under a millisecond and is done in place: a thread hop per request would tie small requests to
+# whatever else occupies the default executor.
 OFF_LOOP_FROM: Final = 256 * 1024
-# How many large documents are opened at the same time; the others wait their turn.
-OFF_LOOP_OPENERS: Final = 4
+# One large document is opened at a time: a second thread would only take the lock from the first
+# and from the event loop. This many more may wait with their bodies in memory; the next one is
+# refused (``kubetee_e2ee_busy``), so the layer holds at most nine documents of 16 MiB.
+OFF_LOOP_OPENERS: Final = 1
+OFF_LOOP_WAITING: Final = 8
+# The ciphertext is decoded from base64url in pieces of this many characters (a multiple of four).
+DECODE_PIECE: Final = 256 * 1024
 # Where btauth/1 leaves its mapping of LiteLLM's own key and budget refusals (401, 402) to
 # ``402 insufficient_balance`` on the scope it passes on (kubetee_gamma_hotkey_auth.NATIVE_RESPONSE_SCOPE_KEY).
 # For an encrypted request the mapping runs here, on the plaintext answer: outside this layer,
@@ -194,6 +212,7 @@ CODE_STALE: Final = "kubetee_e2ee_stale"
 CODE_KEY_UNKNOWN: Final = "kubetee_e2ee_key_unknown"
 CODE_DECRYPT: Final = "kubetee_e2ee_decrypt_failed"
 CODE_REPLAY: Final = "kubetee_e2ee_replay"
+CODE_BUSY: Final = "kubetee_e2ee_busy"
 
 # code -> (HTTP status, fixed text). No refusal carries text from a request.
 REFUSALS: Final[Mapping[str, tuple[int, str]]] = {
@@ -209,7 +228,14 @@ REFUSALS: Final[Mapping[str, tuple[int, str]]] = {
     ),
     CODE_DECRYPT: (400, "The encrypted request could not be decrypted."),
     CODE_REPLAY: (400, "This encrypted request was already received."),
+    CODE_BUSY: (
+        503,
+        "This gateway instance is opening as many large encrypted requests as it holds at a time. "
+        "Send the request again.",
+    ),
 }
+# What a client waits before it sends a document again after ``kubetee_e2ee_busy``, in seconds.
+BUSY_RETRY_AFTER: Final = b"1"
 
 _STATE_FLAG: Final = "kubetee_client_e2ee_installed"
 _LOG: Final = logging.getLogger("LiteLLM Proxy")
@@ -217,10 +243,17 @@ _KID_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 _NONCE_RE: Final = re.compile(r"^[0-9a-fA-F]{64}$")
 _TS_RE: Final = re.compile(r"^[1-9][0-9]{0,11}$")
 _B64URL_RE: Final = re.compile(r"^[A-Za-z0-9_-]*$")
-_FROM_URLSAFE: Final = bytes.maketrans(b"-_", b"+/")
+# base64url to the standard alphabet. The signs of the standard alphabet and of padding become a
+# character the strict decoder refuses: they are not base64url.
+_FROM_URLSAFE: Final = bytes.maketrans(b"-_+/=", b"+/...")
 _MIN_CIPHERTEXT_TEXT: Final = 23  # base64url of one padded block's worth: 17 bytes at least
 _ENVELOPE_KEYS: Final = frozenset({"v", "ts", "recipients", "ct"})
 _RECIPIENT_KEYS: Final = frozenset({"kid", "wk"})
+# The strings of the largest valid document: four member names and three values, and two names and
+# two values for each recipient. Each has two quotes.
+_MAX_QUOTES: Final = 2 * (len(_ENVELOPE_KEYS) + 3 + 2 * len(_RECIPIENT_KEYS) * MAX_RECIPIENTS)
+# The longest string of a valid document that is not its ciphertext: a wrapped key in base64url.
+_LONGEST_OTHER_STRING: Final = -(-WRAPPED_LEN * 4 // 3)
 
 Attest = Callable[[str], Awaitable[Mapping[str, Any] | None]]
 
@@ -455,31 +488,92 @@ class OpenedRequest:
     expires: int
 
 
-def _decode_ciphertext(text: str) -> bytes:
-    """The ciphertext from its unpadded base64url, with fewer copies of megabytes than ``b64url_decode``.
+def _decode_ciphertext(text: bytes | memoryview) -> bytearray:
+    """The ciphertext from its unpadded base64url, one piece at a time.
 
-    ``_parse_document`` checked the length and that no ``+``, ``/`` or ``=`` is
-    in it; the strict decoder refuses every other character outside the alphabet.
+    Every byte outside the base64url alphabet is refused here (``_parse_document``
+    refused ``+``, ``/`` and ``=`` before, and the length).
+    A piece is ``DECODE_PIECE`` characters: decoding megabytes in one call would
+    hold the interpreter lock for as long as it takes, and with it the event
+    loop, also from a worker thread.
     """
+    decoded: Final = bytearray()
     try:
-        data = bytearray(text, "ascii").translate(_FROM_URLSAFE)
-        data.extend(b"=" * (-len(data) % 4))
-        return binascii.a2b_base64(data, strict_mode=True)
+        for at in range(0, len(text), DECODE_PIECE):
+            piece = bytes(text[at : at + DECODE_PIECE]).translate(_FROM_URLSAFE)
+            # Only the last piece is not whole groups of four characters.
+            decoded += binascii.a2b_base64(piece + b"=" * (-len(piece) % 4), strict_mode=True)
     except (binascii.Error, ValueError):
         raise E2EEError(CODE_MALFORMED) from None
+    return decoded
 
 
 def parse_envelope(body: bytes) -> tuple[str, list[tuple[str, bytes]], bytes]:
     """``(ts, [(kid, wrapped key)], ciphertext)`` of a request document, or ``E2EEError``."""
     ts, recipients, text = _parse_document(body)
-    return ts, recipients, _decode_ciphertext(text)
+    return ts, recipients, bytes(_decode_ciphertext(text))
 
 
-def _parse_document(body: bytes) -> tuple[str, list[tuple[str, bytes]], str]:
-    """``(ts, [(kid, wrapped key)], ciphertext as base64url text)``: everything but the large decode."""
+def _members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object whose member names are all different; the parser alone would keep the last."""
+    members: Final = dict(pairs)
+    if len(members) != len(pairs):
+        raise E2EEError(CODE_MALFORMED)
+    return members
+
+
+def _parse_document(body: bytes) -> tuple[str, list[tuple[str, bytes]], memoryview]:
+    """``(ts, [(kid, wrapped key)], ciphertext as base64url bytes)``: everything but the large decode.
+
+    A document is opened before authentication, so what it can cost is bounded
+    before the JSON parser sees any of it. A parser builds an object for every
+    value: 16 MiB of ``{},{},`` is millions of them, hundreds of milliseconds
+    in one call that cannot be interrupted. The bounds, each one pass over the
+    bytes at the speed of a memory scan:
+
+    - No backslash. No string of the format needs an escape, so every quote in
+      a document delimits a string, and the strings are the pairs of quotes in
+      order.
+    - No more quotes than the largest valid document has; the search for them
+      stops at the first one too many.
+    - The longest string, when it is longer than any other string of the
+      format can be, is the ciphertext. It is cut out, and the document
+      without it is at most ``MAX_OUTSIDE``. Only that is parsed as JSON.
+
+    Why the string cut out is the ciphertext and nothing else: the document
+    parses with an empty string where it was, and after the checks below the
+    only string of a document that can be empty is the value of ``ct`` (the
+    member names are fixed and none is there twice, and ``v``, ``ts``, each
+    ``kid`` and each ``wk`` are refused when empty). What was cut has no quote
+    and no backslash, and the decoder refuses whatever is not base64url, so it
+    is the value as JSON would have read it.
+    """
+    if b"\\" in body:
+        raise E2EEError(CODE_MALFORMED)
+    # Each search runs at the speed of a memory scan and the searches together pass over the
+    # document once (``bytes.count`` would read it byte by byte, several times slower).
+    quotes: Final[list[int]] = []
+    at = body.find(b'"')
+    while at >= 0:
+        if len(quotes) == _MAX_QUOTES:
+            raise E2EEError(CODE_MALFORMED)
+        quotes.append(at)
+        at = body.find(b'"', at + 1)
+    if len(quotes) % 2:
+        raise E2EEError(CODE_MALFORMED)
+    start = end = 0
+    for opening, closing in zip(quotes[::2], quotes[1::2], strict=True):
+        if closing - opening - 1 > end - start:
+            start, end = opening + 1, closing
+    cut: Final = end - start > _LONGEST_OTHER_STRING
+    if not cut:
+        start = end = 0
+    # Without a string to cut, every string is short and the ciphertext is one of them.
+    if len(body) - (end - start) > MAX_OUTSIDE + (0 if cut else _LONGEST_OTHER_STRING):
+        raise E2EEError(CODE_MALFORMED)
     try:
-        document = json.loads(body)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+        document = json.loads((body[:start] + body[end:]).decode("ascii"), object_pairs_hook=_members)
+    except (ValueError, RecursionError):  # not ASCII, not JSON, or nested too deep
         raise E2EEError(CODE_MALFORMED) from None
     if not isinstance(document, dict) or not isinstance(document.get("v"), str):
         raise E2EEError(CODE_MALFORMED)
@@ -506,17 +600,24 @@ def _parse_document(body: bytes) -> tuple[str, list[tuple[str, bytes]], str]:
         recipients.append((kid, wrapped))
     if len({kid for kid, _ in recipients}) != len(recipients):
         raise E2EEError(CODE_MALFORMED)
-    text: Final = document["ct"]
+    value: Final = document["ct"]
+    if not isinstance(value, str):
+        raise E2EEError(CODE_MALFORMED)
+    if cut:
+        if value:
+            raise E2EEError(CODE_MALFORMED)  # the long string was not the ciphertext
+        holder = body
+    else:
+        holder, start, end = value.encode("ascii"), 0, len(value)
+        if len(body) - end > MAX_OUTSIDE:
+            raise E2EEError(CODE_MALFORMED)
     if (
-        not isinstance(text, str)
-        or len(text) < _MIN_CIPHERTEXT_TEXT
-        or len(text) % 4 == 1
-        or "+" in text
-        or "/" in text
-        or "=" in text
+        end - start < _MIN_CIPHERTEXT_TEXT
+        or (end - start) % 4 == 1
+        or any(holder.find(sign, start, end) >= 0 for sign in (b"+", b"/", b"="))
     ):
         raise E2EEError(CODE_MALFORMED)
-    return ts, recipients, text
+    return ts, recipients, memoryview(holder)[start:end]
 
 
 def open_request(body: bytes | list[bytes], key: PodKey, *, method: str, path: str, now: float) -> OpenedRequest:
@@ -526,6 +627,10 @@ def open_request(body: bytes | list[bytes], key: PodKey, *, method: str, path: s
     here and each large intermediate is dropped as soon as the next one exists,
     so a large document is not held several times over. The time and the key
     are checked, and the content key unwrapped, before the ciphertext is decoded.
+
+    This runs in a worker thread for a large document, so no step of it may
+    hold the interpreter lock for long: see ``_parse_document`` and
+    ``_decode_ciphertext``.
     """
     if isinstance(body, list):
         chunks: Final = body
@@ -741,6 +846,8 @@ class ClientE2EEMiddleware:
         # around that mapping, in the order a plain request meets them.
         self.inner: Final = wrap_inner(mapped) if wrap_inner is not None else mapped
         self._openers: Final = asyncio.Semaphore(OFF_LOOP_OPENERS)
+        # Large documents this layer holds: waiting for the worker thread, or in it.
+        self._large = 0
         self.key: Final = key
         self.attest: Final = attest
         self.clock: Final = clock
@@ -772,10 +879,13 @@ class ClientE2EEMiddleware:
             chunks, size = await self._read(headers, receive)
             key = self.key()
             opened = await self._open(chunks, size, key, method, path)
-            # One reading of the clock for both decisions. Opening a large document takes time (it
-            # may run in a worker thread), and the record keeps a request only until ``expires``:
-            # a request that was fresh when its opening began and is past its window now would
-            # find the record of its first run gone. It is refused as stale instead.
+            # The clock is read again here, after the opening, and this one reading decides both
+            # what follows: whether the request is still inside its window, and what the record
+            # holds. ``open_request`` already refused a request that was outside the window when
+            # its opening began. Opening a large document takes time (it may wait for the worker
+            # thread), and the record keeps a request only until ``expires``: a request that was
+            # fresh when its opening began and is past its window now would find the record of
+            # its first run gone. It is refused as stale instead.
             now = self.clock()
             if now >= opened.expires:
                 raise E2EEError(CODE_STALE)
@@ -806,16 +916,43 @@ class ClientE2EEMiddleware:
         )
         await self.inner({**scope, "headers": inner_headers, "query_string": b""}, plaintext_receive, responder)
 
+    def _room_for_large(self) -> bool:
+        return self._large < OFF_LOOP_OPENERS + OFF_LOOP_WAITING
+
     async def _open(self, chunks: list[bytes], size: int, key: PodKey, method: str, path: str) -> OpenedRequest:
         if size < OFF_LOOP_FROM:
             return open_request(chunks, key, method=method, path=path, now=self.clock())
-        async with self._openers:
-            return await asyncio.to_thread(open_request, chunks, key, method=method, path=path, now=self.clock())
+        if not self._room_for_large():
+            chunks.clear()
+            raise E2EEError(CODE_BUSY)
+        self._large += 1
+        try:
+            await self._openers.acquire()
+        except BaseException:
+            self._large -= 1
+            raise
+        work: Final = asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(open_request, chunks, key, method=method, path=path, now=self.clock())
+        )
+        # A thread cannot be stopped. If this request is cancelled while its document is in the
+        # thread, the document stays counted and the thread stays taken until the work is done.
+        work.add_done_callback(self._opened)
+        return await asyncio.shield(work)
+
+    def _opened(self, work: asyncio.Future[OpenedRequest]) -> None:
+        self._large -= 1
+        self._openers.release()
+        if not work.cancelled():
+            work.exception()  # read here, so that a refusal nobody waits for any more is not logged
 
     async def _read(self, headers: list[tuple[bytes, bytes]], receive: Any) -> tuple[list[bytes], int]:
         declared: Final = _header(headers, b"content-length")
-        if declared is not None and declared.isdigit() and int(declared) > self.max_envelope:
-            raise E2EEError(CODE_TOO_LARGE)
+        if declared is not None and declared.isdigit():
+            if int(declared) > self.max_envelope:
+                raise E2EEError(CODE_TOO_LARGE)
+            if int(declared) >= OFF_LOOP_FROM and not self._room_for_large():
+                # Refused before its megabytes are read; it is checked again when they are here.
+                raise E2EEError(CODE_BUSY)
         chunks: Final[list[bytes]] = []
         size = 0
         while True:
@@ -848,18 +985,15 @@ class ClientE2EEMiddleware:
             # Fixed text and this instance's attestation: nothing for the error text middleware to
             # clean, and its buffer would replace an attestation larger than it.
             _own_answer(scope)
-        await send(
-            {
-                "type": "http.response.start",
-                "status": status,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(encoded)).encode("ascii")),
-                    (b"cache-control", b"no-store"),
-                    (ERROR_HEADER, code.encode("ascii")),
-                ],
-            }
-        )
+        answer_headers: Final = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(encoded)).encode("ascii")),
+            (b"cache-control", b"no-store"),
+            (ERROR_HEADER, code.encode("ascii")),
+        ]
+        if code == CODE_BUSY:
+            answer_headers.append((b"retry-after", BUSY_RETRY_AFTER))
+        await send({"type": "http.response.start", "status": status, "headers": answer_headers})
         await send({"type": "http.response.body", "body": encoded, "more_body": False})
 
     async def _own_attestation(self, headers: list[tuple[bytes, bytes]]) -> dict[str, Any]:

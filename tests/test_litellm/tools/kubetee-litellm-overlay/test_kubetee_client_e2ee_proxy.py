@@ -391,6 +391,7 @@ async def test_the_gateway_logs_nothing_of_an_encrypted_call_that_it_does_not_lo
 BUDGET_KEY = "sk-e2ee-test-over-budget"
 ALLOW_KEY = "sk-e2ee-test-one-model"
 ALIAS_KEY = "sk-e2ee-test-alias"
+TEAM_ALIAS_KEY = "sk-e2ee-test-team-alias"
 
 
 class _NoDatabase:
@@ -405,8 +406,9 @@ class _NoDatabase:
 
 @pytest.fixture
 async def keys(proxy, monkeypatch):
-    """Three virtual keys, where the proxy keeps the keys it has read: one over its budget, one allowed a single
-    model, one with a model alias. The budget refusal has the status both gateways configure."""
+    """Four virtual keys, where the proxy keeps the keys it has read: one over its budget, one allowed a single
+    model, one with a model alias, one whose team has a model alias. The budget refusal has the status both
+    gateways configure."""
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import hash_token
     from litellm.redis.stores.auth_cache import AuthObject
@@ -417,6 +419,8 @@ async def keys(proxy, monkeypatch):
         BUDGET_KEY: {"max_budget": 0.001, "spend": 0.5},
         ALLOW_KEY: {"models": [PLAIN]},
         ALIAS_KEY: {"aliases": {PLAIN: GUARDED}},
+        # Where the proxy's key lookup puts the aliases of the key's team.
+        TEAM_ALIAS_KEY: {"team_model_aliases": {PLAIN: GUARDED}},
     }.items():
         token = hash_token(key)
         await proxy_server.user_api_key_cache.async_set_cache(
@@ -484,6 +488,20 @@ async def test_a_model_alias_on_the_key_changes_the_model_and_the_encrypted_part
     # Without an alias the copy names the model that was asked for.
     _, direct = await _both(keys, _chat(TEXT, PLAIN), key=ALLOW_KEY)
     assert direct.sealed_headers["x-litellm-model-group"] == PLAIN and direct.sealed_headers["x-litellm-model-id"] == "row-plain"
+
+
+@on_module_loop
+async def test_a_model_alias_on_the_team_of_the_key_changes_the_model_and_the_encrypted_part_says_so(keys):
+    """A team's alias does what a key's alias does, for every key of the team: whoever manages the team of
+    the key that is added to the request decides which model a model name leads to. The alias stands where
+    the proxy's key lookup puts it (``team_model_aliases`` on the key it read); the lookup of the team in the
+    database is not part of this test."""
+    plain, opened = await _both(keys, _chat(TEXT, PLAIN), key=TEAM_ALIAS_KEY)
+    assert plain.status_code == 200 and plain.headers["x-litellm-model-group"] == GUARDED
+    assert json.loads(opened.body)["model"] == PLAIN  # the answer keeps the name that was asked for
+    assert opened.sealed_headers["x-litellm-model-group"] == GUARDED != PLAIN
+    assert opened.sealed_headers["x-litellm-model-id"] == "row-guarded"
+    assert keys.calls[0]["model_group"] == GUARDED
 
 
 @on_module_loop

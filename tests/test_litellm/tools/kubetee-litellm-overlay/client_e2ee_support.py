@@ -191,8 +191,12 @@ def seal_request(
     ephemeral: Mapping[str, bytes] | None = None,
     method: str = "POST",
     path: str = PATH,
+    block: int = 256,
 ) -> tuple[bytes, bytes]:
-    """``(request document, content key)`` for the pod keys in ``keys`` (key id -> raw public key)."""
+    """``(request document, content key)`` for the pod keys in ``keys`` (key id -> raw public key).
+
+    ``block`` is the padding block: a client may pad its request to any block size.
+    """
     content_key = content_key or secrets.token_bytes(32)
     recipients = [
         {
@@ -206,7 +210,7 @@ def seal_request(
     key = hkdf(content_key, bytes(32), f"{VERSION} request key".encode(), 32)
     iv = hkdf(content_key, bytes(32), f"{VERSION} request iv".encode(), 12)
     aad = f"{VERSION}\nrequest\n{method}\n{path}\n{ts}".encode()
-    ciphertext = AESGCM(key).encrypt(iv, pad(plaintext), aad)
+    ciphertext = AESGCM(key).encrypt(iv, pad(plaintext, block), aad)
     document = {"v": VERSION, "ts": ts, "recipients": recipients, "ct": b64u(ciphertext)}
     return json.dumps(document, separators=(",", ":")).encode(), content_key
 

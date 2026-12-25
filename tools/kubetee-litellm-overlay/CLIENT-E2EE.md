@@ -228,6 +228,25 @@ The body is a JSON object with exactly these four members:
 | `recipients` | 1 to 16 objects with exactly `kid` (64 hex characters, no key id twice) and `wk` (b64url of 80 bytes) |
 | `ct` | b64url of the encrypted request |
 
+**How the document is written.** The document is ASCII and has no backslash:
+none of its strings needs a JSON escape sequence, so a client writes each
+string as it is (`"kubetee-e2ee/1"`, not `"kubetee-e2ee\/1"`). No member name
+is there twice. White space between the tokens and the order of the members
+are free, as in any JSON. Everything in the document but the characters of
+`ct` is at most 16 KiB (16,384 bytes); the largest document without white
+space, with sixteen recipients, is about 3 KiB without its `ct`.
+`JSON.stringify` and the JSON writers of the common languages write such a
+document as they are. A writer that escapes `/` by default (PHP's
+`json_encode`) needs its option that leaves slashes alone. A document that is
+written otherwise is refused (`kubetee_e2ee_malformed`), whatever a JSON
+parser would make of it.
+
+The reason: a document is read before the API key is checked, so the gateway
+bounds what reading one can cost before it parses anything. It finds the
+strings of the document by their quotes, takes the ciphertext out, and gives
+a JSON parser the remaining kilobytes only. A document of megabytes that is
+not the format is refused after one pass over its bytes.
+
 The document is at most 16 MiB (16,777,216 bytes), which carries about 12 MiB
 of chat JSON. The plain route has no fixed limit of this kind; this one exists
 because a document is parsed and opened before the API key is checked, and
@@ -456,13 +475,14 @@ whatever their size.
 | Status | Code | When |
 |---|---|---|
 | 400 | `kubetee_e2ee_malformed` | the body is not a document as specified, the URL has a query string, or the request has a `Content-Encoding` that the gateway's HTTP layer did not undo |
-| 400 | `kubetee_e2ee_unsupported_version` | `v` is another version |
+| 400 | `kubetee_e2ee_unsupported_version` | `v` is another version, in a document that is otherwise written as this one (a document with a second fault may be answered `kubetee_e2ee_malformed`) |
 | 415 | `kubetee_e2ee_unsupported_route` | the content type on another route or method |
 | 413 | `kubetee_e2ee_too_large` | the document is over 16 MiB |
 | 400 | `kubetee_e2ee_stale` | `ts` is more than 300 s from the gateway's time; the answer has `server_time` (see Replay before using it) |
 | 409 | `kubetee_e2ee_key_unknown` | the instance holds none of the keys named; the answer has `attestation` or `attestation_error` |
 | 400 | `kubetee_e2ee_decrypt_failed` | the wrapped key or the ciphertext does not open (wrong key, altered document, wrong route or time) |
 | 400 | `kubetee_e2ee_replay` | the same request document was already received by this instance |
+| 503 | `kubetee_e2ee_busy` | the document is 256 KiB or more and the instance already holds as many of those as it takes at a time (see Limits); the answer has `Retry-After: 1`. The document was not opened and is not remembered: the client sends the same document again, or a new one |
 
 ## Replay
 
@@ -524,10 +544,28 @@ The limits, stated plainly:
   key it adds it can decide which model a model name leads to; the client sees
   the model group that answered in the meta record (see What stays in clear).
 - A document is parsed and decrypted before the API key is checked, because
-  the key travels beside it and the 409 answer must work without one. The size
-  limit, checked before anything is parsed, bounds that work; a document of
-  256 KiB or more is opened in a worker thread, at most four at a time per
-  gateway process.
+  the key travels beside it and the 409 answer must work without one. What
+  that can cost is bounded before anything is parsed: by the size limit, by
+  the number of strings a document can have, and by the 16 KiB limit on
+  everything but the ciphertext (see Request). A document that is not the
+  format is refused after one pass over its bytes, without a JSON parser
+  reading it. A document that is the format and carries a wrapped key for
+  the instance costs what decoding and decrypting its ciphertext costs, with
+  or without a valid API key: some tens of milliseconds of one processor at
+  16 MiB.
+- A document of 256 KiB or more is opened in a worker thread, one at a time
+  per gateway process, and eight more wait with their bodies in memory (nine
+  documents of at most 16 MiB each). The next one is answered
+  `503 kubetee_e2ee_busy`; when its `Content-Length` says its size, before it
+  is read. The thread does not run beside the rest of the process: it shares
+  one interpreter with the code that serves every other request, and gives it
+  way between steps of a few milliseconds at most. While a large document is
+  opened, other requests on that process are therefore delayed by some
+  milliseconds at a time, as behind any thread that computes. A document
+  under 256 KiB, which is every chat request without large inline files, is
+  opened in place in well under a millisecond.
+- The limit of nine is on documents this layer holds once they are received.
+  Bodies that are still arriving are not counted, here as for a plain request.
 - X25519 is not post-quantum: someone who records traffic today and later has a
   large quantum computer could open it. The format leaves room for it: an
   instance can list a second key with another `suite`, and a client wraps to
@@ -589,15 +627,19 @@ Response document (the exact body):
 
 - `KUBETEE_CLIENT_E2EE=on` turns the feature on; it is a measured setting like
   the others. Unset or `off`: no key is made, the middleware is not on the
-  application, `e2ee=1` is ignored. Any other value stops the start.
+  application, `e2ee=1` is ignored. Any other value stops the start, the empty
+  value included: a deployment that keeps the feature off leaves the variable
+  out (or sets `off`), it does not set it to nothing.
 - The key file is `client-e2ee.key` in the TLS directory (`KUBETEE_TLS_DIR`,
   default `/etc/tls`), or the path in `KUBETEE_CLIENT_E2EE_KEY_FILE`: 32 bytes,
   mode 0600, made new at every container start by `kubetee-entrypoint.sh`. Its
-  directory must be on a memory file system (`tmpfs` or `ramfs`), as the TLS
-  directory of the gateway's pod is (a memory volume inside the guest). The
+  directory must be on a memory file system (`tmpfs` or `ramfs`). The
   entrypoint's key step and the start check read the container's mount table
   (`/proc/self/mountinfo`) and stop when the directory is on anything else, or
-  when that cannot be determined. The start also fails when the file cannot be
+  when that cannot be determined. The gateway's pod declares its TLS directory
+  as a memory volume; what the mount table of a confidential guest shows for
+  that volume is settled by the first start with the feature on, which stops
+  if it is not one of the two. The start also fails when the file cannot be
   written or read.
 - At start the entrypoint checks that the middleware is on the application
   inside btauth/1 and the error text middleware (btauth/1 verifies its
