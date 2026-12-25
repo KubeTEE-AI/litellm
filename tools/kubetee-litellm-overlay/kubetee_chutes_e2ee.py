@@ -32,15 +32,20 @@ The evidence check has three settings of its own, read in ``record`` and ``enfor
 switched exactly as in ``enforce``. Turning ``record`` on changes, for every Chutes row tagged ``tee``:
 
 - ``/v1/chat/completions`` and ``/v1/completions`` leave through ``api.chutes.ai/e2e/invoke`` instead of
-  ``llm.chutes.ai``, and a failure of the encrypted route is the request's failure;
-- ``/v1/responses``, embeddings, images, audio and the pass-through routes are refused with a 400;
-- ``/v1/messages`` is refused with a 400 unless LiteLLM serves it through chat completions (below);
+  ``llm.chutes.ai``, and a failure of the encrypted route is a failure of that row;
+- ``/v1/responses``, embeddings, images, audio and the pass-through routes are refused by that row with a 400;
+- ``/v1/messages`` is refused by that row with a 400 unless LiteLLM serves it through chat completions (below);
 - the upstream's own error text of a 4xx is replaced by a fixed text.
 
-That is the gate for turning ``record`` on in an environment: every client of those rows must be served by
-the carried routes. In ``record`` and ``enforce`` there is no way back to the plain route: a failed step
-answers the client with a provider error (``x-should-retry: false``; the rows carry ``num_retries: 0`` and no
-fallbacks).
+**What a refusal does next.** In ``record`` and ``enforce`` there is no way back to the plain route: a failed
+step raises a provider error with ``x-should-retry: false``, which stops the OpenAI client's own retries.
+It does not stop LiteLLM's router. Where the model group has a row at a higher ``order``, the router sends the
+same request there, after a 4xx as after a 5xx, in both states; that row's own trust rules then apply, and the
+request never returns to Chutes in plain. So a request ``enforce`` refuses is served by the next provider, a
+``/v1/messages`` or ``/v1/responses`` call skips the Chutes row, and a client sees the refusal only where the
+group has no further row. A row that keeps failing with a 5xx enters LiteLLM's cooldown and is skipped for that
+time. The gate for turning ``record`` on in an environment is therefore: every client of those rows uses the
+carried routes, or the group has a next provider that may serve the others.
 
 Which calls are carried (``install_guards``, ``record`` and ``enforce`` only): chat completions and text
 completions, streamed or not, and ``/v1/messages`` where LiteLLM serves it through chat completions
@@ -58,10 +63,13 @@ The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/route
 2. Discovery: ``GET https://api.chutes.ai/e2e/instances/{chute_id}`` with the row's key answers up to five
    instances, each with its ML-KEM-768 public key (``e2e_pubkey``, base64 of 1184 bytes), its launch config
    (``config_id``), the chute version it runs (``version``) and ten single-use nonces bound to that instance,
-   valid ``nonce_expires_in`` seconds (60). Instances and nonces are kept until they expire; a nonce is taken
-   from the pool when it is chosen and never used twice. Discovery is called again only when no usable nonce
-   is left. The evidence check asks each (instance, key) for evidence once and keeps the result for as long
-   as its measurement is on Chutes' list: an instance that comes back with another key is checked as new.
+   valid ``nonce_expires_in`` seconds (60), counted from the answer on the gateway's own clock. The answer's
+   ``nonce_expires_at`` is not read: it is the same lifetime as a time on Chutes' clock, so using it would only
+   add a dependency on the two clocks agreeing; Chutes' own clients read ``nonce_expires_in`` too. Instances
+   and nonces are kept until they expire; a nonce is taken from the pool when it is chosen and never used
+   twice. Discovery is called again only when no usable nonce is left. The evidence check needs evidence for
+   each (instance, key) once and keeps the result for as long as its measurement is on Chutes' list: an
+   instance that comes back with another key is checked as new.
 3. Request: the JSON body as the OpenAI client wrote it, plus ``e2e_response_pk`` (base64 of a fresh ML-KEM-768
    public key for this request), gzip-compressed, then
    ``mlkem_ct(1088) || nonce(12) || ChaCha20-Poly1305(key, nonce, gzip)`` with
@@ -197,7 +205,13 @@ RELAY_LIMITS: Final = httpx.Limits(max_connections=None, max_keepalive_connectio
 ERROR_BODY_BYTES: Final = 64 * 1024
 ERROR_BODY_WAIT: Final = 2.0
 DISCOVERY_TIMEOUT: Final = httpx.Timeout(15.0, connect=10.0)
-NONCE_TOKEN: Final = re.compile(r"[A-Za-z0-9_-]{16,128}")
+# A nonce is opaque: Chutes issues it and Chutes checks it. The pattern only has to guarantee a value that is
+# safe in a request header and bounded. Chutes' published issuer (chutesai/chutes-api 3b5609f42f84, api/e2e/router.py)
+# writes 32 characters of base64url, but that source is older than the deployed API, which issues 41 characters
+# with a dot (observed 2026-12-25). Chutes' own newer clients accept these characters, up to the same 128:
+# chutesai/e2ee-proxy cd6ad9cc1c1c (lua/e2ee_discovery.lua) and chutesai/chutes-chat fa072f4b1fb7
+# (chat/src/lib/e2e/instances.ts).
+NONCE_TOKEN: Final = re.compile(r"[A-Za-z0-9_.-]{16,128}")
 MODEL_LABEL: Final = re.compile(r"[A-Za-z0-9._:/@+-]{1,128}")
 MAX_MODEL_LABELS: Final = 64
 BYPASS_ENV: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
@@ -959,7 +973,7 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             instances = await self._discovery.instances(chute_id, api_key, again=again)
             candidates = [instance_id for instance_id in instances if instance_id not in turned_away]
             admissions = await self._admissions.check_many(
-                [instances[instance_id] for instance_id in candidates], api_key=api_key, wait=wait)
+                [instances[instance_id] for instance_id in candidates], wait=wait)
             wait = False
             admitted = [instance_id for instance_id in candidates if admissions[instance_id].ok]
             unadmitted = unadmitted or len(admitted) < len(candidates)
