@@ -65,9 +65,9 @@ def fetch(directory: Path) -> int:
     token = os.environ.get("GITHUB_TOKEN")
     for compose_hash in (SIGNED, SIGNED_FROM_A_BRANCH):
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(f"{LOOKUP}{compose_hash}?per_page=100", headers=headers)
+        if token:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")  # never sent to another host
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 (directory / f"{compose_hash}.json").write_bytes(response.read())
