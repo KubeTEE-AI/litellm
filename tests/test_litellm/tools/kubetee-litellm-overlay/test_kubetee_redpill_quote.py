@@ -237,14 +237,19 @@ async def outcome(cache: receipts.AttestationCache, **overrides: Any) -> str:
     return (await receipts.verify_capture(exchange(**overrides), "k", cache, receipt, clock=lambda: SERVED_AT + 1.0))[0]
 
 
-CONSISTENT = receipts.EvidenceCheck(receipts.EVIDENCE_CONSISTENT, "app 00; compared with no published value")
+CONSISTENT = receipts.EvidenceCheck(receipts.EVIDENCE_CONSISTENT, "app 00")
+SIGNED = receipts.ReleaseCheck(receipts.RELEASE_MATCHES, "signed release gateway-stable-2026-12-24")
 
 
 @pytest.fixture
 def consistent_evidence(monkeypatch):
-    """The evidence check's part is in test_kubetee_redpill_evidence.py."""
+    """The two checks after the quote have their own files: test_kubetee_redpill_evidence.py and _release.py."""
     async def consistent(*_: Any) -> receipts.EvidenceCheck:
         return CONSISTENT
+
+    async def signed(*_: Any) -> receipts.ReleaseCheck:
+        return SIGNED
+    monkeypatch.setattr(receipts, "check_release", signed)
     monkeypatch.setattr(receipts, "check_evidence", consistent)
 
 
@@ -267,7 +272,7 @@ async def test_the_quote_cases_of_a_request_whose_receipt_passes(consistent_evid
     down = Source()
     down.down = True
     assert await outcome(attestation_cache(ATTESTATION)) == (
-        "receipt_and_quote_verified_evidence_consistent_workload_not_compared")
+        "receipt_and_quote_verified_workload_matches_signed_release")
     assert await outcome(attestation_cache(forged())) == "quote_invalid"
     assert await outcome(attestation_cache(ATTESTATION, down)) == "quote_unchecked"
 
@@ -298,8 +303,10 @@ async def test_one_attestation_is_checked_once_and_leaves_one_log_line_per_check
     assert lines == ["redpill gateway quote: outcome=quote_verified_workload_unchecked reason=TCB UpToDate, "
                      "evaluation 20, 0 advisories; workload identity not checked mode=observe"]
     assert [r.getMessage() for r in caplog.records if "gateway evidence:" in r.getMessage()] == [
-        "redpill gateway evidence: outcome=evidence_consistent_workload_not_compared reason=app 00; compared with no "
-        "published value mode=observe"]
+        "redpill gateway evidence: outcome=evidence_consistent reason=app 00 mode=observe"]
+    assert [r.getMessage() for r in caplog.records if "gateway release:" in r.getMessage()] == [
+        "redpill gateway release: outcome=workload_matches_signed_release reason=signed release "
+        "gateway-stable-2026-12-24 mode=observe"]
     assert source.calls == 1
 
 
@@ -361,7 +368,7 @@ async def test_an_earlier_keyset_with_an_unverified_quote_is_attested_again_too(
     first = parsed(at=SERVED_AT)
     earlier = dataclasses.replace(first, quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"),
                                   checked_at=float(SERVED_AT))
-    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64, evidence=CONSISTENT,
+    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64, evidence=CONSISTENT, release=SIGNED,
                                   quote=receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text"))
     answers = {"rotated": True}
     fetched: list[float] = []
@@ -391,7 +398,7 @@ async def test_an_earlier_keyset_with_an_unverified_quote_is_attested_again_too(
     now[0] = SERVED_AT + 100
     assert await cache.for_keyset(earlier.keyset_digest) is earlier  # judged on what is known; the retry is behind it
     await receipts.drain()
-    assert (await cache.for_keyset(earlier.keyset_digest)).check is CONSISTENT
+    assert (await cache.for_keyset(earlier.keyset_digest)).check is SIGNED
     assert fetched == [60, 100]
 
 
@@ -423,7 +430,7 @@ async def test_no_request_waits_for_the_retry_of_an_earlier_keyset(consistent_ev
     now = float(SERVED_AT)
     first = parsed(at=SERVED_AT)
     earlier = dataclasses.replace(first, quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"))
-    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64, evidence=CONSISTENT,
+    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64, evidence=CONSISTENT, release=SIGNED,
                                   quote=receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text"))
     release, fetches = asyncio.Event(), []
 
@@ -445,7 +452,7 @@ async def test_no_request_waits_for_the_retry_of_an_earlier_keyset(consistent_ev
     assert fetches == [1]
     release.set()
     await receipts.drain()
-    assert (await cache.for_keyset(earlier.keyset_digest)).check is CONSISTENT
+    assert (await cache.for_keyset(earlier.keyset_digest)).check is SIGNED
 
 
 async def test_two_unverified_keysets_in_an_outage_never_retry_inside_the_collateral_pause():
@@ -526,7 +533,7 @@ class Body:
 async def test_enforce_lets_only_a_verified_quote_with_consistent_evidence_through(quote, evidence):
     """What could not be checked refuses like what failed: a collateral outage fails closed."""
     gateway = dataclasses.replace(parsed(at=SERVED_AT - 1), quote=receipts.QuoteCheck(quote, "text"),
-                                  evidence=receipts.EvidenceCheck(evidence, "text"))
+                                  evidence=receipts.EvidenceCheck(evidence, "text"), release=SIGNED)
     cache = attestation_cache(ATTESTATION)
     cache._value = gateway
     stream = receipts.EnforcedStream(Body(), exchange(), lambda capture: receipts.verify_capture(  # type: ignore[arg-type]

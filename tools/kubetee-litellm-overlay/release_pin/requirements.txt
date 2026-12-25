@@ -1,0 +1,37 @@
+# Sigstore bundle verification for kubetee_redpill_release.py (RedPill's signed releases).
+# Installed with --no-deps into its own target; the rest of the closure (cryptography, pydantic, PyJWT, rich,
+# urllib3, email-validator, typing-extensions) is the base image's. The hashes are the PyPI sha256 of the
+# wheels, for rfc3161-client the Linux ones (glibc and musl, x86_64 and aarch64); no source archive is listed,
+# so the image never builds one. Versions read from PyPI on 2026-12-25: each is the newest stable release, except
+# sigstore-models, which sigstore 4.6.0 requires at exactly 0.0.6.
+
+# https://github.com/sigstore/sigstore-python tag v4.6.0, commit c2e3f93e0cbc27afdc2a52ed002e16a164c03c48
+sigstore==4.6.0 \
+    --hash=sha256:df10bc2b87b821df0922405377305b875894e6ce6007175b3eddb3bcc9b23cfa
+# https://github.com/astral-sh/sigstore-models tag v0.0.6, commit 37298a877cea18c487e7bb8dcee067b759a87b6c
+sigstore-models==0.0.6 \
+    --hash=sha256:5201a68f4d7d0f8bec1e2f4378eb646b084c52609a4e31db8c385095fff68b2e
+# https://github.com/trailofbits/sigstore-rekor-types tag v0.0.18, commit da0fb863dd8dca56f2c114f6fdc1df80230c1954
+sigstore-rekor-types==0.0.18 \
+    --hash=sha256:b62bf38c5b1a62bc0d7fe0ee51a0709e49311d137c7880c329882a8f4b2d1d78
+# https://github.com/trailofbits/rfc3161-client tag v1.0.9, commit 0b64b07260532624957e1dce2186a128c97de8aa
+rfc3161-client==1.0.9 \
+    --hash=sha256:7b703b233dbee7228d117d5f1c118363c61d523fa6f018c9217c79e3c6684f86 \
+    --hash=sha256:fac3f440a507555e684dc5daba75e33dc08f0f45fdefa48448f19001233a6b21 \
+    --hash=sha256:0ac247d5aa22f3514d1e284bdc547d2ad5f101e1e5d7f6db25db2ab3a0c59f06 \
+    --hash=sha256:d4cf92f0e784ff02ff5ea1c574f8521f30953dc178092424126dbd8348034f93
+# https://github.com/trailofbits/rfc8785.py tag v0.1.4, commit 4d9b161f6054301d98d0566e813d020fb019ee10
+rfc8785==0.1.4 \
+    --hash=sha256:520d690b448ecf0703691c76e1a34a24ddcd4fc5bc41d589cb7c58ec651bcd48
+# https://github.com/theupdateframework/python-tuf tag v7.0.1, commit 49eb1da48c58cf0cbb0f2e490f7ad39fbd8c1f15
+tuf==7.0.1 \
+    --hash=sha256:d30434bda6e079ab303fb30d1b3006d939a10ca34783b1573d61cd9b802fa45c
+# https://github.com/secure-systems-lab/securesystemslib tag v1.6.0, commit 040b9a93d50ebfb20aa2780035b9081950e06114
+securesystemslib==1.6.0 \
+    --hash=sha256:1c1aa00f058f4851f038d409c8ca4a727db854a91f07ec3a0fa047bb93e43e0e
+# https://github.com/tox-dev/platformdirs tag 4.16.0, commit 47422a946bd8ac67c1bd3a63794dcbecf594b92a
+platformdirs==4.16.0 \
+    --hash=sha256:b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18
+# https://github.com/di/id tag v1.6.1, commit 4b37edb7db3b29aa2d147205a9466912ffd0c9b7
+id==1.6.1 \
+    --hash=sha256:f5ec41ed2629a508f5d0988eda142e190c9c6da971100612c4de9ad9f9b237ca

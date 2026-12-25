@@ -22,7 +22,7 @@
 
 What it does NOT say: which workload this is. Nothing here is compared with a value RedPill published, so anyone
 with a TDX machine can produce evidence that agrees with itself, for any code and any app id, under a KMS root of
-their own. Also open, and stated as such:
+their own. ``kubetee_redpill_release`` makes that comparison with what ``check`` returns. Also open, and stated as such:
 
 - RTMR0 is only replayed: it depends on the machine's shape, which the image measurement does not cover.
 - The custody signatures cover the KMS-derived key (``kms_public_key``). That the receipt key was derived from the
@@ -58,6 +58,7 @@ _BOOT_EVENTS: Final = (b"Calling EFI Application from Boot Option", bytes(4), b"
 _INITRD_SUFFIX: Final = " initrd=initrd"
 _COMMIT: Final = re.compile(r"\bPRIVATE_AI_GATEWAY_REPO_COMMIT=([0-9a-f]{40})\b")
 _SOURCE: Final = re.compile(r"\bPRIVATE_AI_GATEWAY_SOURCE_SHA256=([0-9a-f]{64})\b")
+_IMAGE: Final = re.compile(r"^\s*image:\s*[\"']?([^\s\"'#]+)", re.MULTILINE)
 
 
 class Contradiction(Exception):
@@ -70,13 +71,15 @@ class Incomplete(Exception):
 
 @dataclass(frozen=True)
 class Workload:
-    """What consistent evidence says is running. Public values, compared with nothing."""
+    """What consistent evidence says is running. Public values; ``kubetee_redpill_release`` compares them."""
 
     app_id: str
     compose_hash: str
     os_image_hash: str
     kms_root: str
     commit: str
+    kms_ca: str  # the KMS's CA public key, as the measured event log names it
+    images: frozenset[str]  # every image the measured compose file names
 
     def describe(self) -> str:
         return (f"app {self.app_id}, compose {self.compose_hash}, commit {self.commit}, OS image "
@@ -160,8 +163,8 @@ def _pinned(pattern: re.Pattern[str], compose: str) -> str:
     return found.pop()
 
 
-def _compose(attestation: Mapping[str, Any], evidence: Mapping[str, Any], events: Mapping[str, bytes]) -> str:
-    """The commit the measured compose file pins."""
+def _compose(attestation: Mapping[str, Any], evidence: Mapping[str, Any], events: Mapping[str, bytes]) -> tuple[str, frozenset[str]]:
+    """The commit the measured compose file pins, and the images it names."""
     text = evidence["app_compose"]
     if not isinstance(text, str):
         raise Incomplete("app_compose is not text")
@@ -172,7 +175,7 @@ def _compose(attestation: Mapping[str, Any], evidence: Mapping[str, Any], events
     _same("source_provenance names another commit than the measured compose file", stated["repo_commit"], commit)
     _same("source_provenance names another source than the measured compose file",
           stated["image_provenance"]["source_sha256"], source)
-    return commit
+    return commit, frozenset(_IMAGE.findall(file))
 
 
 # --- 3. OS image --------------------------------------------------------------------------------------------------
@@ -321,8 +324,9 @@ def _compressed(key: bytes) -> bytes:
     raise ValueError("not a secp256k1 public key")
 
 
-def _custody(attestation: Mapping[str, Any], evidence: Mapping[str, Any], events: Mapping[str, bytes]) -> str:
-    """The KMS root key every custody record leads to."""
+def _custody(attestation: Mapping[str, Any], evidence: Mapping[str, Any],
+             events: Mapping[str, bytes]) -> tuple[str, str]:
+    """The KMS root key every custody record leads to, and the KMS's CA key the event log names."""
     provider = _object(events["key-provider"].decode())
     custody = evidence["key_custody"]
     if custody["provider"] != "dstack-kms":
@@ -351,7 +355,7 @@ def _custody(attestation: Mapping[str, Any], evidence: Mapping[str, Any], events
             raise Incomplete("the key custody library is not installed") from None
     if len(roots) != 1:
         raise Contradiction("the custody records lead to different KMS root keys")
-    return roots.pop().hex()
+    return roots.pop().hex(), str(provider["id"])
 
 
 # --- the whole ----------------------------------------------------------------------------------------------------
@@ -378,11 +382,11 @@ def check(attestation: Mapping[str, Any], registers: Mapping[str, str]) -> Workl
     events = None if evidence is None else run("event log", lambda: _measured_events(evidence, registers))
     if evidence is None or events is None:
         raise missing[0]
-    commit = run("compose file", lambda: _compose(attestation, evidence, events))
+    compose = run("compose file", lambda: _compose(attestation, evidence, events))
     image = run("OS image measurement", lambda: _os_image(evidence, events, registers))
     run("MRCONFIGID", lambda: _config_id(events, registers))
-    root = run("key custody", lambda: _custody(attestation, evidence, events))
+    kms = run("key custody", lambda: _custody(attestation, evidence, events))
     if missing:
         raise missing[0]
     return Workload(app_id=events["app-id"].hex(), compose_hash=events["compose-hash"].hex(), os_image_hash=image,
-                    kms_root=root, commit=commit)
+                    kms_root=kms[0], commit=compose[0], kms_ca=kms[1], images=compose[1])

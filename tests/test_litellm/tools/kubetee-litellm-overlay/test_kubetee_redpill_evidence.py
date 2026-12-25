@@ -89,7 +89,8 @@ class Gateway:
 
     def __init__(self, canonical: bool = False, config: dict[str, Any] | None = None, two_pass: bool = True) -> None:
         compose = json.dumps({"docker_compose_file": f"- PRIVATE_AI_GATEWAY_REPO_COMMIT={COMMIT}\n"
-                                                     f"- PRIVATE_AI_GATEWAY_SOURCE_SHA256={SOURCE}\n"})
+                                                     f"- PRIVATE_AI_GATEWAY_SOURCE_SHA256={SOURCE}\n"
+                                                     "    image: ghcr.io/example/one@sha256:01\n    image: 'two:2'\n"})
         kernel, initrd, mrtd = b"\x22" * 48, b"\x33" * 48, {"single_pass": b"\x44" * 48, "two_pass": b"\x55" * 48}
         measurement = cbor({"version": 4, "image": {"cmdline": CMDLINE, "kernel_authenticode": kernel,
                                                     "kernel_header_normalized": True, "initrd_sha384": initrd},
@@ -143,7 +144,8 @@ class Gateway:
 
 def expected_workload(gateway: Gateway) -> evidence.Workload:
     return evidence.Workload(app_id=APP_ID, compose_hash=hashlib.sha256(gateway.compose.encode()).hexdigest(),
-                             os_image_hash=gateway.vm_config["os_image_hash"], kms_root=public(ROOT).hex(), commit=COMMIT)
+                             os_image_hash=gateway.vm_config["os_image_hash"], kms_root=public(ROOT).hex(), commit=COMMIT,
+                             kms_ca="30" * 40, images=frozenset({"ghcr.io/example/one@sha256:01", "two:2"}))
 
 
 @pytest.mark.parametrize("options", [
@@ -436,8 +438,8 @@ def test_the_recorded_evidence_with_another_quote_is_a_contradiction():
 async def test_check_evidence_gives_the_three_outcomes(monkeypatch):
     gateway = Gateway()
     found = await receipts.check_evidence(gateway.attestation(), gateway.registers)
-    assert found.outcome == receipts.EVIDENCE_CONSISTENT == "evidence_consistent_workload_not_compared"
-    assert f"commit {COMMIT}" in found.reason and found.reason.endswith("compared with no published value")
+    assert found.outcome == receipts.EVIDENCE_CONSISTENT == "evidence_consistent"
+    assert f"commit {COMMIT}" in found.reason and found.workload.commit == COMMIT
     _another_root(gateway)
     assert (await receipts.check_evidence(gateway.attestation(), gateway.registers)).outcome == "evidence_contradictory"
     gateway.custody.clear()
@@ -452,8 +454,8 @@ async def test_check_evidence_gives_the_three_outcomes(monkeypatch):
 
 
 def test_no_outcome_reads_as_verified_alone():
-    assert receipts.PASSED == "receipt_and_quote_verified_evidence_consistent_workload_not_compared"
+    assert receipts.PASSED == "receipt_and_quote_verified_workload_matches_signed_release"
     assert set(receipts._REQUEST_OUTCOMES.values()) <= set(receipts.OUTCOMES)
-    assert [name for name, outcome in receipts._REQUEST_OUTCOMES.items() if outcome == receipts.PASSED] == [receipts.EVIDENCE_CONSISTENT]
+    assert [name for name, outcome in receipts._REQUEST_OUTCOMES.items() if outcome in receipts.PASSES] == list(receipts.RELEASE_PASSES)
     for name in receipts.OUTCOMES:
         assert name != "verified" and not name.endswith("_verified") or name == "upstream_not_verified"
