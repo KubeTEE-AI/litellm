@@ -7,7 +7,6 @@ Every verification runs at a fixed time inside the collateral's validity: no net
 """
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import hashlib
 import json
@@ -112,6 +111,21 @@ async def test_reportdata_is_compared_as_the_verified_quote_states_it():
 
 async def test_a_platform_outside_the_policy_is_its_own_outcome(monkeypatch):
     monkeypatch.setenv(receipts.TCB_POLICY_ENV, '{"min_tcb_evaluation_data_number": 21}')
+    result = await check(parsed())
+    assert result.outcome == receipts.QUOTE_TCB_REFUSED and result.reason.startswith("tcb_policy: ")
+
+
+@pytest.mark.parametrize("text", [
+    "TCB status OutOfDate is not acceptable by policy",
+    "Platform TCB too old: tcb_date_tag 1755043200 + grace 31622400 < now 1798160400",
+    "QE TCB too old: tcb_date_tag 1755043200 + grace 0 < now 1798160400",
+    "No matching TCB level found",
+])
+async def test_an_out_of_date_platform_is_a_policy_refusal_not_an_invalid_quote(monkeypatch, text):
+    """No recorded collateral rates this platform OutOfDate, so the library's own texts stand in for its verdict."""
+    async def refuse(*_: Any) -> Any:
+        raise tq._rejection(ValueError(f"Verification failed: {text}"))
+    monkeypatch.setattr(tq, "verify", refuse)
     result = await check(parsed())
     assert result.outcome == receipts.QUOTE_TCB_REFUSED and result.reason.startswith("tcb_policy: ")
 
@@ -222,7 +236,13 @@ async def test_the_three_quote_cases_of_a_request_whose_receipt_passes():
     down.down = True
     assert await outcome(attestation_cache(ATTESTATION)) == "receipt_and_quote_verified_workload_unchecked"
     assert await outcome(attestation_cache(forged())) == "quote_invalid"
-    assert await outcome(attestation_cache(ATTESTATION, down)) == "receipt_verified_quote_unverified"
+    assert await outcome(attestation_cache(ATTESTATION, down)) == "quote_unchecked"
+
+
+def test_the_pass_of_earlier_images_is_not_reused_for_anything():
+    """Two images run side by side during a rolling update: one label must not mean a pass and a failure."""
+    assert "receipt_verified_quote_unverified" not in receipts.OUTCOMES
+    assert set(receipts._REQUEST_OUTCOMES.values()) <= set(receipts.OUTCOMES)
 
 
 async def test_a_platform_the_policy_refuses_names_the_request_too(monkeypatch):
@@ -264,6 +284,95 @@ async def test_an_unverified_quote_is_tried_again_after_a_minute_a_verified_one_
         now[0] = SERVED_AT + offset
         await cache.get()
     assert fetched == [0, 60, 120, 420]
+
+
+async def test_each_retry_in_a_collateral_outage_asks_the_collateral_source_again():
+    """The collateral cache does not repeat a failed fetch for COLLATERAL_RETRY_S. An attestation is replaced only
+    after that pause, whatever the two fetches take, or every other attestation would meet a source not asked."""
+    now = [float(SERVED_AT)]
+    attestations: list[float] = []
+    collaterals: list[float] = []
+
+    async def serve(_: str) -> bytes:
+        attestations.append(now[0] - SERVED_AT)
+        now[0] += 0.5
+        return ATTESTATION
+
+    async def unreachable(_: bytes) -> str:
+        now[0] += 3
+        collaterals.append(now[0] - SERVED_AT)
+        raise ConnectionError("collateral source unreachable")
+
+    material = tq.CollateralCache(fetch=unreachable, clock=lambda: now[0])
+
+    async def verify(raw_quote: bytes, *_: Any) -> receipts.QuoteCheck:
+        with pytest.raises(tq.QuoteRejected):
+            await material.get(("fmspc", "platform"), raw_quote)
+        return receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text")
+
+    cache = receipts.AttestationCache(fetch=serve, clock=lambda: now[0], quote_check=verify)
+    while now[0] < SERVED_AT + 600:
+        await cache.get()
+        now[0] += 1
+    assert len(collaterals) == len(attestations) >= 9
+    assert all(60 <= later - earlier < 66 for earlier, later in zip(attestations, attestations[1:]))
+
+
+async def test_an_earlier_keyset_with_an_unverified_quote_is_attested_again_too():
+    """Two replicas with a keyset each: the one that is not current must not keep an unchecked quote until its
+    ``valid_until``. When RedPill no longer answers with it, the attempts stay a minute apart."""
+    now = [float(SERVED_AT)]
+    first = parsed(at=SERVED_AT)
+    earlier = dataclasses.replace(first, quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"),
+                                  quote_checked_at=float(SERVED_AT))
+    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64,
+                                  quote=receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text"))
+    answers = {"rotated": True}
+    fetched: list[float] = []
+
+    async def serve(_: str) -> bytes:
+        fetched.append(now[0] - SERVED_AT)
+        if answers["rotated"]:
+            raise receipts.Rejected("attestation_failed", "text")
+        return ATTESTATION
+
+    async def verify(*_: Any) -> receipts.QuoteCheck:
+        return receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text")
+
+    cache = receipts.AttestationCache(fetch=serve, clock=lambda: now[0], quote_check=verify)
+    cache._value = current
+    cache._attested = {earlier.keyset_digest: earlier, current.keyset_digest: current}
+    for offset in (1, 59):
+        now[0] = SERVED_AT + offset
+        assert await cache.for_keyset(earlier.keyset_digest) is earlier
+    assert fetched == []
+    now[0] = SERVED_AT + 60
+    assert await cache.for_keyset(earlier.keyset_digest) is earlier  # the attempt failed: the kept one still answers
+    answers["rotated"] = False
+    now[0] = SERVED_AT + 100
+    assert (await cache.for_keyset(earlier.keyset_digest)).quote.outcome == receipts.QUOTE_VERIFIED
+    assert fetched == [60, 100]
+
+
+async def test_a_keyset_redpill_rotated_away_from_costs_one_attempt_a_minute():
+    now = [float(SERVED_AT)]
+    gone = dataclasses.replace(parsed(at=SERVED_AT), keyset_digest="sha256:" + "2" * 64,
+                               quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"), quote_checked_at=float(SERVED_AT))
+    fetched: list[float] = []
+
+    async def serve(_: str) -> bytes:
+        fetched.append(now[0] - SERVED_AT)
+        return ATTESTATION
+
+    async def verify(*_: Any) -> receipts.QuoteCheck:
+        return receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text")
+
+    cache = receipts.AttestationCache(fetch=serve, clock=lambda: now[0], quote_check=verify)
+    cache._attested = {gone.keyset_digest: gone}
+    for offset in range(0, 299, 5):
+        now[0] = SERVED_AT + offset
+        assert await cache.for_keyset(gone.keyset_digest) is gone
+    assert fetched == [0, 60, 120, 180, 240]
 
 
 # --- enforce ------------------------------------------------------------------------------------------------

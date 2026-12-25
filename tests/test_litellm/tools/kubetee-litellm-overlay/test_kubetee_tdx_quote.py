@@ -361,6 +361,44 @@ def test_a_td_attribute_the_library_refuses_has_its_own_outcome(library_text, ou
     assert tq._rejection(ValueError(library_text)).outcome == outcome
 
 
+@pytest.mark.parametrize(
+    "library_text",
+    [
+        "TCB status OutOfDate is not acceptable by policy",
+        "TCB status is invalid: Revoked",
+        "Platform TCB too old: tcb_date_tag 1755043200 + grace 31622400 < now 1798160400",
+        "QE TCB too old: tcb_date_tag 1755043200 + grace 0 < now 1798160400",
+        "No matching TCB level found",
+        "TDX module TCB level check",
+        "Failed to evaluate the current TDX TCB (TEE_TCB_SVN2)",
+        "QE ISVSVN 3 is below minimum required 4 from QE Identity",
+        "Advisory ID INTEL-SA-00001 is rejected by policy",
+        "TCB eval data number 20 is below minimum 21",
+        "SMT (hyperthreading) is not allowed by policy",
+    ],
+)
+def test_every_tcb_refusal_of_the_library_is_a_policy_outcome(library_text):
+    """The texts of dcap-qvl 0.7.1 (policy/simple.rs, verify.rs), with the prefix its Python binding adds. An
+    out-of-date platform, or one past its grace period, is a genuine quote and never ``quote_invalid``."""
+    refused = tq._rejection(ValueError(f"Verification failed: {library_text}"))
+    assert refused.outcome == "tcb_policy" and refused.reason == tq._REASON_RE.sub("?", library_text)
+
+
+@pytest.mark.parametrize(
+    ("library_text", "outcome"),
+    [
+        ("TCBInfo expired", "collateral_expired"),
+        ("QE Identity issue date is in the future", "collateral_expired"),
+        ("Signature is invalid for tcb_info in quote_collateral", "quote_invalid"),
+        ("TDX module identity check", "quote_invalid"),  # the module's signer or attributes, not its TCB level
+        ("Failed to parse TCB Info leaf certificate", "quote_invalid"),
+        ("QE report hash mismatch", "quote_invalid"),
+    ],
+)
+def test_texts_that_name_the_tcb_but_are_no_policy_refusal_keep_their_outcome(library_text, outcome):
+    assert tq._rejection(ValueError(f"Verification failed: {library_text}")).outcome == outcome
+
+
 async def test_a_debug_td_the_library_refuses_is_reported_as_one(monkeypatch):
     doc = fixture("kimi-epoch")
     collateral, _, _ = cache(at=doc["verify_at"])

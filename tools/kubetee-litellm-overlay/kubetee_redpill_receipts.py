@@ -40,12 +40,17 @@ What the quote check adds to the outcome of a request whose receipt passed every
 - ``receipt_and_quote_verified_workload_unchecked``: the quote verified. The only outcome enforce lets through.
 - ``quote_invalid``: a signature, certificate, attribute (DEBUG included) or REPORTDATA check of the quote failed.
 - ``quote_tcb_refused``: a genuine quote from a platform the TCB policy does not accept.
-- ``receipt_verified_quote_unverified``: the quote could not be checked: Intel's collateral could not be fetched
-  or had expired, or the library is missing. It says nothing about the quote. Before this check existed it was
-  the outcome of every request that passed.
+- ``quote_unchecked``: the quote could not be checked: Intel's collateral could not be fetched or had expired, or
+  the library is missing. It says nothing about the quote.
+
+``receipt_verified_quote_unverified``, the pass of the images before the quote check, is retired: this module never
+emits it, so during a rolling update that label still means what it meant.
 
 Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}`` and writes one
-log line. An attestation whose quote did not verify is replaced by a new one after ``QUOTE_RETRY_AFTER`` seconds.
+log line. An attestation whose quote did not verify is replaced by a new one at the first receipt that needs it
+``QUOTE_RETRY_AFTER`` seconds after that check ended. The same holds for an earlier keyset kept for long streams,
+with one limit: RedPill chooses the keyset it answers with, so a keyset it has rotated away from cannot be attested
+again and keeps the result it had.
 
 Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
 ``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
@@ -104,7 +109,7 @@ MAX_STREAM_SECONDS: Final = 3_600  # the RedPill rows' timeout: the longest a re
 SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
 ATTESTATION_RETRY_AFTER: Final = 30  # a failed attestation fetch is not retried for this long
 RECEIPT_FETCH_DELAYS: Final = (0.0, 0.25, 1.0)  # a receipt can lag the last byte by a moment
-QUOTE_RETRY_AFTER: Final = 60  # an attestation whose quote did not verify is replaced after this long
+QUOTE_RETRY_AFTER: Final = 60  # an attestation whose quote did not verify is replaced this long after the check
 FETCH_TIMEOUT: Final = httpx.Timeout(10.0)
 MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
@@ -197,13 +202,13 @@ def _passes_as_probe(enforce: bool) -> bool:
 
 # Outcomes: one counter each. Only the first is a pass; it names what was not checked.
 PASSED: Final = "receipt_and_quote_verified_workload_unchecked"
-RECEIPT_ONLY: Final = "receipt_verified_quote_unverified"  # the quote could not be checked
+QUOTE_UNCHECKED: Final = "quote_unchecked"  # the quote could not be checked
 QUOTE_INVALID: Final = "quote_invalid"
 QUOTE_TCB_REFUSED: Final = "quote_tcb_refused"
 NOT_APPLICABLE: Final = "not_applicable_status"  # RedPill answered an error status: no receipt is expected
 OUTCOMES: Final = (
     PASSED,
-    RECEIPT_ONLY,
+    QUOTE_UNCHECKED,
     QUOTE_INVALID,
     QUOTE_TCB_REFUSED,
     NOT_APPLICABLE,
@@ -231,8 +236,7 @@ OUTCOMES: Final = (
 )
 # What a check of the gateway's quote found, and the outcome it gives a request whose receipt passed.
 QUOTE_VERIFIED: Final = "quote_verified_workload_unchecked"
-QUOTE_UNCHECKED: Final = "quote_unchecked"
-_REQUEST_OUTCOMES: Final = {QUOTE_VERIFIED: PASSED, QUOTE_UNCHECKED: RECEIPT_ONLY,
+_REQUEST_OUTCOMES: Final = {QUOTE_VERIFIED: PASSED, QUOTE_UNCHECKED: QUOTE_UNCHECKED,
                             QUOTE_INVALID: QUOTE_INVALID, QUOTE_TCB_REFUSED: QUOTE_TCB_REFUSED}
 
 _log: Final = logging.getLogger("kubetee.redpill_receipts")
@@ -445,11 +449,21 @@ class GatewayAttestation:
     raw_quote: bytes = field(default=b"", repr=False)
     report_data: bytes = b""  # what the quote's REPORTDATA must be
     quote: QuoteCheck = NOT_YET_CHECKED
+    quote_checked_at: float = 0.0  # when the check that found ``quote`` ended
     first_attested_at: float | None = None  # earliest fresh attestation of this keyset by this cache
 
     @property
     def current_since(self) -> float:
         return self.attested_at if self.first_attested_at is None else self.first_attested_at
+
+    def quote_retry_due(self, now: float) -> bool:
+        """The quote did not verify, and long enough ago to try again.
+
+        Counted from the end of the check: a collateral fetch that failed during it is then past its own retry pause
+        (``COLLATERAL_RETRY_S``), so every new attestation also asks for the collateral again.
+        """
+        return (self.quote.outcome != QUOTE_VERIFIED
+                and now - max(self.attested_at, self.quote_checked_at) >= QUOTE_RETRY_AFTER)
 
 
 
@@ -914,6 +928,11 @@ class AttestationCache:
                 # once per UNKNOWN_KEYSET_REFRESH seconds); a fresh attestation of that keyset replaces the kept one.
                 current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
                 earlier = self._retained(named)
+            elif named != current.keyset_digest and earlier is not None and earlier.quote_retry_due(self._clock()):
+                # Its quote did not verify. RedPill may answer with this keyset again (replicas) or no longer have it
+                # (a rotation); the pause holds the attempts to one a minute either way.
+                current = await self.get(refresh_older_than=QUOTE_RETRY_AFTER)
+                earlier = self._retained(named)
         except Rejected:
             # The refresh failed (counted in get). A keyset we attested earlier still covers a request sent while it
             # was current: verify_receipt holds it to valid_until and not_after, as on the success path.
@@ -935,9 +954,7 @@ class AttestationCache:
             self._lock = asyncio.Lock()
         async with self._lock:
             now = self._clock()
-            if self._value is not None and self._value.quote.outcome != QUOTE_VERIFIED:
-                refresh_older_than = min(QUOTE_RETRY_AFTER, refresh_older_than or QUOTE_RETRY_AFTER)
-            if self._value is not None and now < self._value.valid_until and (
+            if self._value is not None and now < self._value.valid_until and not self._value.quote_retry_due(now) and (
                     refresh_older_than is None or now - self._value.attested_at < refresh_older_than):
                 return self._value
             if self._failure is not None and now < self._retry_at:
@@ -951,7 +968,7 @@ class AttestationCache:
                 raise
             check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
             _record_quote(check)
-            value = replace(value, quote=check)
+            value = replace(value, quote=check, quote_checked_at=self._clock())
             previous = self._attested.get(value.keyset_digest)
             if previous is not None and now < _kept_until(previous):
                 value = replace(value, first_attested_at=previous.current_since)
