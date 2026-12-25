@@ -42,6 +42,16 @@ ATTESTATION = (FIXTURES / "attestation.json").read_bytes()
 NONCE = META["nonce"]
 SPKI = META["tls_spki_sha256"]
 EXCHANGES = META["exchanges"]
+QUOTE_OK = receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "TCB UpToDate; workload identity not checked")
+
+
+@pytest.fixture(autouse=True)
+def quote_check(monkeypatch):
+    """The synthetic quotes here are shells no library accepts: this file takes the quote as verified. What the
+    real check says of real and forged quotes is in test_kubetee_redpill_quote.py."""
+    async def verified(raw_quote: bytes, expected: bytes, now: float) -> receipts.QuoteCheck:
+        return QUOTE_OK
+    monkeypatch.setattr(receipts, "check_quote", verified)
 
 
 def receipt_bytes(exchange: dict) -> bytes:
@@ -52,8 +62,13 @@ def served_at(exchange: dict) -> int:
     return json.loads(receipt_bytes(exchange))["served_at"]
 
 
+def attested(body: bytes, at: float) -> receipts.GatewayAttestation:
+    """An attestation as the cache keeps it once its quote verified."""
+    return dataclasses.replace(receipts.verify_attestation(body, NONCE, at), quote=QUOTE_OK)
+
+
 def real_gateway(at: float) -> receipts.GatewayAttestation:
-    return receipts.verify_attestation(ATTESTATION, NONCE, at)
+    return attested(ATTESTATION, at)
 
 
 def expectation(exchange: dict, **overrides: Any) -> receipts.Expectation:
@@ -113,7 +128,7 @@ def synthetic_attestation(keyset: dict, nonce: str = NONCE) -> bytes:
 
 
 def synthetic_gateway(at: float, keyset: dict | None = None) -> receipts.GatewayAttestation:
-    return receipts.verify_attestation(synthetic_attestation(keyset or synthetic_keyset()), NONCE, at)
+    return attested(synthetic_attestation(keyset or synthetic_keyset()), at)
 
 
 def sign(receipt: dict, key: Ed25519PrivateKey = TEST_KEY) -> bytes:
@@ -154,12 +169,12 @@ def test_strict_json_refuses_duplicate_members_and_constants():
 # --- gateway attestation (real) --------------------------------------------------------------------------
 
 def test_real_attestation_binds_keyset_nonce_and_tls_key():
-    gateway = real_gateway(1_797_500_000)
+    gateway = receipts.verify_attestation(ATTESTATION, NONCE, 1_797_500_000)
     assert gateway.keyset_digest == "sha256:d9abe2187d6258e4a3e45bbcf3a39684bf015c5ca45af92d0f4a6452739eb14f"
     assert SPKI in gateway.tls_spki_sha256
     assert set(gateway.receipt_keys) == {"dstack-kms-receipt-ed25519-v1"}
     assert gateway.valid_until == 1_797_500_000 + receipts.GATEWAY_TTL
-    assert gateway.quote_verified is False
+    assert gateway.quote is receipts.NOT_YET_CHECKED  # check_quote's work: test_kubetee_redpill_quote.py
 
 
 def test_attestation_never_outlives_the_keyset():
@@ -295,13 +310,13 @@ async def test_a_receipt_on_a_keyset_attested_before_a_rotation_still_verifies()
         return synthetic_attestation(synthetic_keyset(), nonce)
 
     cache = receipts.AttestationCache(fetch=rotated, clock=lambda: now[0])
-    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    real = attested(ATTESTATION, now[0])
     cache._value = real
     cache._attested[real.keyset_digest] = real
     now[0] += receipts.GATEWAY_TTL + 1  # the cache refreshes onto the rotated keyset
     outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
                                             clock=lambda: now[0])
-    assert outcome == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+    assert outcome == (receipts.PASSED, QUOTE_OK.reason)
     assert (await cache.get()).keyset_digest != real.keyset_digest
     assert await cache.for_keyset(real.keyset_digest) is real
 
@@ -321,7 +336,7 @@ async def test_the_cache_keeps_an_earlier_keyset_only_while_a_stream_sent_under_
         return synthetic_attestation(synthetic_keyset(), nonce)
 
     cache = receipts.AttestationCache(fetch=rotated, clock=lambda: now[0])
-    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    real = attested(ATTESTATION, now[0])
     cache._value = real
     cache._attested[real.keyset_digest] = real
     now[0] = real.valid_until + receipts.MAX_STREAM_SECONDS + receipts.SERVED_AT_SKEW
@@ -424,14 +439,14 @@ def receipt_server(body: bytes, seen: list | None = None):
     return fetch
 
 
-async def test_verify_capture_passes_a_real_exchange_and_names_what_is_not_verified():
+async def test_verify_capture_passes_a_real_exchange_and_names_what_is_not_checked():
     gateway = real_gateway(served_at(FIRST) - 1)
     seen: list = []
     outcome, reason = await receipts.verify_capture(
         recorded_capture(FIRST), "row-key", fixed_attestations(gateway), receipt_server(receipt_bytes(FIRST), seen),
         clock=lambda: served_at(FIRST) + 1)
-    assert (outcome, reason) == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
-    assert "quote" in reason and "not verified" in reason
+    assert (outcome, reason) == (receipts.PASSED, QUOTE_OK.reason)
+    assert "verified" not in receipts.OUTCOMES and outcome.endswith("workload_unchecked")
     assert seen == [(FIRST["receipt_id"], "row-key")]
 
 
@@ -652,9 +667,9 @@ async def test_observe_passes_the_exchange_unchanged_and_verifies_after_the_body
         verifier.gate.set()
         await receipts.drain()
     assert upstream.log == ["chunk", "chunk", "verify"]
-    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
     logged = caplog.text
-    assert "outcome=receipt_verified_quote_unverified" in logged and "model=z-ai/glm-5.3" in logged
+    assert f"outcome={receipts.PASSED} " in logged and "model=z-ai/glm-5.3" in logged
     assert "SECRET" not in logged and "rcpt-" not in logged
 
 
@@ -670,7 +685,7 @@ async def test_observe_stream_passes_every_event_at_once_and_verifies_after_the_
         verifier.gate.set()
         await receipts.drain()
     assert seen == STREAM
-    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
 
 
 async def test_observe_records_failures_without_touching_the_response(network, recorded):
@@ -700,7 +715,7 @@ async def test_observe_stream_closed_after_done_reads_the_end_and_verifies(netwo
                 if b"[DONE]" in chunk:
                     break
         await receipts.drain()
-    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
 
 
 async def test_observe_stream_closed_in_the_middle_is_incomplete(network, recorded):
@@ -758,7 +773,7 @@ async def test_enforce_holds_a_non_stream_answer_and_adds_aci_verified(network, 
     assert response.status_code == 200 and response.content == b"".join(COMPLETION)
     assert json.loads(upstream.bodies[0]) == {**CHAT, "provider": {"aci_verified": True}}
     assert int(upstream.requests[0].headers["content-length"]) == len(upstream.bodies[0])
-    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
 
 
 async def test_enforce_refuses_a_non_stream_answer_that_does_not_verify(network, recorded):
@@ -785,7 +800,7 @@ async def test_enforce_stream_withholds_usage_and_done_until_verified(network, r
             seen.extend([chunk async for chunk in iterator])
     assert b"".join(seen) == b"".join(STREAM)
     assert seen[-1] == b"data: [DONE]\n\n"
-    assert recorded == [("z-ai/glm-5.3", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)]
+    assert recorded == [("z-ai/glm-5.3", receipts.PASSED, QUOTE_OK.reason)]
 
 
 async def test_enforce_stream_that_does_not_verify_ends_without_usage_or_done(network, recorded):
@@ -1183,14 +1198,14 @@ async def test_a_failed_refresh_still_verifies_under_a_keyset_attested_when_the_
         raise receipts.Rejected("attestation_failed", "attestation fetch status 503")
 
     cache = receipts.AttestationCache(fetch=down, clock=lambda: now[0])
-    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    real = attested(ATTESTATION, now[0])
     cache._value = real
     cache._attested[real.keyset_digest] = real
     now[0] = real.valid_until + 1  # the cache must refresh, and the refresh fails
     before = receipts.refresh_failure_count()
     outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
                                             clock=lambda: now[0])
-    assert outcome == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+    assert outcome == (receipts.PASSED, QUOTE_OK.reason)
     assert receipts.refresh_failure_count() == before + 1
 
 
@@ -1201,7 +1216,7 @@ async def test_a_failed_refresh_does_not_cover_a_request_sent_after_the_retained
         raise receipts.Rejected("attestation_failed", "attestation fetch status 503")
 
     cache = receipts.AttestationCache(fetch=down, clock=lambda: now[0])
-    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0])
+    real = attested(ATTESTATION, now[0])
     cache._value = real
     cache._attested[real.keyset_digest] = real
     now[0] = float(served_at(FIRST) + 1)
@@ -1226,7 +1241,7 @@ async def test_shutdown_cancels_checks_still_running_and_opens_no_client(monkeyp
 
     async def never(capture: Any, api_key: str, *args: Any, **kwargs: Any) -> tuple[str, str]:
         await stuck.wait()
-        return receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED
+        return receipts.PASSED, QUOTE_OK.reason
     monkeypatch.setattr(receipts, "verify_capture", never)
     capture = receipts.Capture(endpoint="/v1/chat/completions", model="z-ai/glm-5.3", stream=False,
                                request_sha256="0" * 64, sent_at=time.time())
@@ -1298,7 +1313,7 @@ async def test_a_receipt_on_an_unknown_keyset_re_attests_once_and_is_counted_as_
         return synthetic_attestation(synthetic_keyset(), nonce)
 
     cache = receipts.AttestationCache(fetch=other, clock=lambda: now[0])
-    real = receipts.verify_attestation(ATTESTATION, NONCE, now[0] - receipts.UNKNOWN_KEYSET_REFRESH)
+    real = attested(ATTESTATION, now[0] - receipts.UNKNOWN_KEYSET_REFRESH)
     cache._value = real
     cache._attested[real.keyset_digest] = real
     unknown = json.dumps({**json.loads(receipt_bytes(FIRST)), "workload_keyset_digest": "sha256:" + "0" * 64}).encode()
@@ -1310,7 +1325,7 @@ async def test_a_receipt_on_an_unknown_keyset_re_attests_once_and_is_counted_as_
     # The original keyset is still retained, so its own receipts keep verifying.
     outcome = await receipts.verify_capture(recorded_capture(FIRST), "k", cache, receipt_server(receipt_bytes(FIRST)),
                                             clock=lambda: now[0])
-    assert outcome == (receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+    assert outcome == (receipts.PASSED, QUOTE_OK.reason)
 
 
 async def test_two_replicas_with_different_keysets_both_stay_attested():
@@ -1362,7 +1377,7 @@ def test_model_labels_are_capped(monkeypatch, caplog):
     monkeypatch.setattr(receipts, "_labels", set())
     caplog.set_level(logging.INFO, logger="kubetee.redpill_receipts")
     for index in range(receipts.MAX_MODEL_LABELS + 3):
-        receipts.record(f"client/model-{index}", receipts.VERIFIED, receipts.QUOTE_NOT_VERIFIED)
+        receipts.record(f"client/model-{index}", receipts.PASSED, QUOTE_OK.reason)
     assert len(receipts._labels) == receipts.MAX_MODEL_LABELS
     assert caplog.text.count("model=other") == 3
 

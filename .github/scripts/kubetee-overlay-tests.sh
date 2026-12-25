@@ -208,6 +208,9 @@ spec() {
         # Fixture receipts and synthetic exchanges; the real router path with the network replaced.
         test_kubetee_redpill_receipts.py)
           NET=off ;;
+        # RedPill's served quote, verified with the pinned library against committed Intel collateral.
+        test_kubetee_redpill_quote.py)
+          NET=off ;;
         # Real router and LiteLLM HTTP clients against local TLS backends; quotes verified with the
         # pinned library against committed collateral. Nothing leaves the container.
         test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)

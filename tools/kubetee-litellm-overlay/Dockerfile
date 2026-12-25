@@ -83,7 +83,9 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 # kubetee_tdx_quote.py (dcap-qvl: one wheel, one compiled extension, no Python
 # dependencies), hash-pinned, into its own target /opt/kubetee-backend-pin,
 # which its .pth appends after base site-packages like the SDK's, with the same
-# install check. Only a gateway that sets KUBETEE_BACKEND_PIN imports it.
+# install check. A gateway that sets KUBETEE_BACKEND_PIN imports it, and so do
+# the RedPill receipt check (on by default, observe) and the Chutes evidence
+# check, on their first quote.
 #
 # The step first replaces the base's pypdf 7.2.0 with the
 # hash-pinned release in pypdf_pin/requirements.txt, which gives the reasons. No
