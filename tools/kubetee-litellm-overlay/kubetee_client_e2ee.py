@@ -167,8 +167,8 @@ MAX_ENVELOPE: Final = 16 * 1024 * 1024
 MAX_OUTSIDE: Final = 16 * 1024
 # A document of this size or more is opened in a worker thread. The thread shares the interpreter
 # lock with the event loop, so it does not run beside it: what it gives is that the loop gets the
-# lock between the steps of the work, and each step (a search of the document, the decoding of one
-# piece of ciphertext, the decryption) is a few milliseconds at most. Below this size the whole work
+# lock between the steps of the work, and no step holds it for long: a search reads one piece of the
+# document, the decoder one piece of ciphertext (joining the body and the decryption do not hold it). Below this size the whole work
 # is under a millisecond and is done in place: a thread hop per request would tie small requests to
 # whatever else occupies the default executor.
 OFF_LOOP_FROM: Final = 256 * 1024
@@ -179,6 +179,8 @@ OFF_LOOP_OPENERS: Final = 1
 OFF_LOOP_WAITING: Final = 8
 # The ciphertext is decoded from base64url in pieces of this many characters (a multiple of four).
 DECODE_PIECE: Final = 256 * 1024
+# A document is searched for a byte in pieces of this many bytes.
+SEARCH_PIECE: Final = 1024 * 1024
 # Where btauth/1 leaves its mapping of LiteLLM's own key and budget refusals (401, 402) to
 # ``402 insufficient_balance`` on the scope it passes on (kubetee_gamma_hotkey_auth.NATIVE_RESPONSE_SCOPE_KEY).
 # For an encrypted request the mapping runs here, on the plaintext answer: outside this layer,
@@ -514,6 +516,19 @@ def parse_envelope(body: bytes) -> tuple[str, list[tuple[str, bytes]], bytes]:
     return ts, recipients, bytes(_decode_ciphertext(text))
 
 
+def _find(body: bytes, sign: bytes, start: int, end: int) -> int:
+    """``body.find(sign, start, end)`` for a ``sign`` of one byte, one piece at a time.
+
+    A search of megabytes in one call holds the interpreter lock until it is
+    done, some milliseconds for 16 MiB, and with it the event loop.
+    """
+    for at in range(start, end, SEARCH_PIECE):
+        found = body.find(sign, at, min(at + SEARCH_PIECE, end))
+        if found >= 0:
+            return found
+    return -1
+
+
 def _members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """A JSON object whose member names are all different; the parser alone would keep the last."""
     members: Final = dict(pairs)
@@ -548,17 +563,18 @@ def _parse_document(body: bytes) -> tuple[str, list[tuple[str, bytes]], memoryvi
     and no backslash, and the decoder refuses whatever is not base64url, so it
     is the value as JSON would have read it.
     """
-    if b"\\" in body:
+    size: Final = len(body)
+    if _find(body, b"\\", 0, size) >= 0:
         raise E2EEError(CODE_MALFORMED)
     # Each search runs at the speed of a memory scan and the searches together pass over the
     # document once (``bytes.count`` would read it byte by byte, several times slower).
     quotes: Final[list[int]] = []
-    at = body.find(b'"')
+    at = _find(body, b'"', 0, size)
     while at >= 0:
         if len(quotes) == _MAX_QUOTES:
             raise E2EEError(CODE_MALFORMED)
         quotes.append(at)
-        at = body.find(b'"', at + 1)
+        at = _find(body, b'"', at + 1, size)
     if len(quotes) % 2:
         raise E2EEError(CODE_MALFORMED)
     start = end = 0
@@ -614,7 +630,7 @@ def _parse_document(body: bytes) -> tuple[str, list[tuple[str, bytes]], memoryvi
     if (
         end - start < _MIN_CIPHERTEXT_TEXT
         or (end - start) % 4 == 1
-        or any(holder.find(sign, start, end) >= 0 for sign in (b"+", b"/", b"="))
+        or any(_find(holder, sign, start, end) >= 0 for sign in (b"+", b"/", b"="))
     ):
         raise E2EEError(CODE_MALFORMED)
     return ts, recipients, memoryview(holder)[start:end]

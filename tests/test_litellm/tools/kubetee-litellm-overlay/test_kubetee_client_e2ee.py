@@ -1484,6 +1484,21 @@ def test_a_document_of_the_largest_size_is_opened_in_small_steps(monkeypatch):
     assert max(ciphertext) == gateway.DECODE_PIECE and len(ciphertext) == -(-len(json.loads(document)["ct"]) // gateway.DECODE_PIECE)
 
 
+@pytest.mark.parametrize("piece", [1, 2, 7, 64, 1 << 20])
+def test_a_search_in_pieces_finds_what_a_search_in_one_call_finds(monkeypatch, piece):
+    """A document is searched one piece at a time, so that no search holds the interpreter lock for long.
+    The piece does not change what is found, wherever its edges fall."""
+    assert gateway.SEARCH_PIECE == 1024 * 1024
+    monkeypatch.setattr(gateway, "SEARCH_PIECE", piece)
+    chance = random.Random(piece)
+    for _ in range(300):
+        body = bytes(chance.choice(b'ab"') for _ in range(chance.randrange(0, 40)))
+        start = chance.randrange(0, len(body) + 1)
+        end = chance.randrange(start, len(body) + 1)
+        for sign in (b'"', b"a", b"+"):
+            assert gateway._find(body, sign, start, end) == body.find(sign, start, end), (body, sign, start, end)
+
+
 def _longest_stall(work: Callable[[], Awaitable[Any]]) -> tuple[float, Any, float]:
     """Run ``work`` on an event loop of its own: the longest time the loop could not run meanwhile, what
     ``work`` returned, and how long it took. A ticker on the loop sleeps 1 ms at a time and notes how late it
@@ -1513,13 +1528,21 @@ def _longest_stall(work: Callable[[], Awaitable[Any]]) -> tuple[float, Any, floa
     return run(scenario())
 
 
-async def _open_at_once(pod: s.Pod, documents: list[bytes]) -> list[Any]:
-    """The documents through the layer at the same time, each in the pieces a server delivers a body in."""
-    pieces = [[document[at : at + 65_536] for at in range(0, len(document), 65_536)] for document in documents]
-    sizes = [len(document) for document in documents]
+def _as_received(documents: list[bytes]) -> list[tuple[list[bytes], int]]:
+    """Each document in the pieces a server delivers a body in, and its size; ``documents`` is emptied.
+
+    This copies every document once, with memory that is new to the process: tens of milliseconds for
+    four documents on a slow machine. It is the test's work, so it is done before anything is measured.
+    """
+    received = [([document[at : at + 65_536] for at in range(0, len(document), 65_536)], len(document)) for document in documents]
     documents.clear()
+    return received
+
+
+async def _open_at_once(pod: s.Pod, received: list[tuple[list[bytes], int]]) -> list[Any]:
+    """The documents through the layer at the same time."""
     return await asyncio.gather(
-        *[pod.middleware._open(body, size, pod.key, "POST", s.PATH) for body, size in zip(pieces, sizes, strict=True)],
+        *[pod.middleware._open(body, size, pod.key, "POST", s.PATH) for body, size in received],
         return_exceptions=True,
     )
 
@@ -1571,7 +1594,8 @@ def test_opening_documents_of_the_largest_size_holds_the_event_loop_no_longer_th
             documents = [_largest_document(world)[0] for _ in range(count)]
         else:
             documents = [bytes(HOSTILE[kind]()) for _ in range(count)]
-        stall, results, took = _longest_stall(lambda: _open_at_once(pod, documents))  # noqa: B023
+        received = _as_received(documents)
+        stall, results, took = _longest_stall(lambda: _open_at_once(pod, received))  # noqa: B023
         if kind == "valid":
             assert all(isinstance(result, gateway.OpenedRequest) for result in results), results
         else:
