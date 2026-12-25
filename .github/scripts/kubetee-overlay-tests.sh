@@ -211,6 +211,9 @@ spec() {
         # RedPill's served quote, verified with the pinned library against committed Intel collateral.
         test_kubetee_redpill_quote.py)
           NET=off ;;
+        # RedPill's served evidence and a synthetic gateway; the image's own custody libraries.
+        test_kubetee_redpill_evidence.py)
+          NET=off ;;
         # Real router and LiteLLM HTTP clients against local TLS backends; quotes verified with the
         # pinned library against committed collateral. Nothing leaves the container.
         test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)

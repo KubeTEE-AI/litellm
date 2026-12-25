@@ -42,10 +42,12 @@ passes only an account key with the admin flag.
 Which row belongs to an instance is decided by the binding in the quote, not by the row's ``instance_id`` or
 its place in the list: the row whose REPORTDATA is the one check 8 computes from the gateway's nonce and the
 exact ``e2e_pubkey`` discovery returned. That first look reads the quote without verifying it and only picks
-the row; every check then runs on it. Where several rows claim the key, each is checked until one passes, with
-at most ``MAX_QUOTES_PER_KEY`` quote verifications, so a junk row beside the genuine one refuses nothing. A row that merely carries the instance's id is checked too when no row
-binds the key, so that the refusal says why (its key binding cannot pass). An instance the answer lists as
-failed (``evidence_instance_failed``) or excluded (``evidence_instance_excluded``), or leaves out
+the row; every check then runs on it. Where several rows claim the key, each is checked until one passes, those
+that carry the instance's id first, with at most ``MAX_QUOTES_PER_KEY`` quote verifications. The id only sets
+the order: a junk row beside the genuine one refuses nothing, unless as many junk rows as that limit carry the
+id too. A row that merely carries the instance's id is checked too when no row binds the key, so that the
+refusal says why (its key binding cannot pass). An instance the answer lists as failed
+(``evidence_instance_failed``) or excluded (``evidence_instance_excluded``), or leaves out
 (``evidence_missing``), is not admitted.
 
 What is checked, per instance:
@@ -92,9 +94,10 @@ Evidence is asked for as rarely as the checks allow, because each call makes eve
 quote. An instance's key is created inside the guest at start and does not change, so an admission of
 (instance, key) is kept (the least recently used leave beyond ``MAX_INSTANCES``) and asks for nothing more. An
 instance that comes back with another key is checked as new. Per process and chute there is one call in flight
-at a time, shared by every instance and request that waits for it. After a call that reached Chutes the next
-one for that chute is at least ``EVIDENCE_FLOOR`` seconds later, except after a 429, when no guest was asked:
-then it is the delay Chutes states, held between ``MIN_PAUSE`` and ``MAX_PAUSE``.
+at a time, shared by every instance and request that waits for it. The next call for that chute starts at least
+``EVIDENCE_FLOOR`` seconds after the last one started, also where that one failed or never connected: a call
+that got no answer may still have made the guests produce quotes. Only a 429 says that no guest was asked: then
+the next call waits for the delay Chutes states, held between ``MIN_PAUSE`` and ``MAX_PAUSE``.
 
 An answer is held up to ``ANSWER_KEPT`` seconds, and at most ``MAX_ANSWERS`` are held; what is past either
 limit is let go on the next use of any chute. An instance discovery names later is checked from the answer held
@@ -162,7 +165,7 @@ REFERENCE_TIMEOUT: Final = httpx.Timeout(20.0, connect=10.0)
 # One chute's evidence, and its rows: the limits of Chutes' own verifier. An eight-GPU row is up to about 350 KiB.
 MAX_EVIDENCE_BYTES: Final = 32 * 1024 * 1024
 MAX_EVIDENCE_ROWS: Final = 128
-OFF_LOOP_FROM: Final = 256 * 1024  # an answer of this size or more is parsed in a worker thread
+OFF_LOOP_FROM: Final = 256 * 1024  # an answer or a row's signed body of this size or more is read in a worker thread
 MAX_CERTIFICATE_BYTES: Final = 16 * 1024
 MAX_BODY_BYTES: Final = 4 * 1024 * 1024
 MAX_QUOTE_BYTES: Final = 64 * 1024
@@ -881,8 +884,13 @@ def gpu_supplemental(devices_json: object, binding: bytes, reference: Reference)
     return "gpu_nonce_bound"
 
 
-async def check_row(row: Mapping[str, Any], nonce_hex: str, now: float, verify_quote: QuoteVerifier) -> CheckedRow:
-    """Checks 1 to 5 of the module docstring on one evidence row; raises ``Rejected``."""
+async def _sized(size: int, work: Callable[..., Any], *args: Any) -> Any:
+    """``work(*args)``, in a worker thread where ``size`` bytes of input would hold the event loop."""
+    return await asyncio.to_thread(work, *args) if size >= OFF_LOOP_FROM else work(*args)
+
+
+def _open_row(row: Mapping[str, Any], nonce_hex: str, now: float) -> tuple[bytes, bytes, Mapping[str, Any]]:
+    """What a row's own signature vouches for: its quote, the hash of the signing key, the signed evidence."""
     if row.get("tee_type") != "tdx":
         raise Rejected("tee_type_unsupported", "the evidence is not Intel TDX")
     try:
@@ -911,11 +919,18 @@ async def check_row(row: Mapping[str, Any], nonce_hex: str, now: float, verify_q
     quote_text: Final = row.get("quote")
     if len(quotes) != 1 or not isinstance(quote_text, str) or quotes[0] != quote_text:
         raise Rejected("quote_mismatch", "the signed body does not carry the row's quote")
-    quote: Final = await verify_quote(_b64(quote_text, "quote", MAX_QUOTE_BYTES))
+    spki: Final = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return _b64(quote_text, "quote", MAX_QUOTE_BYTES), hashlib.sha256(spki).digest(), evidence
+
+
+async def check_row(row: Mapping[str, Any], nonce_hex: str, now: float, verify_quote: QuoteVerifier) -> CheckedRow:
+    """Checks 1 to 5 of the module docstring on one evidence row; raises ``Rejected``."""
+    signed: Final = row.get("attested_body")
+    raw, key_hash, evidence = await _sized(len(signed) if isinstance(signed, str) else 0, _open_row, row, nonce_hex, now)
+    quote: Final = await verify_quote(raw)
     if len(quote.report_data) != 64:
         raise Rejected("quote_invalid", "REPORTDATA is not 64 bytes")
-    spki: Final = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    if not hmac.compare_digest(quote.report_data[32:], hashlib.sha256(spki).digest()):
+    if not hmac.compare_digest(quote.report_data[32:], key_hash):
         raise Rejected("report_data_cert_mismatch", "REPORTDATA does not bind the evidence signing key")
     return CheckedRow(quote=quote, signed_evidence=evidence)
 
@@ -1151,6 +1166,7 @@ class Answer:
     failed: frozenset[str] = frozenset()  # instance ids whose evidence Chutes could not gather
     excluded: frozenset[str] = frozenset()  # instance ids left out by their TEE type
     failure: Rejected | None = None
+    size: int = 0  # bytes of the answer as received
 
     def rows_for(self, instance: Instance) -> list[Mapping[str, Any]]:
         """The rows to check for this instance key; none when the answer leaves the instance out."""
@@ -1160,8 +1176,8 @@ class Answer:
             raise Rejected("evidence_instance_failed", "Chutes could not gather the instance's evidence")
         n: Final = key_binding(self.nonce, instance.e2e_pubkey)
         claiming: Final = [item.row for item in self.rows if item.claims(n)]
-        if claiming:
-            return claiming
+        if claiming:  # the id is a label anyone can write: it says which row to try first, not which one is genuine
+            return sorted(claiming, key=lambda row: row.get("instance_id") != instance.instance_id)
         # A row that names the instance binds another key: the check of it says what is wrong with it.
         return [item.row for item in self.rows if item.row.get("instance_id") == instance.instance_id][:1]
 
@@ -1192,7 +1208,8 @@ def parse_answer(body: bytes, number: int, nonce: str, asked_at: float) -> Answe
     if not isinstance(rows, list) or len(rows) > MAX_EVIDENCE_ROWS:
         raise Rejected("evidence_malformed", "the evidence answer has no list of rows within the limit")
     return Answer(number, nonce, asked_at, tuple(EvidenceRow.read(row) for row in rows if isinstance(row, dict)),
-                  _listed_ids(answer.get("failed_instance_ids")), _listed_ids(answer.get("excluded_instance_ids")))
+                  _listed_ids(answer.get("failed_instance_ids")), _listed_ids(answer.get("excluded_instance_ids")),
+                  size=len(body))
 
 
 # --- admissions -----------------------------------------------------------------------------------------------
@@ -1429,10 +1446,7 @@ class Admissions:
             self._starts.append(asked_at)
             chute.next_at = asked_at + EVIDENCE_FLOOR
             body: Final = await self._fetch(chute_id, nonce)
-            if len(body) >= OFF_LOOP_FROM:  # parsing megabytes of JSON would hold the event loop
-                answer = await asyncio.to_thread(parse_answer, body, number, nonce, asked_at)
-            else:
-                answer = parse_answer(body, number, nonce, asked_at)
+            answer = await _sized(len(body), parse_answer, body, number, nonce, asked_at)
         except Rejected as error:
             failure = error.with_traceback(None)  # which holds this frame, and with it the body that was read
         except Exception as error:  # noqa: BLE001 -- a call never raises into a check
@@ -1467,9 +1481,11 @@ class Admissions:
             spent += 1
             return await self._verify_quote(raw)
         worst: tuple[int, str, str] | None = None
-        for row in rows:
+        for index, row in enumerate(rows):
             if spent >= MAX_QUOTES_PER_KEY:
                 break
+            if index:
+                await asyncio.sleep(0)  # a row that fails early never waits: let other requests run between two
             checked: CheckedRow | None = None
             try:
                 checked = await check_row(row, nonce, self._clock(), counted)
@@ -1493,9 +1509,9 @@ class Admissions:
             state.answered = answer.number
             if answer.failure is not None:
                 raise Rejected(answer.failure.outcome, answer.failure.reason)
-            if not answer.judges(instance, state.seen_at):
+            if not await _sized(answer.size, answer.judges, instance, state.seen_at):
                 return  # it stays pending: the next answer will say
-            rows: Final = answer.rows_for(instance)
+            rows: Final = await _sized(answer.size, answer.rows_for, instance)
             minimum: Final = self._accepted_minimum()
             try:
                 checked, reference, gpu = await self._check_rows(rows, instance, answer.nonce, minimum)

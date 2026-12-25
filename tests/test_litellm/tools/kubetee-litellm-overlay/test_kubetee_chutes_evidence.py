@@ -1078,6 +1078,61 @@ async def test_the_quote_verifications_one_check_may_cost_are_bounded():
     assert len(verified) == evidence.MAX_QUOTES_PER_KEY == 4
 
 
+@pytest.mark.parametrize("copies_the_id", [False, True])
+async def test_self_signed_junk_rows_ahead_of_the_genuine_one_do_not_use_up_its_verifications(copies_the_id):
+    source, genuine, verified = Evidence(instances=1), [], []
+    (instance,) = source.instances
+
+    async def junk_first(chute_id: str, nonce: str) -> bytes:
+        rows = json.loads(await source(chute_id, nonce))["evidence"]
+        genuine.append(base64.b64decode(rows[0]["quote"]))
+        junk = [EvidenceSigner().row(instance.instance_id if copies_the_id else f"junk-{index}", nonce, instance.e2e_pubkey,
+                                     registers=REGISTERS_16, workload=WORKLOAD) for index in range(evidence.MAX_QUOTES_PER_KEY)]
+        return json.dumps({"evidence": junk + rows}).encode()
+
+    async def verifier(raw: bytes) -> evidence.Quote:
+        verified.append(raw)
+        if raw not in genuine:
+            raise evidence.Rejected("quote_invalid", "from the quote library")
+        return await support.shell_quote_verifier(raw)
+    outcome = (await admit(admissions_for(junk_first, verify_quote=verifier), instance)).outcome
+    if copies_the_id:  # nothing cheap tells these from the genuine row: the bound holds and the instance is refused
+        assert outcome == "quote_invalid" and len(verified) == evidence.MAX_QUOTES_PER_KEY
+    else:
+        assert outcome == "admitted" and verified == genuine
+
+
+async def test_other_requests_run_between_the_rows_of_an_answer():
+    source, turns = Evidence(instances=1), []
+    admissions = admissions_for(with_rows(source, lambda rows: [{**rows[0], **FORGED}] * 100))
+    checks = asyncio.create_task(admit(admissions, source.instances[0]))
+    while not checks.done():
+        turns.append(1)
+        await asyncio.sleep(0)
+    assert checks.result().outcome == "signature_invalid" and len(turns) >= 100
+
+
+@pytest.mark.parametrize("large", [False, True])
+async def test_a_large_answer_and_a_large_row_are_read_off_the_event_loop(large, monkeypatch):
+    source, threads = Evidence(instances=1), {}
+
+    def watched(owner: Any, name: str) -> None:
+        work = getattr(owner, name)
+
+        def run(*args: Any) -> Any:
+            threads[name] = threading.get_ident()
+            return work(*args)
+        monkeypatch.setattr(owner, name, run)
+    watched(evidence, "parse_answer")
+    watched(evidence, "_open_row")
+    watched(evidence.Answer, "rows_for")
+    body = base64.b64encode(bytes(evidence.OFF_LOOP_FROM if large else 64)).decode()
+    admissions = admissions_for(with_rows(source, lambda rows: [{**rows[0], "attested_body": body}]))
+    assert (await admit(admissions, source.instances[0])).outcome == "signature_invalid"
+    assert set(threads) == {"parse_answer", "_open_row", "rows_for"}
+    assert all((thread != threading.get_ident()) is large for thread in threads.values())
+
+
 async def test_with_no_passing_row_the_genuine_rows_failure_is_the_one_reported():
     source = Evidence(instances=1)
     source.vm_16 = False
@@ -1569,6 +1624,19 @@ async def test_an_answer_let_go_leaves_memory(refused, monkeypatch):
         await settle(admissions)
     finally:
         gc.enable()
+
+
+async def test_a_call_that_never_connects_also_holds_off_the_next_one(chute):
+    source, clock, admissions = chute
+    source.failure = evidence.Rejected("evidence_fetch_failed", "evidence fetch failed (ConnectError)")
+    assert (await admit(admissions, source.instances[0])).outcome == "evidence_fetch_failed" and len(source.asked) == 1
+    source.failure = None
+    clock.advance(evidence.RETRY_FIRST + 1)  # the instance may be checked again, the chute not yet asked
+    await admit(admissions, source.instances[0], wait=False)
+    await settle(admissions)
+    assert len(source.asked) == 1
+    clock.advance(FLOOR - evidence.RETRY_FIRST)
+    assert (await admit(admissions, source.instances[0])).ok and len(source.asked) == 2
 
 
 async def test_a_call_that_is_never_made_costs_nothing_of_the_minute(monkeypatch):
