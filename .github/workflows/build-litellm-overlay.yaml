@@ -975,13 +975,15 @@ jobs:
             -c 'line="$(grep "^/app/.venv/bin/python -c .from litellm.proxy.proxy_server import app" /app/docker/kubetee-entrypoint.sh)"; test -n "$line" && eval "$line" && echo "entrypoint patch assertions pass with btauth/1 on"'
           # The same assertions with client-to-gateway encryption on as well: the pod key is made first,
           # as the entrypoint does, and the assertion line then reports the key id. The middleware must
-          # sit inside btauth/1 and the error text middleware.
+          # sit inside btauth/1 and the error text middleware. The key file must be on a memory file
+          # system: /dev/shm is one in this container, as the TLS directory is in the pod, and the
+          # same step on the container's disk must stop.
           docker run --rm --network none --entrypoint /bin/sh \
             -v "$FACTORY_DIR:/factory:ro" -e PYTHONPATH=/factory \
             -e KUBETEE_GAMMA_AUTH_FACTORY=entrypoint_test_factory:build -e LITELLM_LOCAL_MODEL_COST_MAP=True \
-            -e KUBETEE_CLIENT_E2EE=on -e KUBETEE_CLIENT_E2EE_KEY_FILE=/tmp/client-e2ee.key \
+            -e KUBETEE_CLIENT_E2EE=on -e KUBETEE_CLIENT_E2EE_KEY_FILE=/dev/shm/client-e2ee.key \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'set -eu; /app/.venv/bin/python -m kubetee_client_e2ee; line="$(grep "^/app/.venv/bin/python -c .from litellm.proxy.proxy_server import app" /app/docker/kubetee-entrypoint.sh)"; test -n "$line"; eval "$line" | grep "^kubetee: client E2EE on, key [0-9a-f]\{64\}$"; echo "entrypoint patch assertions pass with btauth/1 and client E2EE on"'
+            -c 'set -eu; if KUBETEE_CLIENT_E2EE_KEY_FILE=/tmp/client-e2ee.key /app/.venv/bin/python -m kubetee_client_e2ee 2>/dev/null; then echo "a client E2EE key was made on a disk" >&2; exit 1; fi; test ! -e /tmp/client-e2ee.key; /app/.venv/bin/python -m kubetee_client_e2ee; line="$(grep "^/app/.venv/bin/python -c .from litellm.proxy.proxy_server import app" /app/docker/kubetee-entrypoint.sh)"; test -n "$line"; eval "$line" | grep "^kubetee: client E2EE on, key [0-9a-f]\{64\}$"; echo "entrypoint patch assertions pass with btauth/1 and client E2EE on"'
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "

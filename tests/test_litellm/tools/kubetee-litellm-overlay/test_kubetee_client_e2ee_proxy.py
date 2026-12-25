@@ -30,7 +30,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # The setting and the key file, as the pod spec and the entrypoint give them: before the overlay loads.
 os.environ["KUBETEE_CLIENT_E2EE"] = "on"
-os.environ["KUBETEE_CLIENT_E2EE_KEY_FILE"] = str(Path(tempfile.mkdtemp(prefix="kubetee-e2ee-")) / "client-e2ee.key")
+# The key file must be on a memory file system, and here the real check reads the container's real
+# mount table: /dev/shm is tmpfs in the container these tests run in, as the pod's TLS directory is.
+_MEMORY = Path("/dev/shm")
+assert _MEMORY.is_dir(), "run with .github/scripts/kubetee-overlay-tests.sh: /dev/shm is the memory file system used here"
+os.environ["KUBETEE_CLIENT_E2EE_KEY_FILE"] = str(Path(tempfile.mkdtemp(prefix="kubetee-e2ee-", dir=_MEMORY)) / "client-e2ee.key")
 
 from content_filter_support import MASTER_KEY, Backend, call, load_overlay  # noqa: E402
 
@@ -380,3 +384,263 @@ async def test_the_gateway_logs_nothing_of_an_encrypted_call_that_it_does_not_lo
     envelope = json.loads(document)
     for secret in (SECRET, "4711", content_key.hex(), s.b64u(content_key), nonce, envelope["ct"][:40], envelope["recipients"][0]["wk"]):
         assert secret not in text
+
+
+# --- the key's own settings: budget, allowed models, aliases ---------------------------------------------------------
+
+BUDGET_KEY = "sk-e2ee-test-over-budget"
+ALLOW_KEY = "sk-e2ee-test-one-model"
+ALIAS_KEY = "sk-e2ee-test-alias"
+
+
+class _NoDatabase:
+    """Stands where the database client stands, so that keys are looked up at all; every call answers nothing."""
+
+    def __getattr__(self, name: str) -> "_NoDatabase":
+        return _NoDatabase()
+
+    async def __call__(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+@pytest.fixture
+async def keys(proxy, monkeypatch):
+    """Three virtual keys, where the proxy keeps the keys it has read: one over its budget, one allowed a single
+    model, one with a model alias. The budget refusal has the status both gateways configure."""
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import hash_token
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoDatabase())
+    monkeypatch.setattr(litellm, "budget_exceeded_status_code", 402)
+    for key, fields in {
+        BUDGET_KEY: {"max_budget": 0.001, "spend": 0.5},
+        ALLOW_KEY: {"models": [PLAIN]},
+        ALIAS_KEY: {"aliases": {PLAIN: GUARDED}},
+    }.items():
+        token = hash_token(key)
+        await proxy_server.user_api_key_cache.async_set_cache(
+            key=AuthObject.virtual_key(token), value=UserAPIKeyAuth(token=token, **fields)
+        )
+    return proxy
+
+
+@on_module_loop
+async def test_a_key_over_its_budget_is_refused_the_same_in_both_forms(keys):
+    plain, opened = await _both(keys, _chat(TEXT, PLAIN), key=BUDGET_KEY)
+    assert plain.status_code == 402 and json.loads(opened.body)["error"]["type"] == "budget_exceeded"
+    assert "Budget has been exceeded" in json.loads(opened.body)["error"]["message"]
+    assert BACKEND.calls == [] and keys.calls == []
+
+
+@on_module_loop
+async def test_the_budget_refusal_of_the_real_proxy_is_what_btauth_maps_and_it_maps_it_on_the_plaintext(keys):
+    """btauth/1 leaves its mapping on the scope; the layer applies it to the real proxy's real refusal, before
+    encryption. (The real btauth/1 middleware around the layer is in ``test_kubetee_client_e2ee_btauth.py``.)"""
+    import kubetee_gamma_hotkey_auth as hotkey_auth
+
+    plain = await _plain(_chat(TEXT, PLAIN), key=BUDGET_KEY)
+    assert plain.status_code == 402
+    assert hotkey_auth.is_native_refusal(402, plain.content, [(b"content-type", b"application/json")])
+
+    async def through_btauth(scope, receive, send):
+        marked = {**scope, hotkey_auth.NATIVE_RESPONSE_SCOPE_KEY: hotkey_auth._native_response_send}
+        await proxy_server.app(marked, receive, send)
+
+    pod = gateway.pod_key()
+    document, content_key = s.seal_request(
+        json.dumps(_chat(TEXT, PLAIN)).encode(), {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(time.time()))
+    )
+    transport = httpx.ASGITransport(app=through_btauth, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+        response = await client.post(s.PATH, content=document, headers={**_auth(BUDGET_KEY), "Content-Type": s.CONTENT_TYPE})
+    opened = s.open_http_response(response, content_key)
+    assert response.status_code == opened.status == 402
+    assert json.loads(opened.body)["error"] == "insufficient_balance"
+    assert b"Budget" not in opened.body and b"insufficient_balance" not in response.content
+    assert response.headers["x-litellm-call-id"] and BACKEND.calls == []
+
+
+@on_module_loop
+async def test_the_models_a_key_may_call_are_enforced_the_same_in_both_forms(keys):
+    allowed, _ = await _both(keys, _chat(TEXT, PLAIN), key=ALLOW_KEY)
+    assert allowed.status_code == 200 and len(_chat_calls()) == 1
+    refused, opened = await _both(keys, _chat(TEXT, GUARDED), key=ALLOW_KEY)
+    assert refused.status_code == 403 and json.loads(opened.body)["error"]["type"] == "key_model_access_denied"
+    assert BACKEND.calls == [] and keys.calls == []
+
+
+@on_module_loop
+async def test_a_model_alias_on_the_key_changes_the_model_and_the_encrypted_part_says_which_one_answered(keys):
+    """The key belongs to whoever adds ``Authorization``. An alias on it sends the model name of the request to
+    another model, and the ``model`` of the answer still says the name the request used: a plain call shows it.
+    The encrypted part therefore names the model group and the row that answered."""
+    plain, opened = await _both(keys, _chat(TEXT, PLAIN), key=ALIAS_KEY)
+    assert plain.status_code == 200 and plain.headers["x-litellm-model-group"] == GUARDED
+    assert json.loads(opened.body)["model"] == PLAIN  # the answer keeps the name that was asked for
+    assert opened.sealed_headers["x-litellm-model-group"] == GUARDED != PLAIN
+    assert opened.sealed_headers["x-litellm-model-id"] == "row-guarded"
+    assert keys.calls[0]["model_group"] == GUARDED
+    # Without an alias the copy names the model that was asked for.
+    _, direct = await _both(keys, _chat(TEXT, PLAIN), key=ALLOW_KEY)
+    assert direct.sealed_headers["x-litellm-model-group"] == PLAIN and direct.sealed_headers["x-litellm-model-id"] == "row-plain"
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "header",
+    [{"x-litellm-team-id": "another-team"}, {"x-litellm-agent-id": "another-agent"}, {"x-litellm-model": GUARDED}],
+    ids=["a team id", "an agent id", "a model header"],
+)
+async def test_a_request_header_does_not_change_the_model_or_the_content(proxy, header):
+    """What the application in the middle can add in clear beside ``Authorization``: the same model is called
+    with the same bytes, plain and encrypted, with the header and without it."""
+    BACKEND.calls.clear()
+    without = await _plain(_chat(TEXT, PLAIN))
+    plain = await _plain(_chat(TEXT, PLAIN), **header)
+    opened = await _encrypted(_chat(TEXT, PLAIN), **header)
+    assert without.status_code == plain.status_code == opened.status == 200
+    assert BACKEND.calls[0] == BACKEND.calls[1] == BACKEND.calls[2] and len(BACKEND.calls) == 3
+    for answer in (without.headers, plain.headers, opened.clear_headers, opened.sealed_headers):
+        assert answer["x-litellm-model-group"] == PLAIN and answer["x-litellm-model-id"] == "row-plain"
+
+
+# --- a fallback of the router ----------------------------------------------------------------------------------------
+
+
+@on_module_loop
+async def test_a_router_fallback_to_another_row_is_the_same_in_both_forms(proxy, monkeypatch):
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                BACKEND.row(DOWN, "row-down", tags=["origin=saygm"], prefix="down"),
+                BACKEND.row(PLAIN, "row-plain", tags=["origin=saygm"], input_cost_per_token=0.002),
+            ],
+            fallbacks=[{DOWN: [PLAIN]}],
+            num_retries=0,
+        ),
+    )
+    plain, opened = await _both(proxy, _chat(TEXT, DOWN))
+    assert plain.status_code == 200 and json.loads(opened.body)["choices"][0]["message"]["content"] == "hello"
+    # The failing row was tried, then the other one: the same two calls for the encrypted request.
+    assert [path.split("/")[1] for _, path, _ in BACKEND.calls] == ["down", "ok"]
+    assert opened.clear_headers["x-litellm-attempted-fallbacks"] == plain.headers["x-litellm-attempted-fallbacks"] == "1"
+    assert opened.clear_headers["x-litellm-model-id"] == plain.headers["x-litellm-model-id"] == "row-plain"
+    # The row that answered, where the application in the middle cannot change it.
+    assert opened.sealed_headers["x-litellm-model-id"] == "row-plain"
+    assert opened.sealed_headers["x-litellm-model-group"] == plain.headers["x-litellm-model-group"]
+    assert len(proxy.calls) == 1 and proxy.calls[0]["model_id"] == "row-plain"
+
+
+# --- a compressed request ---------------------------------------------------------------------------------------------
+
+
+@on_module_loop
+async def test_what_a_content_encoding_does_to_an_encrypted_request_on_the_real_application(proxy):
+    """The proxy's decompression middleware sits outside every overlay middleware and removes the
+    ``Content-Encoding`` it handles, so the layer's own refusal fires only for the encodings the proxy leaves:
+
+    - ``gzip`` on a gzip body: the proxy decodes it and the layer reads the document;
+    - ``gzip`` on a body that is not gzip: the proxy removes the header and the layer reads the body as it is;
+    - an encoding the proxy does not decode (``br``, an unknown name, two encodings): the header reaches the
+      layer, which refuses the request with its own code.
+    """
+    import gzip
+
+    names = [middleware.cls.__name__ for middleware in proxy_server.app.user_middleware]
+    assert names.index("RequestBodyDecompressionMiddleware") < names.index("ClientE2EEMiddleware")
+    pod = gateway.pod_key()
+    public = {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}
+    headers = {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE}
+
+    def sealed() -> tuple[bytes, bytes]:
+        return s.seal_request(json.dumps(_chat(TEXT, PLAIN)).encode(), public, ts=str(int(time.time())))
+
+    before = len(_chat_calls())
+    document, content_key = sealed()
+    decoded = await _send(gzip.compress(document), {**headers, "Content-Encoding": "gzip"})
+    assert s.open_http_response(decoded, content_key).status == 200 and len(_chat_calls()) == before + 1
+
+    document, content_key = sealed()
+    as_it_is = await _send(document, {**headers, "Content-Encoding": "gzip"})
+    assert s.open_http_response(as_it_is, content_key).status == 200 and len(_chat_calls()) == before + 2
+
+    for encoding in ("br", "x-unknown", "gzip, br"):
+        document, _ = sealed()
+        refused = await _send(document, {**headers, "Content-Encoding": encoding})
+        assert refused.status_code == 400 and refused.json()["error"]["code"] == gateway.CODE_MALFORMED, encoding
+        assert refused.headers["x-kubetee-e2ee-error"] == gateway.CODE_MALFORMED and "x-kubetee-e2ee" not in refused.headers
+    assert len(_chat_calls()) == before + 2
+
+
+@on_module_loop
+async def test_the_size_limit_applies_to_the_decoded_document(proxy):
+    import gzip
+
+    large = gzip.compress(b'{"v":"' + b"A" * (gateway.MAX_ENVELOPE + 1) + b'"}')
+    assert len(large) < gateway.MAX_ENVELOPE // 100
+    refused = await _send(large, {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE, "Content-Encoding": "gzip"})
+    assert refused.status_code == 413 and "x-kubetee-e2ee" not in refused.headers
+
+
+# --- a miss, with the gateway's real attestation code -------------------------------------------------------------------
+
+
+@on_module_loop
+async def test_a_miss_carries_the_attestation_the_real_attestation_code_makes(proxy, monkeypatch):
+    """The 409 path end to end: the real ``get_attestation_payload`` lists the pod key in the keyset and binds
+    the nonce of the request, and the answer passes every middleware of the real application whole. Only the
+    call to the hardware is replaced, by a quote larger than the error text buffer."""
+    import base64
+
+    import kubetee_attestation as ka
+    import kubetee_ear
+    import kubetee_error_text
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    quote = "Q" * (kubetee_error_text.BUFFER_MAX + 4096)
+    minted: list[str] = []
+
+    async def evidence(runtime_data: str) -> dict[str, str]:
+        minted.append(runtime_data)
+        return {"fake": "raw"}
+
+    monkeypatch.setattr(ka, "TEE_TYPE", "tdx")
+    monkeypatch.setattr(ka, "_pod_name", lambda: "pod-test")
+    monkeypatch.setattr(ka, "_aa_get_evidence", evidence)
+    monkeypatch.setattr(ka, "_hardware_evidence", lambda raw, report_data: {"quote": quote})
+    monkeypatch.setattr(ka, "_read_tls_cert_pem", lambda: ka.kubetee_ephemeral.boot_key(ka._TLS_DOMAIN).cert_pem)
+    monkeypatch.setattr(kubetee_ear, "load_initdata_text", lambda: None)
+    monkeypatch.setattr(kubetee_ear, "load_cached_ear", lambda: None)
+
+    stranger = gateway.PodKey.from_private(X25519PrivateKey.generate())
+    document, _ = s.seal_request(b"{}", {stranger.kid: stranger.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(time.time())))
+    nonce = s.random_nonce()
+    # No API key: the client needs this answer to learn the key before it can send anything.
+    response = await _send(document, {"Content-Type": s.CONTENT_TYPE, "X-KubeTEE-E2EE-Nonce": nonce})
+    assert response.status_code == 409 and response.headers["x-kubetee-e2ee-error"] == gateway.CODE_KEY_UNKNOWN
+    assert "x-kubetee-e2ee" not in response.headers and len(response.content) > kubetee_error_text.BUFFER_MAX
+    assert int(response.headers["content-length"]) == len(response.content)
+    answer = response.json()
+    assert set(answer) == {"error", "attestation"}
+    assert answer["error"] == {
+        "message": gateway.REFUSALS[gateway.CODE_KEY_UNKNOWN][1],
+        "type": "kubetee_e2ee_error",
+        "param": None,
+        "code": gateway.CODE_KEY_UNKNOWN,
+    }
+    envelope = answer["attestation"]
+    assert envelope["nonce"] == nonce and envelope["quote"] == quote and len(minted) == 1
+    assert [entry["spki_sha256"] for entry in envelope["keyset"]["e2ee_keys"]] == [gateway.pod_key().kid]
+    # The client's own check of that envelope, apart from the hardware's signature that a test cannot have.
+    root = s.TestRoot()
+    envelope["evidence"]["test_root_signature"] = base64.b64encode(
+        root.sign(base64.b64decode(envelope["evidence"]["quote_report_data"]))
+    ).decode()
+    kid, public = s.verify_envelope(envelope, nonce, root.public, ka._TLS_DOMAIN)
+    assert kid == gateway.pod_key().kid and public == gateway.pod_key().spki[len(s.SPKI_PREFIX) :]
+    with pytest.raises(s.ClientRefusal):
+        s.verify_envelope(envelope, s.random_nonce(), root.public, ka._TLS_DOMAIN)
+    assert BACKEND.calls == []

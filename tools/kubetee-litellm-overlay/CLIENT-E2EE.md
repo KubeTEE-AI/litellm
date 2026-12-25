@@ -16,12 +16,12 @@ inside the gateway's TEE, and gets the answer encrypted back. The application in
 the middle relays ciphertext and adds its API key.
 
 **This is client-to-gateway encryption.** The gateway decrypts the request
-inside its TEE and handles it exactly like a plain request: authentication,
-budgets, the content filter on models that are not hosted in a TEE, usage and
-cost, the proof headers. It then sends the plaintext on to the model provider,
-over the same connection and with the same protection as for any other
-request. It is not encryption to the model, and nothing in this document says
-anything about what the model provider can read.
+inside its TEE and handles it exactly like a plain request: authentication (an
+API key or a btauth/1 signature), budgets, the content filter on models that
+are not hosted in a TEE, usage and cost, the proof headers. It then sends the
+plaintext on to the model provider, over the same connection and with the same
+protection as for any other request. It is not encryption to the model, and
+nothing in this document says anything about what the model provider can read.
 
 ## Summary
 
@@ -48,7 +48,8 @@ expand (RFC 5869). Text constants are ASCII without a terminator.
 The gateway runs several instances behind one name. They share no key, and
 there is no key that an operator or a key broker gives them: **each instance
 makes its own X25519 key inside its guest when its container starts**, keeps it
-in guest memory, and loses it when the container stops. A client therefore
+in guest memory (the start stops unless the key file is on a memory file
+system), and loses it when the container stops. A client therefore
 holds a small set of keys, one per instance it has verified.
 
 A key is identified by its **key id**: the SHA-256, in hex, of the key's DER
@@ -227,7 +228,20 @@ The body is a JSON object with exactly these four members:
 | `recipients` | 1 to 16 objects with exactly `kid` (64 hex characters, no key id twice) and `wk` (b64url of 80 bytes) |
 | `ct` | b64url of the encrypted request |
 
-The body is sent as it is, without `Content-Encoding`, and is at most 64 MiB.
+The document is at most 16 MiB (16,777,216 bytes), which carries about 12 MiB
+of chat JSON. The plain route has no fixed limit of this kind; this one exists
+because a document is parsed and opened before the API key is checked, and
+anyone can encrypt to a public key. A chat request that does not fit (very
+large inline images or files) cannot be sent encrypted in this version.
+
+Send the document as it is, without `Content-Encoding`. What happens with one:
+the gateway's HTTP layer, in front of this layer, undoes the encodings it
+knows (`gzip`, `zstd`) and removes the header, so the document is read as if
+it had been sent uncompressed (a document sent uncompressed under such a
+header is read as it is). The size limit then applies to the decoded
+document, and that HTTP layer has limits of its own on decoded size and
+compression ratio, which it answers with a plain 413. Any other encoding, or
+more than one, reaches this layer and is refused (`kubetee_e2ee_malformed`).
 
 **The URL has no query string.** On this route a query can name the model, so
 the gateway refuses an encrypted request that has one
@@ -291,15 +305,16 @@ opens only with the `K` of its own request.
 Record 0 is the **meta** record, never final. Its content is JSON:
 
 ```json
-{"status": 200, "content_type": "application/json", "headers": {"x-kubetee-proof-mode": "request-bound"}, "kid": "<key id>"}
+{"status": 200, "content_type": "application/json", "headers": {"x-kubetee-proof-mode": "request-bound", "x-litellm-model-group": "example-model", "x-litellm-model-id": "example-row"}, "kid": "<key id>"}
 ```
 
 `status` is the HTTP status, `content_type` the content type of the decrypted
-body, `headers` the response headers that are not sent in clear (see What
-stays in clear; names in lower case), and `kid` the key id of the instance that
-opened the request. The client takes these from the meta record, not from the
-HTTP response, and refuses an answer whose `kid` is not one of the keys it
-wrapped this request to.
+body, `headers` the response headers that are not sent in clear (see What stays
+in clear; names in lower case) together with a copy of `x-litellm-model-group`
+and `x-litellm-model-id`, which are also sent in clear, and `kid` the key id of
+the instance that opened the request. The client takes these from the meta
+record, not from the HTTP response, and refuses an answer whose `kid` is not
+one of the keys it wrapped this request to.
 
 The records after it carry the body. Their contents, concatenated in order, are
 exactly the bytes the gateway would have sent as the body of a plain answer.
@@ -309,8 +324,19 @@ way, errors included (a wrong API key, a budget that is used up, a refused
 model, an error of the model provider). Such an answer has the real HTTP
 status, and its body is the usual error JSON, encrypted.
 
-Encrypted answers carry `X-KubeTEE-E2EE: kubetee-e2ee/1` and
-`X-KubeTEE-E2EE-Key-Id: <key id>`.
+A request signed with btauth/1 is handled like a plain signed request here
+too. The signature covers the bytes on the wire, which are the request
+document. When the gateway refuses the caller's key or its balance, a btauth/1
+caller gets `402 {"error": "insufficient_balance"}` as for a plain request:
+the HTTP status is 402, and the encrypted body is that JSON. A refusal of
+btauth/1 itself (a signature that does not verify) comes before decryption and
+is sent in clear.
+
+An answer that the gateway encrypted to the client (client-to-gateway
+encryption, which says nothing about the path from the gateway to the model
+provider) carries the response headers `X-KubeTEE-E2EE: kubetee-e2ee/1` and
+`X-KubeTEE-E2EE-Key-Id: <key id>`. They are set on every encrypted answer,
+whichever model answered and wherever that model is hosted.
 
 ### Not streaming
 
@@ -355,6 +381,13 @@ to its stream reader.
   record means the answer was altered: discard all of it.
 - A stream that ends without its `end` event was cut: the client must treat the
   answer as incomplete, whatever the inner stream said so far.
+- **Which model answered** is `x-litellm-model-group` in the `headers` of the
+  meta record (and `x-litellm-model-id` names the instance of it). A client
+  that cares compares it with the model it asked for. The `model` member of
+  the body is not that: it keeps the name the request used even when a
+  setting of the API key sent that name to another model (see What stays in
+  clear). The same two headers in clear are for the application in the middle
+  and are not authenticated.
 - Anything that is not an encrypted answer that opens is **not authenticated**:
   a refusal of the encryption layer (below), or an error from in front of it (a
   load balancer, a size limit, an unexpected failure answered as a plain 500).
@@ -381,8 +414,8 @@ the number of stream events, or their timing.
 | In clear | Why |
 |---|---|
 | Method and path | the route decides what the gateway does; both are bound into the ciphertext |
-| `Authorization` | the application in the middle adds it; the gateway authenticates and bills on it |
-| Other request headers | they are not part of the chat request; a client must not put secrets in them. The application in the middle can set them, and some change how the gateway handles the call (tags that choose among the instances of the named model, retries, timeouts). None can change the model or the content |
+| `Authorization` | the application in the middle adds it; the gateway authenticates and bills on it. The API key it names has settings of its own, kept in the gateway and applied as for a plain call: the models the key may call, its budget, guardrails attached to the key or its team, and **model aliases of the key or its team, which send the model name in the request to another model**. Whoever manages that key decides them. The client sees which model group answered in the meta record |
+| Other request headers | they are not part of the chat request; a client must not put secrets in them. The application in the middle can set them, and some change how the gateway handles the call (tags that choose among the instances of the named model, retries, timeouts, a team or an agent id that a call is attributed to). None of them changes the model or the content |
 | The four members of the request document (version, time, key ids, sizes) | needed to choose the key and to refuse old requests |
 | HTTP status | the application in the middle needs it to relay and retry; the client reads the status in the meta record |
 | Response headers for routing and billing: `x-litellm-call-id`, `x-litellm-model-group`, `x-litellm-model-id`, `x-litellm-version`, `x-litellm-response-cost*`, `x-litellm-key-*`, `x-litellm-attempted-*`, the three `x-litellm-*-duration-ms`, `x-ratelimit-*`, `retry-after` | the application in the middle bills its users and retries with them. This list is closed: a response header that is not on it is encrypted |
@@ -416,15 +449,16 @@ encrypted and not authenticated: they are sent before a content key is known,
 or when it cannot be trusted. Each is JSON
 `{"error": {"message", "type": "kubetee_e2ee_error", "param": null, "code"}}`
 with a fixed text, the header `X-KubeTEE-E2EE-Error: <code>`, and never any
-text from the request. The object may carry more members (a `request_id`, for
-one); a client reads `code` and ignores what it does not know.
+text from the request. A client reads `code` and ignores members it does not
+know. These answers leave the gateway as the encryption layer made them,
+whatever their size.
 
 | Status | Code | When |
 |---|---|---|
-| 400 | `kubetee_e2ee_malformed` | the body is not a document as specified, or the URL has a query string |
+| 400 | `kubetee_e2ee_malformed` | the body is not a document as specified, the URL has a query string, or the request has a `Content-Encoding` that the gateway's HTTP layer did not undo |
 | 400 | `kubetee_e2ee_unsupported_version` | `v` is another version |
 | 415 | `kubetee_e2ee_unsupported_route` | the content type on another route or method |
-| 413 | `kubetee_e2ee_too_large` | the document is over 64 MiB |
+| 413 | `kubetee_e2ee_too_large` | the document is over 16 MiB |
 | 400 | `kubetee_e2ee_stale` | `ts` is more than 300 s from the gateway's time; the answer has `server_time` (see Replay before using it) |
 | 409 | `kubetee_e2ee_key_unknown` | the instance holds none of the keys named; the answer has `attestation` or `attestation_error` |
 | 400 | `kubetee_e2ee_decrypt_failed` | the wrapped key or the ciphertext does not open (wrong key, altered document, wrong route or time) |
@@ -452,9 +486,16 @@ The limits, stated plainly:
   restarted meanwhile). Each replay that runs is billed, and counted against
   the limits and the budget, of **the API key that sent it**, like any other
   call of that key.
-- **What a replay gives.** Nothing to read: the answer is encrypted under the
-  original `K`, which the replayer does not have. It costs the sending key one
-  more call each time.
+- **What a replay gives.** The replayer cannot read the answer: it is
+  encrypted under the original `K`, which the replayer does not have. But a
+  replay that runs is a real call. The model is asked again, and the gateway
+  makes **another genuine, billed answer under the same content key**, with a
+  new `salt`. The client, which holds `K`, can open the answer to the original
+  request and the answer to each replay alike, and nothing in the encryption
+  tells them apart: each is the gateway's answer to exactly that request. A
+  party that can replay can therefore choose which of these answers the client
+  receives (models do not answer the same way twice), and it costs the sending
+  key one more call each time.
 - A document is remembered whatever its outcome, a refused API key included. A
   client that sends again, for any reason, builds a new document with a new
   `K`.
@@ -478,9 +519,15 @@ The limits, stated plainly:
 - The application in the middle holds the API key and can make its own
   requests, refuse to relay, delay, replay within the limits above, or cut a
   stream (which the client detects). It cannot read a request or an answer, and
-  it cannot change the model, the content of a request or the content of an
-  answer without the client noticing. It can set request headers (see What
-  stays in clear).
+  it cannot change the content of a request or of an answer without the client
+  noticing. It can set request headers, and through the settings of the API
+  key it adds it can decide which model a model name leads to; the client sees
+  the model group that answered in the meta record (see What stays in clear).
+- A document is parsed and decrypted before the API key is checked, because
+  the key travels beside it and the 409 answer must work without one. The size
+  limit, checked before anything is parsed, bounds that work; a document of
+  256 KiB or more is opened in a worker thread, at most four at a time per
+  gateway process.
 - X25519 is not post-quantum: someone who records traffic today and later has a
   large quantum computer could open it. The format leaves room for it: an
   instance can list a second key with another `suite`, and a client wraps to
@@ -528,14 +575,14 @@ salt                       071167a0080b6d918d3d5ccc3722c55a0acf765bdf0c4bd4f9784
 response_key               73952508221a6df09ba63e861e0815ddd64d90a2355f59f5a76ea78635b1994e
 response_iv                98d0ff93e378507bec35c8ce
 status (meta)              200
-headers (meta)             {"x-kubetee-proof-mode":"request-bound"}
+headers (meta)             {"x-kubetee-proof-mode":"request-bound","x-litellm-model-group":"example-model","x-litellm-model-id":"example-row"}
 body                       {"id":"chatcmpl-vector","object":"chat.completion","model":"example-model","choices":[{"index":0,"message":{"role":"assistant","content":"Hello!"},"finish_reason":"stop"}]}
 ```
 
 Response document (the exact body):
 
 ```
-{"v":"kubetee-e2ee/1","kid":"a6ead5df60ed8b379a02f19c6696d6ccbd6db0ca71b5f9570f19ee6ff658a233","salt":"BxFnoAgLbZGNPVzMNyLFWgrPdlvfDEvU-XhHTdQ0XAo","meta":"j2AwCqMts3pG4cTDEgAXn5-j9wuQK84psfKA0EqjLuFrvhOMOBDMzlQ8Bd0kVRLvjE3Ve53pDp3UOAj6jNW4XesT_qpz9ezCx5wk7rRrugz52m8qnQsXVpVE3dZtcUZfGVDkxh-qeGCrIDJoX2Q2rlO2kvVLhKOsu8abnaxagSXJXZ5eq0v7WF-jm6gSGysB2du2LCVNgcstVvrygYPpsBsp2DV1kk-QdljGWb803Gl0BpRysw2GFFrBC8oPOsgoUzqCV87o1omt02gLh1LM2wPItymicyINjuIVrXWyLY8LRacupuSGAUXZwXW4QPCxcyzBoxfGre5s8nvFJJrzLqlRjPOMYIDdT63YNtfx4kM","data":"0w4AuvEisLTM4BpvVjPbDqr8aY7qyp8RkMD9WcN3goVv-Kh-RiFFQTR-WUSeC2XWj9V3eynaurF3bQnsLw7MvL-YWaIIed93UKkszMwvbRFDTxPwZxOw89bJ_QovZw0P4hQiMTvakK8rCLtOKIMYd0gM4BJt1cDdvqgtJLUIFZmTmAWswO0282-u1486aoSEtDOtB9dVxKYhmKw-JvUCy6dWlC590wJ5zxUDccPABlxRxuhOvqxRpm3L4XOgbSfiQvzyq8PqkQDGARN2zv1oV2OjGZPrMNIrJJ5pJ8C8jvHAp1qIjhyx72dY-vpisGi_pm3BNhJjClDhSnspVDYWi2eM6iW3fVw4csAvDygKbxE"}
+{"v":"kubetee-e2ee/1","kid":"a6ead5df60ed8b379a02f19c6696d6ccbd6db0ca71b5f9570f19ee6ff658a233","salt":"BxFnoAgLbZGNPVzMNyLFWgrPdlvfDEvU-XhHTdQ0XAo","meta":"j2AwCqMts3pG4cTDEgAXn5-j9wuQK84psfKA0EqjLuFrvhOMOBDMzlQ8Bd0kVRLvjE3Ve53pDp3UOAj6jNW4XesT_qpz9ezCx5wk7rRrugz52m8qnQsXVpVE3dZtcUZfGQHqnFmvdTb0bj8zF2g9_1K8iaJcj-6-qsuAmeQJimScW4UF_Rn6Ah7s27QJEyBF39btcGoViJZ9Def91Ji290g3324wxkuPNwSTBkIY_gIdYrZIkWywcTulPq5pDPhNNwLgZPnRt7mftVky5GT64jWsgUrBEUY76oAlzhSFHO0-I54bkdTgMHy8pEPeJsaES03zkCTk0G5s8nvFJJrzLtES8-odPO9r1dIErfmkm40","data":"0w4AuvEisLTM4BpvVjPbDqr8aY7qyp8RkMD9WcN3goVv-Kh-RiFFQTR-WUSeC2XWj9V3eynaurF3bQnsLw7MvL-YWaIIed93UKkszMwvbRFDTxPwZxOw89bJ_QovZw0P4hQiMTvakK8rCLtOKIMYd0gM4BJt1cDdvqgtJLUIFZmTmAWswO0282-u1486aoSEtDOtB9dVxKYhmKw-JvUCy6dWlC590wJ5zxUDccPABlxRxuhOvqxRpm3L4XOgbSfiQvzyq8PqkQDGARN2zv1oV2OjGZPrMNIrJJ5pJ8C8jvHAp1qIjhyx72dY-vpisGi_pm3BNhJjClDhSnspVDYWi2eM6iW3fVw4csAvDygKbxE"}
 ```
 
 ## Operation
@@ -544,12 +591,19 @@ Response document (the exact body):
   the others. Unset or `off`: no key is made, the middleware is not on the
   application, `e2ee=1` is ignored. Any other value stops the start.
 - The key file is `client-e2ee.key` in the TLS directory (`KUBETEE_TLS_DIR`,
-  default `/etc/tls`), or the path in `KUBETEE_CLIENT_E2EE_KEY_FILE`. It must be
-  on a volume in guest memory: 32 bytes, mode 0600, made new at every container
-  start by `kubetee-entrypoint.sh`. The start fails when the file cannot be
+  default `/etc/tls`), or the path in `KUBETEE_CLIENT_E2EE_KEY_FILE`: 32 bytes,
+  mode 0600, made new at every container start by `kubetee-entrypoint.sh`. Its
+  directory must be on a memory file system (`tmpfs` or `ramfs`), as the TLS
+  directory of the gateway's pod is (a memory volume inside the guest). The
+  entrypoint's key step and the start check read the container's mount table
+  (`/proc/self/mountinfo`) and stop when the directory is on anything else, or
+  when that cannot be determined. The start also fails when the file cannot be
   written or read.
 - At start the entrypoint checks that the middleware is on the application
-  inside btauth/1 and the error text middleware, runs a self-test of the wire
+  inside btauth/1 and the error text middleware (btauth/1 verifies its
+  signature over the encrypted bytes; its mapping of a refused key or balance
+  to `402 insufficient_balance` runs inside the encryption layer, on the
+  plaintext answer), runs a self-test of the wire
   code, and prints `kubetee: client E2EE on, key <key id>` (or
   `kubetee: client E2EE off`).
 - The instances need no path to each other for this, and no shared state.

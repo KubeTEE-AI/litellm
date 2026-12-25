@@ -81,6 +81,23 @@ def run(coroutine: Any) -> Any:
     return asyncio.run(coroutine)
 
 
+def _mountinfo(directory: Path, *mounts: tuple[str, str]) -> str:
+    """A ``/proc/self/mountinfo`` with these ``(mount point, file system)`` lines, in this order."""
+    path = directory / f"mountinfo-{os.urandom(4).hex()}"
+    lines = [
+        f"{20 + index} 1 0:{20 + index} / {point.replace(' ', chr(92) + '040')} rw,relatime shared:{index} - {kind} {kind} rw"
+        for index, (point, kind) in enumerate(mounts)
+    ]
+    path.write_text("".join(line + "\n" for line in lines))
+    return str(path)
+
+
+@pytest.fixture(autouse=True)
+def files_are_in_memory(monkeypatch, tmp_path_factory):
+    """A key file made in a test is on a memory file system, as the TLS directory of the pod is."""
+    monkeypatch.setattr(gateway, "MOUNTINFO", _mountinfo(tmp_path_factory.mktemp("mounts"), ("/", "tmpfs")))
+
+
 def refusal_code(response: s.RawResponse) -> str:
     assert response.header("x-kubetee-e2ee") is None
     error = response.json()["error"]
@@ -233,9 +250,14 @@ def test_a_chat_goes_out_encrypted_and_comes_back_encrypted():
         "x-kubetee-pod": served.name,
         "x-litellm-semantic-filter-tools": "tool-from-the-request",
         "x-some-later-header": "derived from the content",
+        # Which model group and which row answered: also in clear, and here where nobody in the middle can change it.
+        "x-litellm-model-group": "m1",
+        "x-litellm-model-id": "row-1",
     }
     clear = opened.clear_headers
-    assert not set(opened.sealed_headers) & set(clear)
+    copies = {name.decode() for name in gateway.SEALED_COPIES}
+    assert set(opened.sealed_headers) & set(clear) == copies == {"x-litellm-model-group", "x-litellm-model-id"}
+    assert all(clear[name] == opened.sealed_headers[name] for name in copies)
     assert clear["content-type"] == s.CONTENT_TYPE
     assert clear["x-kubetee-e2ee"] == s.VERSION and clear["x-kubetee-e2ee-key-id"] == opened.kid
     # Routing and billing stay readable for the application in the middle; the backend's address is dropped.
@@ -290,29 +312,126 @@ def test_the_decrypted_answer_is_the_plain_answer(name):
         assert b"BadRequestError" not in body and b"backend said no" in body
     # Everything else the plain answer carries in headers is inside the encrypted part, with the same values.
     for sealed_name, value in meta["headers"].items():
-        assert plain.header(sealed_name) == value and raw.header(sealed_name) is None
+        assert plain.header(sealed_name) == value
+        assert (raw.header(sealed_name) is None) is (sealed_name.encode() not in gateway.SEALED_COPIES)
+
+
+def _error_answer(size: int) -> bytes:
+    # The members of an encrypted answer, and one an error cleaner rewrites.
+    error = {"message": "litellm.BadRequestError: OpenAIException - backend said no", "code": "400"}
+    return json.dumps({"v": s.VERSION, "kid": "ab" * 32, "salt": "c2FsdA", "meta": "bWV0YQ", "data": "A" * size, "error": error}).encode()
+
+
+def _answering(body: bytes, content_type: str, *, own: bool):
+    """The error text middleware around an application that answers 400 with ``body``, as its own answer or not."""
+    seen: list[dict[str, Any]] = []
+
+    async def app(scope, receive, send):
+        seen.append(scope)
+        if own:
+            gateway._own_answer(scope)
+        await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", content_type.encode())]})
+        await send({"type": "http.response.body", "body": body[: len(body) // 2], "more_body": True})
+        await send({"type": "http.response.body", "body": body[len(body) // 2 :], "more_body": False})
+
+    return s.kubetee_error_text.ErrorTextMiddleware(app), seen
 
 
 @pytest.mark.parametrize("size", [100, s.kubetee_error_text.BUFFER_MAX + 1, 3 * s.kubetee_error_text.BUFFER_MAX])
-def test_the_outer_error_text_middleware_passes_an_encrypted_error_answer_of_any_size(size):
-    """It buffers error bodies up to 1 MiB and replaces larger ones; an encrypted one holds nothing to clean."""
-    encrypted = json.dumps({"v": s.VERSION, "kid": "ab" * 32, "salt": "c2FsdA", "meta": "bWV0YQ", "data": "A" * size}).encode()
+@pytest.mark.parametrize("content_type", [s.CONTENT_TYPE, "application/json", "text/event-stream"])
+def test_the_outer_error_text_middleware_passes_an_answer_the_layer_marked_as_its_own(monkeypatch, size, content_type):
+    """It buffers error bodies up to 1 MiB and replaces larger ones; an answer of the encryption layer passes as it is."""
+    monkeypatch.setattr(s.kubetee_error_text, "_layer_answers", True)
+    body = _error_answer(size)
+    app, seen = _answering(body, content_type, own=True)
+    passed = run(s.call_asgi(app, headers={}, body=b"{}"))
+    assert passed.status == 400 and passed.chunks == [body[: len(body) // 2], body[len(body) // 2 :]]
+    assert passed.header("content-type") == content_type and passed.header("x-litellm-call-id") is None
+    assert isinstance(seen[0][s.kubetee_error_text.LAYER_ANSWER], s.kubetee_error_text.LayerAnswer)
 
-    def application(content_type: bytes):
-        async def app(scope, receive, send):
-            await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", content_type)]})
-            await send({"type": "http.response.body", "body": encrypted[: size // 2], "more_body": True})
-            await send({"type": "http.response.body", "body": encrypted[size // 2 :], "more_body": False})
 
-        return s.kubetee_error_text.ErrorTextMiddleware(app)
-
-    passed = run(s.call_asgi(application(s.CONTENT_TYPE.encode()), headers={}, body=b"{}"))
-    assert passed.status == 400 and passed.body == encrypted
-    assert passed.header("content-type") == s.CONTENT_TYPE
-    # The same bytes as plain JSON are an error body like any other: rewritten, and replaced when too large.
-    plain = run(s.call_asgi(application(b"application/json"), headers={}, body=b"{}"))
+@pytest.mark.parametrize("size", [100, s.kubetee_error_text.BUFFER_MAX + 1])
+@pytest.mark.parametrize("accepting", [True, False], ids=["feature on", "feature off"])
+def test_a_response_cannot_say_for_itself_that_it_is_the_layers(monkeypatch, size, accepting):
+    """The content type of an encrypted answer earns nothing: only the layer's mark on the request does."""
+    monkeypatch.setattr(s.kubetee_error_text, "_layer_answers", accepting)
+    body = _error_answer(size)
+    app, seen = _answering(body, s.CONTENT_TYPE, own=False)
+    cleaned = run(s.call_asgi(app, headers={}, body=b"{}"))
+    # An error body like any other: it gets the request id, and one over the buffer is replaced.
+    assert cleaned.status == 400 and cleaned.body != body and b"request_id" in cleaned.body
+    assert cleaned.header("x-litellm-call-id")
     if size > s.kubetee_error_text.BUFFER_MAX:
-        assert plain.body != encrypted and b"request_id" in plain.body and len(plain.body) < 1000
+        assert len(cleaned.body) < 1000
+    assert (s.kubetee_error_text.LAYER_ANSWER in seen[0]) is accepting
+
+
+def test_with_the_feature_off_nothing_is_put_on_the_scope_and_a_mark_is_ignored(monkeypatch):
+    monkeypatch.setattr(s.kubetee_error_text, "_layer_answers", False)
+    body = _error_answer(s.kubetee_error_text.BUFFER_MAX + 1)
+    scopes: list[dict[str, Any]] = []
+
+    async def app(scope, receive, send):
+        scopes.append(scope)
+        forged = s.kubetee_error_text.LayerAnswer()
+        forged.own = True
+        scope[s.kubetee_error_text.LAYER_ANSWER] = forged  # an application that marks the scope itself
+        await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", s.CONTENT_TYPE.encode())]})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    scope_before: dict[str, Any] = {}
+
+    async def outside(scope, receive, send):
+        scope_before.update(scope)
+        await s.kubetee_error_text.ErrorTextMiddleware(app)(scope, receive, send)
+
+    cleaned = run(s.call_asgi(outside, headers={}, body=b"{}"))
+    assert cleaned.body != body and len(cleaned.body) < 1000
+    assert s.kubetee_error_text.LAYER_ANSWER not in scope_before
+    # Routes whose text this middleware does not rewrite never get the mark, feature on or off.
+    monkeypatch.setattr(s.kubetee_error_text, "_layer_answers", True)
+    other, seen = _answering(body, s.CONTENT_TYPE, own=True)
+    passed = run(s.call_asgi(other, path="/health", headers={}, body=b""))
+    assert passed.body == body and s.kubetee_error_text.LAYER_ANSWER not in seen[0]
+
+
+def test_installing_the_layer_is_what_lets_it_mark_its_answers(monkeypatch):
+    monkeypatch.setattr(s.kubetee_error_text, "_layer_answers", False)
+    monkeypatch.delenv(gateway.MODE_ENV, raising=False)
+    assert gateway.install(FastAPI()) is False and s.kubetee_error_text._layer_answers is False
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    assert gateway.install(FastAPI()) is True and s.kubetee_error_text._layer_answers is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_encrypted_answer_passes_the_outer_error_text_middleware_untouched(stream):
+    """What the layer sends is what leaves: the outer run neither buffers it nor reads an event stream line by line."""
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    document, _ = world.seal({**CHAT, "stream": stream}, 0)
+    inside = run(s.call_asgi(pod.middleware, headers=s.e2ee_headers(), body=document))
+    document, _ = world.seal({**CHAT, "stream": stream}, 0)
+    outside = run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document))
+    assert [len(chunk) for chunk in outside.chunks] == [len(chunk) for chunk in inside.chunks]
+    assert sorted(name for name, _ in outside.headers) == sorted(name for name, _ in inside.headers)
+
+
+def test_a_miss_keeps_an_attestation_larger_than_the_error_buffer():
+    """The refusal with this instance's attestation is the layer's own answer: the 1 MiB error buffer does not apply."""
+    world = World(("pod-a", "pod-b"))
+    pod = world.pods[1]
+    large = {"nonce": "ab" * 32, "evidence": {"quote": "q" * (3 * s.kubetee_error_text.BUFFER_MAX)}, "error": {"message": "kept"}}
+
+    async def attest(nonce: str):
+        return large
+
+    pod.middleware.attest = attest
+    document, _ = world.seal(CHAT, 0)
+    response = run(s.call_asgi(pod.app, headers=s.e2ee_headers("ab" * 32), body=document))
+    assert response.status == 409 and refusal_code(response) == gateway.CODE_KEY_UNKNOWN
+    assert response.json()["attestation"] == large
+    assert response.header("content-length") == str(len(response.body)) and len(response.body) > 3 * s.kubetee_error_text.BUFFER_MAX
+    assert pod.seen == []
 
 
 def test_what_leaves_the_gateway_holds_no_plaintext_and_is_padded():
@@ -664,6 +783,13 @@ MALFORMED = {
     "standard base64": _document(ct="+/+/" * 16),
     "a ciphertext shorter than a tag": _document(ct=s.b64u(bytes(16))),
     "a ciphertext that is not text": _document(ct=7),
+    "a padding sign inside the ciphertext": _document(ct="AAAA=AAA" * 8),
+    "a line break in the ciphertext": _document(ct=s.b64u(bytes(48)) + "\n" + s.b64u(bytes(48))),
+    "a space in the ciphertext": _document(ct=s.b64u(bytes(48)) + " " + s.b64u(bytes(48))),
+    "a character outside ASCII in the ciphertext": _document(ct=s.b64u(bytes(48)) + "\u00e9" + s.b64u(bytes(48))),
+    "a full stop in the ciphertext": _document(ct=s.b64u(bytes(48)) + "." + s.b64u(bytes(48))),
+    "a ciphertext one character too long for base64": _document(ct="A" * 65),
+    "an empty ciphertext": _document(ct=""),
 }
 
 
@@ -693,11 +819,23 @@ def test_an_encrypted_request_on_another_route_is_refused(method, path):
     assert world.pods[0].seen == []
 
 
-def test_a_compressed_document_is_refused():
+@pytest.mark.parametrize("encoding", ["gzip", "br", "zstd", "deflate", "x-unknown", "gzip, identity"])
+def test_a_document_that_reaches_the_layer_with_a_content_encoding_is_refused(encoding):
+    """On the gateway the proxy's decompression middleware sits outside this layer: it undoes an encoding it
+    supports and removes the header, and refuses the others (``test_kubetee_client_e2ee_proxy.py`` shows both).
+    A ``Content-Encoding`` that still reaches this layer was undone by nobody."""
     world = World(("pod-a",))
     document, _ = world.seal(CHAT, 0)
-    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(**{"content-encoding": "gzip"}), body=document))
-    assert refusal_code(response) == gateway.CODE_MALFORMED
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(**{"content-encoding": encoding}), body=document))
+    assert refusal_code(response) == gateway.CODE_MALFORMED and world.pods[0].seen == []
+
+
+@pytest.mark.parametrize("encoding", ["identity", "IDENTITY", " identity "])
+def test_the_identity_encoding_is_no_encoding(encoding):
+    world = World(("pod-a",))
+    document, content_key = world.seal(CHAT, 0)
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(**{"content-encoding": encoding}), body=document))
+    assert s.open_json_response(response.body, content_key)[0]["status"] == 200
 
 
 def test_a_document_over_the_size_limit_is_refused_before_and_while_it_is_read():
@@ -713,6 +851,204 @@ def test_a_document_over_the_size_limit_is_refused_before_and_while_it_is_read()
     for response in (declared, streamed):
         assert response.status == 413 and refusal_code(response) == gateway.CODE_TOO_LARGE
     assert reached == []
+
+
+def test_the_size_limit_is_sixteen_mebibytes_and_is_checked_before_anything_is_read():
+    """A chat request is far smaller; the limit bounds what anyone can make a pod parse before authentication."""
+    assert gateway.MAX_ENVELOPE == 16 * 1024 * 1024
+    world = World(("pod-a",))
+    read: list[int] = []
+
+    async def receive():
+        read.append(1)
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def call(length: int) -> list[dict[str, Any]]:
+        sent: list[dict[str, Any]] = []
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {
+            "type": "http", "method": "POST", "path": s.PATH, "raw_path": s.PATH.encode(), "query_string": b"", "root_path": "",
+            "headers": [(b"content-type", s.CONTENT_TYPE.encode()), (b"content-length", str(length).encode())],
+        }
+        await world.pods[0].middleware(scope, receive, send)
+        return sent
+
+    over = run(call(gateway.MAX_ENVELOPE + 1))
+    assert over[0]["status"] == 413 and read == []
+    assert dict(over[0]["headers"])[b"x-kubetee-e2ee-error"] == gateway.CODE_TOO_LARGE.encode()
+    at = run(call(gateway.MAX_ENVELOPE))
+    assert at[0]["status"] == 400 and read == [1]  # read, and then not a document
+
+
+def _large_chat(size: int) -> dict[str, Any]:
+    return {"model": "m1", "messages": [{"role": "user", "content": "large " + "x" * size}, {"role": "user", "content": "plan 4711"}]}
+
+
+def test_a_large_document_is_opened_in_a_worker_thread_and_a_small_one_in_place(monkeypatch):
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    threads: list[int] = []
+    real = gateway.open_request
+
+    def recording(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "open_request", recording)
+    small, small_key = world.seal(CHAT, 0)
+    large, large_key = world.seal(_large_chat(2 * 1024 * 1024), 0)
+    assert len(small) < gateway.OFF_LOOP_FROM < len(large)
+
+    async def scenario():
+        first = await s.call_asgi(pod.app, headers=s.e2ee_headers(), body=small)
+        pieces = [large[i : i + 65_536] for i in range(0, len(large), 65_536)]
+        second = await s.call_asgi(pod.app, headers=s.e2ee_headers(), body_chunks=pieces)
+        return threading.get_ident(), first, second
+
+    loop_thread, first, second = run(scenario())
+    assert threads[0] == loop_thread and threads[1] != loop_thread
+    assert s.open_json_response(first.body, small_key)[0]["status"] == 200
+    meta, body, _ = s.open_json_response(second.body, large_key)
+    assert meta["status"] == 200 and json.loads(pod.seen[1]["body"]) == _large_chat(2 * 1024 * 1024)
+    assert json.loads(body)["choices"][0]["message"]["content"].endswith("plan 4711")
+
+
+@pytest.mark.parametrize(("size", "off_loop"), [(gateway.OFF_LOOP_FROM - 1, False), (gateway.OFF_LOOP_FROM, True)])
+def test_the_worker_thread_starts_at_the_stated_size(monkeypatch, size, off_loop):
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    threads: list[int] = []
+    real = gateway.open_request
+
+    def recording(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "open_request", recording)
+    document, _ = world.seal(CHAT, 0)
+
+    async def scenario():
+        opened = await pod.middleware._open([document], size, pod.key, "POST", s.PATH)
+        return threading.get_ident(), opened
+
+    loop_thread, opened = run(scenario())
+    assert (threads[0] != loop_thread) is off_loop and json.loads(opened.plaintext) == CHAT
+
+
+def test_large_documents_are_opened_a_few_at_a_time_and_the_loop_keeps_running(monkeypatch):
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    lock = threading.Lock()
+    running = 0
+    most = 0
+
+    def slow(*args, **kwargs):
+        nonlocal running, most
+        with lock:
+            running += 1
+            most = max(most, running)
+        time.sleep(0.05)
+        with lock:
+            running -= 1
+        return "opened"
+
+    monkeypatch.setattr(gateway, "open_request", slow)
+
+    async def scenario():
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.005)
+                ticks += 1
+
+        ticking = asyncio.ensure_future(ticker())
+        results = await asyncio.gather(
+            *[pod.middleware._open([b"x"], gateway.OFF_LOOP_FROM, pod.key, "POST", s.PATH) for _ in range(12)]
+        )
+        ticking.cancel()
+        return ticks, results
+
+    ticks, results = run(scenario())
+    assert results == ["opened"] * 12
+    assert most == gateway.OFF_LOOP_OPENERS  # twelve at once, four at a time
+    assert ticks >= 10  # the loop served other work while they were opened
+
+
+def test_a_refusal_found_in_the_worker_thread_is_answered_like_any_other():
+    world = World(("pod-a", "pod-b"))
+    large, _ = world.seal(_large_chat(300_000), 0)
+    assert len(large) >= gateway.OFF_LOOP_FROM
+    flipped = _altered(large, ALTERATIONS["the last bit of the tag"])
+    response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=flipped))
+    assert response.status == 400 and refusal_code(response) == gateway.CODE_DECRYPT
+    miss = run(s.call_asgi(world.pods[1].app, headers=s.e2ee_headers(), body=large))
+    assert miss.status == 409 and refusal_code(miss) == gateway.CODE_KEY_UNKNOWN
+    assert world.pods[0].seen == [] and world.pods[1].seen == []
+
+
+def test_the_pieces_of_a_document_are_let_go_while_it_is_opened():
+    """``open_request`` takes the pieces as they arrived and empties the list, so the document is not held twice."""
+    world = World(("pod-a",))
+    key = world.pods[0].key
+    document, _ = world.seal(_large_chat(100_000), 0)
+    pieces = [document[i : i + 10_000] for i in range(0, len(document), 10_000)]
+    opened = gateway.open_request(pieces, key, method="POST", path=s.PATH, now=NOW)
+    assert pieces == [] and json.loads(opened.plaintext) == _large_chat(100_000)
+    whole = gateway.open_request(document, key, method="POST", path=s.PATH, now=NOW)
+    assert whole.plaintext == opened.plaintext and whole.request_id == opened.request_id
+
+
+def test_the_time_and_the_key_are_checked_before_the_ciphertext_is_decoded(monkeypatch):
+    """A stale document, or one for a key this pod does not hold, costs a parse and no decode of megabytes."""
+    world = World(("pod-a", "pod-b"))
+    decoded: list[int] = []
+    real = gateway._decode_ciphertext
+
+    def recording(text: str) -> bytes:
+        decoded.append(len(text))
+        return real(text)
+
+    monkeypatch.setattr(gateway, "_decode_ciphertext", recording)
+    document, _ = world.seal(CHAT, 0)
+    key = world.pods[0].key
+    with pytest.raises(gateway.E2EEError, match=gateway.CODE_STALE):
+        gateway.open_request(document, key, method="POST", path=s.PATH, now=NOW + gateway.MAX_SKEW_S + 1)
+    with pytest.raises(gateway.E2EEError, match=gateway.CODE_KEY_UNKNOWN):
+        gateway.open_request(document, world.pods[1].key, method="POST", path=s.PATH, now=NOW)
+    wrong_wrap = _altered(document, ALTERATIONS["a bit of the wrapped key"])
+    with pytest.raises(gateway.E2EEError, match=gateway.CODE_DECRYPT):
+        gateway.open_request(wrong_wrap, key, method="POST", path=s.PATH, now=NOW)
+    assert decoded == []
+    gateway.open_request(document, key, method="POST", path=s.PATH, now=NOW)
+    assert len(decoded) == 1
+
+
+@pytest.mark.parametrize("size", [17, 18, 19, 20, 255, 256, 257, 4096, 70_001])
+def test_the_ciphertext_decoder_agrees_with_the_plain_one(size):
+    data = os.urandom(size)
+    assert gateway._decode_ciphertext(s.b64u(data)) == data == gateway.b64url_decode(s.b64u(data))
+
+
+@pytest.mark.parametrize("text", ["AAA\nAAAA", "AAAA AAAA", "AAAA.AAA", "AAA\u00e9AAAA", "AAAA\x00AAA", "AAAAA"])
+def test_the_ciphertext_decoder_refuses_what_is_not_base64url(text):
+    with pytest.raises(gateway.E2EEError, match=gateway.CODE_MALFORMED):
+        gateway._decode_ciphertext(text)
+
+
+def test_an_opened_request_does_not_show_its_content_or_its_keys():
+    world = World(("pod-a",))
+    document, content_key = world.seal(CHAT, 0)
+    opened = gateway.open_request(document, world.pods[0].key, method="POST", path=s.PATH, now=NOW)
+    for shown in (repr(opened), str(opened), f"{opened}", f"{opened!r}", "%s" % (opened,)):
+        assert shown == f"OpenedRequest(expires={opened.expires})"
+        for secret in ("4711", "secret", content_key.hex(), repr(content_key), opened.request_id.hex(), repr(opened.request_id)):
+            assert secret not in shown
+    assert opened.plaintext == json.dumps(CHAT).encode() and opened.content_key == content_key
 
 
 def test_a_document_sent_in_pieces_is_read_whole():
@@ -970,7 +1306,9 @@ def test_padding_fills_to_the_block_and_comes_off_again(size):
     assert gateway.unpad(s.pad(content, 64)) == content  # a client may pad to another block
 
 
-@pytest.mark.parametrize("padded", [b"", b"\x00" * 16, b"abc", b"abc\x81\x00"])
+@pytest.mark.parametrize(
+    "padded", [b"", b"\x00" * 16, b"abc", b"abc\x81\x00", b"abc\x80\x00\x01", b"abc\x80\x00\x00x", b"\x80\x01", b"abc\x80 "]
+)
 def test_a_plaintext_without_the_padding_mark_is_refused(padded):
     with pytest.raises(gateway.E2EEError, match=gateway.CODE_DECRYPT):
         gateway.unpad(padded)
@@ -979,6 +1317,12 @@ def test_a_plaintext_without_the_padding_mark_is_refused(padded):
 def test_content_that_ends_in_zero_bytes_survives_padding():
     content = b"abc\x00\x00\x80\x00"
     assert gateway.unpad(gateway.pad(content)) == content
+
+
+@pytest.mark.parametrize("content", [b"", b"\x80", b"\x80\x80", b"\x00", b"\x80\x00\x80", b"a\x80", b"\x00\x80\x00\x00"])
+def test_padding_comes_off_at_the_last_mark_only(content):
+    assert gateway.unpad(content + b"\x80") == content
+    assert gateway.unpad(content + b"\x80" + bytes(300)) == content == s.unpad(content + b"\x80" + bytes(300))
 
 
 def test_a_record_is_sealed_once_per_number_and_never_after_the_final_one():
@@ -1051,6 +1395,75 @@ def test_the_key_file_is_private_new_on_every_start_and_read_strictly(tmp_path):
         gateway.read_key_file(str(link))
     gateway.generate_key_file(str(link))  # a link in the way is replaced, never followed
     assert not link.is_symlink() and target.read_bytes() != link.read_bytes()
+
+
+MOUNTS = {
+    "the root alone": ([("/", "ext4")], "ext4"),
+    "a memory volume on the directory": ([("/", "overlay"), ("{dir}", "tmpfs")], "tmpfs"),
+    "a memory volume above the directory": ([("/", "overlay"), ("{parent}", "tmpfs")], "tmpfs"),
+    "a disk mounted below a memory volume": ([("/", "overlay"), ("{parent}", "tmpfs"), ("{dir}", "ext4")], "ext4"),
+    "a disk mounted over a memory volume": ([("/", "overlay"), ("{dir}", "tmpfs"), ("{dir}", "ext4")], "ext4"),
+    "a memory volume mounted over a disk": ([("/", "overlay"), ("{dir}", "ext4"), ("{dir}", "tmpfs")], "tmpfs"),
+    "a memory volume beside the directory": ([("/", "overlay"), ("{dir}-other", "tmpfs")], "overlay"),
+    "a memory volume on a name that only starts alike": ([("/", "xfs"), ("{parent}/tl", "tmpfs")], "xfs"),
+    "ramfs": ([("/", "overlay"), ("{dir}", "ramfs")], "ramfs"),
+    "a shared directory of the host": ([("/", "overlay"), ("{dir}", "virtiofs")], "virtiofs"),
+    "no mount that holds it": ([("/somewhere/else", "tmpfs")], None),
+}
+
+
+@pytest.mark.parametrize("name", sorted(MOUNTS))
+def test_the_key_file_must_be_on_a_memory_file_system(tmp_path, name):
+    mounts, kind = MOUNTS[name]
+    directory = tmp_path / "tls dir"  # a space: mountinfo writes it as an octal escape
+    directory.mkdir()
+    real = os.path.realpath(directory)
+    listed = [(point.format(dir=real, parent=os.path.dirname(real)), system) for point, system in mounts]
+    mountinfo = _mountinfo(tmp_path, *listed)
+    path = str(directory / "client-e2ee.key")
+    assert gateway.file_system_of(path, mountinfo) == kind
+    if kind in ("tmpfs", "ramfs"):
+        gateway.require_memory_backed(path, mountinfo)
+    else:
+        with pytest.raises(RuntimeError, match="must be on a memory file system"):
+            gateway.require_memory_backed(path, mountinfo)
+
+
+def test_a_key_file_whose_file_system_cannot_be_told_is_refused(tmp_path):
+    path = str(tmp_path / "client-e2ee.key")
+    for mountinfo in (str(tmp_path / "missing"), _mountinfo(tmp_path), str(tmp_path)):
+        assert gateway.file_system_of(path, mountinfo) is None
+        with pytest.raises(RuntimeError, match="could not be determined"):
+            gateway.require_memory_backed(path, mountinfo)
+    garbage = tmp_path / "garbage"
+    garbage.write_text("not a mount line\n1 2 3\n20 1 0:20 / / rw - \n")
+    assert gateway.file_system_of(path, str(garbage)) is None
+
+
+def test_the_file_system_is_that_of_the_directory_a_link_leads_to(tmp_path):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    (tmp_path / "tls").symlink_to(disk)
+    mountinfo = _mountinfo(tmp_path, ("/", "overlay"), (os.path.realpath(tmp_path) + "/tls", "tmpfs"), (os.path.realpath(disk), "ext4"))
+    assert gateway.file_system_of(str(tmp_path / "tls" / "client-e2ee.key"), mountinfo) == "ext4"
+
+
+def test_no_key_is_made_or_read_on_a_disk(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "client-e2ee.key"
+    monkeypatch.setenv(gateway.MODE_ENV, "on")
+    monkeypatch.setenv(gateway.KEY_FILE_ENV, str(path))
+    monkeypatch.setattr(gateway, "_POD_KEY", None)
+    monkeypatch.setattr(gateway, "MOUNTINFO", _mountinfo(tmp_path, ("/", "ext4")))
+    with pytest.raises(RuntimeError, match=r"must be on a memory file system \(tmpfs\); its directory is on ext4"):
+        gateway.main()
+    assert not path.exists() and capsys.readouterr().out == ""
+    # A key that is already there (put by anything else) is not used either.
+    gateway.generate_key_file(str(path))
+    with pytest.raises(RuntimeError, match="must be on a memory file system"):
+        gateway.pod_key()
+    # With the feature off the path is never looked at.
+    monkeypatch.setenv(gateway.MODE_ENV, "off")
+    assert gateway.main() == 0
 
 
 def test_the_key_file_sits_beside_the_tls_key_unless_told_otherwise():
@@ -1170,14 +1583,51 @@ def test_the_wire_format_document_quotes_the_vector():
 # --- WebCrypto, under Node -----------------------------------------------------------------------------------------
 
 
+REQUIRE_NODE = "KUBETEE_REQUIRE_NODE"
+
+
+def _without_node(reason: str) -> None:
+    """A workstation without Node skips these tests. CI sets ``KUBETEE_REQUIRE_NODE=1`` and fails instead:
+    the WebCrypto client is half of what the wire format promises, and a skip is not a pass."""
+    if os.environ.get(REQUIRE_NODE) == "1":
+        pytest.fail(f"{reason}, and {REQUIRE_NODE}=1 says the WebCrypto tests must run")
+    pytest.skip(reason)
+
+
 def _node() -> str:
     node = shutil.which("node")
     if node is None:
-        pytest.skip("node is not installed")
+        _without_node("node is not installed")
     major = int(subprocess.run([node, "--version"], capture_output=True, text=True, check=True).stdout.lstrip("v").split(".")[0])
     if major < 20:
-        pytest.skip("the WebCrypto client needs Node 20 or later")
+        _without_node("the WebCrypto client needs Node 20 or later")
     return node
+
+
+@pytest.mark.parametrize(("required", "outcome"), [("1", "Failed"), (None, "Skipped"), ("0", "Skipped")])
+def test_without_node_the_webcrypto_tests_fail_where_they_are_required_and_skip_elsewhere(monkeypatch, required, outcome):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.delenv(REQUIRE_NODE, raising=False)
+    if required is not None:
+        monkeypatch.setenv(REQUIRE_NODE, required)
+    with pytest.raises(BaseException) as raised:  # noqa: PT011  # pytest's outcomes derive from BaseException
+        _node()
+    assert type(raised.value).__name__ == outcome
+
+
+def test_ci_requires_the_webcrypto_tests():
+    """The script CI runs sets the variable for this file, so a base image without Node 20 fails the build.
+
+    In a checkout the script is read. In the container that the script starts only ``tools`` and ``tests``
+    are mounted, so there the variable itself is the evidence: the script is the only thing that runs it.
+    """
+    script = Path(__file__).resolve().parents[4] / ".github" / "scripts" / "kubetee-overlay-tests.sh"
+    if script.is_file():
+        text = script.read_text()
+        block = text[text.index("        test_kubetee_client_e2ee.py)") :]
+        assert f"{REQUIRE_NODE}=1" in block[: block.index(";;")]
+    else:
+        assert os.environ.get(REQUIRE_NODE) == "1", f"the test script must set {REQUIRE_NODE}=1 for this file"
 
 
 def _run_node(document: dict[str, Any]) -> dict[str, Any]:
@@ -1266,6 +1716,8 @@ def test_the_webcrypto_client_does_full_round_trips_through_three_pods():
     assert json.loads(answer["body"])["choices"][0]["message"]["content"] == "echo: the secret plan is 4711"
     assert answer["sealedHeaders"]["x-kubetee-proof-digest"] == s.kubetee_proof.request_digest(MESSAGES, "m1")
     assert answer["clearProofHeaders"] == [] and answer["modelGroup"] == "m1"
+    # The model group that answered is also inside the encrypted part, where the client reads it.
+    assert answer["sealedHeaders"]["x-litellm-model-group"] == "m1"
     assert stream["attempts"] == 1 and stream["contentType"].startswith("text/event-stream")
     assert stream["body"] == b"".join(s.chat_stream_chunks("m1", "echo: the secret plan is 4711".split(" "))).decode()
     assert stream["pieces"] >= 7  # decrypted piece by piece as the events arrive, not once at the end
@@ -1485,6 +1937,12 @@ def test_the_start_check_fails_without_the_key_out_of_order_or_twice(installed, 
     monkeypatch.setattr(gateway, "_POD_KEY", None)
     monkeypatch.setenv(gateway.KEY_FILE_ENV, str(tmp_path / "missing.key"))
     with pytest.raises(OSError):
+        gateway.assert_installed(app)
+
+    # The key the fixture made, on what is now a disk: the start stops.
+    monkeypatch.setenv(gateway.KEY_FILE_ENV, str(tmp_path / "client-e2ee.key"))
+    monkeypatch.setattr(gateway, "MOUNTINFO", _mountinfo(tmp_path, ("/", "ext4")))
+    with pytest.raises(RuntimeError, match="must be on a memory file system"):
         gateway.assert_installed(app)
 
     bare = FastAPI()

@@ -494,6 +494,8 @@ class Pod:
             if self.e2ee
             else None
         )
+        if self.e2ee:
+            kubetee_error_text.accept_layer_answers()  # what installing the layer does on the gateway
         # As on the gateway: the error text middleware outermost, encryption inside it.
         self.app = kubetee_error_text.ErrorTextMiddleware(self.middleware or self._chat)
 
@@ -745,7 +747,11 @@ VECTOR_STREAM_CHUNKS = [
 
 async def _vector_application(scope: dict[str, Any], receive: Any, send: Any) -> None:
     body = (await receive())["body"]
-    proof = [(b"x-kubetee-proof-mode", b"request-bound")]
+    proof = [
+        (b"x-kubetee-proof-mode", b"request-bound"),
+        (b"x-litellm-model-group", b"example-model"),
+        (b"x-litellm-model-id", b"example-row"),
+    ]
     if json.loads(body).get("stream"):
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream"), *proof]})
         for chunk in VECTOR_STREAM_CHUNKS:
@@ -806,7 +812,11 @@ async def build_vector() -> dict[str, Any]:
         "response_key": hkdf(content_key, salt, f"{VERSION} response key".encode(), 32).hex(),
         "response_iv": hkdf(content_key, salt, f"{VERSION} response iv".encode(), 12).hex(),
         "response_status": 200,
-        "response_headers": {"x-kubetee-proof-mode": "request-bound"},
+        "response_headers": {
+            "x-kubetee-proof-mode": "request-bound",
+            "x-litellm-model-group": "example-model",
+            "x-litellm-model-id": "example-row",
+        },
         "response_body": VECTOR_ANSWER,
         "response_document": plain.json(),
         "stream_content_key": stream_content_key.hex(),

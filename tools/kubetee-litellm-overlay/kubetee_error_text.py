@@ -119,8 +119,29 @@ CLEAN_MAX: Final = 16384
 # up to this size; a larger one passes through untouched. An error body larger
 # than this is replaced by a generic error.
 BUFFER_MAX: Final = 1 << 20
-# The content type of an answer encrypted by kubetee_client_e2ee (its CONTENT_TYPE).
-ENCRYPTED_ANSWER: Final = "application/kubetee-e2ee+json"
+# Answers of a layer inside this middleware that it must pass as they are (kubetee_client_e2ee: an
+# answer it encrypted, whose error text this middleware's inner run cleaned on the plaintext, and
+# its own fixed refusals with the instance's attestation). The layer says so per request, on an
+# object this middleware puts on the scope under this key; a response cannot say it for itself.
+# Nothing is put on the scope until ``accept_layer_answers`` was called, which that layer does when
+# it is installed.
+LAYER_ANSWER: Final = "kubetee.error_text.layer_answer"
+_layer_answers = False
+
+
+class LayerAnswer:
+    """``own`` is set by the inner layer when the answer of this request is its own."""
+
+    __slots__ = ("own",)
+
+    def __init__(self) -> None:
+        self.own = False
+
+
+def accept_layer_answers() -> None:
+    """From now on a layer inside this middleware can mark an answer as its own (see ``LAYER_ANSWER``)."""
+    global _layer_answers
+    _layer_answers = True
 # A successful body whose first BUFFER_MAX bytes show a real failure (a failed
 # Responses object, a JSON-RPC error object, a failed tool result) is buffered
 # up to this size and cleaned; beyond it, it passes and the WARNING line says so.
@@ -967,6 +988,10 @@ class ErrorTextMiddleware:
         size = 0
         failure_seen: bool | None = None
         pending = b""
+        layer: LayerAnswer | None = None
+        if _layer_answers and rewrite:
+            layer = LayerAnswer()
+            scope = {**scope, LAYER_ANSWER: layer}
 
         async def release_raw() -> None:
             """Send the held start and the buffered chunks unchanged, then pass through."""
@@ -989,16 +1014,11 @@ class ErrorTextMiddleware:
                 status = int(message.get("status", 200))
                 content_type = (_header(headers, b"content-type") or "").lower()
                 encoded = (_header(headers, b"content-encoding") or "identity").lower() != "identity"
-                if rewrite and not encoded:
+                if rewrite and not encoded and not (layer is not None and layer.own):
                     if "text/event-stream" in content_type:
                         mode = "sse"
                         # Rewritten frames change the length; a stream is sent chunked.
                         headers = [(k, v) for k, v in headers if k.lower() != b"content-length"]
-                    elif content_type.split(";", 1)[0].strip() == ENCRYPTED_ANSWER:
-                        # An answer kubetee_client_e2ee encrypted. Its error text was cleaned by
-                        # this middleware's inner run, on the plaintext; the ciphertext holds
-                        # nothing to clean, and buffering it would replace a large one.
-                        mode = None
                     elif "json" in content_type and (status >= 400 or errors_in_200):
                         mode = "json"
                         success = status < 400

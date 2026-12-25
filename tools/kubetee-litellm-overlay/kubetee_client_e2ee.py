@@ -29,7 +29,8 @@ The wire format, the test vectors and what a client must check are in
 
 - Each pod makes one X25519 key at container start (``python -m
   kubetee_client_e2ee``, from ``kubetee-entrypoint.sh``) and keeps it in a file
-  in guest memory that only its own workers read. The key never leaves the
+  in guest memory that only its own workers read; the start stops unless that
+  file is on a memory file system. The key never leaves the
   guest and is not derived from, or used with, the TLS key. A pod's key is
   listed in ``keyset.e2ee_keys`` of that pod's attestation when the client asks
   with ``e2ee=1``, so it is under the keyset digest the hardware report binds.
@@ -50,15 +51,27 @@ The wire format, the test vectors and what a client must check are in
   every byte of an event stream, and every response header that is not on the
   short list an application in the middle routes and bills on (the
   ``X-KubeTEE-Proof*`` headers, for one: their digests are hashes of the
-  plaintext). The HTTP status and the routing and billing headers stay in clear.
+  plaintext). The HTTP status and the routing and billing headers stay in
+  clear; the model group and the row that answered are repeated inside, where
+  the application in the middle cannot change them.
 - An encrypted request has no query string: on this route a query can name the
   model, and nothing outside the ciphertext may change what the request asks.
 
 Order on the application: inside btauth/1 (it verifies a signature over the
 bytes on the wire, so it must see the encrypted body) and inside the client
-error text middleware. For an encrypted request this module therefore runs the
-error text middleware once more around the application, so that error text is
-cleaned before it is encrypted.
+error text middleware. For an encrypted request this module therefore does on
+the plaintext answer what those two do outside it for a plain one: it applies
+btauth/1's mapping of a refused key or budget to ``402 insufficient_balance``
+(btauth/1 leaves the mapping on the scope of a request it authenticated), and
+it runs the error text middleware once more around the application, so that
+error text is cleaned before it is encrypted. The outer error text middleware
+passes this module's answers as they are: this module marks them, per request,
+on an object that middleware put on the scope.
+
+A request document is at most 16 MiB and is opened before authentication (the
+API key travels beside it, and anyone can encrypt to a public key): the size is
+checked before anything is parsed, and from 256 KiB the parsing and decryption
+run in a worker thread, a few at a time.
 
 Nothing here logs a request, a response, a key or a nonce; a refusal logs its
 code only.
@@ -82,7 +95,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 from cryptography.exceptions import InvalidTag
@@ -91,6 +104,8 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+import kubetee_error_text
 
 VERSION: Final = "kubetee-e2ee/1"
 SUITE: Final = "hpke-base-x25519-hkdf-sha256-aes-256-gcm"
@@ -128,10 +143,32 @@ CLEAR_HEADER_PREFIXES: Final = (
     b"x-litellm-attempted-",
     b"x-ratelimit-",
 )
+# Clear headers that the encrypted part repeats. The copy in clear is for the application in the
+# middle, which can change it; the client reads which model group and which row answered from the
+# copy inside the encrypted part. A model alias on the key or its team sends the name in the request
+# to another model while the ``model`` of the answer keeps the name the request used.
+SEALED_COPIES: Final = frozenset({b"x-litellm-model-group", b"x-litellm-model-id"})
 # Framing of the plaintext answer: replaced by the framing of the encrypted one.
 _FRAMING_HEADERS: Final = frozenset({b"content-length", b"content-encoding", b"transfer-encoding", b"connection"})
 
-MAX_ENVELOPE: Final = 64 * 1024 * 1024
+# The largest request document. A chat request is kilobytes of text, or a few megabytes with images in
+# it; 16 MiB of document carries about 12 MiB of chat JSON. The limit is checked before anything is
+# parsed: a document is opened before authentication, and anyone can encrypt to a public key.
+MAX_ENVELOPE: Final = 16 * 1024 * 1024
+# A document of this size or more is parsed and decrypted in a worker thread, so megabytes of JSON,
+# base64 and AES do not hold the event loop. Below it the work is done in place: a thread hop per
+# request would tie small requests to whatever else occupies the default executor.
+OFF_LOOP_FROM: Final = 256 * 1024
+# How many large documents are opened at the same time; the others wait their turn.
+OFF_LOOP_OPENERS: Final = 4
+# Where btauth/1 leaves its mapping of LiteLLM's own key and budget refusals (401, 402) to
+# ``402 insufficient_balance`` on the scope it passes on (kubetee_gamma_hotkey_auth.NATIVE_RESPONSE_SCOPE_KEY).
+# For an encrypted request the mapping runs here, on the plaintext answer: outside this layer,
+# btauth/1 sees ciphertext.
+BTAUTH_MAPPER: Final = "kubetee.btauth.native_response_send"
+# The file systems that keep a file in memory.
+MEMORY_FILE_SYSTEMS: Final = frozenset({"tmpfs", "ramfs"})
+MOUNTINFO: Final = "/proc/self/mountinfo"
 MAX_RECIPIENTS: Final = 16
 MAX_SKEW_S: Final = 300
 PAD_BLOCK: Final = 256
@@ -180,6 +217,8 @@ _KID_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 _NONCE_RE: Final = re.compile(r"^[0-9a-fA-F]{64}$")
 _TS_RE: Final = re.compile(r"^[1-9][0-9]{0,11}$")
 _B64URL_RE: Final = re.compile(r"^[A-Za-z0-9_-]*$")
+_FROM_URLSAFE: Final = bytes.maketrans(b"-_", b"+/")
+_MIN_CIPHERTEXT_TEXT: Final = 23  # base64url of one padded block's worth: 17 bytes at least
 _ENVELOPE_KEYS: Final = frozenset({"v", "ts", "recipients", "ct"})
 _RECIPIENT_KEYS: Final = frozenset({"kid", "wk"})
 
@@ -211,6 +250,47 @@ def key_file(environ: Mapping[str, str] | None = None) -> str:
     """Where the pod key is kept: beside the TLS key, in the guest-memory TLS directory."""
     env: Final = os.environ if environ is None else environ
     return env.get(KEY_FILE_ENV) or os.path.join(env.get("KUBETEE_TLS_DIR", "/etc/tls"), KEY_FILE_NAME)
+
+
+def _mount_point(text: str) -> str:
+    """A mount point as mountinfo writes it: space, tab, newline and backslash are octal escapes."""
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), text)
+
+
+def file_system_of(path: str, mountinfo: str | None = None) -> str | None:
+    """The type of the file system that holds ``path``'s directory, or None when it cannot be told."""
+    directory: Final = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    found: tuple[int, str] | None = None
+    try:
+        with open(mountinfo or MOUNTINFO, encoding="utf-8", errors="surrogateescape") as lines:
+            for line in lines:
+                mount, separator, rest = line.rstrip("\n").partition(" - ")
+                fields = mount.split(" ")
+                if not separator or len(fields) < 5 or not rest:
+                    continue
+                point = _mount_point(fields[4])
+                inside = directory == point or directory.startswith(point.rstrip("/") + "/")
+                # The longest mount point wins, and among equal ones the last: it lies on top.
+                if inside and (found is None or len(point) >= found[0]):
+                    found = (len(point), rest.split(" ", 1)[0])
+    except OSError:
+        return None
+    return None if found is None else found[1]
+
+
+def require_memory_backed(path: str, mountinfo: str | None = None) -> None:
+    """Stop unless ``path`` lies on a file system that is kept in memory.
+
+    The key must never reach a disk or a directory shared with the host: in the
+    gateway's pod the TLS directory is a memory volume inside the guest. A path
+    whose file system cannot be told is refused.
+    """
+    kind: Final = file_system_of(path, mountinfo)
+    if kind not in MEMORY_FILE_SYSTEMS:
+        raise RuntimeError(
+            "the client E2EE key file must be on a memory file system (tmpfs); "
+            f"its directory is on {kind or 'a file system that could not be determined'}"
+        )
 
 
 # --- the pod key --------------------------------------------------------------------
@@ -314,7 +394,9 @@ def pod_key() -> PodKey:
     """This pod's key, read once per process from the key file."""
     global _POD_KEY
     if _POD_KEY is None:
-        _POD_KEY = read_key_file(key_file())
+        path: Final = key_file()
+        require_memory_backed(path)
+        _POD_KEY = read_key_file(path)
     return _POD_KEY
 
 
@@ -338,10 +420,11 @@ def pad(content: bytes, block: int = PAD_BLOCK) -> bytes:
 
 
 def unpad(padded: bytes) -> bytes:
-    stripped: Final = padded.rstrip(b"\x00")
-    if not stripped.endswith(b"\x80"):
+    """The content before the last ``0x80``; every byte after it must be zero. One copy, of the content."""
+    end: Final = padded.rfind(b"\x80")
+    if end < 0 or padded.count(b"\x00", end + 1) != len(padded) - end - 1:
         raise E2EEError(CODE_DECRYPT)
-    return stripped[:-1]
+    return padded[:end]
 
 
 def wrap_info(kid: str) -> bytes:
@@ -364,14 +447,36 @@ def record_nonce(iv: bytes, seq: int) -> bytes:
 
 @dataclass(frozen=True)
 class OpenedRequest:
-    plaintext: bytes
-    content_key: bytes
-    request_id: bytes
+    """A decrypted request. Its ``repr`` shows neither the plaintext nor the keys: it can reach a log."""
+
+    plaintext: bytes = field(repr=False)
+    content_key: bytes = field(repr=False)
+    request_id: bytes = field(repr=False)
     expires: int
+
+
+def _decode_ciphertext(text: str) -> bytes:
+    """The ciphertext from its unpadded base64url, with fewer copies of megabytes than ``b64url_decode``.
+
+    ``_parse_document`` checked the length and that no ``+``, ``/`` or ``=`` is
+    in it; the strict decoder refuses every other character outside the alphabet.
+    """
+    try:
+        data = bytearray(text, "ascii").translate(_FROM_URLSAFE)
+        data.extend(b"=" * (-len(data) % 4))
+        return binascii.a2b_base64(data, strict_mode=True)
+    except (binascii.Error, ValueError):
+        raise E2EEError(CODE_MALFORMED) from None
 
 
 def parse_envelope(body: bytes) -> tuple[str, list[tuple[str, bytes]], bytes]:
     """``(ts, [(kid, wrapped key)], ciphertext)`` of a request document, or ``E2EEError``."""
+    ts, recipients, text = _parse_document(body)
+    return ts, recipients, _decode_ciphertext(text)
+
+
+def _parse_document(body: bytes) -> tuple[str, list[tuple[str, bytes]], str]:
+    """``(ts, [(kid, wrapped key)], ciphertext as base64url text)``: everything but the large decode."""
     try:
         document = json.loads(body)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -401,15 +506,33 @@ def parse_envelope(body: bytes) -> tuple[str, list[tuple[str, bytes]], bytes]:
         recipients.append((kid, wrapped))
     if len({kid for kid, _ in recipients}) != len(recipients):
         raise E2EEError(CODE_MALFORMED)
-    ciphertext: Final = b64url_decode(document["ct"])
-    if len(ciphertext) < 16 + 1:
+    text: Final = document["ct"]
+    if (
+        not isinstance(text, str)
+        or len(text) < _MIN_CIPHERTEXT_TEXT
+        or len(text) % 4 == 1
+        or "+" in text
+        or "/" in text
+        or "=" in text
+    ):
         raise E2EEError(CODE_MALFORMED)
-    return ts, recipients, ciphertext
+    return ts, recipients, text
 
 
-def open_request(body: bytes, key: PodKey, *, method: str, path: str, now: float) -> OpenedRequest:
-    """Decrypt a request document with this pod's key, or raise the refusal that applies."""
-    ts, recipients, ciphertext = parse_envelope(body)
+def open_request(body: bytes | list[bytes], key: PodKey, *, method: str, path: str, now: float) -> OpenedRequest:
+    """Decrypt a request document with this pod's key, or raise the refusal that applies.
+
+    ``body`` may be the list of chunks as they arrived. The list is emptied
+    here and each large intermediate is dropped as soon as the next one exists,
+    so a large document is not held several times over. The time and the key
+    are checked, and the content key unwrapped, before the ciphertext is decoded.
+    """
+    if isinstance(body, list):
+        chunks: Final = body
+        body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        chunks.clear()
+    ts, recipients, text = _parse_document(body)
+    del body
     sent: Final = int(ts)
     if abs(sent - now) > MAX_SKEW_S:
         raise E2EEError(CODE_STALE)
@@ -422,14 +545,19 @@ def open_request(body: bytes, key: PodKey, *, method: str, path: str, now: float
         raise E2EEError(CODE_DECRYPT) from None
     if len(content_key) != KEY_LEN:
         raise E2EEError(CODE_DECRYPT)
+    ciphertext = _decode_ciphertext(text)
+    del text
     try:
         padded = AESGCM(_hkdf(content_key, _ZERO_SALT, _INFO_REQUEST_KEY, 32)).decrypt(
             _hkdf(content_key, _ZERO_SALT, _INFO_REQUEST_IV, 12), ciphertext, request_aad(method, path, ts)
         )
     except InvalidTag:
         raise E2EEError(CODE_DECRYPT) from None
+    del ciphertext
+    plaintext: Final = unpad(padded)
+    del padded
     return OpenedRequest(
-        unpad(padded),
+        plaintext,
         content_key,
         _hkdf(content_key, _ZERO_SALT, _INFO_REQUEST_ID, 16),
         sent + MAX_SKEW_S + 1,
@@ -602,8 +730,17 @@ class ClientE2EEMiddleware:
         max_envelope: int = MAX_ENVELOPE,
     ) -> None:
         self.app = app
-        # Error text is cleaned on the plaintext, before it is encrypted.
-        self.inner: Final = wrap_inner(app) if wrap_inner is not None else app
+
+        async def mapped(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            # A request that came through btauth/1: LiteLLM's refusal of the injected key or of its
+            # budget becomes ``402 insufficient_balance`` here, on the plaintext, as for a plain call.
+            mapper: Final = scope.get(BTAUTH_MAPPER)
+            await app(scope, receive, mapper(send) if callable(mapper) else send)
+
+        # Error text is cleaned on the plaintext, before it is encrypted: around the application and
+        # around that mapping, in the order a plain request meets them.
+        self.inner: Final = wrap_inner(mapped) if wrap_inner is not None else mapped
+        self._openers: Final = asyncio.Semaphore(OFF_LOOP_OPENERS)
         self.key: Final = key
         self.attest: Final = attest
         self.clock: Final = clock
@@ -629,16 +766,17 @@ class ClientE2EEMiddleware:
                 # outside the ciphertext may change what the request asks for.
                 raise E2EEError(CODE_MALFORMED)
             if (_header(headers, b"content-encoding") or b"identity").strip().lower() != b"identity":
+                # A content encoding the proxy undoes is gone before this layer (its decompression
+                # middleware sits outside and removes the header); one that is still here was not undone.
                 raise E2EEError(CODE_MALFORMED)
-            body = await self._read(headers, receive)
+            chunks, size = await self._read(headers, receive)
             key = self.key()
-            opened = open_request(body, key, method=method, path=path, now=self.clock())
+            opened = await self._open(chunks, size, key, method, path)
             if not self.seen.add(opened.request_id, opened.expires, self.clock()):
                 raise E2EEError(CODE_REPLAY)
         except E2EEError as refusal:
-            await self._refuse(refusal.code, headers, send)
+            await self._refuse(refusal.code, headers, send, scope)
             return
-        del body
         inner_headers: Final = [
             (k, v)
             for k, v in headers
@@ -656,10 +794,18 @@ class ClientE2EEMiddleware:
                 return {"type": "http.request", "body": opened.plaintext, "more_body": False}
             return await receive()
 
-        responder: Final = _EncryptedResponse(send, ResponseSealer(opened.content_key, self.rng(32)), key.kid)
+        responder: Final = _EncryptedResponse(
+            send, ResponseSealer(opened.content_key, self.rng(32)), key.kid, lambda: _own_answer(scope)
+        )
         await self.inner({**scope, "headers": inner_headers, "query_string": b""}, plaintext_receive, responder)
 
-    async def _read(self, headers: list[tuple[bytes, bytes]], receive: Any) -> bytes:
+    async def _open(self, chunks: list[bytes], size: int, key: PodKey, method: str, path: str) -> OpenedRequest:
+        if size < OFF_LOOP_FROM:
+            return open_request(chunks, key, method=method, path=path, now=self.clock())
+        async with self._openers:
+            return await asyncio.to_thread(open_request, chunks, key, method=method, path=path, now=self.clock())
+
+    async def _read(self, headers: list[tuple[bytes, bytes]], receive: Any) -> tuple[list[bytes], int]:
         declared: Final = _header(headers, b"content-length")
         if declared is not None and declared.isdigit() and int(declared) > self.max_envelope:
             raise E2EEError(CODE_TOO_LARGE)
@@ -673,11 +819,14 @@ class ClientE2EEMiddleware:
             size += len(chunk)
             if size > self.max_envelope:
                 raise E2EEError(CODE_TOO_LARGE)
-            chunks.append(chunk)
+            if chunk:
+                chunks.append(chunk)
             if not message.get("more_body", False):
-                return b"".join(chunks)
+                return chunks, size
 
-    async def _refuse(self, code: str, headers: list[tuple[bytes, bytes]], send: Any) -> None:
+    async def _refuse(
+        self, code: str, headers: list[tuple[bytes, bytes]], send: Any, scope: Mapping[str, Any] | None = None
+    ) -> None:
         status, text = REFUSALS[code]
         document: Final[dict[str, Any]] = {
             "error": {"message": text, "type": "kubetee_e2ee_error", "param": None, "code": code}
@@ -688,6 +837,10 @@ class ClientE2EEMiddleware:
             document.update(await self._own_attestation(headers))
         _LOG.info("kubetee_client_e2ee refused code=%s", code)
         encoded: Final = json.dumps(document, separators=(",", ":")).encode("utf-8")
+        if scope is not None:
+            # Fixed text and this instance's attestation: nothing for the error text middleware to
+            # clean, and its buffer would replace an attestation larger than it.
+            _own_answer(scope)
         await send(
             {
                 "type": "http.response.start",
@@ -720,13 +873,26 @@ class ClientE2EEMiddleware:
         return {"attestation": payload}
 
 
+def _own_answer(scope: Mapping[str, Any]) -> None:
+    """Tell the error text middleware outside this layer that the answer of this request is this layer's.
+
+    It is either encrypted (its error text was cleaned inside, on the plaintext)
+    or one of this layer's refusals. The mark is an object the error text
+    middleware put on the scope; only code in this process can reach it.
+    """
+    mark: Final = scope.get(kubetee_error_text.LAYER_ANSWER)
+    if isinstance(mark, kubetee_error_text.LayerAnswer):
+        mark.own = True
+
+
 class _EncryptedResponse:
     """The ``send`` of one encrypted request: everything the application sends leaves encrypted."""
 
-    def __init__(self, send: Any, sealer: ResponseSealer, kid: str) -> None:
+    def __init__(self, send: Any, sealer: ResponseSealer, kid: str, own_answer: Callable[[], None] = lambda: None) -> None:
         self._send: Final = send
         self._sealer: Final = sealer
         self._kid: Final = kid
+        self._own_answer: Final = own_answer
         self._stream = False
         self._start: dict[str, Any] | None = None
         self._meta = b""
@@ -764,13 +930,15 @@ class _EncryptedResponse:
                 content_type = value
             elif name in _FRAMING_HEADERS or name.startswith(MARK_HEADER):
                 continue
-            elif name in CLEAR_HEADERS or name.startswith(CLEAR_HEADER_PREFIXES):
-                clear.append((name, value))
             else:
-                # A header sent twice is kept as one value, as HTTP joins it.
-                text = value.decode("latin-1")
-                key = name.decode("latin-1")
-                sealed[key] = f"{sealed[key]}, {text}" if key in sealed else text
+                in_clear = name in CLEAR_HEADERS or name.startswith(CLEAR_HEADER_PREFIXES)
+                if in_clear:
+                    clear.append((name, value))
+                if not in_clear or name in SEALED_COPIES:
+                    # A header sent twice is kept as one value, as HTTP joins it.
+                    text = value.decode("latin-1")
+                    key = name.decode("latin-1")
+                    sealed[key] = f"{sealed[key]}, {text}" if key in sealed else text
         self._stream = content_type.split(b";", 1)[0].strip().lower() == b"text/event-stream"
         # ``kid`` is repeated outside the records for routing; this one is authenticated.
         meta: Final = {
@@ -785,6 +953,7 @@ class _EncryptedResponse:
         if self._stream:
             clear.append((b"content-type", content_type))
             self._start = {**message, "headers": clear}
+            self._own_answer()
             await self._send(self._start)
             await self._send(
                 {
@@ -813,6 +982,7 @@ class _EncryptedResponse:
                 "ascii"
             )
             headers = [*self._start["headers"], (b"content-length", str(len(encoded)).encode("ascii"))]
+            self._own_answer()
             await self._send({**self._start, "headers": headers})
             await self._send({"type": "http.response.body", "body": encoded, "more_body": False})
             return
@@ -844,8 +1014,7 @@ def install(app: Any) -> bool:
         raise RuntimeError("Cannot add the client E2EE middleware after the application has started")
     from starlette.middleware import Middleware
 
-    import kubetee_error_text
-
+    kubetee_error_text.accept_layer_answers()
     # Appended, so innermost: btauth/1 (added with add_middleware, at the front)
     # and the error text middleware (kept first) stay outside it.
     app.user_middleware.append(
@@ -942,7 +1111,9 @@ def main() -> int:
     """``python -m kubetee_client_e2ee``: make this container's key when the feature is on."""
     if not enabled():
         return 0
-    key: Final = generate_key_file(key_file())
+    path: Final = key_file()
+    require_memory_backed(path)
+    key: Final = generate_key_file(path)
     self_test()
     print(f"kubetee: client E2EE key made in the guest, key id {key.kid}", flush=True)
     return 0

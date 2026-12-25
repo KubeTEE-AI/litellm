@@ -214,7 +214,11 @@ spec() {
           NET=off ;;
         # Three local pods behind the real middlewares, a client from primitives and a WebCrypto client
         # under the image's own Node, over loopback; the real proxy app for the attestation route.
+        # KUBETEE_REQUIRE_NODE=1: the WebCrypto tests fail, not skip, when the image has no Node 20.
         test_kubetee_client_e2ee.py)
+          ENVS="$ENVS KUBETEE_REQUIRE_NODE=1"; NET=off ;;
+        # The real btauth/1 middleware (bittensor's HTTP signatures) around the encryption layer.
+        test_kubetee_client_e2ee_btauth.py)
           NET=off ;;
         # Real proxy app, router, content filter and accounting with the feature on, against a local
         # backend: each call plain and encrypted.
