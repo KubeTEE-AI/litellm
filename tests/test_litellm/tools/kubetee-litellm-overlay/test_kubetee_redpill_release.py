@@ -280,6 +280,45 @@ async def test_an_identity_change_is_accepted_named_and_reported_once(caplog):
     assert counted == [{"value": "app_id"}, {"value": "os_image_hash"}]
 
 
+async def test_a_second_release_of_the_same_compose_file_can_change_the_identity(caplog):
+    """The compose hash says nothing about the OS image, the app id or the KMS: each release is judged on its own."""
+    moved = running(os_image_hash="88" * 32, registers={**REGISTERS, "mrtd": "a9" * 48})
+    second = statement(moved, "gateway-stable-b")
+    second["predicate"]["os"]["mrtd"] = "a9" * 48
+    github = GitHub(bundle(), bundle(second, "gateway-stable-b"))
+    counted: list[dict[str, str]] = []
+    with pytest.MonkeyPatch.context() as patch, caplog.at_level(logging.INFO, logger="kubetee.redpill_receipts"):
+        patch.setattr(release, "_count", lambda counter, **labels: counted.append(labels))
+        for live, outcome in ((running(), release.MATCHES), (moved, release.MATCHES_NEW_IDENTITY),
+                              (running(), release.MATCHES), (moved, release.MATCHES_NEW_IDENTITY)):
+            assert (await github.check(live)).outcome == outcome
+    assert [record.getMessage() for record in caplog.records] == [
+        "redpill identity change accepted with a signed release: "
+        f"os_image_hash {REFERENCE.os_image_hash} -> {'88' * 32}"]
+    assert counted == [{"value": "os_image_hash"}] and github.releases._last.os_image_hash == "88" * 32
+    assert github.asked == [COMPOSE]
+
+
+async def test_another_firmware_measurement_of_the_same_os_image_is_no_identity_change(caplog):
+    """An OS image lists two MRTDs, for a host that adds the firmware in one pass or two; RTMR0 is the machine's shape."""
+    other = running(registers={**REGISTERS, "mrtd": "a9" * 48, "rtmr0": "b9" * 48})
+    second = statement(other, "gateway-stable-b")
+    second["predicate"]["os"].update(mrtd="a9" * 48, rtmr0="b9" * 48)
+    github = GitHub(bundle(), bundle(second, "gateway-stable-b"))
+    assert (await github.check()).reason == f"signed release {TAG}"
+    assert await github.check(other) == release.ReleaseCheck(release.MATCHES, "signed release gateway-stable-b")
+    assert not caplog.records
+
+
+async def test_an_older_signed_release_is_a_match_like_any_other(caplog):
+    """The limit the README states: nothing here says which release is the newest."""
+    github = GitHub()
+    for live, tag in ((running(), "gateway-stable-2030-01-02"), (running(compose_hash="11" * 32), "gateway-stable-2029-01-02")):
+        github.body = answer(bundle(statement(live, tag), tag))
+        assert await github.check(live) == release.ReleaseCheck(release.MATCHES, f"signed release {tag}")
+    assert not caplog.records
+
+
 async def test_an_unsigned_identity_change_is_not_accepted():
     github = GitHub(bundle())
     assert (await github.check(running(kms_root="02" + "00" * 32))).outcome == release.DIFFERS
@@ -401,6 +440,37 @@ async def test_check_release_compares_what_the_evidence_and_the_quote_say(monkey
         receipts.RELEASE_NOT_COMPARED, "release check failed (RuntimeError)")
 
 
+RECORDED = Path(__file__).resolve().parent / "fixtures/redpill_gateway_release"
+
+
+def signed_tag(one: Any) -> tuple[str, bytes]:
+    """The tag the real certificate names. CI verifies the signature itself: kubetee_sigstore_trust_root.py prove."""
+    names = release._certificate(one["verificationMaterial"]["certificate"]["rawBytes"]).extensions
+    uri, = names.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.UniformResourceIdentifier)
+    return uri.rsplit("/", 1)[1], base64.b64decode(one["dsseEnvelope"]["payload"])
+
+
+async def test_redpills_recorded_gateway_is_the_release_redpill_signed(monkeypatch):
+    """Real evidence against the real statement: a value the two write differently fails here, not in production."""
+    exchange = json.loads((RECORDED / "exchange.json").read_text())
+    gateway = receipts.verify_attestation((RECORDED / "attestation.json").read_bytes(), exchange["nonce"],
+                                          exchange["received_at"])
+    report = gateway.raw_quote[48:]
+    registers = {"mrtd": report[136:184].hex(), "mrconfigid": report[184:232].hex(),
+                 **{f"rtmr{i}": report[328 + 48 * i:376 + 48 * i].hex() for i in range(4)}}
+    found = await receipts.check_evidence(gateway.document, registers)
+    assert found.outcome == receipts.EVIDENCE_CONSISTENT, found.reason
+    asked: list[str] = []
+
+    async def recorded(compose_hash: str) -> tuple[int, bytes]:
+        asked.append(compose_hash)
+        return 200, (RECORDED / "statements.json").read_bytes()
+    monkeypatch.setattr(receipts, "_releases", release.Releases(HOST, fetch=recorded, verify=signed_tag))
+    assert await receipts.check_release(found.workload, registers, gateway.tls_spki_sha256) == receipts.ReleaseCheck(
+        receipts.RELEASE_MATCHES, f"signed release {exchange['release']}")
+    assert asked == [exchange["compose_hash"]]
+
+
 def test_every_release_outcome_has_one_request_outcome_and_only_a_match_passes():
     outcomes = {name: receipts._REQUEST_OUTCOMES[name] for name in (
         release.MATCHES, release.MATCHES_NEW_IDENTITY, release.DIFFERS, release.UNSIGNED, release.NOT_COMPARED)}
@@ -457,6 +527,21 @@ async def test_a_known_refusal_lasts_until_a_new_attestation_passes(gateway):
     assert await cache.known_refusal() is None
     fetched = state["fetched"]
     assert await cache.known_refusal() is None and state["fetched"] == fetched
+
+
+@pytest.mark.parametrize("error", [TypeError("private text"), OverflowError("private text"), RecursionError()])
+async def test_an_attestation_no_check_foresaw_is_a_failure_like_any_other(gateway, monkeypatch, error):
+    cache, state = gateway
+    await cache.get()
+    failures, state["now"] = receipts.refresh_failure_count(), 1_000.0
+
+    def broken(*_: Any) -> Any:
+        raise error
+    monkeypatch.setattr(receipts, "verify_attestation", broken)
+    for _ in range(3):
+        assert await cache.known_refusal() == (
+            "attestation_failed", f"attestation check failed ({type(error).__name__})")
+    assert state["fetched"] == 2 and receipts.refresh_failure_count() == failures + 1  # then a pause, as after any failure
 
 
 @pytest.mark.parametrize("enforce", [True, False])

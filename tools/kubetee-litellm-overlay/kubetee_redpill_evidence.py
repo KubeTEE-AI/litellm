@@ -52,13 +52,15 @@ MEASUREMENT_VERSION: Final = 4
 MAX_EVENTS: Final = 4_096
 MAX_KEYS: Final = 16  # each record costs two public key recoveries, a few milliseconds each
 MAX_DEPTH: Final = 8
+MAX_COMPOSE_CHARS: Final = 256 * 1024  # RedPill's was 20 KB on 2026-12-24
 # RTMR1 after the kernel's own hash, and what OVMF appends to the command line it measures into RTMR2.
 _BOOT_EVENTS: Final = (b"Calling EFI Application from Boot Option", bytes(4), b"Exit Boot Services Invocation",
                        b"Exit Boot Services Returned with Success")
 _INITRD_SUFFIX: Final = " initrd=initrd"
 _COMMIT: Final = re.compile(r"\bPRIVATE_AI_GATEWAY_REPO_COMMIT=([0-9a-f]{40})\b")
 _SOURCE: Final = re.compile(r"\bPRIVATE_AI_GATEWAY_SOURCE_SHA256=([0-9a-f]{64})\b")
-_IMAGE: Final = re.compile(r"^\s*image:\s*[\"']?([^\s\"'#]+)", re.MULTILINE)
+# Blanks of one line only: \s would also cross line ends, and then N blank lines cost N squared, with the GIL held.
+_IMAGE: Final = re.compile(r"^[ \t]*image:[ \t]*[\"']?([^\s\"'#]+)", re.MULTILINE)
 
 
 class Contradiction(Exception):
@@ -168,6 +170,8 @@ def _compose(attestation: Mapping[str, Any], evidence: Mapping[str, Any], events
     text = evidence["app_compose"]
     if not isinstance(text, str):
         raise Incomplete("app_compose is not text")
+    if len(text) > MAX_COMPOSE_CHARS:
+        raise Incomplete("app_compose is larger than this gateway reads")
     _same("app_compose is not the measured compose file", hashlib.sha256(text.encode()).digest(), events["compose-hash"])
     file = _object(text)["docker_compose_file"]
     commit, source = _pinned(_COMMIT, file), _pinned(_SOURCE, file)

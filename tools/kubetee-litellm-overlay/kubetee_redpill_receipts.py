@@ -425,9 +425,17 @@ def _no_constant(_: str) -> Any:
     raise ValueError("NaN or Infinity")
 
 
+def _loads(body: str | bytes, **hooks: Any) -> Any:
+    """``json.loads``, where nesting too deep to parse is malformed input (``ValueError``) like any other."""
+    try:
+        return json.loads(body, **hooks)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+
+
 def parse_json(body: bytes) -> Any:
     """Strict JSON: UTF-8, no duplicate members, no NaN/Infinity."""
-    return json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    return _loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
 
 
 _MAX_SAFE_INTEGER: Final = (1 << 53) - 1
@@ -486,7 +494,10 @@ def _jcs(value: Any, out: list[str]) -> None:
 def jcs(value: Any) -> bytes:
     """RFC 8785 canonical JSON of a parsed document (integers only)."""
     out: list[str] = []
-    _jcs(value, out)
+    try:
+        _jcs(value, out)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
     return "".join(out).encode("utf-8")  # a lone surrogate raises: not valid JSON text either
 
 
@@ -1158,12 +1169,15 @@ class AttestationCache:
                 raise self._failure
             nonce = secrets.token_hex(32)
             try:
-                value = verify_attestation(await self._fetch(nonce), nonce, now)
-            except Rejected as rejected:
+                # Up to 0.3 s of Python for a document of MAX_DOCUMENT_BYTES: not on the event loop.
+                value = await asyncio.to_thread(verify_attestation, await self._fetch(nonce), nonce, now)
+            except Exception as error:  # noqa: BLE001 -- also a member of a form verify_attestation does not foresee
+                rejected = error if isinstance(error, Rejected) else Rejected(
+                    "attestation_failed", f"attestation check failed ({type(error).__name__})")
                 # A current attestation that still covers requests is kept: only the refresh failed.
                 self._value, self._failure, self._retry_at = self._usable(), rejected, now + ATTESTATION_RETRY_AFTER
                 _refresh_failed()
-                raise
+                raise rejected from error.__cause__
             check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
             _record_check("gateway quote", _prometheus_quote, check, QUOTE_VERIFIED)
             evidence, release = EVIDENCE_NOT_YET_CHECKED, RELEASE_NOT_YET_CHECKED
@@ -1206,7 +1220,7 @@ def check_session(session_id: str, body: bytes) -> SessionCheck:
     try:
         document = parse_json(body)
         named = sha256_hex(jcs(document))
-    except (ValueError, RecursionError):
+    except ValueError:
         return SessionCheck(SESSION_UNCHECKED, "the session record is not JSON this gateway can canonicalize")
     if named != session_id:
         return SessionCheck(SESSION_MISMATCH, "the served record is not the one the receipt names")
@@ -1331,7 +1345,7 @@ def peer_spki_sha256(response: httpx.Response) -> str | None:
 def _request_fields(body: bytes) -> tuple[str | None, bool]:
     """The upstream model and the stream flag; nothing else of the body is kept."""
     try:
-        document = json.loads(body)
+        document = _loads(body)
     except (ValueError, UnicodeDecodeError):
         return None, False
     if not isinstance(document, dict):
@@ -1596,7 +1610,7 @@ def _sse_holds(event: bytes) -> bool:
         if payload == b"[DONE]":
             return True
         try:
-            document = json.loads(payload)
+            document = _loads(payload)
         except (ValueError, UnicodeDecodeError):
             continue
         if isinstance(document, dict) and document.get("usage") is not None:
@@ -1711,7 +1725,7 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
                 return _refusal(request, _NOT_SENT_BODY)
             try:
                 body = with_aci_verified(body)
-            except (Rejected, ValueError, UnicodeDecodeError):
+            except (Rejected, ValueError, RecursionError):
                 model, _ = _request_fields(body)
                 record(model, "verifier_error", "request body cannot carry provider.aci_verified")
                 return _refusal(request)

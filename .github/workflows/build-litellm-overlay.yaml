@@ -1006,7 +1006,7 @@ jobs:
           release.assert_library()
           print('sigstore 4.6.0 loads the shipped trust root without a network')
           "
-          # RedPill's public signatures, read now and never committed, against this image without a network.
+          # RedPill's public signatures, and the evidence it served with them, against this image without a network.
           .github/scripts/kubetee-trust-root.sh prove "${REGISTRY}/${IMAGE_NAME}:${TAG}"
           # The image's own entrypoint patch assertions with btauth/1 on, as staging
           # and production run them: the Gamma import hook must not hide another

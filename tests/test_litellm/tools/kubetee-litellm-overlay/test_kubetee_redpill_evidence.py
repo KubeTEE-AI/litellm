@@ -12,8 +12,10 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ sys.path.insert(0, str(OVERLAY))
 
 import kubetee_redpill_evidence as evidence  # noqa: E402
 import kubetee_redpill_receipts as receipts  # noqa: E402
+import kubetee_redpill_release as release  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures/redpill_aci"
 META = json.loads((FIXTURES / "exchanges.json").read_text())
@@ -431,6 +434,54 @@ def test_the_recorded_evidence_with_another_quote_is_a_contradiction():
     registers["rtmr3"] = struct.pack("<48s", b"").hex()
     with pytest.raises(evidence.Contradiction, match="does not replay to RTMR3"):
         evidence.check(attestation, registers)
+
+
+# --- a document made to be slow -----------------------------------------------------------------------------------
+
+PATTERNS = {f"{module.__name__}.{name}": value for module in (evidence, receipts, release)
+            for name, value in {**vars(module), **vars(receipts.EnforcedStream)}.items() if isinstance(value, re.Pattern)}
+
+
+@pytest.mark.parametrize("name", PATTERNS)
+def test_no_pattern_stalls_on_padding(name):
+    """``re`` holds the GIL, so a slow match stops the whole gateway worker, also from another thread.
+
+    Under a pattern whose blanks cross lines, these 60,000 characters take seconds; a linear one needs milliseconds.
+    """
+    pattern = PATTERNS[name]
+    size = 60_000
+    for unit in ("\n", " ", "\t", "\r", "\r\n", " \n", "image:", "image:\n", "image: ", "data: [DONE]\n", "a", "0"):
+        for text in (unit * (size // len(unit)), "image:" + unit * (size // len(unit)),
+                     "data: [DONE]" + unit * (size // len(unit)) + "x"):
+            subject = text.encode() if isinstance(pattern.pattern, bytes) else text
+            started = time.perf_counter()
+            pattern.findall(subject)
+            pattern.fullmatch(subject)
+            assert time.perf_counter() - started < 1, (unit, text[:12])
+
+
+def padded(size: int) -> Gateway:
+    """A gateway that really measured a compose file with ``size`` blank lines in it."""
+    gateway = Gateway()
+    file = json.loads(gateway.compose)["docker_compose_file"]
+    gateway.compose = json.dumps({"docker_compose_file": "\n" * size + file})
+    gateway.measured("compose-hash").update(event("compose-hash", hashlib.sha256(gateway.compose.encode()).digest()))
+    gateway.remeasure()
+    return gateway
+
+
+def test_a_padded_compose_file_is_read_at_once_or_not_at_all():
+    started = time.perf_counter()
+    with pytest.raises(evidence.Incomplete, match="MRCONFIGID"):  # read; the padded file is not the committed one
+        padded(60_000).check()
+    with pytest.raises(evidence.Incomplete, match="app_compose is larger than this gateway reads"):
+        padded(evidence.MAX_COMPOSE_CHARS).check()
+    assert time.perf_counter() - started < 2
+
+
+def test_an_image_name_is_read_from_its_own_line_only():
+    names = evidence._IMAGE.findall("image: one\n\timage:\t'two'\n  image:\n  three\n# image: four\nimage: \"five\" # x\r\n")
+    assert names == ["one", "two", "five"]
 
 
 # --- in the attestation refresh -----------------------------------------------------------------------------------

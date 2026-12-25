@@ -4,7 +4,7 @@
 # The Sigstore trust root of the gateway image (needs docker, git and python3):
 #
 #   kubetee-trust-root.sh compare        the shipped file is Sigstore's current one; prints its SHA-256
-#   kubetee-trust-root.sh prove IMAGE    RedPill's public signatures against a built image, without a network
+#   kubetee-trust-root.sh prove IMAGE    RedPill's public signatures and evidence against a built image, no network
 #
 # build-litellm-overlay.yaml runs both in every build, check-sigstore-trust-root.yaml runs compare once a day.
 # compare installs the image's own hash-pinned library into a temporary directory, in the pinned base image.
@@ -39,7 +39,8 @@ case "${1:-}:$#" in
     # Read-only and without a network: the library needs neither a second host nor a cache directory.
     docker run --rm --network none --read-only --tmpfs /tmp -e PYTHONDONTWRITEBYTECODE=1 \
       -v "$work/answers:/answers:ro" -v "$ROOT/.github/scripts:/scripts:ro" \
-      --entrypoint /app/.venv/bin/python "$2" /scripts/kubetee_sigstore_trust_root.py prove /answers ;;
+      -v "$ROOT/tests/test_litellm/tools/kubetee-litellm-overlay/fixtures/redpill_gateway_release:/recorded:ro" \
+      --entrypoint /app/.venv/bin/python "$2" /scripts/kubetee_sigstore_trust_root.py prove /answers /recorded ;;
   *)
     sed -n '4,11p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2 ;;

@@ -189,6 +189,44 @@ def test_strict_json_refuses_duplicate_members_and_constants():
 
 # --- gateway attestation (real) --------------------------------------------------------------------------
 
+DEEP = b"[" * 200_000
+
+
+def test_json_nested_too_deep_is_malformed_like_any_other():
+    for body in (DEEP, b'{"attestation":' + DEEP, b'{"a":' * 200_000 + b"1" + b"}" * 200_000):
+        with pytest.raises(ValueError, match="nested too deeply"):
+            receipts.parse_json(body)
+        with pytest.raises(receipts.Rejected) as refused:
+            receipts.verify_attestation(body, NONCE, 0.0)
+        assert refused.value.outcome == "attestation_failed"
+        assert receipts._named_keyset(body) is None
+        assert receipts._request_fields(body) == (None, False)  # observe passes such a request on
+        assert receipts._sse_holds(b"data: " + body) is False
+    value: list = []
+    for _ in range(5_000):
+        value = [value]
+    with pytest.raises(ValueError, match="nested too deeply"):
+        receipts.jcs(value)
+
+
+def test_a_receipt_nested_too_deep_is_malformed():
+    exchange = META["exchanges"][0]
+    assert rejected(DEEP, real_gateway(served_at(exchange)), expectation(exchange)) == "receipt_malformed"
+
+
+async def test_a_deeply_nested_attestation_is_fetched_once_until_the_pause_ends():
+    fetched: list[str] = []
+
+    async def deep(nonce: str) -> bytes:
+        fetched.append(nonce)
+        return b'{"attestation":' + DEEP
+    cache = receipts.AttestationCache(fetch=deep, clock=lambda: 0.0)
+    for _ in range(3):
+        with pytest.raises(receipts.Rejected, match="attestation document malformed"):
+            await cache.for_keyset(None)
+    assert len(fetched) == 1
+
+
 def test_real_attestation_binds_keyset_nonce_and_tls_key():
     gateway = receipts.verify_attestation(ATTESTATION, NONCE, 1_797_500_000)
     assert gateway.keyset_digest == "sha256:d9abe2187d6258e4a3e45bbcf3a39684bf015c5ca45af92d0f4a6452739eb14f"

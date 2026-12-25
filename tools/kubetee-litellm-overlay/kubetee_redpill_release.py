@@ -19,14 +19,16 @@ Outcomes:
 
 - ``workload_matches_signed_release``: one signed release has every compared value.
 - ``workload_matches_signed_release_identity_changed``: the same, but its app id, KMS root or OS image differs from
-  the last accepted release. Accepted; one WARNING line and a counter name the change, once per change.
+  the last accepted release. Accepted; one WARNING line and a counter name the change, once per change. Decided for
+  each release, also when two releases share one compose file.
 - ``workload_differs_from_signed_release``: the compose file is a released one, but another value is not that release's.
 - ``workload_has_no_signed_release``: GitHub answered, and holds no statement from the accepted signer.
 - ``workload_not_compared``: no verdict: GitHub not reachable, a statement of unknown form, no verification library,
   or a signature under a Sigstore key this image does not know (counted apart: this image is too old).
 
 What a match does NOT say: that the released code is good, or that the measured compose file fetches only what it
-names. It says RedPill's release workflow vouches for exactly these measurements.
+names. It says RedPill's release workflow vouches for exactly these measurements. Nor that the release is the newest:
+an older signed one matches the same way, and with an identity accepted before it raises no alert.
 """
 from __future__ import annotations
 
@@ -434,7 +436,7 @@ class _Workload:
     otherwise: ReleaseCheck | None = None
     retry_at: float = 0.0
     failures: int = 0
-    identity_changed: bool | None = None  # None: not accepted yet
+    accepted: dict[Release, bool] = field(default_factory=dict)  # whether accepting it changed the identity
 
 
 @dataclass
@@ -510,15 +512,16 @@ class Releases:
         return ReleaseCheck(DIFFERS, f"not as signed for {release.tag}: {', '.join(unequal)}")
 
     def _accept(self, workload: _Workload, release: Release) -> ReleaseCheck:
-        identity = Identity(release.app_id, release.kms_root, release.os_image_hash)
-        if workload.identity_changed is None:
+        changed = workload.accepted.get(release)
+        if changed is None:
+            identity = Identity(release.app_id, release.kms_root, release.os_image_hash)
             # Old and new gateways answer side by side during a rollout: an identity accepted before is no change.
-            workload.identity_changed = identity not in self._accepted
-            if workload.identity_changed:
+            changed = workload.accepted[release] = identity not in self._accepted
+            if changed:
                 self._alert(identity)
             self._accepted.add(identity)
             self._last = identity
-        outcome = MATCHES_NEW_IDENTITY if workload.identity_changed else MATCHES
+        outcome = MATCHES_NEW_IDENTITY if changed else MATCHES
         return ReleaseCheck(outcome, f"signed release {release.tag}")
 
     def _alert(self, identity: Identity) -> None:
