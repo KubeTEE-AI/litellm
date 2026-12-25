@@ -7,6 +7,7 @@ Every verification runs at a fixed time inside the collateral's validity: no net
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -382,9 +383,14 @@ async def test_an_earlier_keyset_with_an_unverified_quote_is_attested_again_too(
         assert await cache.for_keyset(earlier.keyset_digest) is earlier
     assert fetched == []
     now[0] = SERVED_AT + 60
+    assert await cache.for_keyset(earlier.keyset_digest) is earlier
+    await receipts.drain()
     assert await cache.for_keyset(earlier.keyset_digest) is earlier  # the attempt failed: the kept one still answers
+    assert await cache.get() is current  # and so does the current one
     answers["rotated"] = False
     now[0] = SERVED_AT + 100
+    assert await cache.for_keyset(earlier.keyset_digest) is earlier  # judged on what is known; the retry is behind it
+    await receipts.drain()
     assert (await cache.for_keyset(earlier.keyset_digest)).check is CONSISTENT
     assert fetched == [60, 100]
 
@@ -407,7 +413,77 @@ async def test_a_keyset_redpill_rotated_away_from_costs_one_attempt_a_minute(con
     for offset in range(0, 299, 5):
         now[0] = SERVED_AT + offset
         assert await cache.for_keyset(gone.keyset_digest) is gone
+        await receipts.drain()
     assert fetched == [0, 60, 120, 180, 240]
+
+
+async def test_no_request_waits_for_the_retry_of_an_earlier_keyset(consistent_evidence):
+    """In enforce a request waits for its keyset. A slow attestation for an earlier keyset must hold up neither the
+    request that starts it nor one on the current keyset."""
+    now = float(SERVED_AT)
+    first = parsed(at=SERVED_AT)
+    earlier = dataclasses.replace(first, quote=receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text"))
+    current = dataclasses.replace(first, keyset_digest="sha256:" + "1" * 64, evidence=CONSISTENT,
+                                  quote=receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text"))
+    release, fetches = asyncio.Event(), []
+
+    async def slow(_: str) -> bytes:
+        fetches.append(1)
+        await release.wait()
+        return ATTESTATION
+
+    async def verify(*_: Any) -> receipts.QuoteCheck:
+        return receipts.QuoteCheck(receipts.QUOTE_VERIFIED, "text")
+
+    cache = receipts.AttestationCache(fetch=slow, clock=lambda: now + 60, quote_check=verify)
+    cache._value = current
+    cache._attested = {earlier.keyset_digest: earlier, current.keyset_digest: current}
+    for _ in range(3):
+        assert await asyncio.wait_for(cache.for_keyset(earlier.keyset_digest), 1) is earlier
+        assert await asyncio.wait_for(cache.for_keyset(current.keyset_digest), 1) is current
+        await asyncio.sleep(0)
+    assert fetches == [1]
+    release.set()
+    await receipts.drain()
+    assert (await cache.for_keyset(earlier.keyset_digest)).check is CONSISTENT
+
+
+async def test_two_unverified_keysets_in_an_outage_never_retry_inside_the_collateral_pause():
+    """Two replicas with a keyset each, both unchecked: whichever is retried, the pause counts from the end of the last
+    check, so each attestation asks the collateral source again."""
+    now = [float(SERVED_AT)]
+    first = parsed(at=SERVED_AT)
+    unchecked = receipts.QuoteCheck(receipts.QUOTE_UNCHECKED, "text")
+    keysets = [dataclasses.replace(first, keyset_digest="sha256:" + digit * 64, quote=unchecked) for digit in "12"]
+    attestations: list[float] = []
+    collaterals: list[float] = []
+
+    async def serve(_: str) -> bytes:
+        attestations.append(now[0] - SERVED_AT)
+        now[0] += 0.5
+        return ATTESTATION
+
+    async def unreachable(_: bytes) -> str:
+        now[0] += 3
+        collaterals.append(now[0] - SERVED_AT)
+        raise ConnectionError("collateral source unreachable")
+
+    material = tq.CollateralCache(fetch=unreachable, clock=lambda: now[0])
+
+    async def verify(raw_quote: bytes, *_: Any) -> receipts.QuoteCheck:
+        with pytest.raises(tq.QuoteRejected):
+            await material.get(("fmspc", "platform"), raw_quote)
+        return unchecked
+
+    cache = receipts.AttestationCache(fetch=serve, clock=lambda: now[0], quote_check=verify)
+    cache._value = keysets[0]
+    cache._attested = {kept.keyset_digest: kept for kept in keysets}
+    while now[0] < SERVED_AT + 290:
+        for kept in keysets:
+            await cache.for_keyset(kept.keyset_digest)
+            await receipts.drain()
+        now[0] += 1
+    assert len(collaterals) == len(attestations) >= 4
 
 
 async def test_evidence_that_does_not_pass_is_tried_again_after_a_minute():

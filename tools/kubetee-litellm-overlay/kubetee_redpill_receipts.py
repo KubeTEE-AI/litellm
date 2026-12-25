@@ -61,9 +61,10 @@ emits it, so during a rolling update that label still means what it meant.
 Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}`` and, once the
 quote verified, ``kubetee_redpill_gateway_evidence_checks_total{outcome}``, with one log line each; the second names
 the app id, compose hash, commit, OS image and KMS root, all public values. An attestation that did not pass both
-is replaced by a new one at the first receipt that needs it ``QUOTE_RETRY_AFTER`` seconds after its checks ended. The
-same holds for an earlier keyset kept for long streams, with one limit: RedPill chooses the keyset it answers with,
-so a keyset it has rotated away from cannot be attested again and keeps the result it had.
+is replaced by a new one at the first receipt that needs it ``QUOTE_RETRY_AFTER`` seconds after its checks ended; that
+receipt waits for it. An earlier keyset kept for long streams is retried after the same pause, in a background task no
+request waits for: the receipt that starts it is judged on the result the keyset had. RedPill chooses the keyset it
+answers with, so one it has rotated away from cannot be attested again and keeps that result.
 
 Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
 ``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
@@ -517,14 +518,18 @@ class GatewayAttestation:
     def current_since(self) -> float:
         return self.attested_at if self.first_attested_at is None else self.first_attested_at
 
+    @property
+    def settled_at(self) -> float:
+        """When its checks ended, from which every pause before a new attestation counts."""
+        return max(self.attested_at, self.checked_at)
+
     def retry_due(self, now: float) -> bool:
         """The quote or its evidence did not pass, and long enough ago to try again.
 
         Counted from the end of the checks: a collateral fetch that failed during it is then past its own retry pause
         (``COLLATERAL_RETRY_S``), so every new attestation also asks for the collateral again.
         """
-        return (self.check.outcome != EVIDENCE_CONSISTENT
-                and now - max(self.attested_at, self.checked_at) >= QUOTE_RETRY_AFTER)
+        return self.check.outcome != EVIDENCE_CONSISTENT and now - self.settled_at >= QUOTE_RETRY_AFTER
 
 
 
@@ -984,10 +989,11 @@ class AttestationCache:
         self._failure: Rejected | None = None
         self._retry_at = 0.0
         self._lock: asyncio.Lock | None = None
+        self._retrying = False  # a background retry of an earlier keyset is running
         self._attested: dict[str, GatewayAttestation] = {}  # last attestation per keyset, while a stream may need it
 
     def clear(self) -> None:
-        self._value, self._failure, self._retry_at = None, None, 0.0
+        self._value, self._failure, self._retry_at, self._retrying = None, None, 0.0, False
         self._attested.clear()
 
     async def for_keyset(self, digest: object) -> GatewayAttestation:
@@ -1009,10 +1015,9 @@ class AttestationCache:
                 current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
                 earlier = self._retained(named)
             elif named != current.keyset_digest and earlier is not None and earlier.retry_due(self._clock()):
-                # Its quote or evidence did not pass. RedPill may answer with this keyset again (replicas) or no longer have it
-                # (a rotation); the pause holds the attempts to one a minute either way.
-                current = await self.get(refresh_older_than=QUOTE_RETRY_AFTER)
-                earlier = self._retained(named)
+                # Its quote or evidence did not pass. RedPill may answer with this keyset again (replicas) or no longer
+                # have it (a rotation), so an enforced request does not wait for the attempt.
+                self._retry_in_background()
         except Rejected:
             # The refresh failed (counted in get). A keyset we attested earlier still covers a request sent while it
             # was current: verify_receipt holds it to valid_until and not_after, as on the success path.
@@ -1025,25 +1030,53 @@ class AttestationCache:
             return earlier
         raise Rejected("keyset_unknown", "receipt names a keyset this gateway has not attested")
 
+    def _retry_in_background(self) -> None:
+        """One attestation at a time, a pause after the last one ended; its result serves later receipts."""
+        if self._retrying or self._usable(QUOTE_RETRY_AFTER) is not None:
+            return
+
+        async def attest() -> None:
+            try:
+                await self.get(refresh_older_than=QUOTE_RETRY_AFTER)
+            except Rejected:
+                pass  # counted in get
+            finally:
+                self._retrying = False
+
+        self._retrying = True
+        if not _in_background(attest):
+            self._retrying = False
+
+    def _usable(self, refresh_older_than: float | None = None) -> GatewayAttestation | None:
+        """The current attestation, unless it expired, is due for a retry or is older than the caller accepts."""
+        value, now = self._value, self._clock()
+        if value is None or now >= value.valid_until or value.retry_due(now) or (
+                refresh_older_than is not None and now - value.settled_at >= refresh_older_than):
+            return None
+        return value
+
     def _retained(self, digest: str | None) -> GatewayAttestation | None:
         earlier = self._attested.get(digest) if digest is not None else None
         return earlier if earlier is not None and self._clock() < _kept_until(earlier) else None
 
     async def get(self, refresh_older_than: float | None = None) -> GatewayAttestation:
+        # Outside the lock: a request the current attestation covers does not wait for a refresh in progress.
+        if (value := self._usable(refresh_older_than)) is not None:
+            return value
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
+            if (value := self._usable(refresh_older_than)) is not None:
+                return value
             now = self._clock()
-            if self._value is not None and now < self._value.valid_until and not self._value.retry_due(now) and (
-                    refresh_older_than is None or now - self._value.attested_at < refresh_older_than):
-                return self._value
             if self._failure is not None and now < self._retry_at:
                 raise self._failure
             nonce = secrets.token_hex(32)
             try:
                 value = verify_attestation(await self._fetch(nonce), nonce, now)
             except Rejected as rejected:
-                self._value, self._failure, self._retry_at = None, rejected, now + ATTESTATION_RETRY_AFTER
+                # A current attestation that still covers requests is kept: only the refresh failed.
+                self._value, self._failure, self._retry_at = self._usable(), rejected, now + ATTESTATION_RETRY_AFTER
                 _refresh_failed()
                 raise
             check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
