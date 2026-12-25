@@ -482,7 +482,7 @@ whatever their size.
 | 409 | `kubetee_e2ee_key_unknown` | the instance holds none of the keys named; the answer has `attestation` or `attestation_error` |
 | 400 | `kubetee_e2ee_decrypt_failed` | the wrapped key or the ciphertext does not open (wrong key, altered document, wrong route or time) |
 | 400 | `kubetee_e2ee_replay` | the same request document was already received by this instance |
-| 503 | `kubetee_e2ee_busy` | the document is 256 KiB or more and the instance already holds as many of those as it takes at a time (see Limits); the answer has `Retry-After: 1`. The document was not opened and is not remembered: the client sends the same document again, or a new one |
+| 503 | `kubetee_e2ee_busy` | the document is 256 KiB or more and the instance already holds as many of those as it takes at a time (see Limits), or the instance could not start the thread that opens it; the answer has `Retry-After: 1`. The document was not opened and is not remembered: the client sends the same document again, or a new one |
 
 ## Replay
 
@@ -564,8 +564,12 @@ The limits, stated plainly:
   milliseconds at a time, as behind any thread that computes. A document
   under 256 KiB, which is every chat request without large inline files, is
   opened in place in well under a millisecond.
-- The limit of nine is on documents this layer holds once they are received.
-  Bodies that are still arriving are not counted, here as for a plain request.
+- The limit of nine is on documents that are being opened or wait for it.
+  Bodies that are still arriving are not counted, here as for a plain request:
+  each is at most 16 MiB, and is held in pieces of 64 KiB or more however
+  small the pieces it arrives in. A document that is refused is released
+  before its refusal is answered, so a 409 that waits for the instance's
+  attestation holds no document.
 - X25519 is not post-quantum: someone who records traffic today and later has a
   large quantum computer could open it. The format leaves room for it: an
   instance can list a second key with another `suite`, and a client wraps to

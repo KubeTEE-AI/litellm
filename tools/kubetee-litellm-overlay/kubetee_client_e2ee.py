@@ -82,7 +82,7 @@ that is refused is released before its refusal is answered: a refusal travels
 as its code, never as an exception whose traceback holds the document.
 
 Nothing here logs a request, a response, a key or a nonce; a refusal logs its
-code only.
+code only, and a worker thread that could not be started the class of the error.
 """
 
 from __future__ import annotations
