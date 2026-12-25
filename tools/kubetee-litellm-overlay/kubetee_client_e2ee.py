@@ -772,7 +772,14 @@ class ClientE2EEMiddleware:
             chunks, size = await self._read(headers, receive)
             key = self.key()
             opened = await self._open(chunks, size, key, method, path)
-            if not self.seen.add(opened.request_id, opened.expires, self.clock()):
+            # One reading of the clock for both decisions. Opening a large document takes time (it
+            # may run in a worker thread), and the record keeps a request only until ``expires``:
+            # a request that was fresh when its opening began and is past its window now would
+            # find the record of its first run gone. It is refused as stale instead.
+            now = self.clock()
+            if now >= opened.expires:
+                raise E2EEError(CODE_STALE)
+            if not self.seen.add(opened.request_id, opened.expires, now):
                 raise E2EEError(CODE_REPLAY)
         except E2EEError as refusal:
             await self._refuse(refusal.code, headers, send, scope)

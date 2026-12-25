@@ -706,6 +706,36 @@ def test_a_replayed_request_is_refused_by_the_process_that_saw_it():
     assert refusal_code(late) == gateway.CODE_STALE
 
 
+def test_a_replay_whose_window_ends_while_it_is_opened_is_refused(monkeypatch):
+    """Opening takes time, and the record keeps a request only until its window has passed. A replay that
+    is still fresh when its opening begins and past the window when it ends must not find the record of
+    the first run gone and run again: the clock is read once, after the opening, for both decisions."""
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    document, content_key = world.seal(CHAT, 0)
+    first = run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document))
+    assert s.open_json_response(first.body, content_key)[0]["status"] == 200
+    real_open = gateway.open_request
+
+    def slow_open(*args, **kwargs):
+        opened = real_open(*args, **kwargs)  # fresh by the clock at the start of the opening
+        world.clock.now += 2  # the opening took two seconds
+        return opened
+
+    monkeypatch.setattr(gateway, "open_request", slow_open)
+    world.clock.now = NOW + gateway.MAX_SKEW_S  # the last second in which the document is fresh
+    late = run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document))
+    assert late.status == 400 and refusal_code(late) == gateway.CODE_STALE and "salt" not in late.json()
+    # The same replay with its opening ending inside the window is a replay, as before.
+    world.clock.now = NOW + gateway.MAX_SKEW_S - 2
+    assert refusal_code(run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document))) == gateway.CODE_REPLAY
+    # A first request whose window ends while it is opened is refused too, and leaves nothing in the record.
+    fresh, _ = world.seal(CHAT, 0, ts=NOW)
+    world.clock.now = NOW + gateway.MAX_SKEW_S
+    assert refusal_code(run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=fresh))) == gateway.CODE_STALE
+    assert len(pod.seen) == 1
+
+
 def test_a_document_is_accepted_once_whatever_its_outcome():
     """Also after a 401: a 401 can come from the model provider, after the request was sent on."""
     world = World(("pod-a",))
