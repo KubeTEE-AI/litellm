@@ -208,9 +208,24 @@ spec() {
         # Fixture receipts and synthetic exchanges; the real router path with the network replaced.
         test_kubetee_redpill_receipts.py)
           NET=off ;;
+        # RedPill's served quote, verified with the pinned library against committed Intel collateral.
+        test_kubetee_redpill_quote.py)
+          NET=off ;;
         # Real router and LiteLLM HTTP clients against local TLS backends; quotes verified with the
         # pinned library against committed collateral. Nothing leaves the container.
         test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)
+          NET=off ;;
+        # Three local pods behind the real middlewares, a client from primitives and a WebCrypto client
+        # under the image's own Node, over loopback; the real proxy app for the attestation route.
+        # KUBETEE_REQUIRE_NODE=1: the WebCrypto tests fail, not skip, when the image has no Node 20.
+        test_kubetee_client_e2ee.py)
+          ENVS="$ENVS KUBETEE_REQUIRE_NODE=1"; NET=off ;;
+        # The real btauth/1 middleware (bittensor's HTTP signatures) around the encryption layer.
+        test_kubetee_client_e2ee_btauth.py)
+          NET=off ;;
+        # Real proxy app, router, content filter and accounting with the feature on, against a local
+        # backend: each call plain and encrypted.
+        test_kubetee_client_e2ee_proxy.py)
           NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;

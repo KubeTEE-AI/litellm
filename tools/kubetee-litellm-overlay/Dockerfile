@@ -83,7 +83,9 @@ RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/ku
 # kubetee_tdx_quote.py (dcap-qvl: one wheel, one compiled extension, no Python
 # dependencies), hash-pinned, into its own target /opt/kubetee-backend-pin,
 # which its .pth appends after base site-packages like the SDK's, with the same
-# install check. Only a gateway that sets KUBETEE_BACKEND_PIN imports it.
+# install check. A gateway that sets KUBETEE_BACKEND_PIN imports it, and so do
+# the RedPill receipt check (on by default, observe) and the Chutes evidence
+# check, on their first quote.
 #
 # The step first replaces the base's pypdf 7.2.0 with the
 # hash-pinned release in pypdf_pin/requirements.txt, which gives the reasons. No
@@ -218,6 +220,14 @@ COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 #   and /v1/images/edits, raw image bytes back as b64_json), registered by sitecustomize right after litellm
 #   is imported; redpill_tee imports it for the Chutes image row contract. Always on, no package added.
 COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_image.py /app/.venv/lib/python3.13/site-packages/
+
+# kubetee_client_e2ee.py: KUBETEE_CLIENT_E2EE (off unless set to on). Client-to-gateway encryption for
+#   POST /v1/chat/completions (kubetee-e2ee/1, CLIENT-E2EE.md): a request that opts in with its content
+#   type is decrypted inside the gateway with a per-pod X25519 key made at container start, and its
+#   answer is encrypted back. The gateway then handles the plaintext as it does any request and sends it
+#   on to the model provider as before: this is not encryption to the model. No package is added: HPKE
+#   (X25519, HKDF-SHA256, AES-256-GCM) comes from the base's own cryptography.
+COPY --chmod=0644 kubetee_client_e2ee.py /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

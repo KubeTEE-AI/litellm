@@ -12,6 +12,12 @@ What it checks, per request on a RedPill row (chat completions, completions, emb
    bytes themselves and from both served copies (``report_data``, ``evidence.quote_report_data``). The keyset must
    list, for ``tee.redpill.ai``, the SHA-256 of the TLS ``SubjectPublicKeyInfo`` of the connection the request
    actually went over.
+   With each attestation the quote itself is verified (``check_quote``) by the overlay's shared module
+   ``kubetee_tdx_quote`` (the pinned ``dcap-qvl``): its signature, the PCK chain up to the Intel SGX Root CA, the
+   Intel collateral, the TD attributes (no DEBUG) and a TCB policy, ``KUBETEE_REDPILL_TCB_POLICY`` (the JSON object
+   ``KUBETEE_BACKEND_TCB_POLICY`` takes; unset: ``UpToDate`` only, no grace period). REPORTDATA is compared once
+   more as the verified quote states it. The collateral comes from the shared module's source
+   (``KUBETEE_BACKEND_PIN_COLLATERAL_URL``, default Intel PCS), into a cache only RedPill's quotes use.
 2. The signed receipt, ``GET /v1/aci/receipts/{x-receipt-id}`` with the row's own key, fetched after the response:
    Ed25519 over the JCS of the receipt without ``signature``, under a receipt key of the attested keyset (by
    ``key_id``); ``workload_keyset_digest`` equal to the attested one; the receipt id, method, endpoint and model
@@ -22,11 +28,29 @@ What it checks, per request on a RedPill row (chat completions, completions, emb
 
 What it does NOT check, and says so in every recorded outcome:
 
-- The TDX quote's signature and its Intel collateral (DCAP), the gateway's measurements (MRTD/RTMRs), its app id
-  and the compose allow-list on Base. Without them the keyset is bound to the nonce by bytes only, not by a
-  verified quote. The success outcome is therefore ``receipt_verified_quote_unverified``, never "verified".
+- The workload's identity: the gateway's measurements (MRTD/RTMRs), its event log, its app id and the on-chain
+  compose allow-list. A verified quote proves that the keyset was attested inside some genuine TDX guest on an
+  accepted platform, not that this guest runs RedPill's gateway or any published code: whoever can run a TDX
+  guest passes. The success outcome is therefore ``receipt_and_quote_verified_workload_unchecked``.
 - The upstream session (``GET /v1/aci/sessions/{id}``): the model machine's evidence is RedPill's gateway's
   statement (``upstream.verified``), not re-verified here.
+
+What the quote check adds to the outcome of a request whose receipt passed every check of point 2:
+
+- ``receipt_and_quote_verified_workload_unchecked``: the quote verified. The only outcome enforce lets through.
+- ``quote_invalid``: a signature, certificate, attribute (DEBUG included) or REPORTDATA check of the quote failed.
+- ``quote_tcb_refused``: a genuine quote from a platform the TCB policy does not accept.
+- ``quote_unchecked``: the quote could not be checked: Intel's collateral could not be fetched or had expired, or
+  the library is missing. It says nothing about the quote.
+
+``receipt_verified_quote_unverified``, the pass of the images before the quote check, is retired: this module never
+emits it, so during a rolling update that label still means what it meant.
+
+Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}`` and writes one
+log line. An attestation whose quote did not verify is replaced by a new one at the first receipt that needs it
+``QUOTE_RETRY_AFTER`` seconds after that check ended. The same holds for an earlier keyset kept for long streams,
+with one limit: RedPill chooses the keyset it answers with, so a keyset it has rotated away from cannot be attested
+again and keeps the result it had.
 
 Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
 ``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
@@ -41,11 +65,18 @@ enforce, because its answer is returned to the caller.
 - Observe (default): requests and responses pass unchanged and undelayed. The response body is hashed as it
   passes; the receipt is fetched in a background task once the body has been read to its end (a non-stream body)
   or the stream has ended. Every outcome increments a counter and writes one log line with model, outcome and
-  reason only (no prompt, no response text, no key, no receipt body).
+  reason only (no prompt, no response text, no key, no receipt body). The quote is verified in that same
+  background task; the library's own work is about a millisecond per attestation (it holds the GIL, so a worker
+  thread would not free the event loop).
 - Enforce: the request asks RedPill for attested serving (``provider.aci_verified: true``). A non-stream answer is
   held until its receipt verifies; a failure becomes a 502 with ``x-should-retry: false`` and a fixed body. A
   stream passes its content events at once but withholds the first event that carries a non-null ``usage``, every
   event after it, and ``[DONE]`` until the receipt verifies; a failure ends the stream with an error instead.
+  Every outcome of a 200 answer other than ``receipt_and_quote_verified_workload_unchecked`` refuses, also a quote
+  that could not be checked: fail closed. Collateral already in memory carries a running gateway through an outage
+  of its source for up to 7 days (never past Intel's own validity); a gateway that starts during the outage has
+  none and refuses every RedPill answer until the source is back. Letting those answers through instead would let
+  anyone who can block the collateral source switch the quote check off.
 """
 from __future__ import annotations
 
@@ -78,6 +109,7 @@ MAX_STREAM_SECONDS: Final = 3_600  # the RedPill rows' timeout: the longest a re
 SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
 ATTESTATION_RETRY_AFTER: Final = 30  # a failed attestation fetch is not retried for this long
 RECEIPT_FETCH_DELAYS: Final = (0.0, 0.25, 1.0)  # a receipt can lag the last byte by a moment
+QUOTE_RETRY_AFTER: Final = 60  # an attestation whose quote did not verify is replaced this long after the check
 FETCH_TIMEOUT: Final = httpx.Timeout(10.0)
 MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
@@ -98,6 +130,7 @@ MODE_ENV: Final = "KUBETEE_REDPILL_RECEIPTS"
 MODES: Final = ("off", "observe", "enforce")
 DEFAULT_MODE: Final = "observe"
 REMOVED_ENV: Final = "KUBETEE_REDPILL_RECEIPTS_ENFORCE"  # never released; refused at start so it cannot mislead
+TCB_POLICY_ENV: Final = "KUBETEE_REDPILL_TCB_POLICY"  # same JSON object as kubetee_tdx_quote's policy; unset: its default
 
 
 def parse_mode(raw: str | None) -> str:
@@ -128,11 +161,30 @@ def set_mode(value: str) -> None:
     _MODE = parse_mode(value)
 
 
+def tcb_policy() -> Any:
+    """The TCB policy RedPill's platform is held to; ValueError when the setting does not parse."""
+    import kubetee_tdx_quote as shared
+    try:
+        return shared.parse_policy(os.environ.get(TCB_POLICY_ENV))
+    except ValueError as error:  # the shared parser names its own setting
+        raise ValueError(str(error).replace(shared.POLICY_ENV, TCB_POLICY_ENV)) from None
+
+
 def assert_from_env() -> str:
-    """Raise unless the setting is readable; run by kubetee-entrypoint.sh before LiteLLM starts."""
+    """Raise unless the settings are readable; run by kubetee-entrypoint.sh before LiteLLM starts.
+
+    Enforce also needs the pinned quote library: without it every answer would be refused.
+    """
     if os.environ.get(REMOVED_ENV) is not None:
         raise RuntimeError(f"{REMOVED_ENV} was replaced by {MODE_ENV}=off|observe|enforce; unset it")
-    return f"{MODE_ENV}={parse_mode(os.environ.get(MODE_ENV))}"
+    value = parse_mode(os.environ.get(MODE_ENV))
+    if value != "off":
+        import kubetee_tdx_quote as shared
+        tcb_policy()
+        shared.collateral_url()
+        if value == "enforce":
+            shared.assert_library()
+    return f"{MODE_ENV}={value}"
 
 
 # Set while a health call on a RedPill row runs (redpill_tee). SERVER_PROBE: the background health probe, whose
@@ -148,11 +200,17 @@ def _passes_as_probe(enforce: bool) -> bool:
     kind = PROBE.get()
     return kind == SERVER_PROBE or (kind == CALLER_PROBE and not enforce)
 
-# Outcomes: one counter each. Only the first is a pass; it names what was not verified.
-VERIFIED: Final = "receipt_verified_quote_unverified"
+# Outcomes: one counter each. Only the first is a pass; it names what was not checked.
+PASSED: Final = "receipt_and_quote_verified_workload_unchecked"
+QUOTE_UNCHECKED: Final = "quote_unchecked"  # the quote could not be checked
+QUOTE_INVALID: Final = "quote_invalid"
+QUOTE_TCB_REFUSED: Final = "quote_tcb_refused"
 NOT_APPLICABLE: Final = "not_applicable_status"  # RedPill answered an error status: no receipt is expected
 OUTCOMES: Final = (
-    VERIFIED,
+    PASSED,
+    QUOTE_UNCHECKED,
+    QUOTE_INVALID,
+    QUOTE_TCB_REFUSED,
     NOT_APPLICABLE,
     "not_covered",  # a request the transport cannot capture (sync client, an endpoint without receipts)
     "unexpected_status",  # a success status other than 200, or a redirect: no receipt is checked for it
@@ -176,7 +234,10 @@ OUTCOMES: Final = (
     "verifier_backlog",
     "verifier_error",
 )
-QUOTE_NOT_VERIFIED: Final = "receipt and keyset binding checked; TDX quote signature and measurements not verified"
+# What a check of the gateway's quote found, and the outcome it gives a request whose receipt passed.
+QUOTE_VERIFIED: Final = "quote_verified_workload_unchecked"
+_REQUEST_OUTCOMES: Final = {QUOTE_VERIFIED: PASSED, QUOTE_UNCHECKED: QUOTE_UNCHECKED,
+                            QUOTE_INVALID: QUOTE_INVALID, QUOTE_TCB_REFUSED: QUOTE_TCB_REFUSED}
 
 _log: Final = logging.getLogger("kubetee.redpill_receipts")
 RECEIPT_PATH: Final = "/v1/aci/receipts/"
@@ -245,13 +306,39 @@ def record(model: str | None, outcome: str, reason: str) -> None:
             _prometheus.labels(model=label, outcome=outcome).inc()
         except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
             pass
-    level = logging.INFO if outcome in (VERIFIED, NOT_APPLICABLE) else logging.WARNING
+    level = logging.INFO if outcome in (PASSED, NOT_APPLICABLE) else logging.WARNING
     _log.log(level, "redpill receipt: model=%s outcome=%s reason=%s mode=%s",
              label, outcome, reason, _MODE)
 
 
 def outcome_counts() -> dict[str, int]:
     return dict(_counts)
+
+
+def _quote_counter() -> Any:
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PromCounter
+    except ImportError:
+        return None
+    name = "kubetee_redpill_gateway_quote_checks"
+    existing = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{name}_total")
+    if existing is not None:
+        return existing
+    return PromCounter(name, "Checks of the TDX quote in RedPill's gateway attestation, by outcome.", ("outcome",))
+
+
+_prometheus_quote: Final = _quote_counter()
+
+
+def _record_quote(check: QuoteCheck) -> None:
+    if _prometheus_quote is not None:
+        try:
+            _prometheus_quote.labels(outcome=check.outcome).inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+    level = logging.INFO if check.outcome == QUOTE_VERIFIED else logging.WARNING
+    _log.log(level, "redpill gateway quote: outcome=%s reason=%s mode=%s", check.outcome, check.reason, _MODE)
 
 
 # --- strict JSON and RFC 8785 ---------------------------------------------------------------------------------
@@ -341,6 +428,17 @@ def sha256_hex(data: bytes) -> str:
 # --- gateway attestation --------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class QuoteCheck:
+    """What checking the gateway's quote found: a key of ``_REQUEST_OUTCOMES`` and fixed or library text."""
+
+    outcome: str
+    reason: str
+
+
+NOT_YET_CHECKED: Final = QuoteCheck(QUOTE_UNCHECKED, "the TDX quote was not checked")
+
+
+@dataclass(frozen=True)
 class GatewayAttestation:
     keyset_digest: str
     receipt_keys: dict[str, bytes]  # key_id -> raw Ed25519 public key
@@ -348,12 +446,24 @@ class GatewayAttestation:
     not_after: int
     attested_at: float
     valid_until: float
-    quote_verified: bool = False  # TDX quote signature, collateral and measurements: not checked here
+    raw_quote: bytes = field(default=b"", repr=False)
+    report_data: bytes = b""  # what the quote's REPORTDATA must be
+    quote: QuoteCheck = NOT_YET_CHECKED
+    quote_checked_at: float = 0.0  # when the check that found ``quote`` ended
     first_attested_at: float | None = None  # earliest fresh attestation of this keyset by this cache
 
     @property
     def current_since(self) -> float:
         return self.attested_at if self.first_attested_at is None else self.first_attested_at
+
+    def quote_retry_due(self, now: float) -> bool:
+        """The quote did not verify, and long enough ago to try again.
+
+        Counted from the end of the check: a collateral fetch that failed during it is then past its own retry pause
+        (``COLLATERAL_RETRY_S``), so every new attestation also asks for the collateral again.
+        """
+        return (self.quote.outcome != QUOTE_VERIFIED
+                and now - max(self.attested_at, self.quote_checked_at) >= QUOTE_RETRY_AFTER)
 
 
 
@@ -366,7 +476,7 @@ def report_data(keyset_digest: str, nonce_hex: str) -> bytes:
 
 
 def quote_report_data(quote_hex: str) -> bytes:
-    """REPORTDATA read from a TDX v4 quote's TD report body. The quote's signature is not checked."""
+    """REPORTDATA read from a TDX v4 quote's TD report body. The quote's signature is not checked here."""
     try:
         raw = bytes.fromhex(quote_hex)
     except (TypeError, ValueError) as error:
@@ -388,7 +498,10 @@ def _hex_field(value: object, size: int, what: str) -> bytes:
 
 
 def verify_attestation(body: bytes, nonce_hex: str, now: float) -> GatewayAttestation:
-    """The keyset the quote's REPORTDATA binds to our nonce, and the TLS keys it lists for ``HOST``."""
+    """The keyset the quote's REPORTDATA binds to our nonce, and the TLS keys it lists for ``HOST``.
+
+    Bytes only: ``check_quote`` verifies the quote and compares its REPORTDATA again.
+    """
     if not HEX64.fullmatch(nonce_hex):
         raise Rejected("attestation_failed", "nonce is not 32 hex bytes")
     try:
@@ -435,7 +548,46 @@ def verify_attestation(body: bytes, nonce_hex: str, now: float) -> GatewayAttest
     return GatewayAttestation(
         keyset_digest=digest, receipt_keys=receipt_keys, tls_spki_sha256=tls, not_after=not_after,
         attested_at=now, valid_until=min(now + GATEWAY_TTL, float(not_after)),
+        raw_quote=bytes.fromhex(evidence["quote"]), report_data=expected,
     )
+
+
+# How a refusal of kubetee_tdx_quote counts here. The two collateral outcomes say nothing about the quote; an
+# outcome not listed is a refusal of the quote.
+_SHARED_OUTCOMES: Final = {
+    "tcb_policy": QUOTE_TCB_REFUSED, "collateral_unavailable": QUOTE_UNCHECKED, "collateral_expired": QUOTE_UNCHECKED,
+}
+_collateral: Any = None
+
+
+def _own_collateral(shared: Any) -> Any:
+    """A collateral cache only RedPill's quotes use, apart from the one KubeTEE's own backends are verified with."""
+    global _collateral
+    if _collateral is None:
+        _collateral = shared.CollateralCache()
+    return _collateral
+
+
+async def check_quote(raw_quote: bytes, expected: bytes, now: float, collateral: Any = None) -> QuoteCheck:
+    """Verify the gateway's quote and that the verified quote carries ``expected``. Raises only on cancellation."""
+    try:
+        import kubetee_tdx_quote as shared
+        await asyncio.to_thread(shared.library)  # its first import loads a compiled extension from disk
+        policy = tcb_policy()
+    except ImportError:
+        return QuoteCheck(QUOTE_UNCHECKED, "the TDX quote library is not installed")
+    except Exception as error:  # noqa: BLE001 -- a policy that does not parse (refused at start) or a broken library
+        return QuoteCheck(QUOTE_UNCHECKED, f"quote check not possible ({type(error).__name__})")
+    try:
+        verified = await shared.verify(raw_quote, now, policy, collateral or _own_collateral(shared))
+    except shared.QuoteRejected as refused:
+        return QuoteCheck(_SHARED_OUTCOMES.get(refused.outcome, QUOTE_INVALID), f"{refused.outcome}: {refused.reason}")
+    except Exception as error:  # noqa: BLE001 -- not a verdict on the quote
+        return QuoteCheck(QUOTE_UNCHECKED, f"quote check failed ({type(error).__name__})")
+    if verified.report_data != expected:
+        return QuoteCheck(QUOTE_INVALID, "REPORTDATA of the verified quote does not bind the keyset and nonce")
+    return QuoteCheck(QUOTE_VERIFIED, f"TCB {verified.tcb_status}, evaluation {verified.tcb_evaluation_data_number}, "
+                                      f"{len(verified.advisory_ids)} advisories; workload identity not checked")
 
 
 # --- receipt --------------------------------------------------------------------------------------------------
@@ -743,8 +895,10 @@ class AttestationCache:
     """One verified gateway attestation, reused until ``valid_until``; a failure is retried after a pause."""
 
     def __init__(self, fetch: Callable[[str], Awaitable[bytes]] = fetch_attestation,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 quote_check: Callable[[bytes, bytes, float], Awaitable[QuoteCheck]] | None = None) -> None:
         self._fetch = fetch
+        self._quote_check = quote_check
         self._clock = clock
         self._value: GatewayAttestation | None = None
         self._failure: Rejected | None = None
@@ -774,6 +928,11 @@ class AttestationCache:
                 # once per UNKNOWN_KEYSET_REFRESH seconds); a fresh attestation of that keyset replaces the kept one.
                 current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
                 earlier = self._retained(named)
+            elif named != current.keyset_digest and earlier is not None and earlier.quote_retry_due(self._clock()):
+                # Its quote did not verify. RedPill may answer with this keyset again (replicas) or no longer have it
+                # (a rotation); the pause holds the attempts to one a minute either way.
+                current = await self.get(refresh_older_than=QUOTE_RETRY_AFTER)
+                earlier = self._retained(named)
         except Rejected:
             # The refresh failed (counted in get). A keyset we attested earlier still covers a request sent while it
             # was current: verify_receipt holds it to valid_until and not_after, as on the success path.
@@ -795,7 +954,7 @@ class AttestationCache:
             self._lock = asyncio.Lock()
         async with self._lock:
             now = self._clock()
-            if self._value is not None and now < self._value.valid_until and (
+            if self._value is not None and now < self._value.valid_until and not self._value.quote_retry_due(now) and (
                     refresh_older_than is None or now - self._value.attested_at < refresh_older_than):
                 return self._value
             if self._failure is not None and now < self._retry_at:
@@ -807,6 +966,9 @@ class AttestationCache:
                 self._value, self._failure, self._retry_at = None, rejected, now + ATTESTATION_RETRY_AFTER
                 _refresh_failed()
                 raise
+            check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
+            _record_quote(check)
+            value = replace(value, quote=check, quote_checked_at=self._clock())
             previous = self._attested.get(value.keyset_digest)
             if previous is not None and now < _kept_until(previous):
                 value = replace(value, first_attested_at=previous.current_since)
@@ -928,7 +1090,7 @@ async def verify_capture(capture: Capture, api_key: str, attestations: Attestati
         return rejected.outcome, rejected.reason
     except Exception as error:  # noqa: BLE001 -- observe mode never lets the verifier reach the request
         return "verifier_error", type(error).__name__
-    return VERIFIED, QUOTE_NOT_VERIFIED
+    return _REQUEST_OUTCOMES[gateway.quote.outcome], gateway.quote.reason
 
 
 # --- background verification (observe) -----------------------------------------------------------------------
@@ -1171,7 +1333,7 @@ class EnforcedStream(httpx.AsyncByteStream):
         outcome, reason = await self._verify(self._capture)
         self._recorded = True
         record(self._capture.model, outcome, reason)
-        if outcome != VERIFIED:
+        if outcome != PASSED:
             raise ReceiptVerificationFailed("upstream receipt verification failed")
         for event in held:
             yield event
@@ -1286,7 +1448,7 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             await response.aclose()
         outcome, reason = await self._verify(capture)
         record(capture.model, outcome, reason)
-        if outcome != VERIFIED:
+        if outcome != PASSED:
             return _refusal(request)
         headers = [(name, value) for name, value in response.headers.multi_items()
                    if name.lower() not in ("content-length", "transfer-encoding")]

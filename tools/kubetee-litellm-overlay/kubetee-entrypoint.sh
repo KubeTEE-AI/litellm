@@ -30,6 +30,15 @@ set -eu
 # The gateway never starts with a config (or environment, or debug flag) that
 # stores or exports request content; the refusal names the setting.
 /app/.venv/bin/python -m kubetee_privacy "$@"
+# Client-to-gateway encryption (kubetee_client_e2ee). With KUBETEE_CLIENT_E2EE=on
+# this container makes its own X25519 key here, in guest memory beside the TLS
+# key, before anything imports the proxy; a value other than on or off stops
+# the start, and so does a key file whose directory is not on a memory file
+# system (tmpfs): the pod mounts the TLS directory as a memory volume, and the
+# key must never reach a disk. Unset or off: no key, no middleware.
+if [ -n "${KUBETEE_CLIENT_E2EE+set}" ]; then
+  /app/.venv/bin/python -m kubetee_client_e2ee
+fi
 # A malformed per-backend MRCONFIGID map stops the start here: the gateway
 # never serves with a backend gate it could not read.
 if [ -n "${KUBETEE_BACKEND_ACCEPTED_MRCONFIGIDS+set}" ]; then
@@ -58,8 +67,11 @@ fi
 # with its list of report routes checked on the app, the Antigravity, Codex and
 # Cursor CLI relay routes absent from the app and its API description
 # (kubetee_route_guard), and the guard that keeps a verification stream on its
-# provider (kubetee_attestation).
-/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_chutes_image; kubetee_chutes_image.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app); import kubetee_route_guard; kubetee_route_guard.assert_installed(_app); import kubetee_attestation; kubetee_attestation.assert_installed()'
+# provider (kubetee_attestation), and client-to-gateway encryption
+# (kubetee_client_e2ee): absent unless KUBETEE_CLIENT_E2EE=on, and then inside
+# btauth/1 and the error text middleware, with its key readable from a memory
+# file system and its wire self-test passing.
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_chutes_image; kubetee_chutes_image.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app); import kubetee_route_guard; kubetee_route_guard.assert_installed(_app); import kubetee_attestation; kubetee_attestation.assert_installed(); import kubetee_client_e2ee; print("kubetee:", kubetee_client_e2ee.assert_installed(_app))'
 # An unreadable KUBETEE_REDPILL_RECEIPTS (off|observe|enforce, default observe),
 # or the removed KUBETEE_REDPILL_RECEIPTS_ENFORCE, stops the start here.
 /app/.venv/bin/python -c 'import kubetee_redpill_receipts; print("kubetee:", kubetee_redpill_receipts.assert_from_env())'

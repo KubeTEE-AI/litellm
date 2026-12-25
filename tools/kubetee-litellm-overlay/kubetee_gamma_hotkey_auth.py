@@ -115,6 +115,8 @@ PUBLIC_HUBS: Mapping[str, str] = {
 _PRICING_TTL_SECONDS = 60.0
 _CORS_HEADERS = {"access-control-allow-origin": "*"}
 _MAPPED_STATUSES = frozenset({401, 402})
+# Scope key under which a btauth/1 request carries ``_native_response_send`` (kubetee_client_e2ee.BTAUTH_MAPPER).
+NATIVE_RESPONSE_SCOPE_KEY = "kubetee.btauth.native_response_send"
 _MAX_MAPPED_ERROR_BYTES = 64 * 1024
 _BUDGET_TEXT = re.compile(r"Budget has been exceeded!|^ExceededBudget:|exceeded budget for model=")
 # LiteLLM's own refusal of the injected key: auth_error (blocked team or key, generic) or, in 1.110.2,
@@ -595,7 +597,13 @@ class GammaHotkeyMiddleware:
             and not pair[0].startswith(_BT_HEADER_PREFIX)
         ]
         native_headers.append((b"authorization", f"Bearer {secret}".encode("ascii")))
-        await self.app({**scope, "headers": native_headers}, authenticated.receive, _native_response_send(send))
+        # The mapping of native refusals is also left on the scope: a layer further in that encrypts
+        # the answer (kubetee_client_e2ee) applies it to the plaintext, where it can still be read.
+        await self.app(
+            {**scope, "headers": native_headers, NATIVE_RESPONSE_SCOPE_KEY: _native_response_send},
+            authenticated.receive,
+            _native_response_send(send),
+        )
 
     async def _forward_key_admin(self, action: str, hotkey: str, body: bytes, scope: Scope, send: Send) -> None:
         request_id = str(uuid.uuid4())

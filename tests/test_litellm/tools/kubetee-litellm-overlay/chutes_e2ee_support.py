@@ -343,6 +343,11 @@ EVENTS = [
 ]
 
 
+def issued_nonce() -> str:
+    """A nonce in the shape the deployed API issues: 41 characters, one of them a dot."""
+    return f"{secrets.token_urlsafe(24)}.{secrets.token_hex(4)}"
+
+
 class FakeChutes:
     """llm.chutes.ai and api.chutes.ai: the model list, discovery with nonces, the relay, and evidence."""
 
@@ -353,7 +358,7 @@ class FakeChutes:
         self.nonces: dict[str, str] = {}  # issued and unused: nonce -> instance id
         self.used: list[str] = []
         self.calls = {"models": 0, "discovery": 0, "invoke": 0, "evidence": 0, "plain": 0, "measurements": 0,
-                      "digests": 0, "chute_evidence": 0}
+                      "digests": 0, "instance_evidence": 0}
         self.requests: list[httpx.Request] = []
         self.opened: list[dict[str, Any]] = []  # the plaintext each invoke decrypted to
         self.invoked: list[str] = []  # the instance each invoke named
@@ -373,9 +378,11 @@ class FakeChutes:
         self.stream_failure: Exception | None = None
         self.evidence_status: int | tuple[int, dict[str, str]] = 200
         self.evidence_rows: dict[str, dict[str, Any]] = {}  # instance id -> EvidenceSigner.row keyword changes
-        self.evidence_missing: set[str] = set()
+        self.evidence_missing: set[str] = set()  # left out of the answer without a word
+        self.evidence_failed: set[str] = set()  # listed under failed_instance_ids, without a row
+        self.evidence_excluded: set[str] = set()  # listed under excluded_instance_ids, without a row
+        self.evidence_labels: dict[str, Any] = {}  # instance id -> the instance_id its row shows
         self.evidence_nonces: list[str] = []
-        self.evidence_asked: list[str] = []  # the instance each evidence request named
         self.evidence_gate: Any = None  # an asyncio.Event the evidence route waits for
         self.config_ids = {instance.instance_id: f"launch-config-{index}" for index, instance in enumerate(self.instances)}
         self.chute_version: str | None = CHUTE_VERSION
@@ -404,8 +411,8 @@ class FakeChutes:
             return self._discovery(request)
         if request.method == "POST" and path == "/e2e/invoke":
             return await self._invoke(request)
-        if request.method == "GET" and path.startswith("/instances/") and path.endswith("/evidence"):
-            return await self._evidence(request, path.split("/")[2])
+        if request.method == "GET" and path == f"/chutes/{CHUTE_ID}/evidence":
+            return await self._evidence(request)
         if request.method == "GET" and path == "/servers/tdx/measurements":
             self.calls["measurements"] += 1
             assert "authorization" not in request.headers, "the measurement list is public: no key is sent"
@@ -418,8 +425,8 @@ class FakeChutes:
             if self.digests_status != 200:
                 return self._json(request, {"detail": "Too many requests"}, self.digests_status)
             return self._json(request, digest_page(self.published_digests))
-        if path.endswith("/evidence"):
-            self.calls["chute_evidence"] += 1  # the whole chute's evidence is never asked for
+        if path.startswith("/instances/") and path.endswith("/evidence"):
+            self.calls["instance_evidence"] += 1  # needs an account key with the admin flag; never asked for
         return self._json(request, {"detail": "Not found"}, 404)
 
     @staticmethod
@@ -445,7 +452,7 @@ class FakeChutes:
             return self._json(request, {"detail": "Too many requests"}, status, headers)
         listed = []
         for instance in (self.discovery_sample or self.instances)[:5]:
-            nonces = [secrets.token_urlsafe(24) for _ in range(10)]
+            nonces = [issued_nonce() for _ in range(10)]
             self.nonces.update({nonce: instance.instance_id for nonce in nonces})
             listed.append({"instance_id": instance.instance_id, "e2e_pubkey": instance.e2e_pubkey, "nonces": nonces,
                            "config_id": self.config_ids.get(instance.instance_id), "version": self.chute_version})
@@ -490,12 +497,11 @@ class FakeChutes:
     def workload_of(self, instance_id: str) -> dict[str, str]:
         return {"image_digest": IMAGE_DIGEST, "chute_id": CHUTE_ID, "config_id": self.config_ids[instance_id]}
 
-    async def _evidence(self, request: httpx.Request, instance_id: str) -> httpx.Response:
-        """GET /instances/{instance_id}/evidence: one row, for one instance, with the caller's key."""
+    async def _evidence(self, request: httpx.Request) -> httpx.Response:
+        """GET /chutes/{chute_id}/evidence: a row for every instance, over one nonce. Public: no key is sent."""
         self.calls["evidence"] += 1
-        assert request.headers["authorization"] == f"Bearer {API_KEY}", "the single-instance route takes the row's key"
-        assert "include_amd" not in request.url.params
-        self.evidence_asked.append(instance_id)
+        assert "authorization" not in request.headers, "the chute's evidence is public: no key is sent"
+        assert set(request.url.params) == {"nonce", "include_amd"} and request.url.params["include_amd"] == "false"
         if self.evidence_gate is not None:
             await self.evidence_gate.wait()
         if self.evidence_status != 200:
@@ -503,14 +509,19 @@ class FakeChutes:
             return self._json(request, {"detail": "Too many requests"}, status, headers)
         nonce = request.url.params["nonce"]
         self.evidence_nonces.append(nonce)
-        if instance_id in self.evidence_missing or all(item.instance_id != instance_id for item in self.instances):
-            return self._json(request, {"detail": "Instance not found"}, 404)
-        instance = self.by_id(instance_id)
-        changes = dict(self.evidence_rows.get(instance_id, {}))
-        if self.vm_16:
-            changes = {"registers": REGISTERS_16, "workload": self.workload_of(instance_id), **changes}
-        # "e2e_pubkey": the key the instance's quote binds, where it is not the one discovery names.
-        return self._json(request, self.signer.row(instance_id, nonce, changes.pop("e2e_pubkey", instance.e2e_pubkey), **changes))
+        rows = []
+        for instance in reversed(self.instances):  # not in the order discovery lists them
+            instance_id = instance.instance_id
+            if instance_id in self.evidence_missing | self.evidence_failed | self.evidence_excluded:
+                continue
+            changes = dict(self.evidence_rows.get(instance_id, {}))
+            if self.vm_16:
+                changes = {"registers": REGISTERS_16, "workload": self.workload_of(instance_id), **changes}
+            # "e2e_pubkey": the key the instance's quote binds, where it is not the one discovery names.
+            rows.append(self.signer.row(self.evidence_labels.get(instance_id, instance_id), nonce,
+                                        changes.pop("e2e_pubkey", instance.e2e_pubkey), **changes))
+        return self._json(request, {"evidence": rows, "failed_instance_ids": sorted(self.evidence_failed),
+                                    "excluded_instance_ids": sorted(self.evidence_excluded)})
 
 
 class Clock:
