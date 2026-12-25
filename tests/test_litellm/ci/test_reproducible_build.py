@@ -199,7 +199,7 @@ class DockerfileTests(unittest.TestCase):
         self.assertEqual(users, {"litellm"})
 
     def test_requirements_pin_every_wheel_by_hash(self) -> None:
-        for name in ("gamma_hotkey_sdk", "backend_pin", "pypdf_pin"):
+        for name in ("gamma_hotkey_sdk", "backend_pin", "release_pin", "pypdf_pin"):
             with self.subTest(name):
                 self._assert_every_wheel_is_pinned_by_hash(_OVERLAY / name / "requirements.txt")
 

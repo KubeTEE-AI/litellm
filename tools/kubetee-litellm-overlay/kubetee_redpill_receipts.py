@@ -28,12 +28,11 @@ What it checks, per request on a RedPill row (chat completions, completions, emb
 
 What it does NOT check, and says so in every recorded outcome:
 
-- Which workload the quote is from. After the quote, the rest of the evidence is checked against it
-  (``kubetee_redpill_evidence``: event log, compose file, app id, OS image, KMS custody of the receipt key), but
-  what it names is compared with no value RedPill published, nor with the on-chain compose allow-list. Consistent
-  evidence proves that the keyset was attested by a genuine TDX guest that runs what the evidence describes, not
-  that this is RedPill's gateway: whoever can run a TDX guest can produce such evidence for their own code. The
-  success outcome therefore ends in ``workload_not_compared``.
+- Whether the released code is good. After the quote, the rest of the evidence is checked against it
+  (``kubetee_redpill_evidence``: event log, compose file, app id, OS image, KMS custody of the receipt key), and what
+  it names is compared with the release RedPill signed for that compose file (``kubetee_redpill_release``: a lookup
+  at ``api.github.com``, once per new compose hash). A match says that RedPill's release workflow vouches for exactly
+  these measurements, not that anyone reviewed them; the on-chain compose allow-list is not read.
 - The model machine behind RedPill. Its evidence and what it proves are RedPill's gateway's statement
   (``upstream.verified``), not re-verified here. Only the integrity of the record is checked, apart from the
   request: the receipt signs a ``session_id``, which is the SHA-256 of the JCS form of the session record. After a
@@ -45,8 +44,14 @@ What it does NOT check, and says so in every recorded outcome:
 
 What the checks of the attestation add to the outcome of a request whose receipt passed every check of point 2:
 
-- ``receipt_and_quote_verified_evidence_consistent_workload_not_compared``: the quote verified and the evidence
-  agrees with it and with itself. The only outcome enforce lets through.
+- ``receipt_and_quote_verified_workload_matches_signed_release``: the quote verified, the evidence agrees with it and
+  with itself, and one release RedPill signed has every compared value.
+- ``receipt_and_quote_verified_workload_matches_signed_release_identity_changed``: the same, for a release whose app
+  id, KMS root or OS image is not that of the last accepted one. Enforce lets these two through and nothing else.
+- ``workload_differs_from_signed_release``: the compose file is a released one, another value is not that release's.
+- ``workload_has_no_signed_release``: RedPill's release workflow signed nothing for the running compose file.
+- ``receipt_and_quote_verified_evidence_consistent_workload_not_compared``: the comparison could not be made: GitHub
+  not reachable, or a Sigstore key this image does not know. It says nothing about the workload.
 - ``evidence_contradictory``: the quote verified, but parts of the evidence cannot both be true.
 - ``evidence_unchecked``: the quote verified, but the evidence is incomplete, has a form this module does not know,
   or a library is missing. It says nothing about the evidence.
@@ -58,13 +63,17 @@ What the checks of the attestation add to the outcome of a request whose receipt
 ``receipt_verified_quote_unverified``, the pass of the images before the quote check, is retired: this module never
 emits it, so during a rolling update that label still means what it meant.
 
-Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}`` and, once the
-quote verified, ``kubetee_redpill_gateway_evidence_checks_total{outcome}``, with one log line each; the second names
-the app id, compose hash, commit, OS image and KMS root, all public values. An attestation that did not pass both
-is replaced by a new one at the first receipt that needs it ``QUOTE_RETRY_AFTER`` seconds after its checks ended; that
-receipt waits for it. An earlier keyset kept for long streams is retried after the same pause, in a background task no
-request waits for: the receipt that starts it is judged on the result the keyset had. RedPill chooses the keyset it
-answers with, so one it has rotated away from cannot be attested again and keeps that result.
+Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}``, once the quote
+verified ``kubetee_redpill_gateway_evidence_checks_total{outcome}``, and once the evidence was consistent
+``kubetee_redpill_gateway_release_checks_total{outcome}``, with one log line each; the second names the app id, compose
+hash, commit, OS image and KMS root, all public values. An attestation that did not pass all three is replaced by a
+new one at the first receipt that needs it ``QUOTE_RETRY_AFTER`` seconds after its checks ended; that receipt
+waits for it. An earlier keyset kept for long streams is retried after the same pause, in a background task no request
+waits for: the receipt that starts it is judged on the result the keyset had. RedPill chooses the keyset it answers
+with, so one it has rotated away from cannot be attested again and keeps that result.
+``kubetee_redpill_identity_changes_total{value}`` and one WARNING line report an accepted identity change,
+``kubetee_redpill_trust_root_outdated_total`` a check without a verdict because the image is older than Sigstore's
+keys.
 
 Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
 ``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
@@ -86,8 +95,10 @@ enforce, because its answer is returned to the caller.
   held until its receipt verifies; a failure becomes a 502 with ``x-should-retry: false`` and a fixed body. A
   stream passes its content events at once but withholds the first event that carries a non-null ``usage``, every
   event after it, and ``[DONE]`` until the receipt verifies; a failure ends the stream with an error instead.
-  Every outcome of a 200 answer other than the success outcome above refuses, also a quote or evidence that could
-  not be checked: fail closed. Collateral already in memory carries a running gateway through an outage
+  Once the current attestation is known not to pass, the request is refused before it is sent, so no stream starts
+  on a gateway whose answer would be refused; a new attestation that passes ends that.
+  Every outcome of a 200 answer other than the two success outcomes above refuses, also a quote, evidence or release
+  that could not be checked: fail closed. Collateral already in memory carries a running gateway through an outage
   of its source for up to 7 days (never past Intel's own validity); a gateway that starts during the outage has
   none and refuses every RedPill answer until the source is back. Letting those answers through instead would let
   anyone who can block the collateral source switch the quote check off.
@@ -124,7 +135,7 @@ MAX_STREAM_SECONDS: Final = 3_600  # the RedPill rows' timeout: the longest a re
 SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
 ATTESTATION_RETRY_AFTER: Final = 30  # a failed attestation fetch is not retried for this long
 RECEIPT_FETCH_DELAYS: Final = (0.0, 0.25, 1.0)  # a receipt can lag the last byte by a moment
-QUOTE_RETRY_AFTER: Final = 60  # an attestation whose quote or evidence did not pass is replaced this long after the check
+QUOTE_RETRY_AFTER: Final = 60  # an attestation that did not pass all its checks is replaced this long after them
 FETCH_TIMEOUT: Final = httpx.Timeout(10.0)
 MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
@@ -192,7 +203,8 @@ def tcb_policy() -> Any:
 def assert_from_env() -> str:
     """Raise unless the settings are readable; run by kubetee-entrypoint.sh before LiteLLM starts.
 
-    Enforce also needs the pinned quote and key custody libraries: without them every answer would be refused.
+    Enforce also needs the pinned quote, key custody and release signature libraries and the Sigstore trust root:
+    without them every answer would be refused.
     """
     if os.environ.get(REMOVED_ENV) is not None:
         raise RuntimeError(f"{REMOVED_ENV} was replaced by {MODE_ENV}=off|observe|enforce; unset it")
@@ -205,6 +217,8 @@ def assert_from_env() -> str:
             shared.assert_library()
             import kubetee_redpill_evidence
             kubetee_redpill_evidence.assert_library()
+            import kubetee_redpill_release
+            kubetee_redpill_release.assert_library()
     return f"{MODE_ENV}={value}"
 
 
@@ -226,8 +240,13 @@ SESSION_MATCHES: Final = "session_record_matches"
 SESSION_MISMATCH: Final = "session_record_mismatch"
 SESSION_UNCHECKED: Final = "session_record_unchecked"
 
-# Outcomes: one counter each. Only the first is a pass; it names what was not checked.
-PASSED: Final = "receipt_and_quote_verified_evidence_consistent_workload_not_compared"
+# Outcomes: one counter each. Only the first two are a pass.
+PASSED: Final = "receipt_and_quote_verified_workload_matches_signed_release"
+PASSED_NEW_IDENTITY: Final = "receipt_and_quote_verified_workload_matches_signed_release_identity_changed"
+PASSES: Final = (PASSED, PASSED_NEW_IDENTITY)
+WORKLOAD_NOT_COMPARED: Final = "receipt_and_quote_verified_evidence_consistent_workload_not_compared"
+WORKLOAD_DIFFERS: Final = "workload_differs_from_signed_release"
+WORKLOAD_UNSIGNED: Final = "workload_has_no_signed_release"
 QUOTE_UNCHECKED: Final = "quote_unchecked"  # the quote could not be checked
 QUOTE_INVALID: Final = "quote_invalid"
 QUOTE_TCB_REFUSED: Final = "quote_tcb_refused"
@@ -236,6 +255,10 @@ EVIDENCE_UNCHECKED: Final = "evidence_unchecked"  # the quote verified; its evid
 NOT_APPLICABLE: Final = "not_applicable_status"  # RedPill answered an error status: no receipt is expected
 OUTCOMES: Final = (
     PASSED,
+    PASSED_NEW_IDENTITY,
+    WORKLOAD_NOT_COMPARED,
+    WORKLOAD_DIFFERS,
+    WORKLOAD_UNSIGNED,
     QUOTE_UNCHECKED,
     QUOTE_INVALID,
     QUOTE_TCB_REFUSED,
@@ -264,11 +287,17 @@ OUTCOMES: Final = (
     "verifier_backlog",
     "verifier_error",
 )
-# What a check of the gateway's quote, then of its evidence, found, and the outcome each gives a request whose receipt
-# passed. The evidence is checked only under a verified quote.
+# What a check of the gateway's quote, then of its evidence, then of the release it runs, found, and the outcome each
+# gives a request whose receipt passed. Each is checked only when the one before it passed.
 QUOTE_VERIFIED: Final = "quote_verified_workload_unchecked"
-EVIDENCE_CONSISTENT: Final = "evidence_consistent_workload_not_compared"
-_REQUEST_OUTCOMES: Final = {EVIDENCE_CONSISTENT: PASSED, EVIDENCE_CONTRADICTORY: EVIDENCE_CONTRADICTORY,
+EVIDENCE_CONSISTENT: Final = "evidence_consistent"
+RELEASE_MATCHES: Final = "workload_matches_signed_release"
+RELEASE_MATCHES_NEW_IDENTITY: Final = "workload_matches_signed_release_identity_changed"
+RELEASE_NOT_COMPARED: Final = "workload_not_compared"
+RELEASE_PASSES: Final = (RELEASE_MATCHES, RELEASE_MATCHES_NEW_IDENTITY)
+_REQUEST_OUTCOMES: Final = {RELEASE_MATCHES: PASSED, RELEASE_MATCHES_NEW_IDENTITY: PASSED_NEW_IDENTITY,
+                            RELEASE_NOT_COMPARED: WORKLOAD_NOT_COMPARED, WORKLOAD_DIFFERS: WORKLOAD_DIFFERS,
+                            WORKLOAD_UNSIGNED: WORKLOAD_UNSIGNED, EVIDENCE_CONTRADICTORY: EVIDENCE_CONTRADICTORY,
                             EVIDENCE_UNCHECKED: EVIDENCE_UNCHECKED, QUOTE_UNCHECKED: QUOTE_UNCHECKED,
                             QUOTE_INVALID: QUOTE_INVALID, QUOTE_TCB_REFUSED: QUOTE_TCB_REFUSED}
 
@@ -339,7 +368,7 @@ def record(model: str | None, outcome: str, reason: str) -> None:
             _prometheus.labels(model=label, outcome=outcome).inc()
         except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
             pass
-    level = logging.INFO if outcome in (PASSED, NOT_APPLICABLE) else logging.WARNING
+    level = logging.INFO if outcome in (*PASSES, NOT_APPLICABLE) else logging.WARNING
     _log.log(level, "redpill receipt: model=%s outcome=%s reason=%s mode=%s",
              label, outcome, reason, _MODE)
 
@@ -364,17 +393,20 @@ _prometheus_quote: Final = _check_counter(
     "kubetee_redpill_gateway_quote_checks", "Checks of the TDX quote in RedPill's gateway attestation, by outcome.")
 _prometheus_evidence: Final = _check_counter(
     "kubetee_redpill_gateway_evidence_checks", "Checks of the evidence in RedPill's gateway attestation, by outcome.")
+_prometheus_release: Final = _check_counter(
+    "kubetee_redpill_gateway_release_checks", "Comparisons of RedPill's gateway with its signed release, by outcome.")
 _prometheus_session: Final = _check_counter(
     "kubetee_redpill_session_record_checks", "Checks of the session records RedPill's receipts name, by outcome.")
 
 
-def _record_check(what: str, counter: Any, check: QuoteCheck | EvidenceCheck | SessionCheck, good: str) -> None:
+def _record_check(what: str, counter: Any, check: QuoteCheck | EvidenceCheck | ReleaseCheck | SessionCheck,
+                  *good: str) -> None:
     if counter is not None:
         try:
             counter.labels(outcome=check.outcome).inc()
         except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
             pass
-    level = logging.INFO if check.outcome == good else logging.WARNING
+    level = logging.INFO if check.outcome in good else logging.WARNING
     _log.log(level, "redpill %s: outcome=%s reason=%s mode=%s", what, check.outcome, check.reason, _MODE)
 
 
@@ -393,9 +425,17 @@ def _no_constant(_: str) -> Any:
     raise ValueError("NaN or Infinity")
 
 
+def _loads(body: str | bytes, **hooks: Any) -> Any:
+    """``json.loads``, where nesting too deep to parse is malformed input (``ValueError``) like any other."""
+    try:
+        return json.loads(body, **hooks)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+
+
 def parse_json(body: bytes) -> Any:
     """Strict JSON: UTF-8, no duplicate members, no NaN/Infinity."""
-    return json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    return _loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
 
 
 _MAX_SAFE_INTEGER: Final = (1 << 53) - 1
@@ -454,7 +494,10 @@ def _jcs(value: Any, out: list[str]) -> None:
 def jcs(value: Any) -> bytes:
     """RFC 8785 canonical JSON of a parsed document (integers only)."""
     out: list[str] = []
-    _jcs(value, out)
+    try:
+        _jcs(value, out)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
     return "".join(out).encode("utf-8")  # a lone surrogate raises: not valid JSON text either
 
 
@@ -479,6 +522,15 @@ class EvidenceCheck:
 
     outcome: str
     reason: str
+    workload: Any = field(default=None, repr=False, compare=False)  # kubetee_redpill_evidence.Workload, if consistent
+
+
+@dataclass(frozen=True)
+class ReleaseCheck:
+    """What comparing the workload with RedPill's signed release found: an outcome above and public values."""
+
+    outcome: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -491,6 +543,7 @@ class SessionCheck:
 
 NOT_YET_CHECKED: Final = QuoteCheck(QUOTE_UNCHECKED, "the TDX quote was not checked")
 EVIDENCE_NOT_YET_CHECKED: Final = EvidenceCheck(EVIDENCE_UNCHECKED, "the evidence was not checked")
+RELEASE_NOT_YET_CHECKED: Final = ReleaseCheck(RELEASE_NOT_COMPARED, "the workload was not compared")
 
 
 @dataclass(frozen=True)
@@ -506,13 +559,16 @@ class GatewayAttestation:
     document: dict[str, Any] | None = field(default=None, repr=False, compare=False)  # dropped once it is checked
     quote: QuoteCheck = NOT_YET_CHECKED
     evidence: EvidenceCheck = EVIDENCE_NOT_YET_CHECKED
-    checked_at: float = 0.0  # when the checks that found ``quote`` and ``evidence`` ended
+    release: ReleaseCheck = RELEASE_NOT_YET_CHECKED
+    checked_at: float = 0.0  # when the checks that found the three results above ended
     first_attested_at: float | None = None  # earliest fresh attestation of this keyset by this cache
 
     @property
-    def check(self) -> QuoteCheck | EvidenceCheck:
-        """What decides a request whose receipt passed: the quote, and the evidence once the quote verified."""
-        return self.evidence if self.quote.outcome == QUOTE_VERIFIED else self.quote
+    def check(self) -> QuoteCheck | EvidenceCheck | ReleaseCheck:
+        """What decides a request whose receipt passed: the first of the three checks that did not, or the last."""
+        if self.quote.outcome != QUOTE_VERIFIED:
+            return self.quote
+        return self.release if self.evidence.outcome == EVIDENCE_CONSISTENT else self.evidence
 
     @property
     def current_since(self) -> float:
@@ -524,12 +580,12 @@ class GatewayAttestation:
         return max(self.attested_at, self.checked_at)
 
     def retry_due(self, now: float) -> bool:
-        """The quote or its evidence did not pass, and long enough ago to try again.
+        """The quote, its evidence or the release comparison did not pass, and long enough ago to try again.
 
         Counted from the end of the checks: a collateral fetch that failed during it is then past its own retry pause
         (``COLLATERAL_RETRY_S``), so every new attestation also asks for the collateral again.
         """
-        return self.check.outcome != EVIDENCE_CONSISTENT and now - self.settled_at >= QUOTE_RETRY_AFTER
+        return self.check.outcome not in RELEASE_PASSES and now - self.settled_at >= QUOTE_RETRY_AFTER
 
 
 
@@ -672,7 +728,30 @@ async def check_evidence(document: dict[str, Any] | None, registers: dict[str, s
         return EvidenceCheck(EVIDENCE_UNCHECKED, str(incomplete))
     except Exception as error:  # noqa: BLE001 -- not a verdict on the evidence
         return EvidenceCheck(EVIDENCE_UNCHECKED, f"evidence check failed ({type(error).__name__})")
-    return EvidenceCheck(EVIDENCE_CONSISTENT, f"{found.describe()}; compared with no published value")
+    return EvidenceCheck(EVIDENCE_CONSISTENT, found.describe(), found)
+
+
+_releases: Any = None
+
+
+async def check_release(workload: Any, registers: dict[str, str] | None, tls_keys: frozenset[str]) -> ReleaseCheck:
+    """Compare what consistent evidence names with the release RedPill signed. Raises only on cancellation."""
+    global _releases
+    if workload is None or registers is None:
+        return RELEASE_NOT_YET_CHECKED
+    try:
+        import kubetee_redpill_release as release
+        if _releases is None:
+            _releases = release.Releases(HOST)
+        found = await _releases.check(release.Running(
+            compose_hash=workload.compose_hash, app_id=workload.app_id, commit=workload.commit, images=workload.images,
+            kms_root=workload.kms_root, kms_ca=workload.kms_ca, os_image_hash=workload.os_image_hash,
+            registers=registers, tls_keys=tls_keys))
+    except ImportError:
+        return ReleaseCheck(RELEASE_NOT_COMPARED, "the release module is not installed")
+    except Exception as error:  # noqa: BLE001 -- not a verdict on the workload
+        return ReleaseCheck(RELEASE_NOT_COMPARED, f"release check failed ({type(error).__name__})")
+    return ReleaseCheck(found.outcome, found.reason)
 
 
 # --- receipt --------------------------------------------------------------------------------------------------
@@ -991,9 +1070,11 @@ class AttestationCache:
         self._lock: asyncio.Lock | None = None
         self._retrying = False  # a background retry of an earlier keyset is running
         self._attested: dict[str, GatewayAttestation] = {}  # last attestation per keyset, while a stream may need it
+        self._refused = False  # the last attestation this cache checked did not pass
 
     def clear(self) -> None:
-        self._value, self._failure, self._retry_at, self._retrying = None, None, 0.0, False
+        self._value, self._failure, self._retry_at = None, None, 0.0
+        self._retrying = self._refused = False
         self._attested.clear()
 
     async def for_keyset(self, digest: object) -> GatewayAttestation:
@@ -1015,7 +1096,7 @@ class AttestationCache:
                 current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
                 earlier = self._retained(named)
             elif named != current.keyset_digest and earlier is not None and earlier.retry_due(self._clock()):
-                # Its quote or evidence did not pass. RedPill may answer with this keyset again (replicas) or no longer
+                # It did not pass all its checks. RedPill may answer with this keyset again (replicas) or no longer
                 # have it (a rotation), so an enforced request does not wait for the attempt.
                 self._retry_in_background()
         except Rejected:
@@ -1029,6 +1110,21 @@ class AttestationCache:
         if earlier is not None:
             return earlier
         raise Rejected("keyset_unknown", "receipt names a keyset this gateway has not attested")
+
+    async def known_refusal(self) -> tuple[str, str] | None:
+        """Why the answer to a request sent now would be refused, if that is known already. For enforce.
+
+        While the last checked attestation is one that did not pass, this attests again when that is due: otherwise
+        nothing would, once no request is sent. A gateway not checked yet is not a known refusal.
+        """
+        if not self._refused:
+            return None
+        try:
+            check = (await self.get()).check
+        except Rejected as rejected:
+            return rejected.outcome, rejected.reason
+        outcome = _REQUEST_OUTCOMES[check.outcome]
+        return None if outcome in PASSES else (outcome, check.reason)
 
     def _retry_in_background(self) -> None:
         """One attestation at a time, a pause after the last one ended; its result serves later receipts."""
@@ -1073,19 +1169,27 @@ class AttestationCache:
                 raise self._failure
             nonce = secrets.token_hex(32)
             try:
-                value = verify_attestation(await self._fetch(nonce), nonce, now)
-            except Rejected as rejected:
+                # Up to 0.3 s of Python for a document of MAX_DOCUMENT_BYTES: not on the event loop.
+                value = await asyncio.to_thread(verify_attestation, await self._fetch(nonce), nonce, now)
+            except Exception as error:  # noqa: BLE001 -- also a member of a form verify_attestation does not foresee
+                rejected = error if isinstance(error, Rejected) else Rejected(
+                    "attestation_failed", f"attestation check failed ({type(error).__name__})")
                 # A current attestation that still covers requests is kept: only the refresh failed.
                 self._value, self._failure, self._retry_at = self._usable(), rejected, now + ATTESTATION_RETRY_AFTER
                 _refresh_failed()
-                raise
+                raise rejected from error.__cause__
             check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
             _record_check("gateway quote", _prometheus_quote, check, QUOTE_VERIFIED)
-            evidence = EVIDENCE_NOT_YET_CHECKED
+            evidence, release = EVIDENCE_NOT_YET_CHECKED, RELEASE_NOT_YET_CHECKED
             if check.outcome == QUOTE_VERIFIED:
                 evidence = await check_evidence(value.document, check.registers)
                 _record_check("gateway evidence", _prometheus_evidence, evidence, EVIDENCE_CONSISTENT)
-            value = replace(value, quote=check, evidence=evidence, document=None, checked_at=self._clock())
+            if evidence.outcome == EVIDENCE_CONSISTENT:
+                release = await check_release(evidence.workload, check.registers, value.tls_spki_sha256)
+                _record_check("gateway release", _prometheus_release, release, *RELEASE_PASSES)
+            value = replace(value, quote=check, evidence=evidence, release=release, document=None,
+                            checked_at=self._clock())
+            self._refused = value.check.outcome not in RELEASE_PASSES
             previous = self._attested.get(value.keyset_digest)
             if previous is not None and now < _kept_until(previous):
                 value = replace(value, first_attested_at=previous.current_since)
@@ -1116,7 +1220,7 @@ def check_session(session_id: str, body: bytes) -> SessionCheck:
     try:
         document = parse_json(body)
         named = sha256_hex(jcs(document))
-    except (ValueError, RecursionError):
+    except ValueError:
         return SessionCheck(SESSION_UNCHECKED, "the session record is not JSON this gateway can canonicalize")
     if named != session_id:
         return SessionCheck(SESSION_MISMATCH, "the served record is not the one the receipt names")
@@ -1241,7 +1345,7 @@ def peer_spki_sha256(response: httpx.Response) -> str | None:
 def _request_fields(body: bytes) -> tuple[str | None, bool]:
     """The upstream model and the stream flag; nothing else of the body is kept."""
     try:
-        document = json.loads(body)
+        document = _loads(body)
     except (ValueError, UnicodeDecodeError):
         return None, False
     if not isinstance(document, dict):
@@ -1506,7 +1610,7 @@ def _sse_holds(event: bytes) -> bool:
         if payload == b"[DONE]":
             return True
         try:
-            document = json.loads(payload)
+            document = _loads(payload)
         except (ValueError, UnicodeDecodeError):
             continue
         if isinstance(document, dict) and document.get("usage") is not None:
@@ -1544,7 +1648,7 @@ class EnforcedStream(httpx.AsyncByteStream):
         outcome, reason = await self._verify(self._capture)
         self._recorded = True
         record(self._capture.model, outcome, reason)
-        if outcome != PASSED:
+        if outcome not in PASSES:
             raise ReceiptVerificationFailed("upstream receipt verification failed")
         for event in held:
             yield event
@@ -1565,10 +1669,15 @@ _FAILED_BODY: Final = json.dumps({"error": {
     "type": "upstream_attestation_error", "code": "upstream_receipt_unverified",
 }}).encode()
 
+_NOT_SENT_BODY: Final = json.dumps({"error": {
+    "message": "The upstream provider's attestation could not be verified. The request was not sent to it.",
+    "type": "upstream_attestation_error", "code": "upstream_attestation_unverified",
+}}).encode()
 
-def _refusal(request: httpx.Request) -> httpx.Response:
+
+def _refusal(request: httpx.Request, body: bytes = _FAILED_BODY) -> httpx.Response:
     return httpx.Response(502, headers={"content-type": "application/json", "x-should-retry": "false"},
-                          content=_FAILED_BODY, request=request)
+                          content=body, request=request)
 
 
 def _content_length(response: httpx.Response) -> int | None:
@@ -1596,6 +1705,9 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
     def _verify(self, capture: Capture) -> Awaitable[tuple[str, str]]:
         return verify_capture(capture, self._api_key)
 
+    def _known_refusal(self) -> Awaitable[tuple[str, str] | None]:
+        return ATTESTATIONS.known_refusal()
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if _passes_as_probe(self._enforce):  # a health call: no capture, no receipt fetch, no change
             return await super().handle_async_request(request)
@@ -1607,9 +1719,13 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             return await super().handle_async_request(request)
         body = await request.aread()
         if self._enforce:
+            refusal = await self._known_refusal()
+            if refusal is not None:
+                record(_request_fields(body)[0], refusal[0], f"{refusal[1]}; refused before it was sent")
+                return _refusal(request, _NOT_SENT_BODY)
             try:
                 body = with_aci_verified(body)
-            except (Rejected, ValueError, UnicodeDecodeError):
+            except (Rejected, ValueError, RecursionError):
                 model, _ = _request_fields(body)
                 record(model, "verifier_error", "request body cannot carry provider.aci_verified")
                 return _refusal(request)
@@ -1659,7 +1775,7 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             await response.aclose()
         outcome, reason = await self._verify(capture)
         record(capture.model, outcome, reason)
-        if outcome != PASSED:
+        if outcome not in PASSES:
             return _refusal(request)
         headers = [(name, value) for name, value in response.headers.multi_items()
                    if name.lower() not in ("content-length", "transfer-encoding")]

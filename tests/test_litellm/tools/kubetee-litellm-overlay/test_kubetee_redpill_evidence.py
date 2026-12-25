@@ -12,8 +12,10 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ sys.path.insert(0, str(OVERLAY))
 
 import kubetee_redpill_evidence as evidence  # noqa: E402
 import kubetee_redpill_receipts as receipts  # noqa: E402
+import kubetee_redpill_release as release  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures/redpill_aci"
 META = json.loads((FIXTURES / "exchanges.json").read_text())
@@ -89,7 +92,8 @@ class Gateway:
 
     def __init__(self, canonical: bool = False, config: dict[str, Any] | None = None, two_pass: bool = True) -> None:
         compose = json.dumps({"docker_compose_file": f"- PRIVATE_AI_GATEWAY_REPO_COMMIT={COMMIT}\n"
-                                                     f"- PRIVATE_AI_GATEWAY_SOURCE_SHA256={SOURCE}\n"})
+                                                     f"- PRIVATE_AI_GATEWAY_SOURCE_SHA256={SOURCE}\n"
+                                                     "    image: ghcr.io/example/one@sha256:01\n    image: 'two:2'\n"})
         kernel, initrd, mrtd = b"\x22" * 48, b"\x33" * 48, {"single_pass": b"\x44" * 48, "two_pass": b"\x55" * 48}
         measurement = cbor({"version": 4, "image": {"cmdline": CMDLINE, "kernel_authenticode": kernel,
                                                     "kernel_header_normalized": True, "initrd_sha384": initrd},
@@ -143,7 +147,8 @@ class Gateway:
 
 def expected_workload(gateway: Gateway) -> evidence.Workload:
     return evidence.Workload(app_id=APP_ID, compose_hash=hashlib.sha256(gateway.compose.encode()).hexdigest(),
-                             os_image_hash=gateway.vm_config["os_image_hash"], kms_root=public(ROOT).hex(), commit=COMMIT)
+                             os_image_hash=gateway.vm_config["os_image_hash"], kms_root=public(ROOT).hex(), commit=COMMIT,
+                             kms_ca="30" * 40, images=frozenset({"ghcr.io/example/one@sha256:01", "two:2"}))
 
 
 @pytest.mark.parametrize("options", [
@@ -431,13 +436,61 @@ def test_the_recorded_evidence_with_another_quote_is_a_contradiction():
         evidence.check(attestation, registers)
 
 
+# --- a document made to be slow -----------------------------------------------------------------------------------
+
+PATTERNS = {f"{module.__name__}.{name}": value for module in (evidence, receipts, release)
+            for name, value in {**vars(module), **vars(receipts.EnforcedStream)}.items() if isinstance(value, re.Pattern)}
+
+
+@pytest.mark.parametrize("name", PATTERNS)
+def test_no_pattern_stalls_on_padding(name):
+    """``re`` holds the GIL, so a slow match stops the whole gateway worker, also from another thread.
+
+    Under a pattern whose blanks cross lines, these 60,000 characters take seconds; a linear one needs milliseconds.
+    """
+    pattern = PATTERNS[name]
+    size = 60_000
+    for unit in ("\n", " ", "\t", "\r", "\r\n", " \n", "image:", "image:\n", "image: ", "data: [DONE]\n", "a", "0"):
+        for text in (unit * (size // len(unit)), "image:" + unit * (size // len(unit)),
+                     "data: [DONE]" + unit * (size // len(unit)) + "x"):
+            subject = text.encode() if isinstance(pattern.pattern, bytes) else text
+            started = time.perf_counter()
+            pattern.findall(subject)
+            pattern.fullmatch(subject)
+            assert time.perf_counter() - started < 1, (unit, text[:12])
+
+
+def padded(size: int) -> Gateway:
+    """A gateway that really measured a compose file with ``size`` blank lines in it."""
+    gateway = Gateway()
+    file = json.loads(gateway.compose)["docker_compose_file"]
+    gateway.compose = json.dumps({"docker_compose_file": "\n" * size + file})
+    gateway.measured("compose-hash").update(event("compose-hash", hashlib.sha256(gateway.compose.encode()).digest()))
+    gateway.remeasure()
+    return gateway
+
+
+def test_a_padded_compose_file_is_read_at_once_or_not_at_all():
+    started = time.perf_counter()
+    with pytest.raises(evidence.Incomplete, match="MRCONFIGID"):  # read; the padded file is not the committed one
+        padded(60_000).check()
+    with pytest.raises(evidence.Incomplete, match="app_compose is larger than this gateway reads"):
+        padded(evidence.MAX_COMPOSE_CHARS).check()
+    assert time.perf_counter() - started < 2
+
+
+def test_an_image_name_is_read_from_its_own_line_only():
+    names = evidence._IMAGE.findall("image: one\n\timage:\t'two'\n  image:\n  three\n# image: four\nimage: \"five\" # x\r\n")
+    assert names == ["one", "two", "five"]
+
+
 # --- in the attestation refresh -----------------------------------------------------------------------------------
 
 async def test_check_evidence_gives_the_three_outcomes(monkeypatch):
     gateway = Gateway()
     found = await receipts.check_evidence(gateway.attestation(), gateway.registers)
-    assert found.outcome == receipts.EVIDENCE_CONSISTENT == "evidence_consistent_workload_not_compared"
-    assert f"commit {COMMIT}" in found.reason and found.reason.endswith("compared with no published value")
+    assert found.outcome == receipts.EVIDENCE_CONSISTENT == "evidence_consistent"
+    assert f"commit {COMMIT}" in found.reason and found.workload.commit == COMMIT
     _another_root(gateway)
     assert (await receipts.check_evidence(gateway.attestation(), gateway.registers)).outcome == "evidence_contradictory"
     gateway.custody.clear()
@@ -452,8 +505,8 @@ async def test_check_evidence_gives_the_three_outcomes(monkeypatch):
 
 
 def test_no_outcome_reads_as_verified_alone():
-    assert receipts.PASSED == "receipt_and_quote_verified_evidence_consistent_workload_not_compared"
+    assert receipts.PASSED == "receipt_and_quote_verified_workload_matches_signed_release"
     assert set(receipts._REQUEST_OUTCOMES.values()) <= set(receipts.OUTCOMES)
-    assert [name for name, outcome in receipts._REQUEST_OUTCOMES.items() if outcome == receipts.PASSED] == [receipts.EVIDENCE_CONSISTENT]
+    assert [name for name, outcome in receipts._REQUEST_OUTCOMES.items() if outcome in receipts.PASSES] == list(receipts.RELEASE_PASSES)
     for name in receipts.OUTCOMES:
         assert name != "verified" and not name.endswith("_verified") or name == "upstream_not_verified"

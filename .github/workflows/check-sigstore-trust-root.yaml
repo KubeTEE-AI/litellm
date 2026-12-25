@@ -1,0 +1,25 @@
+name: Check the Sigstore trust root
+
+# The gateway image ships Sigstore's trust root as a file and never fetches one (overlay README, "The Sigstore trust
+# root"). When Sigstore adds or rotates a key, this run fails: ship an image with the new file before the key is used.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout litellm fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the shipped trust root with Sigstore's current one
+        run: .github/scripts/kubetee-trust-root.sh compare
