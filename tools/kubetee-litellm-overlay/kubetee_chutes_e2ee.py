@@ -60,10 +60,10 @@ reaches several of them through HTTP clients of its own.
 What the client is told (``KUBETEE_PROVIDER_EVIDENCE=on``, ``kubetee_provider_evidence``): for each call the
 module keeps the instances the request was encrypted to, with the result of their evidence checks, and
 ``provider_evidence`` gives them for the response headers. Nothing of a prompt or an answer is kept, the list
-is held in memory for ``MARKER_TTL``, and nothing an upstream sends can write to it. Every instance the
+is held in memory as long as the request it is about, and nothing an upstream sends can write to it. Every instance the
 prompt was sealed to is listed, one that turned the request away included. The list goes only with an answer
 that holds the token of one of these instances (``_mark``). A text completion has none: LiteLLM keeps no
-upstream header of it. What a stream's headers named is kept for ``NAMED_TTL`` and holds the rest of its call.
+upstream header of it. What a stream's headers named holds the rest of its call.
 
 The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/router.py``, chutes
 ``entrypoint/run.py``, chutes-e2ee-transport ``crypto.py`` and ``transport.py``):
@@ -185,8 +185,6 @@ CLIENT_HEADER: Final = "X-KubeTEE-Upstream-E2EE"
 MARKER_TTL: Final = 900.0  # seconds a token is kept for response_headers()
 MAX_MARKERS: Final = 16_384
 MAX_CALL_DEPTH: Final = 8  # calls inside calls that are kept apart
-NAMED_TTL: Final = 6 * 3600.0  # what a stream's headers named is kept this long after its last use, longer than a stream
-MAX_NAMED: Final = 32_768  # streams kept at once; past this a new stream gets no evidence, not a promise that is not kept
 
 KEM_PUBLIC_BYTES: Final = 1184
 KEM_CIPHERTEXT_BYTES: Final = 1088
@@ -208,7 +206,6 @@ DISCOVERY_BACKOFF: Final = 5.0  # after a rate-limited discovery, when the answe
 DISCOVERY_FAILURE_BACKOFF: Final = 1.0
 MAX_BACKOFF: Final = 60.0
 MAX_ATTEMPTS: Final = 3  # instances one request is offered to
-MAX_EXCHANGES: Final = MAX_ATTEMPTS  # instances listed for one call; with more, no list is given (header size)
 MAX_ANSWER_BYTES: Final = 64 * 1024 * 1024
 MAX_PLAIN_BYTES: Final = 64 * 1024 * 1024
 MAX_EVENT_BYTES: Final = 8 * 1024 * 1024
@@ -789,7 +786,6 @@ def reset() -> None:
     CHUTE_IDS.clear()
     DISCOVERY.clear()
     _calls.clear()
-    _named.clear()
     evidence.ADMISSIONS.clear()
 
 
@@ -1195,20 +1191,24 @@ class Exchange:
 
 @dataclass
 class _Call:
-    expires: float
     exchanges: dict[Exchange, bool] = field(default_factory=dict)  # in order; whether the instance answered
     complete: bool = True  # every exchange is listed
+    named: bool = False  # a stream's headers have gone out with the list
 
 
-# Keyed by the call id the gateway generates for every request (kubetee_privacy: a client cannot choose it). The
-# transport writes here and an upstream has no way to: nothing of its answer is read.
-_calls: Final[dict[str, _Call]] = {}  # oldest first
-_named: Final[dict[str, _Call]] = {}  # calls whose stream headers have gone out with their list, least recently used first
-# The calls being made, outermost first: id and the task that made it. LiteLLM makes calls inside calls (a tool
+# By the call id the gateway generates for every request (kubetee_privacy: a client cannot choose it). The
+# transport writes here and an upstream has no way to: nothing of its answer is read. A record lives as long as
+# the request: LiteLLM makes one logging object for it before the first provider call, passes it to every one
+# (each round of a tool loop, each fallback, a stream started again) and holds it until the answer has been sent.
+# Neither time nor the number of other calls ends a record: a call that lost one would go on with a new, shorter
+# list and leave out an instance that had the prompt.
+_calls: Final[weakref.WeakValueDictionary[str, _Call]] = weakref.WeakValueDictionary()
+_held: Final[weakref.WeakKeyDictionary[Any, _Call]] = weakref.WeakKeyDictionary()  # by the logging object
+# The calls being made, outermost first: id, the task that made it and its record. LiteLLM makes calls inside calls (a tool
 # loop, a search, a bridge), most of them under the same id; one under its own id counts for the calls around it
 # too. A server can start a connection's next request in the context of the one before, so a call whose task has
 # ended is not around this one.
-_Link = tuple[str, "weakref.ref[asyncio.Task[Any]] | None"]
+_Link = tuple[str, "weakref.ref[asyncio.Task[Any]] | None", _Call]
 _call_ids: Final[contextvars.ContextVar[tuple[_Link, ...]]] = contextvars.ContextVar("kubetee_chutes_call_ids", default=())
 
 
@@ -1231,45 +1231,29 @@ def _around(link: _Link) -> bool:
     return task is not None and not task.done()
 
 
-def _call(call_id: str) -> _Call | None:
-    return _named.get(call_id) or _calls.get(call_id)
-
-
-def _drop_expired(calls: dict[str, _Call], now: float) -> None:
-    while calls and next(iter(calls.values())).expires <= now:
-        del calls[next(iter(calls))]
-
-
 def note_call(kwargs: Mapping[str, Any]) -> None:
     """A model call is about to be made: which client call it belongs to."""
     call_id: Final = kwargs.get("litellm_call_id")
-    if not _records() or not isinstance(call_id, str) or not call_id:
+    request: Final = kwargs.get("litellm_logging_obj")
+    if not _records() or not isinstance(call_id, str) or not call_id or request is None:
         return
+    call: Final = _calls.get(call_id) or _Call()
+    _calls[call_id] = _held[request] = call
     chain: Final = [link for link in _call_ids.get() if link[0] != call_id and _around(link)]
     kept: Final = chain[-(MAX_CALL_DEPTH - 1):]
     for link in chain[:-(MAX_CALL_DEPTH - 1)]:
-        if link[0] in _named:
+        if link[2].named:
             kept.insert(0, link)  # what its headers say still has to hold
-        elif link[0] in _calls:
-            _calls[link[0]].complete = False
-    _call_ids.set((*kept, (call_id, _this_task())))
+        else:
+            link[2].complete = False
+    _call_ids.set((*kept, (call_id, _this_task(), call)))
 
 
 def note_exchange(exchange: Exchange, *, answered: bool) -> None:
     """A request of the current call was encrypted to this instance (and, the second time, answered by it)."""
     if not _records():
         return
-    now: Final = time.monotonic()
-    for call_id, _ in _call_ids.get():
-        call = _call(call_id)
-        if call is None:
-            _drop_expired(_calls, now)
-            while len(_calls) >= MAX_MARKERS:
-                del _calls[next(iter(_calls))]
-            call = _calls[call_id] = _Call(now + MARKER_TTL)
-        if exchange not in call.exchanges and len(call.exchanges) >= MAX_EXCHANGES:
-            call.complete = False
-            continue
+    for _, _, call in _call_ids.get():
         call.exchanges[exchange] = answered or call.exchanges.get(exchange, False)
 
 
@@ -1279,13 +1263,7 @@ def pinned() -> Collection[Exchange] | None:
     Headers cannot be taken back. What the same call still sends (a tool loop, a stream LiteLLM starts again)
     stays on those instances, or fails.
     """
-    held: list[set[Exchange]] = []
-    for call_id, _ in _call_ids.get():
-        call = _named.pop(call_id, None)
-        if call is not None:
-            call.expires = time.monotonic() + NAMED_TTL
-            _named[call_id] = call  # in use: last to expire
-            held.append(set(call.exchanges))
+    held: Final = [set(call.exchanges) for _, _, call in _call_ids.get() if call.named]
     return set.intersection(*held) if held else None
 
 
@@ -1296,27 +1274,20 @@ def leaves_named_instances(kwargs: Mapping[str, Any]) -> bool:
     provider, or a Chutes row without ``tee``) is not to get the call at all, nor one made inside it under an id
     of its own.
     """
-    around: Final = {link[0] for link in _call_ids.get() if _around(link)}
-    if not any(isinstance(call_id, str) and call_id in _named for call_id in (kwargs.get("litellm_call_id"), *around)):
+    call_id: Final = kwargs.get("litellm_call_id")
+    own: Final = _calls.get(call_id) if isinstance(call_id, str) else None
+    if not (own is not None and own.named) and not any(link[2].named for link in _call_ids.get() if _around(link)):
         return False
     return _api_host(kwargs.get("api_base")) != PLAIN_HOST or "tee" not in _row_tags(kwargs)
 
 
 def hold_stream(call_id: str) -> bool:
     """Hold the rest of the call to its list, which goes out in a stream's headers now (``pinned``,
-    ``leaves_named_instances``); False where there is no room to keep that promise, or no list."""
-    if call_id in _named:
-        return True
+    ``leaves_named_instances``); False where there is no list."""
     call: Final = _calls.get(call_id)
     if call is None:
         return False
-    now: Final = time.monotonic()
-    _drop_expired(_named, now)
-    if len(_named) >= MAX_NAMED:
-        return False
-    _calls.pop(call_id, None)
-    call.expires = now + NAMED_TTL
-    _named[call_id] = call
+    call.named = True
     return True
 
 
@@ -1325,12 +1296,11 @@ def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_provid
 
     ``answer``: the upstream headers of the answer that is served. They have to hold the token the transport
     gave the answer of one of these instances: the same call can have an answer of another row as well.
-    None too where the list would leave an instance out.
+    None too where the list would leave an instance out (calls inside calls deeper than ``MAX_CALL_DEPTH``).
     """
     marker: Final = _marker(answer.get(STATE_HEADER))
-    call: Final = _call(call_id)
-    if (MODE == OFF or marker is None or call is None or call.expires <= time.monotonic()
-            or not call.complete or marker[2] not in call.exchanges):
+    call: Final = _calls.get(call_id)
+    if MODE == OFF or marker is None or call is None or not call.complete or marker[2] not in call.exchanges:
         return None
     refused: Final = [item.admission.outcome for item in call.exchanges if not item.admission.ok]
     platform_only: Final = any(item.admission.outcome == evidence.ADMITTED_PLATFORM_ONLY for item in call.exchanges)

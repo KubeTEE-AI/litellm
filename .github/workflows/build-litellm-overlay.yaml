@@ -407,11 +407,11 @@ jobs:
           kubetee_privacy.py
           kubetee_proof.py
           kubetee_provider_evidence.py
-          kubetee_served.py
           kubetee_redpill_evidence.py
           kubetee_redpill_receipts.py
           kubetee_redpill_release.py
           kubetee_route_guard.py
+          kubetee_served.py
           kubetee_skill_download_gate.py
           kubetee_skill_scanner_trust.py
           kubetee_tdx_quote.py

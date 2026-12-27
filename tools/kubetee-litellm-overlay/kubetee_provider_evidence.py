@@ -66,9 +66,12 @@ def assert_from_env() -> str:
     return f"provider evidence {mode}"
 
 
-# The most an envelope may take. Common clients refuse a response whose headers together exceed 16 KiB (Node's
-# default); the rest is for the proof and LiteLLM's own headers.
-MAX_HEADER_CHARS: Final = 11_264
+# The most an envelope's header may take: aiohttp refuses a whole response with a longer header value (its default
+# ``max_field_size``), and LiteLLM's own client is built on it. A client never loses an answer over its evidence.
+MAX_HEADER_CHARS: Final = 8_190
+EVIDENCE: Final = "X-KubeTEE-Backend-Evidence"
+ATTESTED: Final = "X-KubeTEE-Backend-Attested"
+LEFT_OUT: Final = "evidence left out, too large for a response header"
 
 
 @dataclass(frozen=True)
@@ -83,25 +86,30 @@ class ProviderEvidence:
 
 
 def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
-    """The response headers of one envelope. ``budget``: the most characters its header may have."""
+    """The response headers of one envelope. ``budget``: the most characters its header may have.
+
+    An envelope over ``budget`` or ``MAX_HEADER_CHARS`` is left out whole and the label says so; it is never cut
+    to a shorter list.
+    """
     if RESERVED & set(evidence.facts):
         raise ValueError(f"reserved envelope fields: {sorted(RESERVED & set(evidence.facts))}")
     envelope: Final = json.dumps(
         {"schema": SCHEMA, "kind": evidence.kind, "provider": evidence.provider, **evidence.facts},
         separators=(",", ":"), sort_keys=True).encode()
     encoded: Final = base64.urlsafe_b64encode(envelope).decode().rstrip("=")
-    if len(encoded) > budget:
-        raise ValueError(f"the envelope of {len(encoded)} characters is over the header budget of {budget}")
+    if len(encoded) > min(budget, MAX_HEADER_CHARS):
+        why: Final = LEFT_OUT if evidence.verified else f"{evidence.label}; {LEFT_OUT}"
+        return {ATTESTED: f"not available (provider: {evidence.provider}; {why})"}
     # The two labels never share a beginning: one that did not verify starts like that of a provider without evidence.
     label: Final = "provider-evidence" if evidence.verified else "not available"
     return {
-        "X-KubeTEE-Backend-Attested": f"{label} (provider: {evidence.provider}; {evidence.label})",
+        ATTESTED: f"{label} (provider: {evidence.provider}; {evidence.label})",
         "X-KubeTEE-Backend-Evidence-Schema": SCHEMA,
         "X-KubeTEE-Backend-Evidence-Subject": f"provider:{evidence.provider}",
         "X-KubeTEE-Backend-Evidence-Tee": evidence.tee,
         "X-KubeTEE-Backend-Evidence-Source": "gateway-check",
         "X-KubeTEE-Backend-Evidence-Digest": hashlib.sha256(envelope).hexdigest(),
-        "X-KubeTEE-Backend-Evidence": encoded,
+        EVIDENCE: encoded,
     }
 
 
@@ -119,9 +127,9 @@ def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, st
     try:
         source: Final = importlib.import_module(module)
         evidence: Final = source.provider_evidence(call_id, answer)
-        made: Final = {} if evidence is None else headers(evidence, min(budget, MAX_HEADER_CHARS))
-        # Last: a stream is held to its headers only where it has them.
-        return {} if stream and made and not source.hold_stream(call_id) else made
+        made: Final = {} if evidence is None else headers(evidence, budget)
+        # Last: a stream is held to its headers only where they name instances.
+        return {} if stream and EVIDENCE in made and not source.hold_stream(call_id) else made
     except Exception as error:  # noqa: BLE001 -- an answer is never failed over its evidence
         _log.error("provider evidence: none for a response of %s: %s", provider, type(error).__name__)
         return {}

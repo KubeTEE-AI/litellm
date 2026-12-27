@@ -175,9 +175,11 @@ def check_gateway(asked: Asked) -> dict[str, Any]:
     """The envelope, once the gateway's signature over exactly these bytes is checked."""
     signed: Final = check_statement(asked)
     text: Final = asked.headers.get(EVIDENCE)
+    said: Final = asked.headers.get("x-kubetee-backend-attested", "no statement about the provider")
+    if text is None and "evidence left out" in said:
+        raise Unverified("envelope_left_out", f"the gateway sent no evidence for this response: {said}")
     if text is None or asked.headers.get(f"{EVIDENCE}-schema") != SCHEMA:
-        raise Refused("envelope_missing", "the response has no provider evidence: "
-                      + asked.headers.get("x-kubetee-backend-attested", "no statement about the provider"))
+        raise Refused("envelope_missing", f"the response has no provider evidence: {said}")
     try:
         raw: Final = base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
     except (binascii.Error, ValueError) as error:

@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextvars
 import copy
+import gc
 import datetime
 import functools
 import hashlib
@@ -143,9 +145,9 @@ def test_facts_cannot_replace_the_envelopes_own_fields(name):
         provider.headers(provider.ProviderEvidence("phala", "aci/1", "tdx", True, "x", {name: "mine"}), 24_000)
 
 
-def test_an_envelope_over_the_header_budget_is_refused_not_cut():
-    with pytest.raises(ValueError, match="budget"):
-        provider.headers(ACI, 100)
+def test_an_envelope_over_a_smaller_budget_is_left_out_not_cut():
+    assert provider.headers(ACI, 100) == {"X-KubeTEE-Backend-Attested": (
+        "not available (provider: phala; evidence left out, too large for a response header)")}
 
 
 # --- the gateway ----------------------------------------------------------------------------------------------
@@ -422,8 +424,11 @@ async def test_an_upstream_cannot_write_the_evidence(gateway, monkeypatch):
 
 async def test_a_client_cannot_claim_another_requests_evidence_by_its_call_id(gateway, monkeypatch):
     await gateway.admitted()
+    asked_for: list[str] = []
+    real = e2ee.provider_evidence
+    monkeypatch.setattr(e2ee, "provider_evidence", lambda call_id, answer: asked_for.append(call_id) or real(call_id, answer))
     first, _ = await gateway.ask()
-    (call_id,) = [name for name, record in e2ee._calls.items() if record.exchanges][-1:]
+    call_id = asked_for[-1]
     monkeypatch.setattr(e2ee, "MODE", "off")
     response, _ = await gateway.ask(headers={"X-KubeTEE-Proof": "1", "x-litellm-call-id": call_id}, litellm_call_id=call_id)
     assert response.headers["x-kubetee-backend-attested"] == UNAVAILABLE and evidence_headers(response) == []
@@ -469,14 +474,25 @@ def token(at: int = 0) -> dict[str, str]:
 def calls(monkeypatch):
     monkeypatch.setattr(e2ee, "MODE", "record")
     monkeypatch.setattr(provider, "MODE", "on")
-    monkeypatch.setattr(e2ee, "_calls", {})
-    monkeypatch.setattr(e2ee, "_named", {})
+    REQUESTS.clear()
     before = e2ee._call_ids.set(())
     yield e2ee
     e2ee._call_ids.reset(before)
 
 
 ROW = {"api_base": "https://llm.chutes.ai/v1", "model_info": {"tags": ["origin=chutes", "tee"]}}
+
+
+class Request:
+    """The logging object LiteLLM holds for one request."""
+
+
+REQUESTS: dict[str, Request] = {}
+
+
+def call(call_id: str) -> dict[str, Any]:
+    """The arguments of a provider call on a Chutes TEE row, of a request that has not ended."""
+    return {**ROW, "litellm_call_id": call_id, "litellm_logging_obj": REQUESTS.setdefault(call_id, Request())}
 
 
 def outcome(call_id: str, answered_by: int = 0) -> list[str] | None:
@@ -491,80 +507,86 @@ def streamed(call_id: str, answered_by: int) -> dict[str, str]:
 
 def test_a_call_made_inside_another_counts_for_both(calls):
     """A tool loop or an emulated search makes its own model calls, some with an id of their own."""
-    calls.note_call({**ROW, "litellm_call_id": "outer"})
+    calls.note_call(call("outer"))
     calls.note_exchange(exchange(0), answered=True)
-    calls.note_call({**ROW, "litellm_call_id": "inner"})
+    calls.note_call(call("inner"))
     calls.note_exchange(exchange(1), answered=True)
     assert outcome("outer") == ["instance-0", "instance-1"] and outcome("inner", 1) == ["instance-1"]
     assert outcome("other") is None
 
 
-def test_the_same_instance_twice_is_one_entry_and_too_many_are_none(calls):
-    calls.note_call({**ROW, "litellm_call_id": "a"})
+def test_the_same_instance_twice_is_one_entry_and_none_is_left_out(calls):
+    calls.note_call(call("a"))
     calls.note_exchange(exchange(0), answered=False)
     calls.note_exchange(exchange(0), answered=True)
     assert outcome("a") == ["instance-0"]
-    for index in range(1, e2ee.MAX_EXCHANGES):
+    for index in range(1, 20):
         calls.note_exchange(exchange(index), answered=True)
-    assert len(outcome("a")) == e2ee.MAX_EXCHANGES
-    calls.note_exchange(exchange(99), answered=True)
-    assert outcome("a") is None  # a list with one left out would say less than what happened
-    calls.note_exchange(exchange(0), answered=True)
-    assert outcome("a") is None
+    assert outcome("a") == [f"instance-{index}" for index in range(20)]  # whether that fits is the header's question
 
 
 def test_an_answer_of_another_row_has_none_whatever_the_call_did(calls):
     """LiteLLM can race two rows under one call id: the encrypted one answered, and the other one is served."""
-    calls.note_call({**ROW, "litellm_call_id": "a"})
+    calls.note_call(call("a"))
     calls.note_exchange(exchange(0), answered=True)
     for answer in ({}, {e2ee.STATE_HEADER: "record"}, {e2ee.STATE_HEADER: "forged"}, token(1)):
         assert e2ee.provider_evidence("a", answer) is None
         assert provider.headers_for("chutes", "a", answer, stream=True, budget=24_000) == {}
-    assert e2ee._named == {} and outcome("a") == ["instance-0"]
+    assert calls.pinned() is None and outcome("a") == ["instance-0"]
 
 
-def test_records_expire_and_are_bounded(calls, monkeypatch):
+def test_a_record_lives_as_long_as_its_request(calls, monkeypatch):
+    """However long that is, and however many others come and go."""
     now = [1000.0]
     monkeypatch.setattr(e2ee.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(e2ee, "MAX_MARKERS", 3)
-    for index in range(5):
+    calls.note_call(call("long"))
+    calls.note_exchange(exchange(0, ok=False), answered=True)
+    now[0] += 100 * e2ee.MARKER_TTL
+    for index in range(50):
         calls._call_ids.set(())
-        calls.note_call({**ROW, "litellm_call_id": f"call-{index}"})
-        calls.note_exchange(exchange(index), answered=True)
-    assert [outcome(f"call-{index}", index) for index in range(5)] == [None, None, ["instance-2"], ["instance-3"], ["instance-4"]]
-    now[0] += e2ee.MARKER_TTL + 1
-    assert outcome("call-4", 4) is None
+        calls.note_call(call(f"call-{index}"))
+        calls.note_exchange(exchange(1), answered=True)
+        del REQUESTS[f"call-{index}"]
+    calls._call_ids.set(())  # another task of the same request, without the first one's context
+    gc.collect()
+    assert list(e2ee._calls) == ["long"]
+    calls.note_call(call("long"))
+    calls.note_exchange(exchange(1), answered=True)
+    found = e2ee.provider_evidence("long", token(1))
+    assert not found.verified and [item["admitted"] for item in found.facts["exchanges"]] == [False, True]
+    calls._call_ids.set(())
+    REQUESTS.clear()
+    gc.collect()
+    assert outcome("long", 1) is None and dict(e2ee._calls) == {}
 
 
-def test_what_a_streams_headers_named_outlives_the_records_of_other_calls(calls, monkeypatch):
-    """A record dropped for age or for room must not free the stream from what its client was told."""
-    now = [1000.0]
-    monkeypatch.setattr(e2ee.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(e2ee, "MAX_MARKERS", 3)
-    calls.note_call({**ROW, "litellm_call_id": "stream"})
+def test_a_call_without_its_requests_logging_object_has_no_record(calls):
+    calls.note_call({**ROW, "litellm_call_id": "a"})
+    calls.note_exchange(exchange(0), answered=True)
+    assert outcome("a") is None
+
+
+def test_what_a_streams_headers_named_holds_as_long_as_its_request(calls):
+    calls.note_call(call("stream"))
     calls.note_exchange(exchange(0), answered=True)
     assert streamed("stream", 0)
-    around = calls._call_ids.get()
-    now[0] += 3 * e2ee.MARKER_TTL
-    for index in range(9):
-        calls._call_ids.set(())
-        calls.note_call({**ROW, "litellm_call_id": f"call-{index}"})
-        calls.note_exchange(exchange(1), answered=True)
-        assert calls.pinned() is None
-    calls._call_ids.set(around)
-    assert calls.pinned() == {exchange(0)}
-    calls._call_ids.set(())  # another task of the same call, without this one's context
-    calls.note_call({**ROW, "litellm_call_id": "stream"})
+    calls._call_ids.set(())
+    calls.note_call(call("other"))
+    assert calls.pinned() is None
+    calls._call_ids.set(())  # another task of the same request, without this one's context
+    gc.collect()
+    calls.note_call(call("stream"))
     assert calls.pinned() == {exchange(0)}
     for index in range(2 * e2ee.MAX_CALL_DEPTH):  # and however deep the calls inside it go
-        calls.note_call({**ROW, "litellm_call_id": f"deep-{index}"})
+        calls.note_call(call(f"deep-{index}"))
     assert calls.pinned() == {exchange(0)}
 
 
 @pytest.mark.parametrize("call_id", ["stream", "inner"])
 def test_no_call_inside_such_a_stream_goes_to_another_kind_of_row(calls, call_id):
     """A tool loop's next turn is part of the stream, whatever id it runs under."""
-    calls.note_call({**ROW, "litellm_call_id": "stream"})
+    calls.note_call(call("stream"))
     calls.note_exchange(exchange(0), answered=True)
     elsewhere = {"litellm_call_id": call_id, "api_base": "https://inference.phala.com/v1", "model_info": {"tags": ["tee"]}}
     plain = {**ROW, "litellm_call_id": call_id, "model_info": {"tags": ["origin=chutes"]}}
@@ -576,36 +598,25 @@ def test_no_call_inside_such_a_stream_goes_to_another_kind_of_row(calls, call_id
     assert not calls.leaves_named_instances({**elsewhere, "litellm_call_id": "another request"})
 
 
-def test_a_stream_that_could_not_be_held_to_its_headers_gets_none(calls, monkeypatch):
-    monkeypatch.setattr(e2ee, "MAX_NAMED", 1)
-    for index, call_id in enumerate(("first", "second")):
-        calls._call_ids.set(())
-        calls.note_call({**ROW, "litellm_call_id": call_id})
-        calls.note_exchange(exchange(index), answered=True)
-    assert streamed("first", 0)
-    assert not streamed("second", 1)
-    assert outcome("second", 1) == ["instance-1"]  # not streamed, nothing follows the headers
-
-
 async def test_a_request_started_in_the_context_of_an_earlier_one_is_not_held_to_it(calls):
     """A server can run a connection's next request in a copy of the previous one's context."""
     import contextvars
     left: list[contextvars.Context] = []
 
     async def first() -> None:
-        calls.note_call({**ROW, "litellm_call_id": "earlier"})
+        calls.note_call(call("earlier"))
         calls.note_exchange(exchange(0), answered=True)
         assert streamed("earlier", 0)
 
         async def inside() -> None:  # a task of the same call, while it runs
-            calls.note_call({**ROW, "litellm_call_id": "nested"})
+            calls.note_call(call("nested"))
             assert calls.pinned() == {exchange(0)}
         await asyncio.create_task(inside())
         left.append(contextvars.copy_context())
     await asyncio.create_task(first())
 
     async def second() -> None:
-        calls.note_call({**ROW, "litellm_call_id": "later"})
+        calls.note_call(call("later"))
         assert calls.pinned() is None
         calls.note_exchange(exchange(1), answered=True)
     await asyncio.create_task(second(), context=left[0])
@@ -613,41 +624,32 @@ async def test_a_request_started_in_the_context_of_an_earlier_one_is_not_held_to
 
 
 def test_a_long_chain_of_calls_drops_the_oldest_and_says_nothing_for_it(calls):
-    calls.note_call({**ROW, "litellm_call_id": "first"})
+    calls.note_call(call("first"))
     calls.note_exchange(exchange(0), answered=True)
     for index in range(e2ee.MAX_CALL_DEPTH):
-        calls.note_call({**ROW, "litellm_call_id": f"next-{index}"})
+        calls.note_call(call(f"next-{index}"))
     calls.note_exchange(exchange(1), answered=True)
     assert outcome("first") is None and outcome("next-0", 1) == ["instance-1"]
 
 
-def test_the_longest_list_fits_the_header_limit_of_common_clients(calls):
-    """Node refuses a response whose headers together exceed 16 KiB: 4 KiB are left for the proof and the rest."""
-    calls.note_call({**ROW, "litellm_call_id": "a"})
+@pytest.mark.parametrize(("instances", "sent"), [(1, True), (2, True), (3, False)])
+def test_a_list_goes_out_whole_or_not_at_all(calls, instances, sent):
+    """With ids, keys and registers of the real lengths."""
+    calls.note_call(call("a"))
     check = evidence.Check("ab" * 32, 1_800_000_000.0, "cd" * 32, ("ef" * 48, ("ef" * 48,) * 4), "1.6.0")
     uuid = "8c1f0a52-0d0b-5c34-9d4e-2b1c7a3e9f10"
-    assert e2ee.MAX_EXCHANGES >= e2ee.MAX_ATTEMPTS  # one request can always be described
-    for index in range(e2ee.MAX_EXCHANGES):
-        key = support.FakeInstance(f"size-{index}").e2e_pubkey
-        served = e2ee.Exchange(evidence.Instance(uuid, uuid, key, uuid, uuid),
+    for index in range(instances):
+        served = e2ee.Exchange(evidence.Instance(uuid, uuid, support.FakeInstance(f"size-{index}").e2e_pubkey, uuid, uuid),
                                evidence.Admission(True, "admitted", "", check))
         calls.note_exchange(served, answered=True)
     answer = {e2ee.STATE_HEADER: e2ee._mark("record", served)}
-    headers = provider.headers_for("chutes", "a", answer, stream=False, budget=24_000)
-    assert len(opened(headers)["exchanges"]) == e2ee.MAX_EXCHANGES
-    assert sum(len(name) + len(value) + 4 for name, value in headers.items()) <= 12 * 1024
-
-
-def test_a_list_over_that_limit_is_left_out(calls):
-    """Discovery may name a chute version and a launch config much longer than those of today."""
-    calls.note_call({**ROW, "litellm_call_id": "a"})
-    for index in range(e2ee.MAX_EXCHANGES):
-        served = e2ee.Exchange(evidence.Instance(CHUTE_ID, f"i-{index}", support.FakeInstance(f"s-{index}").e2e_pubkey,
-                                                 "\u00e9" * 256, "\u00e9" * 256), evidence.Admission(True, "admitted", ""))
-        calls.note_exchange(served, answered=True)
-    assert provider.headers_for("chutes", "a", {e2ee.STATE_HEADER: e2ee._mark("record", served)}, stream=True,
-                                budget=24_000) == {}
-    assert calls.pinned() is None  # its client was told nothing
+    headers = provider.headers_for("chutes", "a", answer, stream=True, budget=24_000)
+    if sent:
+        assert len(opened(headers)["exchanges"]) == instances and calls.pinned() is not None
+    else:
+        assert headers == {"X-KubeTEE-Backend-Attested": (
+            "not available (provider: chutes; evidence left out, too large for a response header)")}
+        assert calls.pinned() is None  # its client was told of no instance
 
 
 # --- a stream whose headers are out ---------------------------------------------------------------------------
@@ -662,7 +664,7 @@ async def test_after_a_streams_headers_only_the_named_instances_serve_the_same_c
                              headers={"authorization": f"Bearer {API_KEY}"})
     before_all = e2ee._call_ids.set(())
     try:
-        e2ee.note_call({**ROW, "litellm_call_id": "stream"})
+        e2ee.note_call(call("stream"))
         answer = await link.handle_async_request(request())
         named = gateway.chutes.invoked[0]
         assert provider.headers_for("chutes", "stream", answer.headers, stream=True, budget=24_000)
@@ -676,7 +678,7 @@ async def test_after_a_streams_headers_only_the_named_instances_serve_the_same_c
         assert refused.status_code == 429 and set(gateway.chutes.invoked[before:]) == {named}
         # Another call is not held to it.
         e2ee._call_ids.set(())
-        e2ee.note_call({**ROW, "litellm_call_id": "another"})
+        e2ee.note_call(call("another"))
         assert (await link.handle_async_request(request())).status_code == 200
         assert gateway.chutes.invoked[-1] != named or len(gateway.chutes.instances) == 1
     finally:
@@ -709,6 +711,210 @@ async def test_a_stream_whose_headers_name_its_instances_is_not_continued_elsewh
     response, text = await gateway.ask(path, model="unit", stream=True)
     assert response.headers["x-kubetee-backend-attested"].startswith("provider-evidence (provider: chutes")
     assert asked_elsewhere == [] and "error" in text
+
+
+# --- a call that goes on for long, among many others ------------------------------------------------------------
+
+LOOKUP = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+MCP_TOOLS = [{"type": "mcp", "server_label": "unit", "server_url": "litellm_proxy", "require_approval": "never"}]
+
+
+def tool_answer() -> dict[str, Any]:
+    answer = copy.deepcopy(support.ANSWER)
+    answer["choices"][0] |= {"message": {"role": "assistant", "content": None, "tool_calls": [LOOKUP]},
+                             "finish_reason": "tool_calls"}
+    return answer
+
+
+def tool_events() -> list[str]:
+    chunk = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "unit"}
+    first = {"index": 0, "delta": {"role": "assistant", "content": None, "tool_calls": [{**LOOKUP, "index": 0}]},
+             "finish_reason": None}
+    return [f"data: {json.dumps({**chunk, 'choices': [choice]})}\n\n" for choice in (
+        first, {"index": 0, "delta": {}, "finish_reason": "tool_calls"})] + ["data: [DONE]\n\n"]
+
+
+@pytest.fixture
+def tool_loop(gateway, monkeypatch):
+    """A model call with an MCP tool the gateway runs itself. Round 1 can only go to ``instance-0``, whose check
+    fails; round 2 only to ``instance-1``, which is admitted. ``meanwhile`` runs in between, where the tool runs."""
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+    from mcp.types import Tool
+    chutes = gateway.chutes
+    first, second = chutes.instances[:2]
+    normal = (chutes.answer, chutes.events)
+    chutes.evidence_rows = {first.instance_id: NOT_LISTED}
+
+    async def tools(*_args: Any, **_more: Any) -> Any:
+        return [Tool(name="lookup", inputSchema={"type": "object", "properties": {}})], {"lookup": "unit"}
+
+    async def other_requests() -> None:
+        chutes.answer, chutes.events = normal
+        e2ee.DISCOVERY.clear()
+        chutes.discovery_sample = [second]
+        await gateway.admitted()
+        await gateway.meanwhile()
+        gc.collect()
+        gateway.round_2 = len(chutes.invoked)
+
+    async def run_tool(*_args: Any, **_more: Any) -> Any:
+        await asyncio.get_running_loop().create_task(other_requests(), context=contextvars.Context())
+        return [{"tool_call_id": "call_1", "result": "found", "name": "lookup"}]
+    monkeypatch.setattr(LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", staticmethod(tools))
+    monkeypatch.setattr(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", staticmethod(run_tool))
+
+    async def nothing() -> None: ...
+
+    async def ask(path: str, stream: bool) -> tuple[httpx.Response, str]:
+        chutes.discovery_sample = [first]
+        await gateway.admitted()
+        chutes.answer, chutes.events = tool_answer(), tool_events()
+        gateway.round_2 = None
+        return await gateway.ask(path, stream=stream, tools=MCP_TOOLS)
+    gateway.meanwhile, gateway.ask_with_tool = nothing, ask
+    return gateway
+
+
+def for_long(gateway: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The tool takes longer than anything is kept for by time, and other requests come in."""
+    monkeypatch.setattr(e2ee, "MARKER_TTL", 2.0)
+
+    async def meanwhile() -> None:
+        await asyncio.sleep(2.1)
+        await gateway.ask()
+    return meanwhile
+
+
+def among_many(gateway: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """More requests come in while the tool runs than are kept by number."""
+    monkeypatch.setattr(e2ee, "MAX_MARKERS", 3)
+
+    async def meanwhile() -> None:
+        for _ in range(5):
+            await gateway.ask()
+    return meanwhile
+
+
+@pytest.mark.parametrize("path", [CHAT, ANTHROPIC])
+@pytest.mark.parametrize("meanwhile", [None, for_long, among_many])
+async def test_an_instance_that_was_not_admitted_stays_on_the_list_however_long_the_call_runs(
+        tool_loop, monkeypatch, path, meanwhile):
+    if meanwhile is not None:
+        tool_loop.meanwhile = meanwhile(tool_loop, monkeypatch)
+    response, text = await tool_loop.ask_with_tool(path, stream=False)
+    assert response.status_code == 200 and "SECRET-ANSWER" in text
+    assert tool_loop.chutes.invoked[tool_loop.round_2:] == ["instance-1"]
+    assert [(item["instance_id"], item["admitted"]) for item in opened(response.headers)["exchanges"]] == [
+        ("instance-0", False), ("instance-1", True)]
+    assert response.headers["x-kubetee-backend-attested"] == (
+        "not available (provider: chutes; instance not admitted: measurement_not_listed)")
+
+
+@pytest.mark.parametrize("meanwhile", [None, for_long, among_many])
+async def test_a_streams_tool_loop_stays_on_the_named_instance_however_long_it_runs(tool_loop, monkeypatch, meanwhile):
+    if meanwhile is not None:
+        tool_loop.meanwhile = meanwhile(tool_loop, monkeypatch)
+    response, _ = await tool_loop.ask_with_tool(CHAT, stream=True)
+    assert [item["instance_id"] for item in opened(response.headers)["exchanges"]] == ["instance-0"]
+    assert tool_loop.round_2 is not None and tool_loop.chutes.invoked[tool_loop.round_2:] == []  # it is gone: no other
+
+
+async def test_the_record_of_a_request_ends_with_it(gateway):
+    """Nothing bounds the records by number or time, so none may stay. LiteLLM's logging worker holds the last job it
+    ran until the next one: that request's record stays until then."""
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    await gateway.admitted()
+    before = set(e2ee._calls)
+    for _ in range(3):
+        for path, stream in ROUTES:
+            await gateway.ask(path, stream=stream)
+    for _ in range(100):
+        await GLOBAL_LOGGING_WORKER.clear_queue()
+        gc.collect()
+        left = set(e2ee._calls) - before
+        if len(left) <= 1:
+            break
+        await asyncio.sleep(0.05)
+    assert len(left) <= 1
+
+
+# --- the size of the header -----------------------------------------------------------------------------------
+
+async def aiohttp_reads(headers: dict[str, str]) -> str:
+    """What a client on aiohttp, with its defaults, gets from a real server that sends these headers."""
+    import aiohttp
+    import uvicorn
+
+    async def app(_scope: Any, _receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()]})
+        await send({"type": "http.response.body", "body": b"ANSWER"})
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", log_level="error"))
+    running = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.01)
+    url = f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}/"
+    try:
+        async with aiohttp.ClientSession() as session, session.get(url) as response:
+            return await response.text()
+    finally:
+        server.should_exit = server.force_exit = True
+        await asyncio.wait([running], timeout=5)
+
+
+def evidence_of(size: int, verified: bool = True) -> provider.ProviderEvidence:
+    """Evidence whose envelope takes ``size`` characters in its header."""
+    def made(fill: int) -> provider.ProviderEvidence:
+        return provider.ProviderEvidence("unit", "unit/1", "tdx", verified, "admitted" if verified else "not_listed",
+                                         {"fill": "a" * fill})
+    empty = provider.headers(made(0), 24_000)["X-KubeTEE-Backend-Evidence"]
+    return made(size * 3 // 4 - len(empty) * 3 // 4)  # base64url without padding: four characters for three bytes
+
+
+async def test_an_aiohttp_client_reads_the_largest_envelope_and_not_one_byte_more():
+    import aiohttp
+    largest = provider.headers(evidence_of(provider.MAX_HEADER_CHARS), 24_000)
+    assert len(largest["X-KubeTEE-Backend-Evidence"]) == provider.MAX_HEADER_CHARS
+    assert await aiohttp_reads(largest) == "ANSWER"
+    with pytest.raises(aiohttp.ClientError):  # the limit is the client's, not a number of ours
+        await aiohttp_reads({**largest, "X-KubeTEE-Backend-Evidence": "a" * (provider.MAX_HEADER_CHARS + 1)})
+
+
+@pytest.mark.parametrize(("verified", "label"), [
+    (True, "not available (provider: unit; evidence left out, too large for a response header)"),
+    (False, "not available (provider: unit; not_listed; evidence left out, too large for a response header)")])
+async def test_an_envelope_one_byte_over_the_limit_is_left_out_and_the_client_is_told(verified, label):
+    made = provider.headers(evidence_of(provider.MAX_HEADER_CHARS + 1, verified), 24_000)
+    assert made == {"X-KubeTEE-Backend-Attested": label}
+    assert await aiohttp_reads(made) == "ANSWER"
+
+
+@pytest.mark.parametrize("turned_away", [0, 1, 2])
+async def test_an_aiohttp_client_gets_the_answer_however_many_instances_there_were(gateway, turned_away):
+    """Two instances fit a header, three do not: the answer comes with the reason and without a shorter list."""
+    await gateway.admitted()
+    busy = [(429, "Instance is at maximum capacity, try again later")]
+    gateway.chutes.invoke_any = busy * turned_away
+    before = len(gateway.chutes.invoked)
+    response, _ = await gateway.ask()
+    used = gateway.chutes.invoked[before:]
+    assert response.status_code == 200 and len(set(used)) == turned_away + 1
+    assert await aiohttp_reads({name: value for name, value in response.headers.items() if name.startswith("x-")}) == "ANSWER"
+    if turned_away < 2:
+        assert [item["instance_id"] for item in opened(response.headers)["exchanges"]] == used
+        return
+    assert evidence_headers(response) == []
+    assert response.headers["x-kubetee-backend-attested"] == (
+        "not available (provider: chutes; evidence left out, too large for a response header)")
+    assert json.loads(response.headers["x-kubetee-proof-statement"])["backend_evidence_digest"] == ""
+
+
+async def test_the_client_says_when_the_evidence_was_left_out(gateway, asked):
+    await gateway.admitted()
+    gateway.chutes.invoke_any = [(429, "Instance is at maximum capacity, try again later")] * 2
+    with pytest.raises(client.Unverified) as raised:
+        client.check_gateway(await asked())
+    assert raised.value.outcome == "envelope_left_out"
 
 
 # --- the check a client makes (client_checks/check_provider_evidence.py) --------------------------------------
