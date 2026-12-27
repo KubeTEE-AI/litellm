@@ -166,6 +166,9 @@ spec() {
         # Wire vectors, a local fake instance and relay, evidence fixtures; the real router with the network replaced.
         test_kubetee_chutes_e2ee.py|test_kubetee_chutes_evidence.py)
           NET=off ;;
+        # The real proxy app over the same stand-in for Chutes; the client's check script over loopback TLS.
+        test_kubetee_provider_evidence.py | test_kubetee_served_row.py)
+          NET=off ;;
         # The real image dispatch and router; every Chutes answer comes from a mock transport.
         test_kubetee_chutes_image.py)
           NET=off ;;
@@ -174,6 +177,9 @@ spec() {
           NET=off ;;
         # Real proxy app, router and decisions handler on the Phala decisions rows; Phala is a mock transport.
         test_phala_decisions.py)
+          NET=off ;;
+        # The real guardrail, MCP server manager and router; the decision model is a loopback server.
+        test_kubetee_mcp_decision_guard.py)
           NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
@@ -192,6 +198,9 @@ spec() {
           NET=off ;;
         # The entrypoint's assertion lines in fresh interpreters, with the sitecustomize hooks.
         test_kubetee_entrypoint_asserts.py)
+          NET=off ;;
+        # Real proxy app under uvicorn on loopback, a default aiohttp client, a throwaway signing chain.
+        test_kubetee_evidence_format.py)
           NET=off ;;
         # Imports the real proxy with the sitecustomize hook (error text middleware).
         test_kubetee_error_text.py)

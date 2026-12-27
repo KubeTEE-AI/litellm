@@ -32,8 +32,8 @@
 #     no path is left whose content depends on the order wheels install in;
 #   - nothing here reads the clock, the network beyond hash-pinned wheels, or
 #     an unpinned image.
-ARG BASE_TAG=1.115.0
-ARG BASE_DIGEST=sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
+ARG BASE_TAG=1.115.1
+ARG BASE_DIGEST=sha256:77a5829661ef3bcf03ba661ce9e59668ceaab6e1d1dc6dc52b14811209c43110
 FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 
 # The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
@@ -42,32 +42,13 @@ USER root
 
 # CVE-2026-107494, CVE-2026-124709 (OpenSSL) and CVE-2026-143941, -143942,
 # -143943, -143948 (Node.js): from 1.112.7 the base already ships the fixed
-# packages; 1.115.0 has openssl-4.0 4.0.5_git20261222-r0 with the 4.0.4-r0
+# packages; 1.115.1 has openssl-4.0 4.0.5_git20261222-r0 with the 4.0.4-r6
 # libcrypto/libssl and nodejs-26 26.15.1-r0, so the apk backports are gone. Re-adding them would pin older releases than the base
 # has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 
-# CVE-2026-136270 (glibc): the 1.115.0 base ships glibc-2.44, ld-linux-2.44,
-# libcrypt1-2.44 and glibc-2.44-locale-posix at 2.44-r31; the fix is in 2.44-r34.
-# They are upgraded together to 2.44-r38, the newest release in wolfi. apk
-# verifies each package with the image's own wolfi signing keys; then
-# apk_pins/check_apk_pins.py requires each installed package to carry the
-# APKINDEX checksum pinned here, so a rebuild installs these exact files or
-# fails. ldconfig's aux-cache (inode numbers and times, different on every
-# run) is removed: ldconfig rebuilds it when needed, and /etc/ld.so.cache,
-# which the loader reads, comes out the same on every run. Drop this step when
-# the base ships 2.44-r34 or later.
-RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/kubetee-check-apk-pins.py \
-    apk add --no-cache \
-      glibc-2.44=2.44-r38 \
-      ld-linux-2.44=2.44-r38 \
-      libcrypt1-2.44=2.44-r38 \
-      glibc-2.44-locale-posix=2.44-r38 \
-    && rm -f /var/cache/ldconfig/aux-cache \
-    && /app/.venv/bin/python -I -B /usr/local/bin/kubetee-check-apk-pins.py /usr/lib/apk/db/installed \
-      glibc-2.44=2.44-r38=Q1gaASE+pxPFLYin/D1l/hxcteDZ0= \
-      ld-linux-2.44=2.44-r38=Q1gixSvrxQs27qaDIrc5h+pDaKPr4= \
-      libcrypt1-2.44=2.44-r38=Q1+5s+/nw1Ajkq4aDbekL/p1LWJgo= \
-      glibc-2.44-locale-posix=2.44-r38=Q1DwDN9G8IvoyPE87kgRQUOeK9B8k=
+# CVE-2026-136270 (glibc, fixed in 2.44-r34): the 1.115.1 base ships glibc-2.44,
+# ld-linux-2.44, libcrypt1-2.44 and glibc-2.44-locale-posix at 2.44-r39, so the
+# overlay's own upgrade to 2.44-r38 is gone. The built-image check keeps it closed.
 
 # The Gamma SDK target holds only closure packages absent from this exact base.
 # Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter
@@ -191,6 +172,10 @@ COPY --chmod=0644 release_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 # kubetee_metrics_auth.py: opt-in (KUBETEE_METRICS_SUBJECT); /metrics opens
 #   only for the guest-minted Kubernetes metrics identity, verified against
 #   the cluster's service-account signing keys. No LiteLLM key in a Secret.
+# kubetee_mcp_decision_guard.py: always on; LiteLLM's decision-model guardrail
+#   accepts mode pre_mcp_call and is asked once about the whole MCP tool call
+#   (tool name and all arguments), by a -tee model only. No guardrail in the
+#   config: no change.
 # kubetee_import_hooks.py: the after-import finder they use.
 # kubetee_videos.py: always on; repeated input_references uploads reach the hosted_vllm (vLLM-Omni)
 #   backend as one file part each, in order, instead of an UploadFile repr.
@@ -228,7 +213,7 @@ COPY --chmod=0644 release_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   keyset the evidence binds. report records only; the entrypoint asserts the
 #   setting and the attachment.
 COPY --chmod=0644 kubetee_backend_pin.py kubetee_tdx_quote.py /app/.venv/lib/python3.13/site-packages/
-COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
 COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 
 # kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or
@@ -243,6 +228,14 @@ COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 #   is imported; redpill_tee imports it for the Chutes image row contract. Always on, no package added.
 COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_image.py /app/.venv/lib/python3.13/site-packages/
 
+# kubetee_provider_evidence.py: KUBETEE_PROVIDER_EVIDENCE (off unless set to on). A client that asks for a
+#   proof or evidence gets, in the response headers, what the gateway verified of an outside provider's TEE for
+#   that response: today the Chutes instances an encrypted request went to. kubetee_attestation and
+#   kubetee_chutes_e2ee import it always. No package is added. client_checks/ is not copied.
+COPY --chmod=0644 kubetee_provider_evidence.py /app/.venv/lib/python3.13/site-packages/
+# kubetee_served.py: which row served an answer, from the answer itself, for kubetee_attestation and redpill_tee.
+COPY --chmod=0644 kubetee_served.py /app/.venv/lib/python3.13/site-packages/
+
 # kubetee_client_e2ee.py: KUBETEE_CLIENT_E2EE (off unless set to on). Client-to-gateway encryption for
 #   POST /v1/chat/completions (kubetee-e2ee/1, CLIENT-E2EE.md): a request that opts in with its content
 #   type is decrypted inside the gateway with a per-pod X25519 key made at container start, and its
@@ -250,6 +243,11 @@ COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chut
 #   on to the model provider as before: this is not encryption to the model. No package is added: HPKE
 #   (X25519, HKDF-SHA256, AES-256-GCM) comes from the base's own cryptography.
 COPY --chmod=0644 kubetee_client_e2ee.py /app/.venv/lib/python3.13/site-packages/
+
+# kubetee_evidence_format.py: the evidence headers in values of at most 6,000 characters for a request that
+#   sends X-KubeTEE-Evidence-Format: compact; every other request gets the headers it got before.
+#   kubetee_attestation imports it always. No setting, no package added.
+COPY --chmod=0644 kubetee_evidence_format.py /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.

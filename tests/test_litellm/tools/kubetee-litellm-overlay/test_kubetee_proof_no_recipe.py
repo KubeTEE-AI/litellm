@@ -62,7 +62,7 @@ _MP4: Final = b"\x00\x00\x00\x18ftypmp42" + b"clip"
 def _install_seams():
     from cryptography.hazmat.primitives.asymmetric import ed25519
 
-    async def fake_backend(data, litellm_call_info, nonce=None):
+    async def fake_backend(data, litellm_call_info, nonce=None, response=None):
         return dict(_BACKEND)
 
     async def fake_payload(nonce):

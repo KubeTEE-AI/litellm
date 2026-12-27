@@ -2573,6 +2573,7 @@ def assert_customer_spec(spec, public_base_url):
     text = json.dumps(spec)
     assert text.count("X-KubeTEE-Nonce:") == 1 and text.count("X-KubeTEE-Proof:") == 1
     assert "X-KubeTEE-Nonce: exactly 64 hex characters" in spec["info"]["description"]
+    assert "X-KubeTEE-Evidence-Format: compact" in spec["info"]["description"]
     assert spec["components"]["securitySchemes"] == {"btauth": hotkey_auth.BTAUTH_SCHEME}
     assert spec["security"] == [{"btauth": []}]
     for (path, _method), operation in operations.items():

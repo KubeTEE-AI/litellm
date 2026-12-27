@@ -29,11 +29,14 @@ _SPEC.loader.exec_module(kea)
 
 def _load_gateway():
     for name in (
+        "kubetee_evidence_format",
         "kubetee_backend_mrconfigid",
         "kubetee_binding",
         "kubetee_ear",
         "kubetee_proof",
         "kubetee_ephemeral",
+        "kubetee_provider_evidence",
+        "kubetee_served",
     ):
         spec = importlib.util.spec_from_file_location(
             name, _MODULE_PATH.parent / f"{name}.py"

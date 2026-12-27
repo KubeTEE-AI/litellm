@@ -25,8 +25,9 @@ set -eu
 # Python reports a sitecustomize import failure and continues. Do not let that
 # leave a gateway that runs operator-supplied guardrail code, one whose
 # configured metrics identity is not checked, or one without its configured
-# btauth/1 attachment, or one that serves Skills Hub downloads anonymously.
-/app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
+# btauth/1 attachment, or one that serves Skills Hub downloads anonymously, or
+# one where the check on MCP tool calls is refused or sees part of a call.
+/app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_mcp_decision_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed(); kubetee_mcp_decision_guard.assert_installed()'
 # The gateway never starts with a config (or environment, or debug flag) that
 # stores or exports request content; the refusal names the setting.
 /app/.venv/bin/python -m kubetee_privacy "$@"
@@ -51,6 +52,11 @@ fi
 # Runs after the east-west material above is in place.
 if [ -n "${KUBETEE_BACKEND_PIN+set}" ]; then
   /app/.venv/bin/python -c 'import kubetee_backend_pin; print("kubetee:", kubetee_backend_pin.assert_from_env())'
+fi
+# Evidence of an outside provider's TEE in the response headers
+# (kubetee_provider_evidence): a value other than off or on stops the start.
+if [ -n "${KUBETEE_PROVIDER_EVIDENCE+set}" ]; then
+  /app/.venv/bin/python -c 'import kubetee_provider_evidence; print("kubetee:", kubetee_provider_evidence.assert_from_env())'
 fi
 if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
   /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
