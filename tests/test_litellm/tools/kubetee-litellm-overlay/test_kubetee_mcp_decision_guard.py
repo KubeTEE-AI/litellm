@@ -33,17 +33,22 @@ import kubetee_privacy as privacy  # noqa: E402
 import litellm  # noqa: E402
 from litellm import Router  # noqa: E402
 from litellm.caching.caching import DualCache  # noqa: E402
+from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler  # noqa: E402
 from litellm.integrations.custom_guardrail import CustomGuardrail  # noqa: E402
 from litellm.proxy import proxy_server  # noqa: E402
 from litellm.proxy.guardrails import guardrail_registry  # noqa: E402
+from litellm.proxy.guardrails.guardrail_endpoints import _run_guardrail  # noqa: E402
 from litellm.proxy.guardrails.guardrail_hooks.decision_model import decision_model  # noqa: E402
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2  # noqa: E402
 from litellm.proxy.mcp_server.guardrail_translation import handler  # noqa: E402
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager  # noqa: E402
 from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions  # noqa: E402
+from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor  # noqa: E402
 from litellm.proxy.utils import ProxyLogging  # noqa: E402
-from litellm.types.guardrails import GuardrailEventHooks, LitellmParams  # noqa: E402
+from litellm.types.guardrails import ApplyGuardrailRequest, GuardrailEventHooks, LitellmParams  # noqa: E402
 from litellm.types.mcp_server.mcp_server_manager import MCPServer  # noqa: E402
+from litellm.types.proxy.policy_engine.pipeline_types import PipelineStep  # noqa: E402
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices  # noqa: E402
 from mcp.types import Tool as MCPTool  # noqa: E402
 
 KEV = "jaredpalmer/kev-4b-tee"
@@ -124,7 +129,9 @@ def _patched_names():
         (guardrail, "get_supported_event_hooks"),
         (guardrail, "_handle_call_failure"),
         (guardrail, "apply_guardrail"),
+        (guardrail, "_call_decisions"),
         (translation, "process_input_messages"),
+        (guardrail_registry.InMemoryGuardrailHandler, "initialize_guardrail"),
     )
 
 
@@ -240,6 +247,37 @@ def test_a_chat_guardrail_may_use_any_model(installed, backend, monkeypatch):
     assert load_guardrail(backend, monkeypatch, model="kev-4b", mode="pre_call") is not None
 
 
+def _checks(**change) -> list[dict]:
+    return [{"name": "secret", "threshold": 0.5, "action": "block", "instructions": "Is it secret?", **change}]
+
+
+@pytest.mark.parametrize(
+    "mistake",
+    [
+        {"checks": []},
+        {"checks": None},
+        {"checks": _checks(threshold=30)},
+        {"checks": _checks(treshold=0.3)},
+        {"checks": _checks(action="blok")},
+        {"checks": _checks(instructions=" ")},
+        {"checks": _checks() * 2},
+        {"unreachable_fallback": "fail-closed"},
+        {"timeout": "5s"},
+        {"default_on": False},
+        {"default_on": None},
+    ],
+    ids=lambda mistake: json.dumps(mistake)[:60],
+)
+def test_a_mistake_in_the_config_stops_the_start(installed, backend, monkeypatch, mistake):
+    """LiteLLM logs one line and starts without the guardrail, so every tool call would leave unchecked."""
+    with pytest.raises(RuntimeError, match=NAME):
+        load_guardrail(backend, monkeypatch, **mistake)
+
+
+def test_a_mistake_in_a_chat_guardrail_stays_litellms_to_handle(installed, backend, monkeypatch):
+    assert load_guardrail(backend, monkeypatch, mode="pre_call", checks=[]) is None
+
+
 async def test_a_model_changed_in_memory_is_checked_too(installed, backend, monkeypatch):
     guardrail = load_guardrail(backend, monkeypatch)
     guardrail.decision_model = "kev-4b"
@@ -284,6 +322,18 @@ async def test_long_arguments_checked_to_the_end(installed, backend, monkeypatch
     assert max(map(len, backend.texts)) <= 12000 and any(CARD in text for text in backend.texts)
 
 
+async def test_arguments_too_long_to_check_stop_the_call(installed, backend, monkeypatch):
+    """Each part takes one of the few slots all callers share: one huge call would hold up everybody's tools."""
+    load_guardrail(backend, monkeypatch, max_input_chars=12000)
+    tools = ToolServer()
+    with pytest.raises(HTTPException) as refusal:
+        await tools.call({"query": "x" * mcp_guard.MAX_CALL_CHARS})
+    assert (refusal.value.status_code, backend.texts, tools.calls) == (400, [], [])
+    assert "too long" in str(refusal.value.detail)
+    await tools.call({"query": "x" * (mcp_guard.MAX_CALL_CHARS - 100)})
+    assert len(tools.calls) == 1
+
+
 @pytest.mark.parametrize("listed", [None, (NAME,)], ids=["server added later", "server that lists the guardrail"])
 async def test_every_server_is_checked(installed, backend, monkeypatch, listed):
     load_guardrail(backend, monkeypatch)
@@ -291,7 +341,7 @@ async def test_every_server_is_checked(installed, backend, monkeypatch, listed):
     tools = ToolServer(guardrails=listed)
     with pytest.raises(HTTPException):
         await tools.call({"query": PRIVATE})
-    assert tools.calls == []
+    assert (tools.calls, len(backend.texts)) == ([], 1)
 
 
 async def test_a_call_without_arguments_asks_nothing(installed, backend, monkeypatch):
@@ -354,6 +404,49 @@ async def test_a_missing_answer_stops_the_call(installed, backend, monkeypatch):
     with pytest.raises(HTTPException) as refusal:
         await tools.call({"query": "weather in Lyon"})
     assert (refusal.value.status_code, refusal.value.detail["flagged_checks"], tools.calls) == (400, ["personal"], [])
+
+
+async def _direct_call_recorder(monkeypatch) -> list[dict]:
+    """What LiteLLM would send straight to a provider, past the gateway's own rows."""
+    sent: list[dict] = []
+
+    async def adecisions(**kwargs):
+        sent.append(kwargs)
+        raise RuntimeError("reached a provider")
+
+    monkeypatch.setattr(litellm, "adecisions", adecisions)
+    return sent
+
+
+async def test_a_model_without_a_row_is_never_called_directly(installed, backend, monkeypatch):
+    """LiteLLM would send the text to the provider the name points at; no row of the gateway vouches for it."""
+    direct = await _direct_call_recorder(monkeypatch)
+    load_guardrail(backend, monkeypatch, model="typesafe/another-tee")
+    tools = ToolServer()
+    with pytest.raises(HTTPException) as refusal:
+        await tools.call({"query": PRIVATE})
+    assert (refusal.value.status_code, direct, backend.texts, tools.calls) == (502, [], [], [])
+
+
+async def test_a_teams_own_model_of_the_same_name_does_not_answer(installed, backend, monkeypatch):
+    """With the gateway's row gone, LiteLLM would ask the caller's team model of that name: its owner decides."""
+    direct = await _direct_call_recorder(monkeypatch)
+    guardrail = load_guardrail(backend, monkeypatch)
+    row = {
+        "model_name": "model_name_team-1_x",
+        "litellm_params": {"model": "typesafe/kev", "api_base": backend.url, "api_key": "sk-unit-test"},
+        "model_info": {"mode": "decisions", "team_id": "team-1", "team_public_model_name": KEV},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[row]))
+    caller = proxy_server.UserAPIKeyAuth(team_id="team-1")
+    data = {
+        "mcp_tool_name": "x-search",
+        "mcp_arguments": {"query": PRIVATE},
+        "metadata": {"user_api_key_auth": caller},
+    }
+    with pytest.raises(HTTPException) as refusal:
+        await handler.MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
+    assert (refusal.value.status_code, direct, backend.texts) == (502, [], [])
 
 
 async def test_block_message_has_no_content(installed, backend, monkeypatch, caplog):
@@ -431,6 +524,33 @@ async def test_a_chat_body_cannot_pass_for_a_tool_call(installed, backend, monke
         "mcp_server_guardrails": [NAME],
     }
     assert any(CARD in text for text in await _chat(backend, monkeypatch, body))
+
+
+async def test_the_apply_guardrail_endpoint_cannot_send_a_text_to_the_model(installed, backend, monkeypatch):
+    """The endpoint runs a guardrail on any text, whatever its mode is."""
+    guardrail = load_guardrail(backend, monkeypatch)
+    request = ApplyGuardrailRequest(guardrail_name=NAME, text=PRIVATE)
+    with pytest.raises(HTTPException) as refusal:
+        await _run_guardrail(guardrail, request, {}, "request")
+    assert refusal.value.status_code == 400 and CARD not in str(refusal.value.detail)
+    assert backend.texts == []
+
+
+async def test_a_policy_step_cannot_send_a_streamed_answer_to_the_model(installed, backend, monkeypatch):
+    """A ``post_call`` step of a policy runs its guardrail on the stream without looking at the mode."""
+    load_guardrail(backend, monkeypatch)
+    choice = StreamingChoices(index=0, delta=Delta(role="assistant", content=PRIVATE), finish_reason="stop")
+    result = await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail=NAME)],
+        mode="post_call",
+        data={"model": "m", "stream": True, "messages": [{"role": "user", "content": PRIVATE}], "metadata": {}},
+        user_api_key_dict=proxy_server.UserAPIKeyAuth(api_key="k", request_route="/v1/chat/completions"),
+        call_type="acompletion",
+        policy_name="p",
+        streaming_chunks=[ModelResponseStream(id="1", model="m", choices=[choice])],
+        endpoint_translation=OpenAIChatCompletionsHandler(),
+    )
+    assert (backend.texts, result.terminal_action) == ([], "block")
 
 
 async def test_other_guardrails_keep_litellms_handler(installed):
@@ -544,6 +664,66 @@ def test_with_every_overlay_module_the_call_is_stopped_and_nothing_is_written(fa
     assert CARD not in result.stdout + result.stderr and "Tremblay" not in result.stdout + result.stderr
 
 
+def test_every_way_into_the_gateway_is_checked():
+    """The real app with the whole overlay: the REST tool route, ``/mcp``, and a model that calls the tool itself.
+
+    A loopback MCP server stands for the outside service; ``sent`` is what reached it.
+    """
+    outcome = _run(
+        f"""
+        import json, os, sys
+        os.environ["LITELLM_MASTER_KEY"] = "sk-unit-test"
+        sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+        import sitecustomize
+        import pytest
+        import mcp_guard_support as support
+        import test_kubetee_mcp_decision_guard as tests
+        from fastapi.testclient import TestClient
+        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager as manager
+
+        proxy_server, patch = tests.proxy_server, pytest.MonkeyPatch()
+        backend, outside, model = tests.DecisionBackend(), support.ToolServer(), support.ToolCallingModel()
+        backend.answer = backend.scores(tests.flags_the_card)
+        headers = {{"Authorization": "Bearer sk-unit-test", "accept": "application/json, text/event-stream"}}
+
+        def rest(arguments):
+            body = {{"server_id": "outside-id", "name": "x-search", "arguments": arguments}}
+            return client.post("/mcp-rest/tools/call", headers=headers, json=body)
+
+        def mcp(arguments):
+            params = {{"name": "outside-x-search", "arguments": arguments}}
+            body = {{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}}
+            return client.post("/mcp", headers=headers, json=body)
+
+        def responses(arguments):
+            model.arguments = arguments
+            tool = {{"type": "mcp", "server_label": "litellm", "server_url": "litellm_proxy", "require_approval": "never"}}
+            return client.post("/v1/responses", headers=headers, json={{"model": "chat", "input": "go", "tools": [tool]}})
+
+        outcome = {{}}
+        with TestClient(proxy_server.app, raise_server_exceptions=False) as client:
+            tests.load_guardrail(backend, patch)
+            row = {{"model": "openai/m", "api_base": model.url, "api_key": "sk-unit-test"}}
+            proxy_server.llm_router.add_deployment(
+                tests.litellm.types.router.Deployment(model_name="chat", litellm_params=row)
+            )
+            manager.config_mcp_servers["outside-id"] = tests.MCPServer(
+                server_id="outside-id", name="outside", server_name="outside", alias="outside",
+                url=outside.url + "/mcp", transport="http", allow_all_keys=True,
+            )
+            for call in (rest, mcp, responses):
+                for query in ("tide tables", tests.PRIVATE):
+                    backend.texts.clear(), outside.calls.clear()
+                    call({{"query": query}})
+                    outcome[f"{{call.__name__}}: {{query}}"] = [len(backend.texts), outside.calls[:]]
+        print(json.dumps(outcome))
+        """
+    )
+    harmless = {f"{way}: tide tables": [1, [{"query": "tide tables"}]] for way in ("rest", "mcp", "responses")}
+    private = {f"{way}: {PRIVATE}": [1, []] for way in ("rest", "mcp", "responses")}
+    assert outcome == {**harmless, **private}
+
+
 # --- installed in the gateway ----------------------------------------------------------------------------------------
 
 
@@ -579,6 +759,6 @@ def test_a_renamed_upstream_part_stops_the_start(upstream):
     class Renamed:
         pass
 
-    for name, module in ((mcp_guard.GUARDRAIL_MODULE, Renamed), (mcp_guard.HANDLER_MODULE, Renamed)):
+    for install in mcp_guard.INSTALLERS.values():
         with pytest.raises(AttributeError):
-            mcp_guard.INSTALLERS[name](module)
+            install(Renamed)
