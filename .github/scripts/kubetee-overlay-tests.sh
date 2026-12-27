@@ -167,7 +167,7 @@ spec() {
         test_kubetee_chutes_e2ee.py|test_kubetee_chutes_evidence.py)
           NET=off ;;
         # The real proxy app over the same stand-in for Chutes; the client's check script over loopback TLS.
-        test_kubetee_provider_evidence.py)
+        test_kubetee_provider_evidence.py | test_kubetee_served_row.py)
           NET=off ;;
         # The real image dispatch and router; every Chutes answer comes from a mock transport.
         test_kubetee_chutes_image.py)

@@ -17,12 +17,12 @@ What it checks (kind ``chutes-e2ee/1``):
 
 1. the statement of the proof is signed by the key of the gateway's TLS certificate, that key is in the keyset
    ``GET /v1/attestation`` serves for the nonce of this run, and the statement names the same nonce, the digest
-   of that keyset and, not streamed, the digest of the answer received;
+   of that keyset and the digest of the answer received or, streamed or without text, of the request sent;
 2. the envelope's bytes hash to the digest the statement signs;
 3. for every instance the envelope lists: the key hashes to the hash stated; Chutes' public evidence, asked now
    with a nonce made here, has a row whose TDX quote verifies up to Intel's root and binds that nonce and that
    key and, from VM image 1.6.0, the chute, its launch config and its container image; the measurement is on
-   Chutes' published list and is the one the envelope states.
+   Chutes' published list and is the one the envelope states (an instance the gateway had not admitted has none).
 
 What it does not check: the SNP report in the ``/v1/attestation`` answer (a client needs that to know that the
 signing key is held by the attested gateway: use the attestation verifier); that the gateway did encrypt to the
@@ -150,7 +150,17 @@ def check_statement(asked: Asked) -> dict[str, Any]:
         content: Final = "".join(choice["message"].get("content") or "" for choice in answer["choices"])
         if kubetee_proof.response_digest(content, answer["model"]) != signed["response_digest"]:
             raise Refused("response_digest_mismatch", "the statement is for another answer")
+    elif signed["response_mode"] == kubetee_proof.MODE_REQUEST_BOUND:
+        if kubetee_proof.request_digest(asked.request["messages"], asked.request["model"]) != signed["response_digest"]:
+            raise Refused("request_digest_mismatch", "the statement is for another request")
+    else:
+        raise Refused("proof_mode_unknown", "the statement does not say what it covers")
     return signed
+
+
+def covered(signed: Mapping[str, Any]) -> str:
+    """What the signature covers besides the envelope. The gateway signs an answer it has whole and that has text."""
+    return "the answer" if signed["response_mode"] == kubetee_proof.MODE_RESPONSE_BOUND else "the request (not the answer)"
 
 
 def keyset_digest(keyset: Any) -> str:
@@ -222,6 +232,11 @@ async def check_provider(envelope: Mapping[str, Any], outside: Outside) -> list[
 
 # --- negative runs --------------------------------------------------------------------------------------------
 
+def changed_id(value: str) -> str:
+    """The id with another first character, still hexadecimal."""
+    return ("0" if value[0] != "0" else "1") + value[1:]
+
+
 def _changed(text: str, index: int) -> str:
     return text[:index] + ("A" if text[index] != "A" else "B") + text[index + 1:]
 
@@ -229,7 +244,8 @@ def _changed(text: str, index: int) -> str:
 async def negative_runs(asked: Asked, outside: Outside) -> list[tuple[str, str]]:
     """Changed copies of a response that passed: what was changed, and the outcome that refused it.
 
-    The outcome ``accepted`` is a fault of the checks. The provider is not asked again.
+    The outcome ``accepted`` is a fault of the checks. The provider is not asked again. A check that could not
+    be made raises ``Unverified``: it refused nothing.
     """
     envelope: Final = check_gateway(asked)
     exchange: Final = envelope["exchanges"][-1]
@@ -252,12 +268,14 @@ async def negative_runs(asked: Asked, outside: Outside) -> list[tuple[str, str]]
             ("another hash of the instance key", {"e2e_pubkey_sha256": hashlib.sha256(key.encode()).hexdigest()}),
             ("another instance key with its own hash", {
                 "e2e_pubkey": key, "e2e_pubkey_sha256": hashlib.sha256(key.encode()).hexdigest()}),
-            ("another chute", {"chute_id": _changed(chute, 0).lower()})):
+            ("another chute", {"chute_id": changed_id(chute)})):
         try:
             result = await check_exchange({**exchange, **change}, outside, asked_as=chute)
             # Before VM image 1.6.0 the quote names no chute: there is nothing in it to refuse.
             named = "chute_id" not in change or result.outcome == evidence.ADMITTED
             results.append((name, "accepted" if named else "not_applicable"))
+        except Unverified:
+            raise
         except Refused as error:
             results.append((name, error.outcome))
     return results
@@ -285,17 +303,25 @@ async def ask(gateway: str, model: str, key: str, stream: bool) -> Asked:
 
 
 async def run(arguments: argparse.Namespace) -> int:
-    asked: Final = await ask(arguments.gateway, arguments.model, os.environ["KUBETEE_API_KEY"], arguments.stream)
     outside: Final = Outside()
-    print("gateway says:", asked.headers.get("x-kubetee-backend-attested"))
+    key: Final = os.environ["KUBETEE_API_KEY"]
     try:
+        try:
+            asked: Final = await ask(arguments.gateway, arguments.model, key, arguments.stream)
+        except httpx.HTTPError as error:
+            raise Unverified("gateway_unreachable", type(error).__name__) from error
+        print("gateway says:", asked.headers.get("x-kubetee-backend-attested"))
+        signed: Final = check_statement(asked)
         envelope: Final = check_gateway(asked)
         size: Final = len(asked.headers[EVIDENCE])
-        print(f"gateway signature: verified; {'request' if arguments.stream else 'answer'} and envelope are covered "
+        print(f"gateway signature: verified over the envelope and {covered(signed)} "
               f"({size} characters of evidence, {len(envelope['exchanges'])} instance(s))")
         for result in await check_provider(envelope, outside):
             print(f"instance {result.instance.instance_id}: verified with our own nonce: {result.outcome}, "
                   f"VM image {result.vm_version}, TCB {result.tcb_status}")
+        for exchange in envelope["exchanges"]:
+            if not (exchange.get("check") or {}).get("measurement"):
+                print(f"instance {exchange['instance_id']}: the gateway states no measurement of its own to compare")
         failed = 0
         if arguments.negative:
             for name, outcome in await negative_runs(asked, outside):

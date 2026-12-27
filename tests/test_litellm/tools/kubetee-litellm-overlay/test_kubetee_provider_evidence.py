@@ -229,7 +229,7 @@ def gateway(monkeypatch):
     return Gateway(fake)
 
 
-ROUTES = [(CHAT, False), (CHAT, True), (TEXT, False), (RESPONSES, False), (RESPONSES, True), (ANTHROPIC, False),
+ROUTES = [(CHAT, False), (CHAT, True), (RESPONSES, False), (RESPONSES, True), (ANTHROPIC, False),
           (ANTHROPIC, True)]
 
 
@@ -352,9 +352,11 @@ def evidence_headers(response: httpx.Response) -> list[str]:
     return [name for name in response.headers if name.startswith(PREFIX)]
 
 
-async def test_a_text_completion_stream_sends_its_headers_before_the_request_and_has_none(gateway):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_text_completion_has_none(gateway, stream):
+    """LiteLLM keeps no upstream header of it, and streamed it sends its headers before it asks the provider."""
     await gateway.admitted()
-    response, text = await gateway.ask(TEXT, stream=True)
+    response, text = await gateway.ask(TEXT, stream=stream)
     assert "SECRET" in text and len(gateway.chutes.invoked) == 1
     assert response.headers["x-kubetee-backend-attested"] == UNAVAILABLE and evidence_headers(response) == []
 
@@ -458,21 +460,27 @@ def exchange(index: int = 0, ok: bool = True) -> e2ee.Exchange:
                          evidence.Admission(ok, "admitted" if ok else "evidence_pending", ""))
 
 
+def token(at: int = 0) -> dict[str, str]:
+    """The upstream headers of an answer of this instance, as the transport writes them."""
+    return {e2ee.STATE_HEADER: e2ee._mark("record", exchange(at))}
+
+
 @pytest.fixture
 def calls(monkeypatch):
     monkeypatch.setattr(e2ee, "MODE", "record")
     monkeypatch.setattr(provider, "MODE", "on")
     monkeypatch.setattr(e2ee, "_calls", {})
-    token = e2ee._call_ids.set(())
+    monkeypatch.setattr(e2ee, "_named", {})
+    before = e2ee._call_ids.set(())
     yield e2ee
-    e2ee._call_ids.reset(token)
+    e2ee._call_ids.reset(before)
 
 
 ROW = {"api_base": "https://llm.chutes.ai/v1", "model_info": {"tags": ["origin=chutes", "tee"]}}
 
 
-def outcome(call_id: str) -> list[str] | None:
-    found = e2ee.provider_evidence(call_id, stream=False)
+def outcome(call_id: str, answered_by: int = 0) -> list[str] | None:
+    found = e2ee.provider_evidence(call_id, token(answered_by), stream=False)
     return None if found is None else [item["instance_id"] for item in found.facts["exchanges"]]
 
 
@@ -482,7 +490,7 @@ def test_a_call_made_inside_another_counts_for_both(calls):
     calls.note_exchange(exchange(0), answered=True)
     calls.note_call({**ROW, "litellm_call_id": "inner"})
     calls.note_exchange(exchange(1), answered=True)
-    assert outcome("outer") == ["instance-0", "instance-1"] and outcome("inner") == ["instance-1"]
+    assert outcome("outer") == ["instance-0", "instance-1"] and outcome("inner", 1) == ["instance-1"]
     assert outcome("other") is None
 
 
@@ -500,11 +508,14 @@ def test_the_same_instance_twice_is_one_entry_and_too_many_are_none(calls):
     assert outcome("a") is None
 
 
-def test_a_call_without_an_answer_over_the_encrypted_route_has_none(calls):
+def test_an_answer_of_another_row_has_none_whatever_the_call_did(calls):
+    """LiteLLM can race two rows under one call id: the encrypted one answered, and the other one is served."""
     calls.note_call({**ROW, "litellm_call_id": "a"})
-    assert outcome("a") is None
-    calls.note_exchange(exchange(0), answered=False)
-    assert outcome("a") is None
+    calls.note_exchange(exchange(0), answered=True)
+    for answer in ({}, {e2ee.STATE_HEADER: "record"}, {e2ee.STATE_HEADER: "forged"}, token(1)):
+        assert e2ee.provider_evidence("a", answer, stream=False) is None
+        assert e2ee.provider_evidence("a", answer, stream=True) is None
+    assert e2ee._named == {} and outcome("a") == ["instance-0"]
 
 
 def test_records_expire_and_are_bounded(calls, monkeypatch):
@@ -515,9 +526,70 @@ def test_records_expire_and_are_bounded(calls, monkeypatch):
         calls._call_ids.set(())
         calls.note_call({**ROW, "litellm_call_id": f"call-{index}"})
         calls.note_exchange(exchange(index), answered=True)
-    assert [outcome(f"call-{index}") for index in range(5)] == [None, None, ["instance-2"], ["instance-3"], ["instance-4"]]
+    assert [outcome(f"call-{index}", index) for index in range(5)] == [None, None, ["instance-2"], ["instance-3"], ["instance-4"]]
     now[0] += e2ee.MARKER_TTL + 1
-    assert outcome("call-4") is None
+    assert outcome("call-4", 4) is None
+
+
+def test_what_a_streams_headers_named_outlives_the_records_of_other_calls(calls, monkeypatch):
+    """A record dropped for age or for room must not free the stream from what its client was told."""
+    now = [1000.0]
+    monkeypatch.setattr(e2ee.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(e2ee, "MAX_MARKERS", 3)
+    calls.note_call({**ROW, "litellm_call_id": "stream"})
+    calls.note_exchange(exchange(0), answered=True)
+    assert e2ee.provider_evidence("stream", token(0), stream=True) is not None
+    around = calls._call_ids.get()
+    now[0] += 3 * e2ee.MARKER_TTL
+    for index in range(9):
+        calls._call_ids.set(())
+        calls.note_call({**ROW, "litellm_call_id": f"call-{index}"})
+        calls.note_exchange(exchange(1), answered=True)
+        assert calls.pinned() is None
+    calls._call_ids.set(around)
+    assert calls.pinned() == {exchange(0)}
+    calls._call_ids.set(())  # another task of the same call, without this one's context
+    calls.note_call({**ROW, "litellm_call_id": "stream"})
+    assert calls.pinned() == {exchange(0)}
+    for index in range(2 * e2ee.MAX_CALL_DEPTH):  # and however deep the calls inside it go
+        calls.note_call({**ROW, "litellm_call_id": f"deep-{index}"})
+    assert calls.pinned() == {exchange(0)}
+
+
+def test_a_stream_that_could_not_be_held_to_its_headers_gets_none(calls, monkeypatch):
+    monkeypatch.setattr(e2ee, "MAX_NAMED", 1)
+    for index, call_id in enumerate(("first", "second")):
+        calls._call_ids.set(())
+        calls.note_call({**ROW, "litellm_call_id": call_id})
+        calls.note_exchange(exchange(index), answered=True)
+    assert e2ee.provider_evidence("first", token(0), stream=True) is not None
+    assert e2ee.provider_evidence("second", token(1), stream=True) is None
+    assert outcome("second", 1) == ["instance-1"]  # not streamed, nothing follows the headers
+
+
+async def test_a_request_started_in_the_context_of_an_earlier_one_is_not_held_to_it(calls):
+    """A server can run a connection's next request in a copy of the previous one's context."""
+    import contextvars
+    left: list[contextvars.Context] = []
+
+    async def first() -> None:
+        calls.note_call({**ROW, "litellm_call_id": "earlier"})
+        calls.note_exchange(exchange(0), answered=True)
+        assert e2ee.provider_evidence("earlier", token(0), stream=True) is not None
+
+        async def inside() -> None:  # a task of the same call, while it runs
+            calls.note_call({**ROW, "litellm_call_id": "nested"})
+            assert calls.pinned() == {exchange(0)}
+        await asyncio.create_task(inside())
+        left.append(contextvars.copy_context())
+    await asyncio.create_task(first())
+
+    async def second() -> None:
+        calls.note_call({**ROW, "litellm_call_id": "later"})
+        assert calls.pinned() is None
+        calls.note_exchange(exchange(1), answered=True)
+    await asyncio.create_task(second(), context=left[0])
+    assert outcome("later", 1) == ["instance-1"]
 
 
 def test_a_long_chain_of_calls_drops_the_oldest_and_says_nothing_for_it(calls):
@@ -526,7 +598,7 @@ def test_a_long_chain_of_calls_drops_the_oldest_and_says_nothing_for_it(calls):
     for index in range(e2ee.MAX_CALL_DEPTH):
         calls.note_call({**ROW, "litellm_call_id": f"next-{index}"})
     calls.note_exchange(exchange(1), answered=True)
-    assert outcome("first") is None and outcome("next-0") == ["instance-1"]
+    assert outcome("first") is None and outcome("next-0", 1) == ["instance-1"]
 
 
 def test_the_longest_list_fits_the_header_limit_of_common_clients(calls):
@@ -537,10 +609,24 @@ def test_the_longest_list_fits_the_header_limit_of_common_clients(calls):
     assert e2ee.MAX_EXCHANGES >= e2ee.MAX_ATTEMPTS  # one request can always be described
     for index in range(e2ee.MAX_EXCHANGES):
         key = support.FakeInstance(f"size-{index}").e2e_pubkey
-        calls.note_exchange(e2ee.Exchange(evidence.Instance(uuid, uuid, key, uuid, uuid),
-                                          evidence.Admission(True, "admitted", "", check)), answered=True)
-    headers = provider.headers(e2ee.provider_evidence("a", stream=False), 24_000)
+        served = e2ee.Exchange(evidence.Instance(uuid, uuid, key, uuid, uuid),
+                               evidence.Admission(True, "admitted", "", check))
+        calls.note_exchange(served, answered=True)
+    answer = {e2ee.STATE_HEADER: e2ee._mark("record", served)}
+    headers = provider.headers_for("chutes", "a", answer, stream=False, budget=24_000)
+    assert len(opened(headers)["exchanges"]) == e2ee.MAX_EXCHANGES
     assert sum(len(name) + len(value) + 4 for name, value in headers.items()) <= 12 * 1024
+
+
+def test_a_list_over_that_limit_is_left_out(calls):
+    """Discovery may name a chute version and a launch config much longer than those of today."""
+    calls.note_call({**ROW, "litellm_call_id": "a"})
+    for index in range(e2ee.MAX_EXCHANGES):
+        served = e2ee.Exchange(evidence.Instance(CHUTE_ID, f"i-{index}", support.FakeInstance(f"s-{index}").e2e_pubkey,
+                                                 "\u00e9" * 256, "\u00e9" * 256), evidence.Admission(True, "admitted", ""))
+        calls.note_exchange(served, answered=True)
+    assert provider.headers_for("chutes", "a", {e2ee.STATE_HEADER: e2ee._mark("record", served)}, stream=False,
+                                budget=24_000) == {}
 
 
 # --- a stream whose headers are out ---------------------------------------------------------------------------
@@ -553,12 +639,12 @@ async def test_after_a_streams_headers_only_the_named_instances_serve_the_same_c
     def request() -> httpx.Request:
         return httpx.Request("POST", f"https://llm.chutes.ai{CHAT}", json={"model": MODEL, "messages": MESSAGES},
                              headers={"authorization": f"Bearer {API_KEY}"})
-    token = e2ee._call_ids.set(())
+    before_all = e2ee._call_ids.set(())
     try:
         e2ee.note_call({**ROW, "litellm_call_id": "stream"})
-        await link.handle_async_request(request())
+        answer = await link.handle_async_request(request())
         named = gateway.chutes.invoked[0]
-        assert e2ee.provider_evidence("stream", stream=True) is not None
+        assert e2ee.provider_evidence("stream", answer.headers, stream=True) is not None
         for _ in range(6):
             assert (await link.handle_async_request(request())).status_code == 200
         assert set(gateway.chutes.invoked) == {named}
@@ -573,7 +659,35 @@ async def test_after_a_streams_headers_only_the_named_instances_serve_the_same_c
         assert (await link.handle_async_request(request())).status_code == 200
         assert gateway.chutes.invoked[-1] != named or len(gateway.chutes.instances) == 1
     finally:
-        e2ee._call_ids.reset(token)
+        e2ee._call_ids.reset(before_all)
+
+
+@pytest.mark.parametrize("path", [CHAT, ANTHROPIC])
+@pytest.mark.parametrize("other", ["plain chutes row", "unknown provider"])
+async def test_a_stream_whose_headers_name_its_instances_is_not_continued_elsewhere(gateway, monkeypatch, path, other):
+    """The stream breaks after its first text; the group's next row is one the encrypted route does not cover."""
+    from litellm.proxy import proxy_server
+    from litellm.router import Router
+    await gateway.admitted()
+    second = {"params": {"order": 2, "model": "openai/unit/Model"}, "info": {"tags": ["origin=chutes"]}}
+    if other == "unknown provider":
+        second = {"params": {"order": 2, "model": "openai/unit/Model", "api_base": "https://other.example/v1",
+                             "api_key": "unit"}, "info": {"tags": []}}
+    monkeypatch.setattr(proxy_server, "llm_router", Router(num_retries=0, enable_pre_call_checks=True, model_list=[
+        {**row("encrypted", params={"order": 1}), "model_name": "unit"},
+        {**row("second", **second), "model_name": "unit"}]))
+    asked_elsewhere: list[str] = []
+    to_chutes = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def network(transport: Any, request: httpx.Request) -> httpx.Response:
+        if request.url.host in ("other.example", "llm.chutes.ai") and request.method == "POST":
+            asked_elsewhere.append(request.url.host)
+        return await to_chutes(transport, request)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", network)
+    gateway.chutes.cut_stream_after = 4
+    response, text = await gateway.ask(path, model="unit", stream=True)
+    assert response.headers["x-kubetee-backend-attested"].startswith("provider-evidence (provider: chutes")
+    assert asked_elsewhere == [] and "error" in text
 
 
 # --- the check a client makes (client_checks/check_provider_evidence.py) --------------------------------------
@@ -655,6 +769,59 @@ async def test_on_an_older_vm_image_the_client_is_told_that_the_quote_names_no_c
     (result,) = await client.check_provider(client.check_gateway(kept), source)
     assert result.outcome == "admitted_platform_only"
     assert dict(await client.negative_runs(kept, source))["another chute"] == "not_applicable"
+
+
+async def test_a_chute_id_is_always_changed_in_the_negative_run(gateway, asked):
+    await gateway.admitted()
+    kept, source = await asked(), outside()
+    await client.check_provider(client.check_gateway(kept), source)
+    for first in "0123456789abcdef":
+        assert client.changed_id(first + "c1f0a52")[0] in "0123456789abcdef".replace(first, "")
+
+
+async def test_a_negative_run_that_could_not_be_made_is_no_refusal(gateway, asked, monkeypatch):
+    await gateway.admitted()
+    kept, source = await asked(), outside()
+    await client.check_provider(client.check_gateway(kept), source)
+
+    async def rate_limited(*_args: Any, **_more: Any) -> Any:
+        raise evidence.Rejected("evidence_rate_limited", "asked too often")
+    monkeypatch.setattr(evidence, "check_row", rate_limited)
+    with pytest.raises(client.Unverified):
+        await client.negative_runs(kept, source)
+
+
+async def test_the_client_refuses_a_signature_over_another_request(gateway, asked):
+    """Streamed, the statement covers the request and not the answer: the client compares its own."""
+    await gateway.admitted()
+    kept = await asked(stream=True)
+    signed = client.check_statement(kept)
+    assert signed["response_mode"] == kubetee_proof.MODE_REQUEST_BOUND
+    assert client.covered(signed) == "the request (not the answer)"
+    for change in ({"model": "another"}, {"messages": [{"role": "user", "content": "another"}]}):
+        with pytest.raises(client.Refused) as raised:
+            client.check_statement(altered(kept, request={**kept.request, **change}))
+        assert raised.value.outcome == "request_digest_mismatch"
+    whole = await asked()
+    assert client.covered(client.check_statement(whole)) == "the answer"
+
+
+async def test_an_answer_without_text_is_said_to_be_covered_by_its_request_only(gateway, asked):
+    """A reasoning model may spend the whole limit before its first word: the gateway signs the request then."""
+    await gateway.admitted()
+    gateway.chutes.answer = json.loads(json.dumps(support.ANSWER))
+    gateway.chutes.answer["choices"][0]["message"] = {"role": "assistant", "content": "", "reasoning_content": "SECRET"}
+    signed = client.check_statement(await asked())
+    assert client.covered(signed) == "the request (not the answer)"
+
+
+async def test_a_gateway_that_does_not_answer_is_not_checked_and_not_refused(monkeypatch, capsys):
+    async def ask(*_args: Any) -> Any:
+        raise httpx.ConnectError("no route")
+    monkeypatch.setattr(client, "ask", ask)
+    monkeypatch.setenv("KUBETEE_API_KEY", MASTER_KEY)
+    arguments = argparse.Namespace(gateway="https://gateway.test", model="unit-tee", stream=False, negative=False)
+    assert await client.run(arguments) == 2 and "COULD NOT BE CHECKED" in capsys.readouterr().out
 
 
 def altered(kept: client.Asked, **changes: Any) -> client.Asked:

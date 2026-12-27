@@ -248,6 +248,8 @@ COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chut
 #   that response: today the Chutes instances an encrypted request went to. kubetee_attestation and
 #   kubetee_chutes_e2ee import it always. No package is added. client_checks/ is not copied.
 COPY --chmod=0644 kubetee_provider_evidence.py /app/.venv/lib/python3.13/site-packages/
+# kubetee_served.py: which row served an answer, from the answer itself, for kubetee_attestation and redpill_tee.
+COPY --chmod=0644 kubetee_served.py /app/.venv/lib/python3.13/site-packages/
 
 # kubetee_client_e2ee.py: KUBETEE_CLIENT_E2EE (off unless set to on). Client-to-gateway encryption for
 #   POST /v1/chat/completions (kubetee-e2ee/1, CLIENT-E2EE.md): a request that opts in with its content

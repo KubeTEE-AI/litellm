@@ -60,9 +60,10 @@ reaches several of them through HTTP clients of its own.
 What the client is told (``KUBETEE_PROVIDER_EVIDENCE=on``, ``kubetee_provider_evidence``): for each call the
 module keeps the instances the request was encrypted to, with the result of their evidence checks, and
 ``provider_evidence`` gives them for the response headers. Nothing of a prompt or an answer is kept, the list
-is held in memory for ``MARKER_TTL`` at most, and nothing an upstream sends can write to it. Every instance the
-prompt was sealed to is listed, one that turned the request away included. A streamed text completion has none:
-LiteLLM sends its headers before it makes the call.
+is held in memory for ``MARKER_TTL``, and nothing an upstream sends can write to it. Every instance the
+prompt was sealed to is listed, one that turned the request away included. The list goes only with an answer
+that holds the token of one of these instances (``_mark``). A text completion has none: LiteLLM keeps no
+upstream header of it. What a stream's headers named is kept for ``NAMED_TTL`` and holds the rest of its call.
 
 The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/router.py``, chutes
 ``entrypoint/run.py``, chutes-e2ee-transport ``crypto.py`` and ``transport.py``):
@@ -121,6 +122,7 @@ import os
 import re
 import secrets
 import time
+import weakref
 import zlib
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
@@ -135,6 +137,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import kubetee_chutes_evidence as evidence
 import kubetee_provider_evidence
+import kubetee_served
 
 try:  # ML-KEM needs cryptography 47 or later; "off" must not depend on it
     from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
@@ -182,6 +185,8 @@ CLIENT_HEADER: Final = "X-KubeTEE-Upstream-E2EE"
 MARKER_TTL: Final = 900.0  # seconds a token is kept for response_headers()
 MAX_MARKERS: Final = 16_384
 MAX_CALL_DEPTH: Final = 8  # calls inside calls that are kept apart
+NAMED_TTL: Final = 6 * 3600.0  # what a stream's headers named is kept this long after its last use, longer than a stream
+MAX_NAMED: Final = 32_768  # streams kept at once; past this a new stream gets no evidence, not a promise that is not kept
 
 KEM_PUBLIC_BYTES: Final = 1184
 KEM_CIPHERTEXT_BYTES: Final = 1088
@@ -784,6 +789,7 @@ def reset() -> None:
     CHUTE_IDS.clear()
     DISCOVERY.clear()
     _calls.clear()
+    _named.clear()
     evidence.ADMISSIONS.clear()
 
 
@@ -1056,8 +1062,7 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             note_exchange(exchange, answered=False)  # sent or not, the prompt is now sealed to this instance
             response = await relay().handle_async_request(self._invoke(request, api_key, chute_id, ticket, stream, blob))
             if response.status_code == 200:
-                answer = await self._answer(request, response, response_key, model, stream,
-                                            SERVED if exchange.admission.ok else SERVED_UNADMITTED)
+                answer = await self._answer(request, response, response_key, model, stream, exchange)
                 note_exchange(exchange, answered=True)
                 return answer
             refusal, another, leave_out = _refusal_for(response.status_code, await _detail(response))
@@ -1070,12 +1075,13 @@ class E2EETransport(httpx.AsyncHTTPTransport):
         raise refusal
 
     async def _answer(self, request: httpx.Request, response: httpx.Response, response_key: Any, model: str,
-                      stream: bool, served: str) -> httpx.Response:
+                      stream: bool, exchange: Exchange) -> httpx.Response:
+        served: Final = SERVED if exchange.admission.ok else SERVED_UNADMITTED
         if response.headers.get("content-encoding", "identity").lower() != "identity":
             await response.aclose()
             raise Refused("decrypt_failed", 502, "the answer arrived content-encoded")
         headers: Final = {name: value for name, value in response.headers.items() if name.startswith("x-ratelimit-")}
-        headers[STATE_HEADER] = _mark(self._mode)
+        headers[STATE_HEADER] = _mark(self._mode, exchange)
         if stream:
             headers["content-type"] = "text/event-stream"
             return httpx.Response(200, headers=headers, request=request, stream=DecryptedStream(
@@ -1121,36 +1127,40 @@ def http_client(*, is_async: bool, tags: set[str], api_key: str | None) -> httpx
 
 # --- the marker of an answer the transport built ---------------------------------------------------------------
 
-_markers: Final[dict[str, tuple[str, float]]] = {}  # token -> (state, monotonic expiry), oldest first
+_markers: Final[dict[str, tuple[str, float, Exchange]]] = {}  # token -> (state, monotonic expiry, who answered), oldest first
 
 
-def _mark(state: str) -> str:
-    """A fresh token for one answer the transport built, kept with its state for ``response_headers``."""
+def _mark(state: str, exchange: Exchange) -> str:
+    """A fresh token for one answer the transport built, kept with its state and the instance that answered."""
     now: Final = time.monotonic()
     while _markers and (len(_markers) >= MAX_MARKERS or next(iter(_markers.values()))[1] <= now):
         del _markers[next(iter(_markers))]
     token: Final = secrets.token_urlsafe(24)
-    _markers[token] = (state, now + MARKER_TTL)
+    _markers[token] = (state, now + MARKER_TTL, exchange)
     return token
 
 
 def marker_state(token: object) -> str | None:
     """The state the transport served under, for a token it issued and still keeps; else None."""
+    entry: Final = _marker(token)
+    return entry[0] if entry is not None else None
+
+
+def _marker(token: object) -> tuple[str, float, Exchange] | None:
     entry: Final = _markers.get(token) if isinstance(token, str) else None
-    return entry[0] if entry is not None and entry[1] > time.monotonic() else None
+    return entry if entry is not None and entry[1] > time.monotonic() else None
 
 
-def response_headers(response: object) -> dict[str, str]:
+def response_headers(response: object, data: Mapping[str, Any] | None = None) -> dict[str, str]:
     """``X-KubeTEE-Upstream-E2EE: record|enforce`` for a response the encrypted route served; else nothing.
 
     Nothing while the setting is off. On, the response must carry a token this process's transport issued
-    for the answer it built: an upstream that sends the header itself does not know one.
+    for the answer it built: an upstream that sends the header itself does not know one. ``data``: the call's
+    request data, for the routes whose answer LiteLLM hands on without its upstream headers (``kubetee_served``).
     """
     if MODE == OFF:
         return {}
-    hidden: Final = getattr(response, "_hidden_params", None)
-    upstream: Final = hidden.get("additional_headers") if isinstance(hidden, Mapping) else None
-    state: Final = marker_state(upstream.get(f"llm_provider-{STATE_HEADER}")) if isinstance(upstream, Mapping) else None
+    state: Final = marker_state(kubetee_served.upstream_headers(data, response).get(STATE_HEADER))
     return {CLIENT_HEADER: state} if state in (RECORD, ENFORCE) else {}
 
 
@@ -1187,37 +1197,62 @@ class Exchange:
 class _Call:
     expires: float
     exchanges: dict[Exchange, bool] = field(default_factory=dict)  # in order; whether the instance answered
-    served: bool = False  # the last model call made for it was answered over the encrypted route
     complete: bool = True  # every exchange is listed
-    named: bool = False  # a stream's headers have gone out with this list
 
 
 # Keyed by the call id the gateway generates for every request (kubetee_privacy: a client cannot choose it). The
 # transport writes here and an upstream has no way to: nothing of its answer is read.
 _calls: Final[dict[str, _Call]] = {}  # oldest first
-# The ids of the call being made, outermost first. LiteLLM makes calls inside calls (a tool loop, a search, a
-# bridge), most of them under the same id; one under its own id counts for the calls around it too.
-_call_ids: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar("kubetee_chutes_call_ids", default=())
+_named: Final[dict[str, _Call]] = {}  # calls whose stream headers have gone out with their list, least recently used first
+# The calls being made, outermost first: id and the task that made it. LiteLLM makes calls inside calls (a tool
+# loop, a search, a bridge), most of them under the same id; one under its own id counts for the calls around it
+# too. A server can start a connection's next request in the context of the one before, so a call whose task has
+# ended is not around this one.
+_Link = tuple[str, "weakref.ref[asyncio.Task[Any]] | None"]
+_call_ids: Final[contextvars.ContextVar[tuple[_Link, ...]]] = contextvars.ContextVar("kubetee_chutes_call_ids", default=())
 
 
 def _records() -> bool:
     return kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF
 
 
+def _this_task() -> weakref.ref[asyncio.Task[Any]] | None:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # no running loop
+        return None
+    return None if task is None else weakref.ref(task)
+
+
+def _around(link: _Link) -> bool:
+    if link[1] is None:
+        return True
+    task: Final = link[1]()
+    return task is not None and not task.done()
+
+
+def _call(call_id: str) -> _Call | None:
+    return _named.get(call_id) or _calls.get(call_id)
+
+
+def _drop_expired(calls: dict[str, _Call], now: float) -> None:
+    while calls and next(iter(calls.values())).expires <= now:
+        del calls[next(iter(calls))]
+
+
 def note_call(kwargs: Mapping[str, Any]) -> None:
-    """A model call is about to be made: which client call it belongs to, and that it was not answered yet."""
+    """A model call is about to be made: which client call it belongs to."""
     call_id: Final = kwargs.get("litellm_call_id")
     if not _records() or not isinstance(call_id, str) or not call_id:
         return
-    chain = (*(item for item in _call_ids.get() if item != call_id), call_id)
-    for dropped in chain[:-MAX_CALL_DEPTH]:
-        if dropped in _calls:
-            _calls[dropped].complete = False
-    chain = chain[-MAX_CALL_DEPTH:]
-    _call_ids.set(chain)
-    for item in chain:
-        if item in _calls:
-            _calls[item].served = False
+    chain: Final = [link for link in _call_ids.get() if link[0] != call_id and _around(link)]
+    kept: Final = chain[-(MAX_CALL_DEPTH - 1):]
+    for link in chain[:-(MAX_CALL_DEPTH - 1)]:
+        if link[0] in _named:
+            kept.insert(0, link)  # what its headers say still has to hold
+        elif link[0] in _calls:
+            _calls[link[0]].complete = False
+    _call_ids.set((*kept, (call_id, _this_task())))
 
 
 def note_exchange(exchange: Exchange, *, answered: bool) -> None:
@@ -1225,17 +1260,17 @@ def note_exchange(exchange: Exchange, *, answered: bool) -> None:
     if not _records():
         return
     now: Final = time.monotonic()
-    for call_id in _call_ids.get():
-        call = _calls.get(call_id)
+    for call_id, _ in _call_ids.get():
+        call = _call(call_id)
         if call is None:
-            while _calls and (len(_calls) >= MAX_MARKERS or next(iter(_calls.values())).expires <= now):
+            _drop_expired(_calls, now)
+            while len(_calls) >= MAX_MARKERS:
                 del _calls[next(iter(_calls))]
             call = _calls[call_id] = _Call(now + MARKER_TTL)
         if exchange not in call.exchanges and len(call.exchanges) >= MAX_EXCHANGES:
             call.complete = False
             continue
         call.exchanges[exchange] = answered or call.exchanges.get(exchange, False)
-        call.served = answered
 
 
 def pinned() -> Collection[Exchange] | None:
@@ -1244,21 +1279,59 @@ def pinned() -> Collection[Exchange] | None:
     Headers cannot be taken back. What the same call still sends (a tool loop, a stream LiteLLM starts again)
     stays on those instances, or fails.
     """
-    named: Final = [set(call.exchanges) for call_id in _call_ids.get()
-                    if (call := _calls.get(call_id)) is not None and call.named]
-    return set.intersection(*named) if named else None
+    held: list[set[Exchange]] = []
+    for call_id, _ in _call_ids.get():
+        call = _named.pop(call_id, None)
+        if call is not None:
+            call.expires = time.monotonic() + NAMED_TTL
+            _named[call_id] = call  # in use: last to expire
+            held.append(set(call.exchanges))
+    return set.intersection(*held) if held else None
 
 
-def provider_evidence(call_id: str, *, stream: bool) -> kubetee_provider_evidence.ProviderEvidence | None:
+def leaves_named_instances(kwargs: Mapping[str, Any]) -> bool:
+    """Whether this provider call would take a stream whose headers name its instances to a row without them.
+
+    ``pinned`` holds the encrypted route to those instances. A row that does not use that route (another
+    provider, or a Chutes row without ``tee``) is not to get the call at all.
+    """
+    call_id: Final = kwargs.get("litellm_call_id")
+    if not isinstance(call_id, str) or call_id not in _named:
+        return False
+    return _api_host(kwargs.get("api_base")) != PLAIN_HOST or "tee" not in _row_tags(kwargs)
+
+
+def _name(call_id: str, call: _Call) -> bool:
+    """Hold the rest of the call to its list from here on; False where there is no room to keep that promise."""
+    if call_id in _named:
+        return True
+    now: Final = time.monotonic()
+    _drop_expired(_named, now)
+    if len(_named) >= MAX_NAMED:
+        return False
+    _calls.pop(call_id, None)
+    call.expires = now + NAMED_TTL
+    _named[call_id] = call
+    return True
+
+
+def provider_evidence(
+    call_id: str, answer: Mapping[str, str], *, stream: bool
+) -> kubetee_provider_evidence.ProviderEvidence | None:
     """The instances this call's request was encrypted to; None where the encrypted route did not serve it.
 
-    None too where the list would leave one out. ``stream``: the headers go out before the answer ends, and the
-    rest of the call is held to what they say (``pinned``).
+    ``answer``: the upstream headers of the answer that is served. They have to hold the token the transport
+    gave the answer of one of these instances: the same call can have an answer of another row as well.
+    None too where the list would leave an instance out. ``stream``: the headers go out before the answer ends,
+    and the rest of the call is held to what they say (``pinned``, ``leaves_named_instances``).
     """
-    call: Final = _calls.get(call_id)
-    if MODE == OFF or call is None or not call.served or not call.complete or call.expires <= time.monotonic():
+    marker: Final = _marker(answer.get(STATE_HEADER))
+    call: Final = _call(call_id)
+    if (MODE == OFF or marker is None or call is None or call.expires <= time.monotonic()
+            or not call.complete or marker[2] not in call.exchanges):
         return None
-    call.named = call.named or stream
+    if stream and not _name(call_id, call):
+        return None
     refused: Final = [item.admission.outcome for item in call.exchanges if not item.admission.ok]
     platform_only: Final = any(item.admission.outcome == evidence.ADMITTED_PLATFORM_ONLY for item in call.exchanges)
     if refused:
@@ -1280,6 +1353,8 @@ GUARD_MARK: Final = "_kubetee_chutes_e2ee_guard"
 TEXT_CLIENT_BUILDERS: Final = (("build_async_openai_client", True), ("build_openai_client", False))
 UNCARRIED_MESSAGE: Final = ("This endpoint is not available for this model: its requests are carried over the "
                             "provider's encrypted route for chat completions and completions only.")
+NAMED_MESSAGE: Final = ("The stream is not continued on another provider or row: its response headers name the "
+                        "TEE instances that serve it. Retry the request.")
 _CALL_TYPE: Final = re.compile(r"[a-z_]{1,48}")
 
 
@@ -1340,6 +1415,9 @@ def install_guards(build_client: Callable[..., Any], *, mode: str | None = None)
                 model: Final = str(kwargs.get("model") or "").removeprefix("openai/")
                 record(model, MODE, "not_covered", f"call type {refused}")
                 raise litellm.BadRequestError(message=UNCARRIED_MESSAGE, model=model, llm_provider="openai")
+            if leaves_named_instances(kwargs):
+                raise litellm.BadRequestError(message=NAMED_MESSAGE, model=str(kwargs.get("model") or ""),
+                                              llm_provider="openai")
             note_call(kwargs)
             return await original_hook(kwargs, call_type, *args, **more)
         setattr(guarded_hook, GUARD_MARK, True)

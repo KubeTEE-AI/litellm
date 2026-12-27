@@ -40,7 +40,7 @@ ON: Final = "on"
 SCHEMA: Final = "kubetee.provider-evidence.v1"
 RESERVED: Final = frozenset({"schema", "kind", "provider"})
 # The module that knows what was verified for a call, by the provider's name. Each has
-# ``provider_evidence(call_id, *, stream) -> ProviderEvidence | None``.
+# ``provider_evidence(call_id, answer, *, stream) -> ProviderEvidence | None``.
 SOURCES: Final[Mapping[str, str]] = {"chutes": "kubetee_chutes_e2ee"}
 
 _log: Final = logging.getLogger("kubetee.provider_evidence")
@@ -62,6 +62,11 @@ def assert_from_env() -> str:
             if not callable(getattr(importlib.import_module(module), "provider_evidence", None)):
                 raise RuntimeError(f"kubetee_provider_evidence: {module} has no evidence for {name}")
     return f"provider evidence {mode}"
+
+
+# The most an envelope may take. Common clients refuse a response whose headers together exceed 16 KiB (Node's
+# default); the rest is for the proof and LiteLLM's own headers.
+MAX_HEADER_CHARS: Final = 11_264
 
 
 @dataclass(frozen=True)
@@ -98,18 +103,20 @@ def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
     }
 
 
-def headers_for(provider: str, call_id: object, *, stream: bool, budget: int) -> dict[str, str]:
+def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, stream: bool, budget: int) -> dict[str, str]:
     """The evidence headers of the response to this call; none while off, or where there is no evidence.
 
     ``call_id`` is the id the gateway generated for the call (``kubetee_privacy``); no client can choose one.
+    ``answer``: the headers the provider sent with the answer that is served (``kubetee_served``). One call can
+    have more than one answer (LiteLLM can race two models), so the id alone does not say which one this is.
     A failure here is logged and gives no headers: the answer goes out as it does without evidence.
     """
     module: Final = SOURCES.get(provider)
     if MODE == OFF or module is None or not isinstance(call_id, str) or not call_id:
         return {}
     try:
-        evidence: Final = importlib.import_module(module).provider_evidence(call_id, stream=stream)
-        return {} if evidence is None else headers(evidence, budget)
+        evidence: Final = importlib.import_module(module).provider_evidence(call_id, answer, stream=stream)
+        return {} if evidence is None else headers(evidence, min(budget, MAX_HEADER_CHARS))
     except Exception as error:  # noqa: BLE001 -- an answer is never failed over its evidence
         _log.error("provider evidence: none for a response of %s: %s", provider, type(error).__name__)
         return {}

@@ -46,6 +46,7 @@ from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
 import kubetee_redpill_receipts
+import kubetee_served
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,8 +858,7 @@ def _served_row(model_id: object) -> Mapping[str, object] | None:
 def _served_upstream(hidden: Mapping[str, object], litellm_call_info: Mapping[str, object] | None) -> PublicUpstream | None:
     """The governed upstream of the row that served: the served row's tags and api_base, else the reported api_base."""
     info: Final = litellm_call_info or {}
-    call_model_info: Final = info.get("model_info") if isinstance(info.get("model_info"), Mapping) else {}
-    model_id: Final = info.get("model_id") or hidden.get("model_id") or call_model_info.get("id")
+    model_id: Final = info.get("model_id") or hidden.get("model_id")  # never the row tried first (kubetee_served)
     row: Final = _served_row(model_id)
     params: Final = row.get("litellm_params") if row is not None and isinstance(row.get("litellm_params"), Mapping) else {}
     row_info: Final = row.get("model_info") if row is not None and isinstance(row.get("model_info"), Mapping) else {}
@@ -866,23 +866,22 @@ def _served_upstream(hidden: Mapping[str, object], litellm_call_info: Mapping[st
     return upstream_for({**params, "model_info": dict(row_info)}, api_base)
 
 
-def phala_receipt_headers(response: object, litellm_call_info: Mapping[str, object] | None = None) -> dict[str, str]:
+def phala_receipt_headers(
+    response: object, litellm_call_info: Mapping[str, object] | None = None, data: Mapping[str, object] | None = None,
+) -> dict[str, str]:
     """Phala's receipt headers, under their own names, for a response a Phala row served; else nothing."""
-    hidden: Final = getattr(response, "_hidden_params", None)
-    if not isinstance(hidden, Mapping):
+    received: Final = kubetee_served.upstream_headers(data, response)
+    if not received:
         return {}
-    upstream_headers: Final = hidden.get("additional_headers")
-    if not isinstance(upstream_headers, Mapping) or not upstream_headers:
-        return {}
+    hidden: Final = kubetee_served.hidden_params(data, response)
     try:
         if _served_upstream(hidden, litellm_call_info) is not PHALA:
             return {}
     except ValueError:  # a row naming two origins is no one provider's
         return {}
-    received: Final = {str(name).lower(): value for name, value in upstream_headers.items()}
     forwarded: Final = {}
     for name in PHALA_RECEIPT_HEADERS:
-        value = received.get(f"llm_provider-{name}")
+        value = received.get(name)
         if isinstance(value, str) and _RECEIPT_HEADER_VALUE.fullmatch(value):
             forwarded[name] = value
     return forwarded
@@ -1199,11 +1198,13 @@ class RedPillTee(CustomLogger):
         apply_redpill_tee_trust()
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
+        kubetee_served.note_answer(data, response)
         stamp_charged_usage_cost(response)
         return response
 
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
         """Cache marks removed from a chat completions call of a row tagged origin=saygm."""
+        kubetee_served.note_attempt(kwargs)
         try:
             return saygm_chat_without_cache_marks(kwargs, call_type)
         except Exception:  # noqa: BLE001  # never fail a call over this; it leaves as before
@@ -1219,9 +1220,10 @@ class RedPillTee(CustomLogger):
         """``X-KubeTEE-Upstream-E2EE`` on a response the Chutes encrypted route served (record or enforce), and
         Phala's receipt headers (``x-receipt-id``, ``x-aci-keyset-digest``, ``x-aci-version``) on one a Phala row
         served: forwarded, not verified."""
-        headers: Final = dict(kubetee_chutes_e2ee.response_headers(response))
+        headers: Final = dict(kubetee_chutes_e2ee.response_headers(response, data))
         try:
-            headers.update(phala_receipt_headers(response, litellm_call_info))
+            headers.update(phala_receipt_headers(
+                response, kubetee_served.call_info(data, response, litellm_call_info), data))
         except Exception:  # noqa: BLE001  # never fail a response over these headers; it leaves without them
             import logging
 
