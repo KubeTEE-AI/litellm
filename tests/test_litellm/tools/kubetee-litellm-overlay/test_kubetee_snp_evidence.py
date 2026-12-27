@@ -22,6 +22,7 @@ import pytest
 
 pytest.importorskip("cryptography.hazmat.primitives.serialization")
 OVERLAY = Path(__file__).resolve().parents[4] / "tools" / "kubetee-litellm-overlay"
+sys.path.insert(0, str(OVERLAY))  # kubetee_evidence_format needs no stand-in
 FIXTURE = Path(__file__).with_name("fixtures") / "kubetee" / "snp-evidence.json"
 ROUTES = {}
 

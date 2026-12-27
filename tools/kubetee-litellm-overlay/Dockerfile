@@ -236,6 +236,11 @@ COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chut
 #   (X25519, HKDF-SHA256, AES-256-GCM) comes from the base's own cryptography.
 COPY --chmod=0644 kubetee_client_e2ee.py /app/.venv/lib/python3.13/site-packages/
 
+# kubetee_evidence_format.py: the evidence headers in values of at most 6,000 characters for a request that
+#   sends X-KubeTEE-Evidence-Format: compact; every other request gets the headers it got before.
+#   kubetee_attestation imports it always. No setting, no package added.
+COPY --chmod=0644 kubetee_evidence_format.py /app/.venv/lib/python3.13/site-packages/
+
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.
 ENTRYPOINT ["/app/docker/kubetee-entrypoint.sh"]
