@@ -445,7 +445,11 @@ class WorkflowInvariantTests(unittest.TestCase):
         dockerfile = (_REPO_ROOT / "tools/kubetee-litellm-overlay/Dockerfile").read_text(encoding="utf-8")
         self.assertNotIn("openssl", dockerfile.split("RUN ", 1)[1])
         self.assertNotIn("nodejs", dockerfile.split("RUN ", 1)[1])
-        packages = ("openssl-4.0=4.0.5_git20261222-r0", "openssl-4.0-libcrypto=4.0.4-r0", "openssl-4.0-libssl=4.0.4-r0")
+        packages = (
+            "openssl-4.0=4.0.5_git20261222-r0",
+            "openssl-4.0-libcrypto=4.0.5_git20261222-r0",
+            "openssl-4.0-libssl=4.0.5_git20261222-r0",
+        )
         self.assertIn(f"for p in {' '.join(packages)}; do apk info -e \"$p\" || exit 1; done", self.workflow)
         self.assertIn('apk info -e "nodejs-26=26.15.1-r0"', self.workflow)
 

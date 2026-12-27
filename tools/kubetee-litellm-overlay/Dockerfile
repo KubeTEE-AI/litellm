@@ -42,8 +42,8 @@ USER root
 
 # CVE-2026-107494, CVE-2026-124709 (OpenSSL) and CVE-2026-143941, -143942,
 # -143943, -143948 (Node.js): from 1.112.7 the base already ships the fixed
-# packages; 1.115.1 has openssl-4.0 4.0.5_git20261222-r0 with the 4.0.4-r0
-# libcrypto/libssl and nodejs-26 26.15.1-r0, so the apk backports are gone. Re-adding them would pin older releases than the base
+# packages; 1.115.1 has openssl-4.0 and its libcrypto/libssl at
+# 4.0.5_git20261222-r0 and nodejs-26 26.15.1-r0, so the apk backports are gone. Re-adding them would pin older releases than the base
 # has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 
 # CVE-2026-136270 (glibc, fixed in 2.44-r34): the 1.115.1 base ships glibc-2.44,
