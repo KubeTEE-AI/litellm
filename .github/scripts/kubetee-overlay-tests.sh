@@ -175,6 +175,9 @@ spec() {
         # Real proxy app, router and decisions handler on the Phala decisions rows; Phala is a mock transport.
         test_phala_decisions.py)
           NET=off ;;
+        # The real guardrail, MCP server manager and router; the decision model is a loopback server.
+        test_kubetee_mcp_decision_guard.py)
+          NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;

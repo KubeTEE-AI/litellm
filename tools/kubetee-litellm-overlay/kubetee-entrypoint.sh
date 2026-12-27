@@ -25,8 +25,9 @@ set -eu
 # Python reports a sitecustomize import failure and continues. Do not let that
 # leave a gateway that runs operator-supplied guardrail code, one whose
 # configured metrics identity is not checked, or one without its configured
-# btauth/1 attachment, or one that serves Skills Hub downloads anonymously.
-/app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()'
+# btauth/1 attachment, or one that serves Skills Hub downloads anonymously, or
+# one where the check on MCP tool calls is refused or sees part of a call.
+/app/.venv/bin/python -c 'import kubetee_code_guard, kubetee_mcp_decision_guard, kubetee_metrics_auth; kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed(); kubetee_mcp_decision_guard.assert_installed()'
 # The gateway never starts with a config (or environment, or debug flag) that
 # stores or exports request content; the refusal names the setting.
 /app/.venv/bin/python -m kubetee_privacy "$@"
