@@ -143,12 +143,13 @@ def note_call(kwargs: Mapping[str, Any], call_type: object = None) -> None:
         return
     call: Final = _calls.get(call_id) or _Call()
     _calls[call_id] = _held[request] = call
-    attempt: Final = _attempt(kwargs, call_type)
-    if attempt is not None:
-        call.attempts.append(attempt)
     around: Final = [link for link in _chain.get() if link[0] != call_id and _runs(link)]
     for link in around[:-(MAX_CALL_DEPTH - 1)]:
         link[2].complete = False
+    attempt: Final = _attempt(kwargs, call_type)
+    if attempt is not None:  # as its exchange will, it counts for the calls around this one as well
+        for counted in (call, *(link[2] for link in around)):
+            counted.attempts.append(attempt)
     _chain.set((*around[-(MAX_CALL_DEPTH - 1):], (call_id, _this_task(), call, attempt)))
 
 

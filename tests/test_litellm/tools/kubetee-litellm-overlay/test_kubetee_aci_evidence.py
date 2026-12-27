@@ -486,6 +486,18 @@ async def test_an_attempt_sent_by_a_client_that_does_not_report_leaves_no_eviden
     assert await evidence_of(await call(PHALA, request=request)) is None
 
 
+@pytest.mark.parametrize("seen", [True, False])
+async def test_an_attempt_of_a_call_inside_the_call_has_to_be_seen_as_well(fake, seen):
+    outer, inner = Request(), Request()
+    aci.note_call({"litellm_call_id": "outer", "litellm_logging_obj": outer})
+    if seen:
+        await call(REDPILL, call_id="inner", request=inner)
+    else:
+        attempt(REDPILL, call_id="inner", request=inner)
+    found = await evidence_of(await call(PHALA, call_id="outer", request=outer), "outer")
+    assert (found is not None and len(found.facts["exchanges"]) == 2) is seen
+
+
 async def test_an_attempt_that_still_runs_leaves_no_evidence(fake):
     request = Request()
     response = await call(PHALA, request=request)
