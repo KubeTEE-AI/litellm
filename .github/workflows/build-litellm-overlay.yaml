@@ -87,17 +87,17 @@ env:
   # (block GET /v1/videos list — global store, no per-key scoping),
   # kubetee_attestation.py (client-facing TDX attestation), sitecustomize.py
   # (east-west client cert loading).
-  # Base source: upstream tag v1.115.0. From 1.112 upstream publishes only
+  # Base source: upstream tag v1.115.1. From 1.112 upstream publishes only
   # ghcr.io/berriai/litellm (litellm-database stopped after 1.110.4).
   # The image below is the published multi-architecture index, not an amd64 child.
-  # 1.115.0 (as every base from 1.112.7) accounts ordinary requests through the spend queues unless the
+  # 1.115.1 (as every base from 1.112.7) accounts ordinary requests through the spend queues unless the
   # deployment sets general_settings.use_spend_logs_ledger: true (1.112.2
   # treated an unset value as true). The gateway values set it explicitly.
-  UPSTREAM_COMMIT: ef506e3adba5ac880e315514593d6fa479cfe146
+  UPSTREAM_COMMIT: e52bd401869cea105660e70d5232ea2a9219e33a
   BASE_REPOSITORY: ghcr.io/berriai/litellm
-  DEFAULT_BASE_TAG: 1.115.0
-  # v1.115.0 multi-architecture index verified with BerriAI's cosign key.
-  DEFAULT_BASE_DIGEST: sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
+  DEFAULT_BASE_TAG: 1.115.1
+  # v1.115.1 multi-architecture index verified with BerriAI's cosign key.
+  DEFAULT_BASE_DIGEST: sha256:77a5829661ef3bcf03ba661ce9e59668ceaab6e1d1dc6dc52b14811209c43110
   # BerriAI/project-releaser run that signed that index.
   UPSTREAM_RELEASER_SHA: 4a1b2bc6d587ccaca0bc4b4217aeae8f66da7811
 
@@ -538,8 +538,8 @@ jobs:
           grep -q '^VERSION: Final = "kubetee-e2ee/1"$' kubetee_client_e2ee.py
           grep -q '^SUITE: Final = "hpke-base-x25519-hkdf-sha256-aes-256-gcm"$' kubetee_client_e2ee.py
           test -s CLIENT-E2EE.md
-          test "$BASE_TAG" = "1.115.0" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
-          test "$DEFAULT_BASE_DIGEST" = "sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07"
+          test "$BASE_TAG" = "1.115.1" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
+          test "$DEFAULT_BASE_DIGEST" = "sha256:77a5829661ef3bcf03ba661ce9e59668ceaab6e1d1dc6dc52b14811209c43110"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
           grep -qxF "FROM ${BASE_REPOSITORY}@\${BASE_DIGEST}" Dockerfile
           grep -qxF 'exec /app/docker-entrypoint.sh "$@"' kubetee-entrypoint.sh
@@ -1077,7 +1077,7 @@ jobs:
             -c 'apk info -e "nodejs-26=26.15.1-r0" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.1-r0 from the base"'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'for p in glibc-2.44=2.44-r38 ld-linux-2.44=2.44-r38 libcrypt1-2.44=2.44-r38 glibc-2.44-locale-posix=2.44-r38; do apk info -e "$p" || exit 1; done; echo "CVE-2026-136270 fixed: glibc 2.44-r38 from the overlay step"'
+            -c 'for p in glibc-2.44=2.44-r39 ld-linux-2.44=2.44-r39 libcrypt1-2.44=2.44-r39 glibc-2.44-locale-posix=2.44-r39; do apk info -e "$p" || exit 1; done; echo "CVE-2026-136270 fixed: glibc 2.44-r39 from the base"'
           # The pinned pypdf is the only copy and the one imported, and LiteLLM's token
           # counter prices a blank US Letter page with it (0 text + 1534 rendered).
           docker run --rm --network none --entrypoint /app/.venv/bin/python \

@@ -32,8 +32,8 @@
 #     no path is left whose content depends on the order wheels install in;
 #   - nothing here reads the clock, the network beyond hash-pinned wheels, or
 #     an unpinned image.
-ARG BASE_TAG=1.115.0
-ARG BASE_DIGEST=sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
+ARG BASE_TAG=1.115.1
+ARG BASE_DIGEST=sha256:77a5829661ef3bcf03ba661ce9e59668ceaab6e1d1dc6dc52b14811209c43110
 FROM ghcr.io/berriai/litellm@${BASE_DIGEST}
 
 # The measured CRI policy pins the gateway to UID/GID 0 and the bootstrap
@@ -42,32 +42,13 @@ USER root
 
 # CVE-2026-107494, CVE-2026-124709 (OpenSSL) and CVE-2026-143941, -143942,
 # -143943, -143948 (Node.js): from 1.112.7 the base already ships the fixed
-# packages; 1.115.0 has openssl-4.0 4.0.5_git20261222-r0 with the 4.0.4-r0
+# packages; 1.115.1 has openssl-4.0 4.0.5_git20261222-r0 with the 4.0.4-r0
 # libcrypto/libssl and nodejs-26 26.15.1-r0, so the apk backports are gone. Re-adding them would pin older releases than the base
 # has. The built-image check in build-litellm-overlay.yaml keeps both closed.
 
-# CVE-2026-136270 (glibc): the 1.115.0 base ships glibc-2.44, ld-linux-2.44,
-# libcrypt1-2.44 and glibc-2.44-locale-posix at 2.44-r31; the fix is in 2.44-r34.
-# They are upgraded together to 2.44-r38, the newest release in wolfi. apk
-# verifies each package with the image's own wolfi signing keys; then
-# apk_pins/check_apk_pins.py requires each installed package to carry the
-# APKINDEX checksum pinned here, so a rebuild installs these exact files or
-# fails. ldconfig's aux-cache (inode numbers and times, different on every
-# run) is removed: ldconfig rebuilds it when needed, and /etc/ld.so.cache,
-# which the loader reads, comes out the same on every run. Drop this step when
-# the base ships 2.44-r34 or later.
-RUN --mount=type=bind,source=apk_pins/check_apk_pins.py,target=/usr/local/bin/kubetee-check-apk-pins.py \
-    apk add --no-cache \
-      glibc-2.44=2.44-r38 \
-      ld-linux-2.44=2.44-r38 \
-      libcrypt1-2.44=2.44-r38 \
-      glibc-2.44-locale-posix=2.44-r38 \
-    && rm -f /var/cache/ldconfig/aux-cache \
-    && /app/.venv/bin/python -I -B /usr/local/bin/kubetee-check-apk-pins.py /usr/lib/apk/db/installed \
-      glibc-2.44=2.44-r38=Q1gaASE+pxPFLYin/D1l/hxcteDZ0= \
-      ld-linux-2.44=2.44-r38=Q1gixSvrxQs27qaDIrc5h+pDaKPr4= \
-      libcrypt1-2.44=2.44-r38=Q1+5s+/nw1Ajkq4aDbekL/p1LWJgo= \
-      glibc-2.44-locale-posix=2.44-r38=Q1DwDN9G8IvoyPE87kgRQUOeK9B8k=
+# CVE-2026-136270 (glibc, fixed in 2.44-r34): the 1.115.1 base ships glibc-2.44,
+# ld-linux-2.44, libcrypt1-2.44 and glibc-2.44-locale-posix at 2.44-r39, so the
+# overlay's own upgrade to 2.44-r38 is gone. The built-image check keeps it closed.
 
 # The Gamma SDK target holds only closure packages absent from this exact base.
 # Its .pth appends /opt/kubetee-gamma-sdk after base site-packages at interpreter

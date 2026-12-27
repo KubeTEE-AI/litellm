@@ -451,7 +451,7 @@ def refuse_router_row(litellm_params: Any, model_info: Any) -> None:
     validate_redpill_deployment(values, model_info or {})
 
 
-# Where LiteLLM's Rust router core validates each deployment it builds (upstream v1.115.0):
+# Where LiteLLM's Rust router core validates each deployment it builds (upstream v1.115.1):
 # ``HostRegistry._build_validate(self, build, index, step)``. Every registration reaches it:
 # ``Router(model_list=...)`` and ``set_model_list`` (``build.path == "create"``, the entry from
 # ``HostRegistry._build_entry``), and ``add_deployment`` and ``apply(ChangeSet(upsert=[...]))``
