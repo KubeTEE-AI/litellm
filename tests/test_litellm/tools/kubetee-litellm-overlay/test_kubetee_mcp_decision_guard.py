@@ -28,6 +28,7 @@ OVERLAY = ROOT / "tools" / "kubetee-litellm-overlay"
 sys.path.insert(0, str(OVERLAY))
 
 import kubetee_mcp_decision_guard as mcp_guard  # noqa: E402
+import kubetee_privacy as privacy  # noqa: E402
 
 import litellm  # noqa: E402
 from litellm import Router  # noqa: E402
@@ -41,7 +42,7 @@ from litellm.proxy.mcp_server.guardrail_translation import handler  # noqa: E402
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager  # noqa: E402
 from litellm.proxy.mcp_server.tool_catalog_guard import scan_tool_descriptions  # noqa: E402
 from litellm.proxy.utils import ProxyLogging  # noqa: E402
-from litellm.types.guardrails import GuardrailEventHooks  # noqa: E402
+from litellm.types.guardrails import GuardrailEventHooks, LitellmParams  # noqa: E402
 from litellm.types.mcp_server.mcp_server_manager import MCPServer  # noqa: E402
 from mcp.types import Tool as MCPTool  # noqa: E402
 
@@ -445,17 +446,109 @@ async def test_other_guardrails_keep_litellms_handler(installed):
     assert seen == [["Search", "secret"]] and result["mcp_arguments"] == {"query": "masked"}
 
 
-# --- installed in the gateway ----------------------------------------------------------------------------------------
-
-
-def _run(script: str) -> dict:
-    result = subprocess.run(
+def _process(script: str) -> subprocess.CompletedProcess:
+    """A fresh interpreter that has loaded nothing of the overlay yet."""
+    return subprocess.run(
         [sys.executable, "-S", "-c", f"import sys; sys.path.insert(0, {str(OVERLAY)!r})\n" + textwrap.dedent(script)],
         env=dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p)),
         capture_output=True,
         text=True,
         timeout=300,
     )
+
+
+# --- the privacy rules of the gateway --------------------------------------------------------------------------------
+
+
+def _settings(**changes) -> dict:
+    checks = [{"name": n, "threshold": 0.4, "action": "log", "instructions": f"Is it {n}?"} for n in CHECKS]
+    settings = {
+        "guardrail": "decision_model", "mode": "pre_mcp_call", "default_on": True, "decision_model": KEV,
+        "unreachable_fallback": "fail_open", "timeout": 5, "max_input_chars": 12000, "checks": checks,
+    }  # fmt: skip
+    return {"guardrail_name": NAME, "litellm_params": {**settings, **changes}}
+
+
+def _refusals(guardrail: dict) -> list[str]:
+    return [v for v in privacy.config_violations({"guardrails": [guardrail]}) if "guardrails[" in v]
+
+
+@pytest.mark.parametrize("mode", ["pre_mcp_call", ["pre_mcp_call"]])
+def test_the_privacy_rules_allow_the_check_on_tool_calls(mode):
+    assert _refusals(_settings(mode=mode)) == []
+    stored = LitellmParams(**_settings(mode=mode)["litellm_params"])  # as the admin API and the database hand it over
+    assert privacy.guardrail_violation({"guardrail_name": NAME, "litellm_params": stored}) is None
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"mode": "pre_call"}, "mode must be pre_mcp_call"),
+        ({"mode": ["pre_call", "pre_mcp_call"]}, "mode must be pre_mcp_call"),
+        ({"mode": {"tags": {"x": "pre_call"}, "default": "pre_mcp_call"}}, "mode must be pre_mcp_call"),
+        ({"mode": None}, "mode must be pre_mcp_call"),
+        ({"decision_model": "jaredpalmer/kev-4b"}, "decision_model must be a -tee model"),
+        ({"decision_model": None}, "decision_model must be a -tee model"),
+        ({"api_base": "https://elsewhere.example"}, "setting api_base is not allowed"),
+        ({"a_setting_of_a_later_release": 1}, "setting a_setting_of_a_later_release is not allowed"),
+    ],
+)
+def test_the_privacy_rules_refuse_any_other_use_of_a_decision_model(changes, reason):
+    """A chat prompt never goes to a decision model, and a tool call only to one named -tee."""
+    (refusal,) = _refusals(_settings(**changes))
+    assert reason in refusal and "elsewhere" not in refusal
+
+
+def test_the_stated_invariant_names_the_exception():
+    statement = {i.id: i.statement for i in privacy.INVARIANTS}["guardrail-types"]
+    assert "decision_model" in statement and "pre_mcp_call" in statement and "-tee" in statement
+    assert privacy.PRIVACY_INVARIANTS_VERSION >= 8
+
+
+@pytest.mark.parametrize("failure", ["flagged", "model error that repeats the text"])
+def test_with_every_overlay_module_the_call_is_stopped_and_nothing_is_written(failure):
+    """The image's own order: sitecustomize first, then LiteLLM, then the guardrail from the config."""
+    script = f"""
+        import asyncio, importlib.util, json, sys
+        import sitecustomize
+        import pytest
+        spec = importlib.util.spec_from_file_location("guard_tests", {str(Path(__file__).resolve())!r})
+        tests = importlib.util.module_from_spec(spec)
+        sys.modules["guard_tests"] = tests
+        spec.loader.exec_module(tests)
+        backend = tests.DecisionBackend()
+        if {failure == "flagged"}:
+            backend.answer = backend.scores(tests.flags_the_card)
+        else:
+            backend.answer = lambda text, names: (422, {{"error": {{"message": f"invalid state: {{text}}"}}}})
+        guardrail = tests.load_guardrail(backend, pytest.MonkeyPatch(), max_input_chars=12000)
+        tools = tests.ToolServer()
+        tests.privacy.mark_serving()  # as the gateway does once its app has started
+
+        async def main():
+            try:
+                await tools.call({{"query": tests.PRIVATE}})
+                status = None
+            except tests.HTTPException as error:
+                status = error.status_code
+            await asyncio.sleep(1)  # the logging tasks of the model call
+            return status
+
+        status = asyncio.run(main())
+        print(json.dumps({{"loaded": guardrail is not None, "status": status, "asked": len(backend.texts), "sent": tools.calls}}))
+        """
+    result = _process(script)
+    assert result.returncode == 0, result.stderr[-3000:]
+    outcome = json.loads(result.stdout.strip().splitlines()[-1])
+    assert outcome == {"loaded": True, "status": 400 if failure == "flagged" else 502, "asked": 1, "sent": []}
+    assert CARD not in result.stdout + result.stderr and "Tremblay" not in result.stdout + result.stderr
+
+
+# --- installed in the gateway ----------------------------------------------------------------------------------------
+
+
+def _run(script: str) -> dict:
+    result = _process(script)
     assert result.returncode == 0, result.stderr[-3000:]
     return json.loads(result.stdout.strip().splitlines()[-1])
 
