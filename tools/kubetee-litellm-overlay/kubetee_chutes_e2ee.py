@@ -33,8 +33,9 @@ switched exactly as in ``enforce``. Turning ``record`` on changes, for every Chu
 
 - ``/v1/chat/completions`` and ``/v1/completions`` leave through ``api.chutes.ai/e2e/invoke`` instead of
   ``llm.chutes.ai``, and a failure of the encrypted route is a failure of that row;
-- ``/v1/responses``, embeddings, images, audio and the pass-through routes are refused by that row with a 400;
-- ``/v1/messages`` is refused by that row with a 400 unless LiteLLM serves it through chat completions (below);
+- embeddings, images, audio and the pass-through routes are refused by that row with a 400;
+- ``/v1/responses`` and ``/v1/messages`` are refused by that row with a 400 unless LiteLLM serves them through
+  chat completions: ``use_chat_completions_api: true`` on the row does that for both (below);
 - the upstream's own error text of a 4xx is replaced by a fixed text.
 
 **What a refusal does next.** In ``record`` and ``enforce`` there is no way back to the plain route: a failed
@@ -42,18 +43,26 @@ step raises a provider error with ``x-should-retry: false``, which stops the Ope
 It does not stop LiteLLM's router. Where the model group has a row at a higher ``order``, the router sends the
 same request there, after a 4xx as after a 5xx, in both states; that row's own trust rules then apply, and the
 request never returns to Chutes in plain. So a request ``enforce`` refuses is served by the next provider, a
-``/v1/messages`` or ``/v1/responses`` call skips the Chutes row, and a client sees the refusal only where the
-group has no further row. A row that keeps failing with a 5xx enters LiteLLM's cooldown and is skipped for that
+call the row does not carry skips it, and a client sees the refusal only where the group has no further row. A row that keeps failing with a 5xx enters LiteLLM's cooldown and is skipped for that
 time. The gate for turning ``record`` on in an environment is therefore: every client of those rows uses the
 carried routes, or the group has a next provider that may serve the others.
 
 Which calls are carried (``install_guards``, ``record`` and ``enforce`` only): chat completions and text
-completions, streamed or not, and ``/v1/messages`` where LiteLLM serves it through chat completions
-(``LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES``). LiteLLM builds the text-completion client apart
-from the chat client, so that builder is given the guarded client for Chutes' host. Every other call type on a
-Chutes ``tee`` row (the Responses API, which is also where LiteLLM sends ``/v1/messages`` by default,
-embeddings, images, audio, pass-through and the rest) is refused before the provider handler runs: LiteLLM
+completions, streamed or not, and the Responses API and ``/v1/messages`` where LiteLLM makes chat completions
+of them. LiteLLM sends ``/v1/messages`` to the Responses API by default, so the row field
+``use_chat_completions_api: true``, which makes a chat completion of every Responses call, carries both routes.
+(``LITELLM_USE_CHAT_COMPLETIONS_URL_FOR_ANTHROPIC_MESSAGES`` does it for ``/v1/messages`` alone, on every row of
+the gateway.) LiteLLM builds the text-completion client apart from the chat client, so that builder is given the
+guarded client for Chutes' host. Every other call type on a Chutes ``tee`` row (the Responses API without that
+field, embeddings, images, audio, pass-through and the rest) is refused before the provider handler runs: LiteLLM
 reaches several of them through HTTP clients of its own.
+
+What the client is told (``KUBETEE_PROVIDER_EVIDENCE=on``, ``kubetee_provider_evidence``): for each call the
+module keeps the instances the request was encrypted to, with the result of their evidence checks, and
+``provider_evidence`` gives them for the response headers. Nothing of a prompt or an answer is kept, the list
+is held in memory for ``MARKER_TTL`` at most, and nothing an upstream sends can write to it. Every instance the
+prompt was sealed to is listed, one that turned the request away included. A streamed text completion has none:
+LiteLLM sends its headers before it makes the call.
 
 The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/router.py``, chutes
 ``entrypoint/run.py``, chutes-e2ee-transport ``crypto.py`` and ``transport.py``):
@@ -101,6 +110,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextvars
+import datetime
 import gzip
 import hashlib
 import inspect
@@ -112,7 +123,7 @@ import secrets
 import time
 import zlib
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -123,6 +134,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import kubetee_chutes_evidence as evidence
+import kubetee_provider_evidence
 
 try:  # ML-KEM needs cryptography 47 or later; "off" must not depend on it
     from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
@@ -155,9 +167,13 @@ INVOKE_URL: Final = f"{API_ORIGIN}/e2e/invoke"
 MODELS_URL: Final = f"https://{PLAIN_HOST}/v1/models"
 COVERED_PATHS: Final = frozenset({"/v1/chat/completions", "/v1/completions"})
 # LiteLLM call types whose request reaches the upstream through the guarded OpenAI client. "anthropic_messages"
-# sends nothing itself: it calls chat completions (carried) or the Responses API (refused, a call type of its own).
+# sends nothing itself: it calls chat completions (carried) or the Responses API (a call type of its own, below).
 CARRIED_CALL_TYPES: Final = frozenset({"completion", "acompletion", "text_completion", "atext_completion",
                                        "anthropic_messages"})
+# The Responses API on a row with this field: LiteLLM sends no Responses request and makes a chat completion of
+# the call, which comes through here again as one. LiteLLM reads the field where this module does, from the call.
+BRIDGE_FIELD: Final = "use_chat_completions_api"
+BRIDGED_CALL_TYPE: Final = "aresponses"
 # The transport writes a fresh random token under this name on an answer it built and keeps the token with
 # the state; LiteLLM hands the header on as "llm_provider-<name>" and response_headers() looks the token up.
 # The name alone means nothing: a value this process did not issue gives no client header.
@@ -165,6 +181,7 @@ STATE_HEADER: Final = "x-kubetee-chutes-e2ee"
 CLIENT_HEADER: Final = "X-KubeTEE-Upstream-E2EE"
 MARKER_TTL: Final = 900.0  # seconds a token is kept for response_headers()
 MAX_MARKERS: Final = 16_384
+MAX_CALL_DEPTH: Final = 8  # calls inside calls that are kept apart
 
 KEM_PUBLIC_BYTES: Final = 1184
 KEM_CIPHERTEXT_BYTES: Final = 1088
@@ -186,6 +203,7 @@ DISCOVERY_BACKOFF: Final = 5.0  # after a rate-limited discovery, when the answe
 DISCOVERY_FAILURE_BACKOFF: Final = 1.0
 MAX_BACKOFF: Final = 60.0
 MAX_ATTEMPTS: Final = 3  # instances one request is offered to
+MAX_EXCHANGES: Final = MAX_ATTEMPTS  # instances listed for one call; with more, no list is given (header size)
 MAX_ANSWER_BYTES: Final = 64 * 1024 * 1024
 MAX_PLAIN_BYTES: Final = 64 * 1024 * 1024
 MAX_EVENT_BYTES: Final = 8 * 1024 * 1024
@@ -765,6 +783,7 @@ def reset() -> None:
     """Forget every cached list, nonce and evidence answer (tests)."""
     CHUTE_IDS.clear()
     DISCOVERY.clear()
+    _calls.clear()
     evidence.ADMISSIONS.clear()
 
 
@@ -964,8 +983,13 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             record(model, self._mode, "transport_error", type(error).__name__)
             return _error_response(request, self._mode, 502, "transport_error")
 
-    async def _choose(self, chute_id: str, api_key: str, turned_away: set[str]) -> tuple[Ticket, bool]:
-        """A nonce for one instance, and whether that instance key passed its evidence check."""
+    async def _choose(self, chute_id: str, api_key: str, turned_away: set[str],
+                      only: Collection[Exchange] | None = None) -> tuple[Ticket, Exchange]:
+        """A nonce for one instance, and that instance with the result of its key's evidence check.
+
+        ``only``: the instances a client was already told of (``pinned``); no other one is taken, and none that
+        has lost the admission it was told of.
+        """
         enforce: Final = self._mode == ENFORCE
         unadmitted = False
         wait = enforce  # a request waits for running evidence checks once
@@ -975,15 +999,19 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             admissions = await self._admissions.check_many(
                 [instances[instance_id] for instance_id in candidates], wait=wait)
             wait = False
+            if only is not None:
+                candidates = [instance_id for instance_id in candidates if any(
+                    (named.instance.instance_id, named.instance.e2e_pubkey) == (instance_id, instances[instance_id].e2e_pubkey)
+                    and (admissions[instance_id].ok or not named.admission.ok) for named in only)]
             admitted = [instance_id for instance_id in candidates if admissions[instance_id].ok]
             unadmitted = unadmitted or len(admitted) < len(candidates)
-            for group, passed in ((admitted, True), ([] if enforce else candidates, False)):
+            for group in (admitted, [] if enforce else candidates):
                 while group:
                     instance_id = group.pop(secrets.randbelow(len(group)))
                     # The nonce must have been issued with the key that was just checked.
                     ticket = self._discovery.take(chute_id, api_key, instance_id, instances[instance_id].e2e_pubkey)
                     if ticket is not None:
-                        return ticket, passed
+                        return ticket, Exchange(instances[instance_id], admissions[instance_id])
         if enforce and unadmitted:
             raise Refused("no_admitted_instance", 503, "no instance passed its evidence check")
         raise Refused("no_instances", 503, "no instance with a usable nonce is left")
@@ -1011,10 +1039,11 @@ class E2EETransport(httpx.AsyncHTTPTransport):
         large: Final = len(request.content) >= OFF_LOOP_FROM
         chute_id: Final = await self._chute_ids.resolve(model)
         turned_away: set[str] = set()
+        only: Final = pinned()
         refusal: Refused | None = None
         for _ in range(MAX_ATTEMPTS):
             try:
-                ticket, admitted = await self._choose(chute_id, api_key, turned_away)
+                ticket, exchange = await self._choose(chute_id, api_key, turned_away, only)
             except Refused as error:
                 if refusal is not None and error.outcome == "no_instances":
                     raise refusal from None  # every instance turned the request away: say why the last one did
@@ -1024,10 +1053,13 @@ class E2EETransport(httpx.AsyncHTTPTransport):
                 blob = await asyncio.to_thread(seal_request, payload, ticket.e2e_pubkey, response_key)
             else:
                 blob = seal_request(payload, ticket.e2e_pubkey, response_key)
+            note_exchange(exchange, answered=False)  # sent or not, the prompt is now sealed to this instance
             response = await relay().handle_async_request(self._invoke(request, api_key, chute_id, ticket, stream, blob))
             if response.status_code == 200:
-                return await self._answer(request, response, response_key, model, stream,
-                                          SERVED if admitted else SERVED_UNADMITTED)
+                answer = await self._answer(request, response, response_key, model, stream,
+                                            SERVED if exchange.admission.ok else SERVED_UNADMITTED)
+                note_exchange(exchange, answered=True)
+                return answer
             refusal, another, leave_out = _refusal_for(response.status_code, await _detail(response))
             if not another:
                 raise refusal
@@ -1122,6 +1154,126 @@ def response_headers(response: object) -> dict[str, str]:
     return {CLIENT_HEADER: state} if state in (RECORD, ENFORCE) else {}
 
 
+# --- the instances of one call, for the client (kubetee_provider_evidence) ------------------------------------
+
+@dataclass(frozen=True)
+class Exchange:
+    """One instance a request was encrypted to, and the result of its evidence check at that moment."""
+    instance: evidence.Instance
+    admission: evidence.Admission
+
+    def facts(self, answered: bool) -> dict[str, Any]:
+        """What a client needs to ask Chutes for this instance's evidence itself and to check it.
+
+        The key goes out whole: a quote binds the hash of a nonce and the key, and Chutes' public evidence
+        does not carry the key, so with its hash alone nobody could check a quote. It is a public key.
+        """
+        check: Final = self.admission.check
+        stated: dict[str, Any] | None = None
+        if check is not None:
+            stated = {"nonce": check.nonce, "checked_at": datetime.datetime.fromtimestamp(
+                int(check.asked_at), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if check.measurement is not None:
+                stated.update(quote_sha256=check.quote_sha256, vm_version=check.vm_version, measurement={
+                    "mrtd": check.measurement[0], "rtmrs": list(check.measurement[1])})
+        named: Final = self.instance
+        return {"chute_id": named.chute_id, "chute_version": named.version, "config_id": named.config_id,
+                "instance_id": named.instance_id, "e2e_pubkey": named.e2e_pubkey,
+                "e2e_pubkey_sha256": hashlib.sha256(named.e2e_pubkey.encode()).hexdigest(),
+                "admitted": self.admission.ok, "outcome": self.admission.outcome, "answered": answered, "check": stated}
+
+
+@dataclass
+class _Call:
+    expires: float
+    exchanges: dict[Exchange, bool] = field(default_factory=dict)  # in order; whether the instance answered
+    served: bool = False  # the last model call made for it was answered over the encrypted route
+    complete: bool = True  # every exchange is listed
+    named: bool = False  # a stream's headers have gone out with this list
+
+
+# Keyed by the call id the gateway generates for every request (kubetee_privacy: a client cannot choose it). The
+# transport writes here and an upstream has no way to: nothing of its answer is read.
+_calls: Final[dict[str, _Call]] = {}  # oldest first
+# The ids of the call being made, outermost first. LiteLLM makes calls inside calls (a tool loop, a search, a
+# bridge), most of them under the same id; one under its own id counts for the calls around it too.
+_call_ids: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar("kubetee_chutes_call_ids", default=())
+
+
+def _records() -> bool:
+    return kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF
+
+
+def note_call(kwargs: Mapping[str, Any]) -> None:
+    """A model call is about to be made: which client call it belongs to, and that it was not answered yet."""
+    call_id: Final = kwargs.get("litellm_call_id")
+    if not _records() or not isinstance(call_id, str) or not call_id:
+        return
+    chain = (*(item for item in _call_ids.get() if item != call_id), call_id)
+    for dropped in chain[:-MAX_CALL_DEPTH]:
+        if dropped in _calls:
+            _calls[dropped].complete = False
+    chain = chain[-MAX_CALL_DEPTH:]
+    _call_ids.set(chain)
+    for item in chain:
+        if item in _calls:
+            _calls[item].served = False
+
+
+def note_exchange(exchange: Exchange, *, answered: bool) -> None:
+    """A request of the current call was encrypted to this instance (and, the second time, answered by it)."""
+    if not _records():
+        return
+    now: Final = time.monotonic()
+    for call_id in _call_ids.get():
+        call = _calls.get(call_id)
+        if call is None:
+            while _calls and (len(_calls) >= MAX_MARKERS or next(iter(_calls.values())).expires <= now):
+                del _calls[next(iter(_calls))]
+            call = _calls[call_id] = _Call(now + MARKER_TTL)
+        if exchange not in call.exchanges and len(call.exchanges) >= MAX_EXCHANGES:
+            call.complete = False
+            continue
+        call.exchanges[exchange] = answered or call.exchanges.get(exchange, False)
+        call.served = answered
+
+
+def pinned() -> Collection[Exchange] | None:
+    """The instances the client of the current call was told of in a stream's headers; None where it was not.
+
+    Headers cannot be taken back. What the same call still sends (a tool loop, a stream LiteLLM starts again)
+    stays on those instances, or fails.
+    """
+    named: Final = [set(call.exchanges) for call_id in _call_ids.get()
+                    if (call := _calls.get(call_id)) is not None and call.named]
+    return set.intersection(*named) if named else None
+
+
+def provider_evidence(call_id: str, *, stream: bool) -> kubetee_provider_evidence.ProviderEvidence | None:
+    """The instances this call's request was encrypted to; None where the encrypted route did not serve it.
+
+    None too where the list would leave one out. ``stream``: the headers go out before the answer ends, and the
+    rest of the call is held to what they say (``pinned``).
+    """
+    call: Final = _calls.get(call_id)
+    if MODE == OFF or call is None or not call.served or not call.complete or call.expires <= time.monotonic():
+        return None
+    call.named = call.named or stream
+    refused: Final = [item.admission.outcome for item in call.exchanges if not item.admission.ok]
+    platform_only: Final = any(item.admission.outcome == evidence.ADMITTED_PLATFORM_ONLY for item in call.exchanges)
+    if refused:
+        label = f"instance not admitted: {refused[0]}"
+    elif platform_only:
+        label = ("tdx platform verified by this gateway, its quote names no chute: "
+                 f"{evidence.ADMITTED_PLATFORM_ONLY}")
+    else:
+        label = f"tdx instance verified by this gateway: {evidence.ADMITTED}"
+    return kubetee_provider_evidence.ProviderEvidence(
+        provider="chutes", kind="chutes-e2ee/1", tee="tdx", verified=not refused, label=label,
+        facts={"host": evidence.API_HOST, "state": MODE, "exchanges": [
+            item.facts(answered) for item, answered in call.exchanges.items()]})
+
+
 # --- calls LiteLLM would send around the guarded client -------------------------------------------------------
 
 GUARD_MARK: Final = "_kubetee_chutes_e2ee_guard"
@@ -1156,7 +1308,7 @@ def uncarried_call(kwargs: Mapping[str, Any], call_type: object) -> str | None:
     if MODE == OFF or _api_host(kwargs.get("api_base")) != PLAIN_HOST:
         return None
     name: Final = str(getattr(call_type, "value", call_type))
-    if name in CARRIED_CALL_TYPES:
+    if name in CARRIED_CALL_TYPES or (name == BRIDGED_CALL_TYPE and kwargs.get(BRIDGE_FIELD) is True):
         return None
     tags: Final = _row_tags(kwargs)
     if tags and "tee" not in tags:
@@ -1188,6 +1340,7 @@ def install_guards(build_client: Callable[..., Any], *, mode: str | None = None)
                 model: Final = str(kwargs.get("model") or "").removeprefix("openai/")
                 record(model, MODE, "not_covered", f"call type {refused}")
                 raise litellm.BadRequestError(message=UNCARRIED_MESSAGE, model=model, llm_provider="openai")
+            note_call(kwargs)
             return await original_hook(kwargs, call_type, *args, **more)
         setattr(guarded_hook, GUARD_MARK, True)
         guarded_hook._kubetee_original = original_hook  # type: ignore[attr-defined]
@@ -1237,6 +1390,10 @@ def assert_guards() -> None:
                   "model_info": {"tags": ["origin=chutes", "tee"]}}
     if uncarried_call(row, "aresponses") != "aresponses" or uncarried_call(row, "acompletion") is not None:
         raise RuntimeError("kubetee_chutes_e2ee: the call-type rule does not hold for a Chutes TEE row")
+    from litellm.responses import main as responses
+    if (getattr(responses, "_bridges_to_chat_completions", lambda *_: False)(object(), True) is not True
+            or f'kwargs.pop("{BRIDGE_FIELD}"' not in inspect.getsource(responses)):
+        raise RuntimeError(f"kubetee_chutes_e2ee: LiteLLM's Responses API no longer follows {BRIDGE_FIELD}")
     for (name, is_async), expected in zip(TEXT_CLIENT_BUILDERS, (E2EETransport, RefusingSyncTransport)):
         client = builders[name](api_key="assert-installed", api_base=row["api_base"], litellm_params=row)
         try:

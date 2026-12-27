@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
+"""Evidence of an outside provider's TEE, handed to the client with the answer it is about.
+
+``KUBETEE_PROVIDER_EVIDENCE=off|on`` (unset: off). On, a response served by a provider the gateway holds
+evidence for carries, when the client asked (``X-KubeTEE-Proof`` or ``X-KubeTEE-Nonce``), one JSON envelope:
+
+- ``X-KubeTEE-Backend-Evidence``: the envelope, base64url without padding;
+- ``X-KubeTEE-Backend-Evidence-Digest``: the SHA-256 of its bytes. The proof (``kubetee.proof.v1``) signs this
+  value as ``backend_evidence_digest``, so the signature covers every field of the envelope;
+- ``-Schema`` (``kubetee.provider-evidence.v1``), ``-Subject`` (``provider:<name>``), ``-Tee``, ``-Source``;
+- ``X-KubeTEE-Backend-Attested``: ``provider-evidence (provider: <name>; …)`` where every check of the gateway
+  passed, else ``not available (provider: <name>; <outcome>)``. An envelope can come with the second label: it
+  then states what was not verified.
+
+This module holds what is the same for every provider: the setting, the envelope and its headers. What was
+checked, and the facts a client needs to check it again, come from the provider's own module (``SOURCES``), as a
+``ProviderEvidence``. ``kind`` names the layout of the facts:
+
+- ``chutes-e2ee/1``: the Chutes instances the request was encrypted to (``kubetee_chutes_e2ee``).
+
+The envelope is the gateway's statement. What it says of a provider's hardware is worth what the client checks
+of it against the provider's own evidence.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib
+import json
+import logging
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Final
+
+MODE_ENV: Final = "KUBETEE_PROVIDER_EVIDENCE"
+OFF: Final = "off"
+ON: Final = "on"
+SCHEMA: Final = "kubetee.provider-evidence.v1"
+RESERVED: Final = frozenset({"schema", "kind", "provider"})
+# The module that knows what was verified for a call, by the provider's name. Each has
+# ``provider_evidence(call_id, *, stream) -> ProviderEvidence | None``.
+SOURCES: Final[Mapping[str, str]] = {"chutes": "kubetee_chutes_e2ee"}
+
+_log: Final = logging.getLogger("kubetee.provider_evidence")
+
+
+def mode_from_env() -> str:
+    """``off`` or ``on``; any other value, an empty one included, raises ``ValueError``."""
+    value: Final = os.environ.get(MODE_ENV, OFF)
+    if value not in (OFF, ON):
+        raise ValueError(f"{MODE_ENV} must be off or on")
+    return value
+
+
+def assert_from_env() -> str:
+    """The start check of the entrypoint: the setting is one of its two values and every source can answer."""
+    mode: Final = mode_from_env()
+    if mode == ON:
+        for name, module in SOURCES.items():
+            if not callable(getattr(importlib.import_module(module), "provider_evidence", None)):
+                raise RuntimeError(f"kubetee_provider_evidence: {module} has no evidence for {name}")
+    return f"provider evidence {mode}"
+
+
+@dataclass(frozen=True)
+class ProviderEvidence:
+    """What the gateway states about the provider of one response."""
+    provider: str  # as in X-KubeTEE-Provider
+    kind: str  # the layout of ``facts``
+    tee: str
+    verified: bool  # every check the gateway makes for this kind passed
+    label: str  # what was verified or, where ``verified`` is false, the outcome that says why not
+    facts: Mapping[str, Any]
+
+
+def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
+    """The response headers of one envelope. ``budget``: the most characters its header may have."""
+    if RESERVED & set(evidence.facts):
+        raise ValueError(f"reserved envelope fields: {sorted(RESERVED & set(evidence.facts))}")
+    envelope: Final = json.dumps(
+        {"schema": SCHEMA, "kind": evidence.kind, "provider": evidence.provider, **evidence.facts},
+        separators=(",", ":"), sort_keys=True).encode()
+    encoded: Final = base64.urlsafe_b64encode(envelope).decode().rstrip("=")
+    if len(encoded) > budget:
+        raise ValueError(f"the envelope of {len(encoded)} characters is over the header budget of {budget}")
+    # The two labels never share a beginning: one that did not verify starts like that of a provider without evidence.
+    label: Final = "provider-evidence" if evidence.verified else "not available"
+    return {
+        "X-KubeTEE-Backend-Attested": f"{label} (provider: {evidence.provider}; {evidence.label})",
+        "X-KubeTEE-Backend-Evidence-Schema": SCHEMA,
+        "X-KubeTEE-Backend-Evidence-Subject": f"provider:{evidence.provider}",
+        "X-KubeTEE-Backend-Evidence-Tee": evidence.tee,
+        "X-KubeTEE-Backend-Evidence-Source": "gateway-check",
+        "X-KubeTEE-Backend-Evidence-Digest": hashlib.sha256(envelope).hexdigest(),
+        "X-KubeTEE-Backend-Evidence": encoded,
+    }
+
+
+def headers_for(provider: str, call_id: object, *, stream: bool, budget: int) -> dict[str, str]:
+    """The evidence headers of the response to this call; none while off, or where there is no evidence.
+
+    ``call_id`` is the id the gateway generated for the call (``kubetee_privacy``); no client can choose one.
+    A failure here is logged and gives no headers: the answer goes out as it does without evidence.
+    """
+    module: Final = SOURCES.get(provider)
+    if MODE == OFF or module is None or not isinstance(call_id, str) or not call_id:
+        return {}
+    try:
+        evidence: Final = importlib.import_module(module).provider_evidence(call_id, stream=stream)
+        return {} if evidence is None else headers(evidence, budget)
+    except Exception as error:  # noqa: BLE001 -- an answer is never failed over its evidence
+        _log.error("provider evidence: none for a response of %s: %s", provider, type(error).__name__)
+        return {}
+
+
+MODE: Final = mode_from_env()

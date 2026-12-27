@@ -146,7 +146,7 @@ import ssl
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 import httpx
@@ -285,10 +285,21 @@ class Rejected(Exception):
 
 
 @dataclass(frozen=True)
+class Check:
+    """The evidence an admission was decided on. The fields after the first two are of a check that passed."""
+    nonce: str  # the gateway's own, 64 hex characters
+    asked_at: float  # when the evidence was asked for with it (Unix time)
+    quote_sha256: str | None = None
+    measurement: tuple[str, tuple[str, str, str, str]] | None = None  # MRTD and RTMR0..RTMR3
+    vm_version: str | None = None  # the VM image of the published entry they matched
+
+
+@dataclass(frozen=True)
 class Admission:
     ok: bool
     outcome: str
     reason: str
+    check: Check | None = field(default=None, compare=False)  # None: no evidence answer was judged
 
 
 # --- metrics and the log line -------------------------------------------------------------------------------
@@ -841,6 +852,7 @@ class CheckedRow:
     """A row that passed checks 1 to 5: what the remaining checks read."""
     quote: Quote
     signed_evidence: Mapping[str, Any]  # the evidence object of the signed body
+    quote_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -932,7 +944,7 @@ async def check_row(row: Mapping[str, Any], nonce_hex: str, now: float, verify_q
         raise Rejected("quote_invalid", "REPORTDATA is not 64 bytes")
     if not hmac.compare_digest(quote.report_data[32:], key_hash):
         raise Rejected("report_data_cert_mismatch", "REPORTDATA does not bind the evidence signing key")
-    return CheckedRow(quote=quote, signed_evidence=evidence)
+    return CheckedRow(quote=quote, signed_evidence=evidence, quote_sha256=hashlib.sha256(raw).hexdigest())
 
 
 def key_binding(nonce_hex: str, e2e_pubkey: str) -> bytes:
@@ -1324,7 +1336,8 @@ class Admissions:
             if self.listed.in_force(state.listed_at):
                 return state.admission
             return Admission(False, "measurements_unavailable",
-                             "admitted on a measurement list older than the limit; no newer one could be fetched")
+                             "admitted on a measurement list older than the limit; no newer one could be fetched",
+                             state.admission.check)
         if state.task is not None and not state.task.done():
             return Admission(False, PENDING, "the evidence check of this instance is running")
         if state.admission is not None:
@@ -1503,6 +1516,7 @@ class Admissions:
         raise Rejected(worst[1], worst[2])
 
     async def _run(self, state: _State, instance: Instance, source: Answer | asyncio.Task[Answer]) -> None:
+        check: Check | None = None
         try:
             answer: Final = source if isinstance(source, Answer) else await asyncio.shield(source)
             before: Final = state.answered
@@ -1511,6 +1525,7 @@ class Admissions:
                 raise Rejected(answer.failure.outcome, answer.failure.reason)
             if not await _sized(answer.size, answer.judges, instance, state.seen_at):
                 return  # it stays pending: the next answer will say
+            check = Check(answer.nonce, answer.asked_at)
             rows: Final = await _sized(answer.size, answer.rows_for, instance)
             minimum: Final = self._accepted_minimum()
             try:
@@ -1528,14 +1543,16 @@ class Admissions:
             failure = Rejected("verifier_error", type(error).__name__)
         else:
             outcome: Final = ADMITTED if reference.vm_version >= WORKLOAD_FROM else ADMITTED_PLATFORM_ONLY
-            state.admission, state.failures = Admission(True, outcome, f"VM image {_text(reference.version, 32)}"), 0
+            version: Final = _text(reference.version, 32)
+            passed: Final = Check(answer.nonce, answer.asked_at, checked.quote_sha256, state.measurement, version)
+            state.admission, state.failures = Admission(True, outcome, f"VM image {version}", passed), 0
             record(instance.instance_id, outcome, state.admission.reason, gpu)
             return
         if failure.outcome != "evidence_rate_limited":  # which says nothing about the instance
             state.failures += 1
             state.retry_at = self._clock() + (RETRY_SETTLED if failure.outcome in SETTLED else min(
                 RETRY_FIRST * 2 ** min(state.failures - 1, 8), RETRY_MAX))
-        state.admission = Admission(False, failure.outcome, failure.reason)
+        state.admission = Admission(False, failure.outcome, failure.reason, check)
         record(instance.instance_id, failure.outcome, failure.reason)
 
 

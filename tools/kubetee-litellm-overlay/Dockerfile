@@ -243,6 +243,12 @@ COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 #   is imported; redpill_tee imports it for the Chutes image row contract. Always on, no package added.
 COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_image.py /app/.venv/lib/python3.13/site-packages/
 
+# kubetee_provider_evidence.py: KUBETEE_PROVIDER_EVIDENCE (off unless set to on). A client that asks for a
+#   proof or evidence gets, in the response headers, what the gateway verified of an outside provider's TEE for
+#   that response: today the Chutes instances an encrypted request went to. kubetee_attestation and
+#   kubetee_chutes_e2ee import it always. No package is added. client_checks/ is not copied.
+COPY --chmod=0644 kubetee_provider_evidence.py /app/.venv/lib/python3.13/site-packages/
+
 # kubetee_client_e2ee.py: KUBETEE_CLIENT_E2EE (off unless set to on). Client-to-gateway encryption for
 #   POST /v1/chat/completions (kubetee-e2ee/1, CLIENT-E2EE.md): a request that opts in with its content
 #   type is decrypted inside the gateway with a per-pod X25519 key made at container start, and its

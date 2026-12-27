@@ -93,6 +93,7 @@ import kubetee_ea
 import kubetee_ear
 import kubetee_ephemeral
 import kubetee_proof
+import kubetee_provider_evidence
 
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -2252,6 +2253,12 @@ async def _backend_identity_headers(
     if backend is not None and backend["provider"] != PROVIDER_KUBETEE:
         headers.update(provider_headers(backend))
         headers["X-KubeTEE-Backend-Attested"] = _not_available_label(str(backend["provider"]))
+        # KUBETEE_PROVIDER_EVIDENCE=on: what this gateway verified of the provider for this call, where the
+        # provider's module holds it (kubetee_provider_evidence). It replaces the label with its own.
+        request = data if isinstance(data, dict) else {}
+        headers.update(kubetee_provider_evidence.headers_for(
+            str(backend["provider"]), request.get("litellm_call_id"), stream=bool(request.get("stream")),
+            budget=_BACKEND_EVIDENCE_MAX_HEADER_CHARS))
         return headers
     if backend is None:
         # No deployment served this response (an error before or at the
