@@ -146,7 +146,7 @@ MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
 DRAIN_SECONDS: Final = 2.0
 MAX_PENDING: Final = 512  # background verifications in flight; beyond it an outcome is recorded, not run
-FETCH_CONCURRENCY: Final = 32  # receipt fetches at once; the pool has room for the attestation and sessions too
+FETCH_CONCURRENCY: Final = 32  # receipt fetches at once, per host; the pool has room for the attestation and sessions too
 SESSION_CONCURRENCY: Final = 2  # session record checks at once: each holds a document of up to MAX_DOCUMENT_BYTES
 SESSION_CHECKS_PER_MINUTE: Final = 30  # RedPill chooses the session ids, so their number needs a bound of its own
 SESSION_RETRY_AFTER: Final = 300  # a session record that did not match is read again after this long
@@ -911,7 +911,8 @@ _FETCH_SSL: Final = _ssl_context()
 class _Fetcher:
     loop: asyncio.AbstractEventLoop
     client: httpx.AsyncClient
-    slots: asyncio.Semaphore  # receipt fetches; sized with the pool so a burst queues here, not in the pool
+    # Receipt fetches, by host: a burst queues here, not in the pool, and one gateway never waits for the other.
+    slots: dict[str, asyncio.Semaphore]
 
 
 _fetcher: _Fetcher | None = None
@@ -938,12 +939,12 @@ def _current() -> _Fetcher:
     if _fetcher is None or _fetcher.loop is not loop or _fetcher.client.is_closed:
         if _fetcher is not None and _fetcher.loop is not loop:
             _close_replaced(_fetcher)
-        pool = FETCH_CONCURRENCY + SESSION_CONCURRENCY + 1
+        pool = len(HOSTS) * (FETCH_CONCURRENCY + SESSION_CONCURRENCY + 1)
         _fetcher = _Fetcher(loop, httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(
                 verify=_FETCH_SSL, limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool)),
             timeout=FETCH_TIMEOUT, base_url=ORIGIN, follow_redirects=False,
-        ), asyncio.Semaphore(FETCH_CONCURRENCY))
+        ), {host: asyncio.Semaphore(FETCH_CONCURRENCY) for host in HOSTS})
     return _fetcher
 
 
@@ -1059,9 +1060,9 @@ def fetch_failure_counts() -> dict[str, int]:
 
 
 @contextlib.asynccontextmanager
-async def _slot() -> AsyncIterator[None]:
-    """One of ``FETCH_CONCURRENCY`` receipt fetch slots, held for one GET; not free in time is a queue refusal."""
-    slots = _current().slots
+async def _slot(host: str) -> AsyncIterator[None]:
+    """One of the host's ``FETCH_CONCURRENCY`` receipt fetch slots, held for one GET; not free in time is a queue refusal."""
+    slots = _current().slots[host]
     try:
         await asyncio.wait_for(slots.acquire(), FETCH_QUEUE_SECONDS)
     except asyncio.TimeoutError as error:
@@ -1078,7 +1079,7 @@ async def fetch_receipt(receipt_id: str, api_key: str, host: str = HOST) -> byte
     for delay in RECEIPT_FETCH_DELAYS:
         if delay:
             await asyncio.sleep(delay)
-        async with _slot():
+        async with _slot(host):
             status, body = await _fetch_once(receipt_id, api_key, host)
         if status == 200:
             return body
@@ -1430,6 +1431,7 @@ class Capture:
     content_encoding: str | None = None
     completed: bool = False
     host: str = HOST
+    sent: bool = True  # False: no connection was made, so no server had the request
     # What the check of its receipt found (``result``): the last three only of a receipt that verified.
     checked: tuple[str, str] | None = None
     receipt: dict[str, Any] | None = field(default=None, repr=False)
@@ -1859,8 +1861,8 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
     """The RedPill rows' async transport: captures each covered exchange and verifies its receipt.
 
     ``on_demand`` (the Phala rows, only with KUBETEE_PROVIDER_EVIDENCE=on): captures, and leaves the receipt until a
-    client asks for the evidence. ``note``: told of every exchange that was, or may have been, sent, with the key
-    its receipt is read with (kubetee_aci_evidence).
+    client asks for the evidence. ``note``: told of every covered request, sent or not (``Capture.sent``), with the
+    key its receipt is read with (kubetee_aci_evidence).
     """
 
     def __init__(self, *args: Any, api_key: str | None = None, enforce: bool | None = None, on_demand: bool = False,
@@ -1910,9 +1912,8 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
                           request_sha256=sha256_hex(body), sent_at=time.time())
         try:
             response = await super().handle_async_request(request)
-        except _NOT_SENT:
-            raise
-        except BaseException:
+        except BaseException as error:
+            capture.sent = not isinstance(error, _NOT_SENT)
             if self._note is not None:
                 self._note(capture, self._api_key)  # the request may have reached a server whose key we did not see
             raise

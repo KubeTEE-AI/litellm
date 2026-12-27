@@ -29,7 +29,9 @@ two hosts, in order. Each has:
 receipt), a session record that matches its id, and an upstream whose ``tee_attested`` is ``asserted:hardware_proven``.
 An exchange that ended in an error status has no receipt: it needs a connection to the attested gateway. The label
 says ``provider-evidence`` only where every exchange is verified. An attempt at a provider of another kind is not
-listed here.
+listed here. An attempt at one of the two hosts that this module did not see being sent (a route LiteLLM sends with a
+client of its own, RedPill with its receipts off, one that still runs) leaves the call without evidence: the list
+would not be whole.
 
 The answer waits for these checks, at most ``WAIT_SECONDS``; then the label says that they did not finish, and
 they go on. A stream has no evidence: its receipt exists only after its last byte, its headers go out before.
@@ -55,6 +57,7 @@ PROVIDERS: Final[Mapping[str, str]] = {receipts.HOST: "redpill", receipts.PHALA_
 WAIT_SECONDS: float = 10.0
 MAX_CALL_DEPTH: Final = 8  # calls inside calls whose exchanges are still counted for the outer ones
 HARDWARE: Final = "asserted:hardware_proven"
+TEXT_PATH: Final = "/v1/completions"
 
 NO_ANSWER: Final = "no_answer"  # sent, or partly, and nothing came back that shows to which key
 NOT_FINISHED: Final = "check_not_finished"
@@ -69,12 +72,24 @@ _log: Final = logging.getLogger("kubetee.provider_evidence")
 class Exchange:
     capture: receipts.Capture
     api_key: str = field(repr=False)  # the row's: its receipt is readable with it only
+    own: bool = True  # sent by this call, not by a call made inside it
+
+
+@dataclass
+class _Attempt:
+    """One provider call at one of the two hosts. ``seen``: the transport had its request."""
+    seen: bool = False
 
 
 @dataclass
 class _Call:
     exchanges: list[Exchange] = field(default_factory=list)
+    attempts: list[_Attempt] = field(default_factory=list)
     complete: bool = True
+
+    def whole(self) -> bool:
+        """Whether ``exchanges`` has every request that this call sent to one of the two hosts."""
+        return self.complete and all(attempt.seen for attempt in self.attempts)
 
 
 # As kubetee_chutes_e2ee keeps its own: by the call id the gateway generates (no client can choose it), for as long
@@ -83,7 +98,7 @@ _calls: Final[weakref.WeakValueDictionary[str, _Call]] = weakref.WeakValueDictio
 _held: Final[weakref.WeakKeyDictionary[Any, _Call]] = weakref.WeakKeyDictionary()
 # The calls being made, outermost first, with the task that made each: an exchange counts for all of them. A server
 # can start a connection's next request in the context of the one before, so a call whose task ended is not one.
-_Link = tuple[str, "weakref.ref[asyncio.Task[Any]] | None", _Call]
+_Link = tuple[str, "weakref.ref[asyncio.Task[Any]] | None", _Call, "_Attempt | None"]
 _chain: Final[contextvars.ContextVar[tuple[_Link, ...]]] = contextvars.ContextVar("kubetee_aci_calls", default=())
 
 
@@ -104,7 +119,20 @@ def _runs(link: _Link) -> bool:
     return link[1] is None or (task is not None and not task.done())
 
 
-def note_call(kwargs: Mapping[str, Any]) -> None:
+_SENT_AS_THEY_ARE: Final = frozenset({"acompletion", "atext_completion", "aembedding"})
+
+
+def _attempt(kwargs: Mapping[str, Any], call_type: object) -> _Attempt | None:
+    """The attempt to be seen by the transport, or None: another provider, or a route LiteLLM turns into a chat
+    completion, which comes here as a call of its own."""
+    if not _is_provider(kwargs.get("api_base")):
+        return None
+    turned: Final = kwargs.get("use_chat_completions_api") is True and getattr(
+        call_type, "value", call_type) not in _SENT_AS_THEY_ARE
+    return None if turned else _Attempt()
+
+
+def note_call(kwargs: Mapping[str, Any], call_type: object = None) -> None:
     """A provider call is about to be made: which client call it belongs to."""
     call_id: Final = kwargs.get("litellm_call_id")
     request: Final = kwargs.get("litellm_logging_obj")
@@ -115,17 +143,23 @@ def note_call(kwargs: Mapping[str, Any]) -> None:
         return
     call: Final = _calls.get(call_id) or _Call()
     _calls[call_id] = _held[request] = call
+    attempt: Final = _attempt(kwargs, call_type)
+    if attempt is not None:
+        call.attempts.append(attempt)
     around: Final = [link for link in _chain.get() if link[0] != call_id and _runs(link)]
     for link in around[:-(MAX_CALL_DEPTH - 1)]:
         link[2].complete = False
-    _chain.set((*around[-(MAX_CALL_DEPTH - 1):], (call_id, _this_task(), call)))
+    _chain.set((*around[-(MAX_CALL_DEPTH - 1):], (call_id, _this_task(), call, attempt)))
 
 
 def note_exchange(capture: receipts.Capture, api_key: str) -> None:
     """The transport sent a request of the current call to one of the two hosts, or tried to."""
-    if _records():
-        for _, _, call in _chain.get():
-            call.exchanges.append(Exchange(capture, api_key))
+    chain: Final = _chain.get() if _records() else ()
+    if chain and chain[-1][3] is not None:
+        chain[-1][3].seen = True
+    if capture.sent:
+        for link in chain:
+            link[2].exchanges.append(Exchange(capture, api_key, own=link is chain[-1]))
 
 
 def hold_stream(call_id: str) -> bool:  # noqa: ARG001 -- the interface of every source
@@ -209,13 +243,16 @@ def _facts(exchange: Exchange, finding: Finding, *, answered: bool) -> dict[str,
             "outcome": finding.outcome, "verified": finding.verified}
 
 
-def _served(call: _Call, receipt_id: str | None) -> Exchange | None:
+def _served(call: _Call, answer: Mapping[str, str]) -> Exchange | None:
     """The exchange the served answer is made from: the one with its receipt id. LiteLLM keeps no upstream header of
-    a text completion: then the only one that was answered, or none."""
+    a text completion: then the only one that was answered, if this call sent it as a text completion."""
     answers: Final = [item for item in call.exchanges if item.capture.status == 200]
-    named: Final = answers if receipt_id is None else [
-        item for item in answers if item.capture.receipt_id == receipt_id]
-    return named[0] if len(named) == 1 else None
+    if answer:
+        receipt_id: Final = answer.get("x-receipt-id")
+        named: Final = [item for item in answers if receipt_id and item.capture.receipt_id == receipt_id]
+        return named[0] if len(named) == 1 else None
+    only: Final = answers[0] if len(answers) == 1 else None
+    return only if only is not None and only.own and only.capture.endpoint == TEXT_PATH else None
 
 
 async def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_provider_evidence.ProviderEvidence | None:
@@ -224,15 +261,15 @@ async def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_
     ``answer``: the upstream headers of the answer that is served.
     """
     call: Final = _calls.get(call_id) if _records() else None
-    if call is None or not call.complete:
+    if call is None or not call.whole():
         return None
-    served: Final = _served(call, answer.get("x-receipt-id"))
+    served: Final = _served(call, answer)
     if served is None or not served.capture.completed:
         return None
     exchanges: Final = tuple(call.exchanges)
     until: Final = time.monotonic() + WAIT_SECONDS
     findings: Final = await asyncio.gather(*(_check(item, until) for item in exchanges))
-    if len(call.exchanges) != len(exchanges):
+    if len(call.exchanges) != len(exchanges) or not call.whole():
         return None  # the call went on meanwhile: this list would not be whole
     provider: Final = PROVIDERS[served.capture.host]
     failure: Final = next((item for item in findings if not item.verified), None)

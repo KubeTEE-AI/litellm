@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ sys.path.insert(0, str(support.OVERLAY / "client_checks"))
 
 import check_provider_evidence as client_check  # noqa: E402
 import kubetee_aci_evidence as aci  # noqa: E402
+import kubetee_proof as proof  # noqa: E402
 import kubetee_provider_evidence as provider  # noqa: E402
 import kubetee_redpill_receipts as receipts  # noqa: E402
 
@@ -199,10 +201,21 @@ def client(host: str) -> httpx.AsyncClient:
                                  api_key=KEYS[host], enforce=False, on_demand=host == PHALA, note=aci.note_exchange))
 
 
+def attempt(host: str, *, call_id: str = "call-1", request: Any = None, kind: str = "acompletion", **row: Any) -> None:
+    """LiteLLM is about to call this provider (``async_pre_call_deployment_hook``)."""
+    aci.note_call({"litellm_call_id": call_id, "litellm_logging_obj": request, "api_base": f"https://{host}/v1", **row}, kind)
+
+
 async def call(host: str, *, call_id: str = "call-1", request: Any = None) -> httpx.Response:
-    aci.note_call({"litellm_call_id": call_id, "litellm_logging_obj": request})
+    attempt(host, call_id=call_id, request=request)
     async with client(host) as http:
         return await http.post("/chat/completions", json=CHAT)
+
+
+async def text_call(host: str, *, call_id: str = "call-1", request: Any = None) -> httpx.Response:
+    attempt(host, call_id=call_id, request=request, kind="atext_completion")
+    async with client(host) as http:
+        return await http.post("/completions", json={"model": CHAT["model"], "prompt": "x"})
 
 
 async def evidence_of(response: httpx.Response, call_id: str = "call-1") -> provider.ProviderEvidence | None:
@@ -437,10 +450,67 @@ async def test_the_answer_is_found_by_its_receipt_id(fake):
 async def test_without_a_receipt_id_only_a_single_answer_is_certain(fake):
     """LiteLLM keeps no upstream header of a text completion."""
     request = Request()
-    await call(PHALA, request=request)
+    await text_call(PHALA, request=request)
     assert (await aci.provider_evidence("call-1", {})).verified
+    await text_call(PHALA, request=request)
+    assert await aci.provider_evidence("call-1", {}) is None
+
+
+async def test_a_missing_receipt_id_is_accepted_on_a_text_completion_only(fake):
+    request = Request()
     await call(PHALA, request=request)
     assert await aci.provider_evidence("call-1", {}) is None
+
+
+async def test_an_answer_whose_headers_are_known_and_name_no_receipt_has_no_evidence(fake):
+    request = Request()
+    await text_call(PHALA, request=request)
+    assert await aci.provider_evidence("call-1", {"content-type": "application/json"}) is None
+
+
+async def test_without_a_receipt_id_the_answer_of_a_call_inside_the_call_is_not_taken_for_it(fake):
+    outer, inner = Request(), Request()
+    aci.note_call({"litellm_call_id": "outer", "litellm_logging_obj": outer, "api_base": "https://other.example/v1"})
+    await text_call(PHALA, call_id="inner", request=inner)
+    assert await aci.provider_evidence("outer", {}) is None
+    assert (await aci.provider_evidence("inner", {})).verified
+
+
+# --- attempts this module cannot see --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["acompletion", "aresponses", "anthropic_messages", None])
+async def test_an_attempt_sent_by_a_client_that_does_not_report_leaves_no_evidence(fake, kind):
+    """RedPill with its receipts off, or a route LiteLLM sends itself: the list would miss that request."""
+    request = Request()
+    attempt(REDPILL, request=request, kind=kind)
+    assert await evidence_of(await call(PHALA, request=request)) is None
+
+
+async def test_an_attempt_that_still_runs_leaves_no_evidence(fake):
+    request = Request()
+    response = await call(PHALA, request=request)
+    assert (await evidence_of(response)).verified
+    attempt(REDPILL, request=request)
+    assert await evidence_of(response) is None
+
+
+async def test_an_attempt_at_another_provider_does_not_count(fake):
+    request = Request()
+    attempt("llm.chutes.ai", request=request)
+    assert (await evidence_of(await call(PHALA, request=request))).verified
+
+
+@pytest.mark.parametrize("kind", ["aresponses", "anthropic_messages"])
+async def test_a_route_litellm_turns_into_a_chat_completion_is_seen_in_that_call(fake, kind):
+    request = Request()
+    attempt(PHALA, request=request, kind=kind, use_chat_completions_api=True)
+    assert (await evidence_of(await call(PHALA, request=request))).verified
+
+
+async def test_a_chat_call_of_such_a_row_has_to_be_seen_itself(fake):
+    request = Request()
+    attempt(REDPILL, request=request, use_chat_completions_api=True)
+    assert await evidence_of(await call(PHALA, request=request)) is None
 
 
 async def test_an_answer_of_another_receipt_or_a_receipt_id_used_twice_has_no_evidence(fake):
@@ -580,3 +650,103 @@ async def test_the_client_refuses_a_gateway_that_does_not_pass_its_own_checks(fa
         return receipts.ReleaseCheck(receipts.WORKLOAD_DIFFERS, "another image")
     monkeypatch.setattr(receipts, "check_release", differs)
     assert await refusal(envelope) == (client_check.Refused, receipts.WORKLOAD_DIFFERS)
+
+
+@pytest.mark.parametrize("outcome", [
+    "check_not_finished", "receipt_fetch_failed", "fetch_queue_full", "verifier_backlog", "verifier_shutdown",
+    "verifier_error", "keyset_unknown", "attestation_failed"])
+async def test_a_receipt_the_gateway_could_not_check_is_unverified_and_not_refused(fake, outcome):
+    """Exit status 2: nothing was found against the provider."""
+    envelope = await received(PHALA)
+    envelope["exchanges"][0] |= {"receipt": None, "outcome": outcome, "verified": False}
+    assert await refusal(envelope) == (client_check.Unverified, outcome)
+
+
+@pytest.mark.parametrize("outcome", ["signature_invalid", "request_hash_mismatch", "receipt_malformed", "anything else"])
+async def test_a_receipt_the_gateway_refused_is_refused(fake, outcome):
+    envelope = await received(PHALA)
+    envelope["exchanges"][0] |= {"receipt": None, "outcome": outcome, "verified": False}
+    assert await refusal(envelope) == (client_check.Refused, outcome)
+
+
+async def test_a_receipt_from_before_the_clients_request_is_refused(fake):
+    """The receipt is genuine and signed: only its time shows that it is of another request."""
+    envelope, now = await received(PHALA), time.time()
+    await client_check.check_provider(envelope, client_check.Outside(), asked_at=now)
+    await client_check.check_provider(envelope, client_check.Outside(), asked_at=now + 50)  # clocks differ
+    assert await refusal(envelope, asked_at=now + 3000) == (client_check.Refused, "older_than_the_request")
+
+
+async def test_the_provider_named_has_to_be_the_one_of_the_host_that_answered(fake):
+    envelope = await received(REDPILL)
+    assert envelope["provider"] == "redpill"
+    assert await refusal({**envelope, "provider": "phala"}) == (client_check.Refused, "provider_mismatch")
+
+
+def asked(path: str, headers: dict[str, str]) -> Any:
+    return client_check.Asked(path, {}, headers, "", "ab" * 32, b"", {})
+
+
+def test_an_envelope_left_out_for_its_size_is_unverified_also_where_no_proof_comes_without_it():
+    with pytest.raises(client_check.Unverified, match="envelope_left_out"):
+        client_check.check_gateway(asked("/v1/completions", {
+            "x-kubetee-proof-error": "no proof recipe for this route",
+            "x-kubetee-backend-attested": "not available (provider: phala; evidence left out: too long)"}))
+
+
+def test_the_provider_header_has_to_name_the_provider_of_the_envelope(monkeypatch):
+    raw = json.dumps({"schema": client_check.SCHEMA, "kind": client_check.ACI, "provider": "phala", "exchanges": [{}]}).encode()
+    monkeypatch.setattr(client_check, "check_statement", lambda _: {
+        "backend_evidence_digest": hashlib.sha256(raw).hexdigest()})
+    headers = {client_check.EVIDENCE: base64.urlsafe_b64encode(raw).decode().rstrip("="),
+               f"{client_check.EVIDENCE}-schema": client_check.SCHEMA}
+    for named in ({}, {"x-kubetee-provider": "phala"}):  # an encrypted answer has that header outside the encrypted part
+        assert client_check.check_gateway(asked("/v1/chat/completions", {**headers, **named}))["provider"] == "phala"
+    with pytest.raises(client_check.Refused, match="provider_mismatch"):
+        client_check.check_gateway(asked("/v1/chat/completions", {**headers, "x-kubetee-provider": "redpill"}))
+
+
+# --- what the checks of one provider may cost the other -------------------------------------------------------
+
+async def test_receipt_fetches_of_one_host_never_take_the_places_of_the_other(fake, monkeypatch):
+    """RedPill's enforce mode holds an answer for its receipt: Phala's gateway must not be able to delay it."""
+    monkeypatch.setattr(receipts, "FETCH_CONCURRENCY", 2)
+    await receipts.aclose()
+    gate = asyncio.Event()
+
+    async def fetch(receipt_id: str, api_key: str, host: str) -> tuple[int, bytes]:
+        if host == PHALA:
+            await gate.wait()
+        return 200, b"{}"
+    monkeypatch.setattr(receipts, "_fetch_once", fetch)
+    held = [asyncio.create_task(receipts.fetch_receipt(f"rcpt-{n}", "key", PHALA)) for n in range(4)]
+    await asyncio.sleep(0)
+    assert await asyncio.wait_for(receipts.fetch_receipt("rcpt-redpill", "key", REDPILL), 1) == b"{}"
+    pool = receipts._current().client._transport._pool._max_connections
+    assert pool == 2 * (2 + receipts.SESSION_CONCURRENCY + 1)
+    gate.set()
+    await asyncio.gather(*held)
+
+
+# --- the request the signature covers -------------------------------------------------------------------------
+
+def sent(value: Any, request: Any) -> dict[str, Any]:
+    return {"proxy_server_request": {"url": "http://gateway.test/v1/responses"}, "model": MODEL, "input": value,
+            "litellm_logging_obj": request}
+
+
+def test_the_signature_covers_the_request_as_it_came_in(fake):
+    """LiteLLM edits the items of ``input`` in place for the provider it tries: encrypted reasoning is taken out."""
+    request = Request()
+    data = sent([{"type": "reasoning", "encrypted_content": "x"}, {"role": "user", "content": "hello"}], request)
+    client_side = proof.picked_request_digest(json.loads(json.dumps({"input": data["input"], "model": MODEL})), ("input", "model"))
+    proof.keep_evidence_request(data)
+    del data["input"][0]
+    assert proof.evidence_proof_inputs(data).request_digest == client_side
+    assert proof.evidence_proof_inputs(sent("another", Request())).request_digest != client_side
+
+
+def test_a_request_that_was_not_kept_is_read_when_it_is_signed():
+    data = sent("hello", None)
+    proof.keep_evidence_request(data)
+    assert proof.evidence_proof_inputs(data).request_digest == proof.picked_request_digest(data, ("input", "model"))

@@ -1162,7 +1162,7 @@ async def test_a_burst_of_receipt_fetches_queues_and_a_full_queue_is_its_own_out
     monkeypatch.setattr(receipts, "FETCH_QUEUE_SECONDS", 0.05)
     await receipts.aclose()
     fetcher = receipts._current()
-    assert fetcher.client._transport._pool._max_connections == 2 + receipts.SESSION_CONCURRENCY + 1
+    assert fetcher.client._transport._pool._max_connections == len(receipts.HOSTS) * (2 + receipts.SESSION_CONCURRENCY + 1)
     release = asyncio.Event()
     running: list[int] = []
 

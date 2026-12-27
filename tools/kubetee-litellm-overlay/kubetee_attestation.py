@@ -2948,6 +2948,9 @@ class KubeTEEAttestationLogger(CustomLogger):
             refusal = HTTPException(status_code=400, detail=kubetee_evidence_format.unknown_format_error())
             refusal.param = kubetee_evidence_format.REQUEST_HEADER  # read into the OpenAI error's `param`
             raise refusal
+        if kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF and (
+                _request_header(headers, _PROOF_HEADER) or "").strip():
+            kubetee_proof.keep_evidence_request(data)
         raw_nonce = _nonce_header(headers)
         if raw_nonce is None:
             return None  # no fresh mint requested — nothing to rate-limit
@@ -3013,7 +3016,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         kubetee_aci_evidence).
         """
         kubetee_served.note_attempt(kwargs)
-        kubetee_aci_evidence.note_call(kwargs)
+        kubetee_aci_evidence.note_call(kwargs, call_type)
         if _BACKEND_PIN is not None:
             _BACKEND_PIN.check_call(kwargs)
         return None

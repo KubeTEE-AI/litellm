@@ -34,8 +34,9 @@ Or, of the kind ``aci-receipt/1`` (Phala, RedPill):
 3. the provider's gateway, asked now with a nonce made here: its TDX quote verifies up to Intel's root and binds that
    nonce and its keyset, its evidence agrees with the quote, and it runs a release its publisher signed;
 4. for every exchange the envelope lists: the TLS key the KubeTEE gateway reached is in that keyset; the receipt is
-   signed by a key of that keyset and names the endpoint and the two hashes the envelope states; the public session
-   record hashes to the id the receipt names, and says of the upstream what the envelope says;
+   signed by a key of that keyset, names the endpoint and the two hashes the envelope states, and is not from before
+   this client's request; the public session record hashes to the id the receipt names, and says of the upstream
+   what the envelope says; the host that answered is of the provider the response names;
 5. that record states that hardware proves the TEE of the upstream and, with ``--upstream-scope``, states this scope
    for it (``model_instance``: the machine that runs the model, and not only a router in front of it).
 
@@ -94,6 +95,11 @@ NOT_CHECKED: Final = evidence.NOT_THE_EVIDENCE | {
     "evidence_instance_failed", "evidence_instance_excluded"}
 ACI_NOT_CHECKED: Final = {"attestation_failed", receipts.QUOTE_UNCHECKED, receipts.EVIDENCE_UNCHECKED,
                           receipts.RELEASE_NOT_COMPARED, receipts.SESSION_UNCHECKED}
+# Outcomes with which the gateway says that it could not check a receipt: it has nothing against it.
+GATEWAY_NOT_CHECKED: Final = ACI_NOT_CHECKED | {
+    aci_evidence.NOT_FINISHED, "receipt_fetch_failed", "fetch_queue_full", "verifier_backlog", "verifier_shutdown",
+    "verifier_error", "keyset_unknown"}
+CLOCK_SKEW: Final = receipts.SERVED_AT_SKEW  # seconds, between this machine and the gateway
 
 
 class Refused(Exception):
@@ -118,6 +124,7 @@ class Asked:
     nonce: str  # sent as X-KubeTEE-Proof, and to /v1/attestation
     certificate: bytes  # DER, of the TLS connection the response came over
     bundle: Mapping[str, Any]  # GET /v1/attestation
+    asked_at: float | None = None  # when the request was sent
 
 
 @dataclass(frozen=True)
@@ -240,11 +247,11 @@ def keyset_digest(keyset: Any) -> str:
 
 def check_gateway(asked: Asked) -> dict[str, Any]:
     """The envelope, once the gateway's signature over exactly these bytes is checked."""
-    signed: Final = check_statement(asked)
     text: Final = asked.headers.get(EVIDENCE)
     said: Final = asked.headers.get("x-kubetee-backend-attested", "no statement about the provider")
-    if text is None and "evidence left out" in said:
+    if text is None and "evidence left out" in said:  # before the statement: some routes have none without it
         raise Unverified("envelope_left_out", f"the gateway sent no evidence for this response: {said}")
+    signed: Final = check_statement(asked)
     if text is None or asked.headers.get(f"{EVIDENCE}-schema") != SCHEMA:
         raise Refused("envelope_missing", f"the response has no provider evidence: {said}")
     try:
@@ -256,6 +263,9 @@ def check_gateway(asked: Asked) -> dict[str, Any]:
     envelope: Final = json.loads(raw)
     if envelope.get("schema") != SCHEMA or envelope.get("kind") not in (CHUTES, ACI) or not envelope.get("exchanges"):
         raise Refused("envelope_malformed", "not an envelope of the kind this script reads")
+    named: Final = asked.headers.get("x-kubetee-provider", envelope.get("provider"))
+    if named != envelope.get("provider"):
+        raise Refused("provider_mismatch", f"the response names {named} and its envelope {envelope.get('provider')}")
     return envelope
 
 
@@ -294,13 +304,19 @@ async def check_exchange(exchange: Mapping[str, Any], outside: Outside, *, asked
                   reference.version, checked.quote.tcb_status)
 
 
-async def check_receipt(exchange: Mapping[str, Any], outside: Outside, *, scope: str | None = None) -> AciResult:
-    """One exchange with Phala's or RedPill's gateway, against its attestation for a nonce of this run."""
+async def check_receipt(exchange: Mapping[str, Any], outside: Outside, *, scope: str | None = None,
+                        asked_at: float | None = None) -> AciResult:
+    """One exchange with Phala's or RedPill's gateway, against its attestation for a nonce of this run.
+
+    ``asked_at``: when the client sent its request. The receipt has a signed time, near the ``sent_at`` stated.
+    """
     host, status = exchange["host"], exchange["status"]
     if host not in receipts.HOSTS:
         raise Refused("host_unknown", "not a host of the attested service this script knows")
     if status is None:
         raise Refused("no_answer", "the request may have been sent, and nothing says to which key")
+    if asked_at is not None and exchange["sent_at"] < asked_at - CLOCK_SKEW:
+        raise Refused("older_than_the_request", "the exchange was over before this client sent its request")
     gateway: Final = await outside.gateway(host)
     if exchange["tls_spki_sha256"] not in gateway.tls_spki_sha256:
         raise Refused("tls_key_not_attested", "the TLS key the gateway reached is not in the attested keyset")
@@ -308,7 +324,8 @@ async def check_receipt(exchange: Mapping[str, Any], outside: Outside, *, scope:
         return AciResult(host, status, None, None, None)
     receipt: Final = exchange["receipt"]
     if receipt is None:
-        raise _aci_failure(exchange["outcome"], "the gateway states no receipt that verified")
+        raise (Unverified if exchange["outcome"] in GATEWAY_NOT_CHECKED else Refused)(
+            exchange["outcome"], "the gateway states no receipt that verified")
     if receipt.get("workload_keyset_digest") != gateway.keyset_digest and (
             exchange["keyset_digest"] == receipt.get("workload_keyset_digest")):
         raise Unverified("keyset_changed", "the provider's gateway has another keyset now than when it answered")
@@ -336,13 +353,16 @@ async def check_receipt(exchange: Mapping[str, Any], outside: Outside, *, scope:
 
 
 async def check_provider(envelope: Mapping[str, Any], outside: Outside, *,
-                         scope: str | None = None) -> list[Result | AciResult]:
+                         scope: str | None = None, asked_at: float | None = None) -> list[Result | AciResult]:
     """Every exchange the envelope lists; the first that fails raises."""
     if envelope["kind"] == CHUTES:
         return [await check_exchange(exchange, outside) for exchange in envelope["exchanges"]]
-    if [exchange["status"] for exchange in envelope["exchanges"] if exchange["answered"]] != [200]:
+    answered: Final = [exchange for exchange in envelope["exchanges"] if exchange["answered"]]
+    if [exchange["status"] for exchange in answered] != [200]:
         raise Refused("envelope_malformed", "the envelope does not say which exchange was answered")
-    return [await check_receipt(exchange, outside, scope=scope) for exchange in envelope["exchanges"]]
+    if answered[0]["host"] in receipts.HOSTS and aci_evidence.PROVIDERS[answered[0]["host"]] != envelope["provider"]:
+        raise Refused("provider_mismatch", f"the envelope names {envelope['provider']} and {answered[0]['host']}")
+    return [await check_receipt(exchange, outside, scope=scope, asked_at=asked_at) for exchange in envelope["exchanges"]]
 
 
 # --- negative runs --------------------------------------------------------------------------------------------
@@ -435,13 +455,14 @@ async def ask(gateway: str, model: str, key: str, stream: bool, path: str = CHAT
                                  headers={"Authorization": f"Bearer {key}"}) as client:
         attestation: Final = await client.get("/v1/attestation", params={"nonce": nonce})
         attestation.raise_for_status()
+        asked_at: Final = time.time()
         async with client.stream("POST", path, json=request, headers={"X-KubeTEE-Proof": nonce}) as response:
             connection: Final = response.extensions["network_stream"].get_extra_info("ssl_object")
             certificate: Final = connection.getpeercert(binary_form=True)
             body: Final = (await response.aread()).decode()
         if response.status_code != 200:
             raise Unverified("gateway_error", f"the gateway answered {response.status_code}")
-    return Asked(path, request, dict(response.headers), body, nonce, certificate, attestation.json())
+    return Asked(path, request, dict(response.headers), body, nonce, certificate, attestation.json(), asked_at)
 
 
 def _print_receipt(result: AciResult, outside: Outside) -> None:
@@ -465,12 +486,13 @@ async def run(arguments: argparse.Namespace) -> int:
         except httpx.HTTPError as error:
             raise Unverified("gateway_unreachable", type(error).__name__) from error
         print("gateway says:", asked.headers.get("x-kubetee-backend-attested"))
-        signed: Final = check_statement(asked)
         envelope: Final = check_gateway(asked)
+        signed: Final = check_statement(asked)
         size: Final = len(asked.headers[EVIDENCE])
         print(f"gateway signature: verified over the envelope and {covered(signed)} "
               f"({size} characters of evidence, {len(envelope['exchanges'])} {'instance' if envelope['kind'] == CHUTES else 'exchange'}(s))")
-        for result in await check_provider(envelope, outside, scope=getattr(arguments, "upstream_scope", None)):
+        for result in await check_provider(envelope, outside, scope=getattr(arguments, "upstream_scope", None),
+                                           asked_at=asked.asked_at):
             if isinstance(result, AciResult):
                 _print_receipt(result, outside)
                 continue

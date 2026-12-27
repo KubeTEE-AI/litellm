@@ -68,6 +68,7 @@ import hashlib
 import json
 import math
 import time
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
@@ -564,8 +565,27 @@ def picked_request_digest(request: Mapping[str, Any], fields: tuple[str, ...]) -
     return _sha256_jcs({name: json_tree(request[name]) for name in fields if name in request})
 
 
+# By the logging object the gateway makes for the request, for as long as it lives.
+_evidence_requests: Final[weakref.WeakKeyDictionary[Any, DecisionProof]] = weakref.WeakKeyDictionary()
+
+
+def keep_evidence_request(data: Mapping[str, Any]) -> None:
+    """Keep the digest of the request as it came in, before a provider is chosen.
+
+    LiteLLM edits the items of ``input`` in place for the provider it tries (encrypted reasoning, item ids): read
+    after the answer, the request would no longer be the one the client sent.
+    """
+    request = data.get("litellm_logging_obj")
+    found = None if request is None else evidence_proof_inputs(data)
+    if found is not None:
+        _evidence_requests[request] = found
+
+
 def evidence_proof_inputs(data: Mapping[str, Any] | None) -> DecisionProof | None:
     """Request-bound proof inputs for such a route; None where the path has no recipe or the request lacks a field."""
+    request = None if data is None else data.get("litellm_logging_obj")
+    if request is not None and (kept := _evidence_requests.get(request)) is not None:
+        return kept
     path = _request_path(data)
     recipe = None if path is None else evidence_request_recipe(path)
     if data is None or path is None or recipe is None or any(name not in data for name in recipe[0]):

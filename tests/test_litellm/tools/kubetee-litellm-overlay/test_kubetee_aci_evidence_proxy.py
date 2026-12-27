@@ -61,6 +61,7 @@ import kubetee_redpill_receipts as receipts  # noqa: E402
 import redpill_tee  # noqa: E402
 
 import litellm  # noqa: E402
+from litellm.integrations.custom_logger import CustomLogger  # noqa: E402
 from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport  # noqa: E402
 from litellm.proxy import proxy_server  # noqa: E402
 from litellm.router import Router  # noqa: E402
@@ -228,6 +229,19 @@ async def test_on_a_route_without_a_recipe_the_signature_covers_the_request(gate
             client.check_statement(other)
 
 
+async def test_the_signature_covers_the_items_the_client_sent_also_when_a_hook_edits_them(gateway, monkeypatch):
+    edited = []
+
+    class Edits(CustomLogger):
+        async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> None:
+            if isinstance(kwargs.get("input"), list):
+                kwargs["input"][0]["content"] = "edited"  # in place, as LiteLLM does with encrypted reasoning
+                edited.append(call_type)
+    monkeypatch.setattr(litellm, "callbacks", [att.kubetee_attestation_logger, Edits()])
+    asked = await gateway.ask(RESPONSES, input=[{"role": "user", "content": PROMPT}])
+    assert edited and client.covered(client.check_statement(asked)) == "the request (not the answer)"
+
+
 async def test_the_evidence_of_an_encrypted_request_travels_in_the_encrypted_part(gateway):
     asked, wire = await gateway.ask_encrypted()
     assert not any(name.startswith((PREFIX, "x-kubetee-proof", "x-kubetee-backend")) for name in wire.headers)
@@ -246,10 +260,11 @@ async def test_a_nonce_header_asks_as_well(gateway, monkeypatch):
     assert envelope_of(asked)["exchanges"][0]["verified"]
 
 
-async def test_an_attempt_on_the_other_provider_is_listed_with_the_answer(gateway, monkeypatch):
+@pytest.mark.parametrize("path", [CHAT, TEXT, EMBEDDINGS, RESPONSES, ANTHROPIC])
+async def test_an_attempt_on_the_other_provider_is_listed_with_the_answer(gateway, monkeypatch, path):
     serve(monkeypatch, row(PHALA, "both", order=1), row(REDPILL, "both", order=2))
     gateway.fake.fail[PHALA] = [500]
-    asked = await gateway.ask(model="both")
+    asked = await gateway.ask(path, model="both")
     assert asked.headers["x-kubetee-provider"] == "redpill"
     assert asked.headers["x-kubetee-backend-attested"] == VERIFIED.format("redpill")
     first, second = client.check_gateway(asked)["exchanges"]
@@ -260,7 +275,7 @@ async def test_an_attempt_on_the_other_provider_is_listed_with_the_answer(gatewa
 
 @pytest.mark.parametrize(("harm", "label"), [
     (lambda fake: setattr(fake, "break_signature", True), "receipt check: signature_invalid"),
-    (lambda fake: setattr(fake, "receipt_status", 404), "receipt check: receipt_unavailable"),
+    (lambda fake: setattr(fake, "receipt_status", 404), "receipt check: receipt_fetch_failed"),
     (lambda fake: setattr(fake, "session_status", 404), "session record: session_record_unchecked"),
     (lambda fake: setattr(fake, "upstream", support.PRIVATEMODE),
      "model upstream not attested by hardware, as stated by the provider: "
@@ -309,6 +324,23 @@ async def test_a_row_that_is_not_bridged_to_chat_has_none_on_these_routes(gatewa
     monkeypatch.setattr(LiteLLMAiohttpTransport, "handle_async_request", network)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", network)
     none_for(await gateway.ask(path))
+
+
+@pytest.mark.parametrize("path", [RESPONSES, ANTHROPIC])
+async def test_after_an_attempt_that_was_not_captured_the_answer_has_none(gateway, monkeypatch, path):
+    """The first row is not bridged: RedPill had the request, and the list would not say so."""
+    serve(monkeypatch, row(REDPILL, "both", order=1, bridged=False), row(PHALA, "both", order=2))
+    real, uncaptured = LiteLLMAiohttpTransport.handle_async_request, []
+
+    async def network(transport: Any, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/responses":
+            uncaptured.append(request.url.host)
+            return httpx.Response(500, json={"error": {"message": "unit"}}, request=request)
+        return await real(transport, request)
+    monkeypatch.setattr(LiteLLMAiohttpTransport, "handle_async_request", network)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", network)
+    none_for(await gateway.ask(path, model="both"))
+    assert uncaptured and set(uncaptured) == {REDPILL}
 
 
 @pytest.mark.parametrize("path", [CHAT, TEXT, EMBEDDINGS])
