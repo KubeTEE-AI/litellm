@@ -495,7 +495,7 @@ async def test_an_attempt_of_a_call_inside_the_call_has_to_be_seen_as_well(fake,
     else:
         attempt(REDPILL, call_id="inner", request=inner)
     found = await evidence_of(await call(PHALA, call_id="outer", request=outer), "outer")
-    assert (found is not None and len(found.facts["exchanges"]) == 2) is seen
+    assert (None if found is None else len(found.facts["exchanges"])) == (2 if seen else None)
 
 
 async def test_an_attempt_that_still_runs_leaves_no_evidence(fake):
