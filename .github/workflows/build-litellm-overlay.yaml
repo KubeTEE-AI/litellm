@@ -369,7 +369,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_chutes_image.py kubetee_client_e2ee.py Dockerfile; do
+          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_chutes_image.py kubetee_client_e2ee.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -401,6 +401,7 @@ jobs:
           kubetee_gamma_hotkey_bindings.py
           kubetee_health_latest.py
           kubetee_import_hooks.py
+          kubetee_mcp_decision_guard.py
           kubetee_mcp_provider_costs.py
           kubetee_mcp_trust.py
           kubetee_metrics_auth.py
@@ -440,6 +441,10 @@ jobs:
           grep -q '^kubetee_metrics_auth.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()' kubetee-entrypoint.sh
           grep -q 'compile_sandboxed' kubetee_code_guard.py
+          # The check on MCP tool calls: copied, installed and asserted.
+          grep -q 'COPY.*kubetee_mcp_decision_guard' Dockerfile
+          grep -q '^kubetee_mcp_decision_guard.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_mcp_decision_guard.assert_installed()' kubetee-entrypoint.sh
           # The opt-in east-west scanner lane is copied, installed and asserted.
           # The Skills Hub download gate is always on: copied, installed, asserted.
           grep -q 'COPY.*kubetee_skill_download_gate' Dockerfile
@@ -653,6 +658,9 @@ jobs:
           import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
           kubetee_code_guard.assert_installed()
           kubetee_metrics_auth.assert_installed()
+          # sitecustomize (imported above) lets the decision model check MCP tool calls.
+          import kubetee_mcp_decision_guard
+          kubetee_mcp_decision_guard.assert_installed()
           # sitecustomize (imported above) patches the video create path.
           import kubetee_videos
           kubetee_videos.assert_installed()

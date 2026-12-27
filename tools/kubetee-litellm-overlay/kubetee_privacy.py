@@ -143,7 +143,7 @@ from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
-PRIVACY_INVARIANTS_VERSION: Final = 7
+PRIVACY_INVARIANTS_VERSION: Final = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,9 +235,14 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     ),
     Invariant(
         "guardrail-types",
-        "Only guardrails that run inside the gateway (types tool_permission and litellm_content_filter) can be "
-        "created, whether from the config, the database or the admin API; a guardrail type that sends the request "
-        "to an outside service is refused, and so is a guardrail class loaded from a file (custom_guardrail_classes). The content filter is created only with mode pre_call and these "
+        "Only three guardrail types can be created, whether from the config, the database or the admin API: "
+        "tool_permission and litellm_content_filter, which run inside the gateway, and decision_model, only as a "
+        "check on MCP tool calls. Any other type, which would send the request to an outside service, is refused, "
+        "and so is a guardrail class loaded from a file (custom_guardrail_classes). The decision model check is "
+        "created only with mode pre_mcp_call and a decision_model whose name ends in -tee, and runs only on a tool "
+        "call and only through this gateway's own row of that name, so it sends no chat request anywhere: that model "
+        "receives the tool name and the arguments of a call that is about to leave for the tool server. Its other settings are default_on, checks, unreachable_fallback, timeout, max_input_chars "
+        "and max_concurrent_decision_calls; any other is refused. The content filter is created only with mode pre_call and these "
         "settings: default_on, patterns, blocked_words, severity_threshold, and categories (category, enabled, "
         "action, severity_threshold). Any other setting is refused, image_model, the rerouting settings and rule "
         "files among them, so the filter calls no model or service and reads no rule file named in a setting. The "
@@ -280,9 +285,25 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
     ),
 )
 
-# Guardrail types that run inside the gateway; others call an outside service with the request.
+# Guardrail types that run inside the gateway, and the one that asks a TEE model about an MCP tool call; others call
+# an outside service with the request.
 CONTENT_FILTER: Final = "litellm_content_filter"
-ALLOWED_GUARDRAILS: Final = frozenset({"tool_permission", CONTENT_FILTER})
+DECISION_MODEL: Final = "decision_model"
+ALLOWED_GUARDRAILS: Final = frozenset({"tool_permission", CONTENT_FILTER, DECISION_MODEL})
+# The decision model check sees tool calls only, never a chat request, and only with these settings.
+DECISION_MODEL_SETTINGS: Final = frozenset(
+    {
+        "guardrail",
+        "mode",
+        "default_on",
+        "decision_model",
+        "checks",
+        "unreachable_fallback",
+        "timeout",
+        "max_input_chars",
+        "max_concurrent_decision_calls",
+    }
+)
 # The content filter stays inside the gateway only with these settings, so any other one is refused, a setting
 # of a later LiteLLM release included. Refused today, among others: image_model (sends the request's images to a
 # model), on_sensitive_data and sensitive_data_route_to_model (send the request to another model),
@@ -2243,16 +2264,36 @@ def content_filter_violations(params: object) -> list[str]:
     return violations
 
 
+def decision_model_violations(params: object) -> list[str]:
+    """Why these decision model settings are refused. Settings are named, their values never quoted."""
+    fields: Final = _as_fields(params)
+    if fields is None:
+        return ["its litellm_params must be a mapping"]
+    violations: Final = [
+        f"setting {name} is not allowed" for name in sorted(_set_fields(fields) - DECISION_MODEL_SETTINGS)
+    ]
+    mode: Final = fields.get("mode")
+    if (list(mode) if isinstance(mode, (list, tuple)) else [mode]) != ["pre_mcp_call"]:
+        violations.append("mode must be pre_mcp_call")
+    model: Final = fields.get("decision_model")
+    if not isinstance(model, str) or not model.endswith("-tee"):
+        violations.append("decision_model must be a -tee model")
+    return violations
+
+
 def guardrail_violation(guardrail: object) -> str | None:
     """Why this guardrail may not run in the gateway, or None."""
     kind: Final = guardrail_type(guardrail) if isinstance(guardrail, Mapping) else None
     if not isinstance(kind, str) or kind not in ALLOWED_GUARDRAILS:
         return f"type {kind!r} is not allowed (allowed: {', '.join(sorted(ALLOWED_GUARDRAILS))})"
-    if kind == CONTENT_FILTER:
-        violations: Final = content_filter_violations(guardrail.get("litellm_params"))
-        if violations:
-            return f"type {kind!r}: {'; '.join(violations)}"
-    return None
+    settings: Final = _SETTINGS_CHECKS.get(kind)
+    violations: Final = settings(guardrail.get("litellm_params")) if settings is not None else []
+    return f"type {kind!r}: {'; '.join(violations)}" if violations else None
+
+
+_SETTINGS_CHECKS: Final[Mapping[str, Callable[[object], list[str]]]] = MappingProxyType(
+    {CONTENT_FILTER: content_filter_violations, DECISION_MODEL: decision_model_violations}
+)
 
 
 def _refuse_guardrail(guardrail: object) -> None:

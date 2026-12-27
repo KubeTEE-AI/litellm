@@ -104,6 +104,7 @@ def test_the_entrypoint_assertion_lines_are_found():
     ):
         assert call in proxy[0], call
     assert any("kubetee_code_guard.assert_installed()" in code for code in codes), codes
+    assert any("kubetee_mcp_decision_guard.assert_installed()" in code for code in codes), codes
     assert any("assert_scanner_trust()" in code for code in codes), codes
 
 
