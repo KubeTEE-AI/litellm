@@ -53,6 +53,11 @@ fi
 if [ -n "${KUBETEE_BACKEND_PIN+set}" ]; then
   /app/.venv/bin/python -c 'import kubetee_backend_pin; print("kubetee:", kubetee_backend_pin.assert_from_env())'
 fi
+# Evidence of an outside provider's TEE in the response headers
+# (kubetee_provider_evidence): a value other than off or on stops the start.
+if [ -n "${KUBETEE_PROVIDER_EVIDENCE+set}" ]; then
+  /app/.venv/bin/python -c 'import kubetee_provider_evidence; print("kubetee:", kubetee_provider_evidence.assert_from_env())'
+fi
 if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
   /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
 fi

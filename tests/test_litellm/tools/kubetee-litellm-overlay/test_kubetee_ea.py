@@ -35,6 +35,8 @@ def _load_gateway():
         "kubetee_ear",
         "kubetee_proof",
         "kubetee_ephemeral",
+        "kubetee_provider_evidence",
+        "kubetee_served",
     ):
         spec = importlib.util.spec_from_file_location(
             name, _MODULE_PATH.parent / f"{name}.py"

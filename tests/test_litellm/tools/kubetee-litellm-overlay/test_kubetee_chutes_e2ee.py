@@ -417,8 +417,8 @@ async def test_a_nonce_is_only_used_with_the_key_its_own_discovery_answer_named(
     # A nonce is handed out for the key it was issued with, and for no other.
     assert discovery.take(CHUTE_ID, API_KEY, "instance-0", checked.e2e_pubkey) is None
     clock.advance(e2ee.REDISCOVER_AFTER + 1)
-    ticket, admitted = await link._choose(CHUTE_ID, API_KEY, set())
-    assert admitted and len(calls) == 2
+    ticket, exchange = await link._choose(CHUTE_ID, API_KEY, set())
+    assert exchange.admission.ok and exchange.instance.e2e_pubkey == ticket.e2e_pubkey and len(calls) == 2
     assert ticket.e2e_pubkey == checked.e2e_pubkey and ticket.nonce.startswith("second-")
     # What the request is sealed to opens with the checked key, not with the earlier one.
     blob = e2ee.seal_request(BODY, ticket.e2e_pubkey, e2ee.new_response_key())
@@ -1582,6 +1582,13 @@ CHUTES_TEE = {"api_base": "https://llm.chutes.ai/v1", "model": f"openai/{MODEL}"
     ("record", CHUTES_TEE, "acompletion", None),
     ("record", CHUTES_TEE, "atext_completion", None),
     ("record", CHUTES_TEE, "anthropic_messages", None),
+    # The Responses API on a row whose calls LiteLLM turns into chat completions; no other value, no other call.
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": True}, "aresponses", None),
+    ("enforce", {**CHUTES_TEE, "use_chat_completions_api": True}, "aresponses", None),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": False}, "aresponses", "aresponses"),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": "true"}, "aresponses", "aresponses"),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": True}, "aembedding", "aembedding"),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": True}, "acompact_responses", "acompact_responses"),
     # Off, another host, and a Chutes row the setting does not govern.
     ("off", CHUTES_TEE, "aresponses", None),
     ("record", {**CHUTES_TEE, "api_base": "https://tee.redpill.ai/v1"}, "aresponses", None),
@@ -1620,6 +1627,19 @@ def test_the_text_completion_client_is_the_guarded_one_for_chutes_and_litellms_o
         monkeypatch.setattr(e2ee, "MODE", mode)
         plain = text.build_async_openai_client(api_key="k", api_base=base, litellm_params=row)
         assert not isinstance(plain._client._transport, e2ee.E2EETransport)
+
+
+def test_the_start_check_refuses_a_base_that_no_longer_bridges(monkeypatch):
+    import redpill_tee
+
+    from litellm.responses import main as responses
+    keep_litellm_functions(monkeypatch)
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    e2ee.install_guards(redpill_tee.build_public_upstream_client)
+    e2ee.assert_guards()
+    monkeypatch.setattr(responses, "_bridges_to_chat_completions", lambda *_args: False)
+    with pytest.raises(RuntimeError, match="use_chat_completions_api"):
+        e2ee.assert_guards()
 
 
 def test_the_start_check_matches_the_setting(monkeypatch, caplog):
@@ -1726,7 +1746,7 @@ def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
         return types.SimpleNamespace(_hidden_params={"additional_headers": headers})
     name = f"llm_provider-{e2ee.STATE_HEADER}"
     monkeypatch.setattr(e2ee, "MODE", "record")
-    recorded, enforced = e2ee._mark("record"), e2ee._mark("enforce")
+    recorded, enforced = e2ee._mark("record", None), e2ee._mark("enforce", None)
     assert recorded != enforced and len(recorded) >= 32
     assert e2ee.response_headers(response({name: recorded})) == {"X-KubeTEE-Upstream-E2EE": "record"}
     assert e2ee.response_headers(response({name: enforced})) == {"X-KubeTEE-Upstream-E2EE": "enforce"}
@@ -1746,7 +1766,7 @@ def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
     monkeypatch.setattr(e2ee.time, "monotonic", lambda: now + e2ee.MARKER_TTL + 1)
     assert e2ee.response_headers(response({name: recorded})) == {} and e2ee.marker_state(enforced) is None
     monkeypatch.setattr(e2ee, "MAX_MARKERS", 4)
-    issued = [e2ee._mark("record") for _ in range(9)]
+    issued = [e2ee._mark("record", None) for _ in range(9)]
     assert len(e2ee._markers) <= 4 and e2ee.marker_state(issued[-1]) == "record" and e2ee.marker_state(issued[0]) is None
 
 
@@ -2188,6 +2208,50 @@ async def test_messages_served_through_chat_completions_is_carried(router, chute
     assert invoke.headers["x-e2e-path"] == "/v1/chat/completions" and PROMPT.encode() not in invoke.content
     assert "SECRET-ANSWER" in json.dumps(response, default=str)
     assert e2ee.outcome_counts() == {"served_unadmitted": 1}
+
+
+@pytest.fixture
+def bridged(router, chutes, monkeypatch):
+    """The Chutes row with ``use_chat_completions_api``, through the row guard, and LiteLLM's other HTTP client."""
+    import redpill_tee
+
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.router import Router
+
+    async def network(_transport: Any, item: httpx.Request) -> httpx.Response:
+        return await chutes(item)
+    monkeypatch.setattr(LiteLLMAiohttpTransport, "handle_async_request", network)
+    params = {"model": f"openai/{MODEL}", "api_base": redpill_tee.CHUTES.api_base, "num_retries": 0,
+              "api_key": "os.environ/CHUTES_API_KEY", "use_chat_completions_api": True}
+    info = {"id": "bridged-row", "tags": ["origin=chutes", "tee"], "allow_fail_open": False,
+            "upstream_tracking": "receipt-forwarded-unverified"}
+    redpill_tee.validate_public_upstream_deployment(params, info)  # what the admin API runs on the row
+    return Router(model_list=[{"model_name": "unit-tee", "litellm_params": params, "model_info": info}])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+@pytest.mark.parametrize("call", ["responses", "messages"])
+async def test_a_row_that_bridges_to_chat_completions_carries_responses_and_messages(bridged, chutes, monkeypatch, call, mode, stream):
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    if call == "responses":
+        answer = await bridged.aresponses(model="unit-tee", input=PROMPT, num_retries=0, stream=stream)
+    else:
+        answer = await bridged.aanthropic_messages(model="unit-tee", messages=MESSAGES, max_tokens=16, num_retries=0, stream=stream)
+    read = "".join([str(event) async for event in answer]) if stream else json.dumps(answer, default=str)
+    assert "SECRET" in read and "ANSWER" in read
+    assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
+    (invoke,) = [item for item in chutes.requests if item.url.path == "/e2e/invoke"]
+    assert invoke.headers["x-e2e-path"] == "/v1/chat/completions" and PROMPT.encode() not in invoke.content
+    assert invoke.headers["x-e2e-stream"] == ("true" if stream else "false")
+    assert PROMPT in json.dumps(chutes.opened[-1]["messages"])
+
+
+async def test_a_request_that_asks_for_the_bridge_itself_is_carried_or_refused_and_never_plain(router, chutes, monkeypatch):
+    """The field on the request, not on the row: LiteLLM reads the same value, so the call is a chat completion."""
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    await router.aresponses(model="unit-tee", input=PROMPT, num_retries=0, use_chat_completions_api=True)
+    assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
 
 
 async def test_off_leaves_the_other_call_types_to_litellm(router, chutes, monkeypatch):

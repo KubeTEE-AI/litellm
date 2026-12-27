@@ -94,6 +94,8 @@ import kubetee_ear
 import kubetee_ephemeral
 import kubetee_evidence_format
 import kubetee_proof
+import kubetee_provider_evidence
+import kubetee_served
 
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -2150,8 +2152,9 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
     on the error path the hook passes no response and there is no backend.
     """
     info = litellm_call_info or {}
-    model_info = info.get("model_info") if isinstance(info.get("model_info"), dict) else {}
-    model_id = info.get("model_id") or model_info.get("id") or model_info.get("model_id")
+    # Never ``info["model_info"]``: LiteLLM takes it from the request, where it is the row tried first, and
+    # after a fallback another row served (kubetee_served.call_info).
+    model_id = info.get("model_id")
     row = _served_row(model_id)
     params: dict[str, Any] = {}
     row_info: dict[str, Any] = {}
@@ -2188,6 +2191,7 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
         "name": name or model_id,
         "model_id": model_id,
         "api_base": api_base,
+        "tee_row": "tee" in _row_tags(params, row_info),
     }
 
 
@@ -2198,12 +2202,15 @@ def provider_headers(backend: dict[str, Any] | None) -> dict[str, str]:
     return {PROVIDER_HEADER: str(backend["provider"])}
 
 
+_NOT_ESTABLISHED: Final = "serving provider not established"
+
+
 def _not_available_label(provider: str) -> str:
     return f"not available (provider: {provider})"
 
 
 async def _backend_identity_headers(
-    data: dict, litellm_call_info: dict | None, nonce: str | None = None
+    data: dict, litellm_call_info: dict | None, nonce: str | None = None, response: Any = None
 ) -> dict[str, str]:
     """Best-effort backend identity headers for inline evidence.
 
@@ -2226,18 +2233,18 @@ async def _backend_identity_headers(
     """
     headers: dict[str, str] = {}
     info = litellm_call_info or {}
-    model_info = info.get("model_info") or {}
-    model_id = info.get("model_id") or model_info.get("model_id")
-    api_base = info.get("api_base") or model_info.get("api_base")
+    model_id = info.get("model_id")
+    api_base = info.get("api_base")
     backend = served_backend(litellm_call_info)
+    if backend is None and info.get("unestablished"):
+        # A row was tried and the answer does not say which one served: name none.
+        return {"X-KubeTEE-Backend-Attested": f"not available ({_NOT_ESTABLISHED})"}
 
     # The row or group that SERVED, not the one requested: a fallback serves a
     # requested name from another group's row.
     model_name = backend["name"] if backend is not None else None
     if not model_name and isinstance(data, dict):
         model_name = data.get("model")
-    if not model_name and isinstance(model_info, dict):
-        model_name = model_info.get("model_name")
     if backend is not None and backend.get("api_base"):
         api_base = backend["api_base"]
 
@@ -2253,6 +2260,14 @@ async def _backend_identity_headers(
     if backend is not None and backend["provider"] != PROVIDER_KUBETEE:
         headers.update(provider_headers(backend))
         headers["X-KubeTEE-Backend-Attested"] = _not_available_label(str(backend["provider"]))
+        # KUBETEE_PROVIDER_EVIDENCE=on: what this gateway verified of the provider for this call, where the
+        # provider's module holds it (kubetee_provider_evidence). It replaces the label with its own.
+        request = data if isinstance(data, dict) else {}
+        if backend["tee_row"]:
+            headers.update(kubetee_provider_evidence.headers_for(
+                str(backend["provider"]), request.get("litellm_call_id"),
+                kubetee_served.upstream_headers(request, response), stream=bool(request.get("stream")),
+                budget=_BACKEND_EVIDENCE_MAX_HEADER_CHARS))
         return headers
     if backend is None:
         # No deployment served this response (an error before or at the
@@ -2815,6 +2830,21 @@ def install_verified_stream_guard(streaming_module: Any) -> bool:
     return True
 
 
+def _headers_of_this_answer(built: Any, hidden: Any) -> dict[str, str]:
+    """A stream's headers with the encryption mark and Phala's receipt headers of the answer that serves now."""
+    from types import SimpleNamespace
+
+    import kubetee_chutes_e2ee
+    import redpill_tee
+
+    per_answer = {kubetee_chutes_e2ee.CLIENT_HEADER.lower(), *redpill_tee.PHALA_RECEIPT_HEADERS}
+    kept = {name: value for name, value in built.items() if name.lower() not in per_answer}
+    answer = SimpleNamespace(_hidden_params=hidden)
+    kept.update(kubetee_chutes_e2ee.response_headers(answer))
+    kept.update(redpill_tee.phala_receipt_headers(answer, {"model_id": hidden.get("model_id")}))
+    return kept
+
+
 def install_stream_provider_refresh(processing_cls: Any) -> bool:
     """Keep X-KubeTEE-Provider right when upstream rebuilds a stream's headers.
 
@@ -2823,7 +2853,8 @@ def install_stream_provider_refresh(processing_cls: Any) -> bool:
     (``_stream_response_headers`` called by ``refresh_stream_headers``) and
     reuses the old callback headers. A fallback taken in between (seen on
     ``/v1/messages``, whose preamble is held) left X-KubeTEE-Provider naming the
-    first attempt. Only the provider header is recomputed here; a verification
+    first attempt. The provider header is recomputed here, and the headers that
+    describe one answer (``_headers_of_this_answer``); a verification
     stream never reaches this case with another provider (see above).
     """
     original = getattr(processing_cls, "_stream_response_headers", None)
@@ -2837,6 +2868,11 @@ def install_stream_provider_refresh(processing_cls: Any) -> bool:
         callback_headers = kwargs.get("callback_headers") or {}
         hidden = kwargs.get("hidden_params") or {}
         try:
+            # The first call describes the answer the callback headers are about. Other hidden fields later are
+            # those of another answer: what was said of the first one alone goes.
+            first = self.__dict__.setdefault("_kubetee_first_answer", hidden)
+            if first is not hidden:
+                built = _headers_of_this_answer(built, hidden)
             if PROVIDER_HEADER not in callback_headers or not hasattr(hidden, "get"):
                 return built
             served = provider_headers(
@@ -2965,8 +3001,9 @@ class KubeTEEAttestationLogger(CustomLogger):
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
         """With KUBETEE_BACKEND_PIN set: the merged parameters of this provider call (kubetee_backend_pin.check_call).
 
-        Changes nothing in the call; without the setting it returns at once, like the base class.
+        Changes nothing in the call. Notes for the response headers that a new provider call starts (kubetee_served).
         """
+        kubetee_served.note_attempt(kwargs)
         if _BACKEND_PIN is not None:
             _BACKEND_PIN.check_call(kwargs)
         return None
@@ -3000,6 +3037,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         # row tried first even when its fallback also failed), so an error is
         # never described as served by any backend.
         was_served = response is not None
+        litellm_call_info = kubetee_served.call_info(data, response, litellm_call_info)
         served = provider_headers(served_backend(litellm_call_info)) if was_served else {}
         nonce = _nonce_header(headers)
         raw_nonce = _validate_nonce(nonce)
@@ -3046,14 +3084,17 @@ class KubeTEEAttestationLogger(CustomLogger):
         if raw_nonce is not None or wants_proof:
             if was_served:
                 backend_headers = await _backend_identity_headers(
-                    data, litellm_call_info, nonce=raw_nonce
+                    data, litellm_call_info, nonce=raw_nonce, response=response
                 )
             else:
                 # No deployment served: no backend to name, attest or contact.
                 backend_headers = {"X-KubeTEE-Backend-Attested": "not available (no served backend)"}
             out.update(backend_headers)
 
-        if wants_proof:
+        if wants_proof and was_served and litellm_call_info["unestablished"]:
+            # A signature over an empty or guessed backend would be a statement nobody can stand behind.
+            out["X-KubeTEE-Proof-Error"] = f"no proof: {_NOT_ESTABLISHED}"
+        elif wants_proof:
             try:
                 out.update(
                     await _proof_headers(
