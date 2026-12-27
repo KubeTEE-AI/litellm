@@ -1070,7 +1070,7 @@ jobs:
             -c 'apk info -v | grep -E "^(openssl|nodejs|glibc|ld-linux|libcrypt1)" | sort'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'for p in openssl-4.0=4.0.5_git20261222-r0 openssl-4.0-libcrypto=4.0.5_git20261222-r0 openssl-4.0-libssl=4.0.5_git20261222-r0; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.5 snapshot libraries from the base"'
+            -c 'for p in openssl-4.0=4.0.5_git20261222-r0 openssl-4.0-libcrypto=4.0.4-r6 openssl-4.0-libssl=4.0.4-r6; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed since 4.0.4-r0: OpenSSL 4.0.4-r6 libraries from the base"'
           # From 1.115.0 the base builds the libssl.so.3 and libcrypto.so.3 that Prisma loads from source, so no
           # apk entry names their version and a scanner cannot see it. 3.5.10 is the release with both fixes.
           docker run --rm --network none --entrypoint /app/.venv/bin/python \

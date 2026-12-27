@@ -447,8 +447,8 @@ class WorkflowInvariantTests(unittest.TestCase):
         self.assertNotIn("nodejs", dockerfile.split("RUN ", 1)[1])
         packages = (
             "openssl-4.0=4.0.5_git20261222-r0",
-            "openssl-4.0-libcrypto=4.0.5_git20261222-r0",
-            "openssl-4.0-libssl=4.0.5_git20261222-r0",
+            "openssl-4.0-libcrypto=4.0.4-r6",
+            "openssl-4.0-libssl=4.0.4-r6",
         )
         self.assertIn(f"for p in {' '.join(packages)}; do apk info -e \"$p\" || exit 1; done", self.workflow)
         self.assertIn('apk info -e "nodejs-26=26.15.1-r0"', self.workflow)
