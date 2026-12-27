@@ -1319,6 +1319,8 @@ _INFO_DESCRIPTION = (
     " bound to that nonce (X-KubeTEE-* response headers). Fresh evidence is limited to 1 per minute per key:"
     " over the limit the whole request is refused with a 429 before the model runs (the X-KubeTEE-Proof header"
     " below is the unlimited alternative). A nonce of another form returns X-KubeTEE-Attestation-Error and no evidence.\n"
+    "- X-KubeTEE-Evidence-Format: compact. The evidence arrives in header values of at most 6,000 characters instead"
+    " of one of about 26,000, for HTTP clients that refuse a long header value (aiohttp does above 8,190 bytes).\n"
     "- X-KubeTEE-Proof: 1, or 64 hex characters (your nonce as the anchor). The response carries a signed proof"
     " of inference (X-KubeTEE-Proof-* headers) on chat, messages and the decision routes; other routes answer"
     " X-KubeTEE-Proof-Error.\n"

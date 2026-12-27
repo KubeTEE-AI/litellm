@@ -395,6 +395,7 @@ jobs:
           kubetee_eastwest.py
           kubetee_ephemeral.py
           kubetee_error_text.py
+          kubetee_evidence_format.py
           kubetee_firecrawl_self_hosted.py
           kubetee_gamma_gateway.py
           kubetee_gamma_hotkey_auth.py
@@ -491,6 +492,10 @@ jobs:
           grep -q 'COPY.*kubetee_error_text' Dockerfile
           grep -q '^_install_error_text()$' sitecustomize.py
           grep -qF 'kubetee_error_text.assert_installed(_app)' kubetee-entrypoint.sh
+          # The compact form of the evidence headers: copied (kubetee_attestation imports it), and no value
+          # above aiohttp's 8,190-byte limit.
+          grep -q 'COPY.*kubetee_evidence_format' Dockerfile
+          grep -q '^PART_CHARS: Final = 6000$' kubetee_evidence_format.py
           # Connection settings in a request: copied, installed and asserted on the loaded proxy.
           grep -q 'COPY.*kubetee_chutes_image' Dockerfile
           grep -q '^kubetee_chutes_image.install_on_import()$' sitecustomize.py

@@ -92,6 +92,7 @@ import kubetee_binding
 import kubetee_ea
 import kubetee_ear
 import kubetee_ephemeral
+import kubetee_evidence_format
 import kubetee_proof
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -2890,12 +2891,19 @@ class KubeTEEAttestationLogger(CustomLogger):
         A present, non-empty but malformed X-KubeTEE-Nonce is
         refused first with a 400 (`invalid_nonce_error`), on every route that
         runs this hook, streaming included: the client must not take a normal
-        answer for one that carries request-bound evidence.
+        answer for one that carries request-bound evidence. So is an
+        X-KubeTEE-Evidence-Format this gateway does not have.
 
         Returns None to allow; raises HTTPException(400 or 429) to reject BEFORE
         the model runs (LiteLLM renders `detail` as the JSON body).
         """
         headers = _pre_call_request_headers(data)
+        if kubetee_evidence_format.is_unknown(headers):
+            from fastapi import HTTPException
+
+            refusal = HTTPException(status_code=400, detail=kubetee_evidence_format.unknown_format_error())
+            refusal.param = kubetee_evidence_format.REQUEST_HEADER  # read into the OpenAI error's `param`
+            raise refusal
         raw_nonce = _nonce_header(headers)
         if raw_nonce is None:
             return None  # no fresh mint requested — nothing to rate-limit
@@ -3004,6 +3012,10 @@ class KubeTEEAttestationLogger(CustomLogger):
         wants_proof = proof_val != ""
         if raw_nonce is None and not wants_proof:
             return _latin1_headers(served) if served else None
+        if kubetee_evidence_format.is_unknown(headers):
+            # Before the mint: LiteLLM also calls this hook for the 400 async_pre_call_hook
+            # raised, and that request took no fresh-mint permit.
+            return _latin1_headers({**served, "X-KubeTEE-Attestation-Error": "unknown X-KubeTEE-Evidence-Format"})
 
         out: dict[str, str] = dict(served)
         try:
@@ -3050,7 +3062,11 @@ class KubeTEEAttestationLogger(CustomLogger):
                 )
             except Exception as e:
                 out["X-KubeTEE-Proof-Error"] = f"proof unavailable: {e}"
-        return _latin1_headers(out)
+        try:
+            return kubetee_evidence_format.shorten(_latin1_headers(out), headers)
+        except ValueError as e:
+            # No part of the evidence is sent when the form the client asked for cannot carry all of it.
+            return _latin1_headers({**served, "X-KubeTEE-Attestation-Error": f"{e}; use GET /v1/attestation"})
 
 
 # Resolved by get_instance_fn("kubetee_attestation.kubetee_attestation_logger").
