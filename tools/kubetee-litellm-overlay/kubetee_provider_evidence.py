@@ -17,7 +17,9 @@ This module holds what is the same for every provider: the setting, the envelope
 checked, and the facts a client needs to check it again, come from the provider's own module (``SOURCES``), as a
 ``ProviderEvidence``. ``kind`` names the layout of the facts:
 
-- ``chutes-e2ee/1``: the Chutes instances the request was encrypted to (``kubetee_chutes_e2ee``).
+- ``chutes-e2ee/1``: the Chutes instances the request was encrypted to (``kubetee_chutes_e2ee``);
+- ``aci-receipt/1``: the signed receipts of Phala's or RedPill's attested service, and the upstream each names
+  (``kubetee_aci_evidence``).
 
 The envelope is the gateway's statement. What it says of a provider's hardware is worth what the client checks
 of it against the provider's own evidence.
@@ -27,6 +29,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -40,9 +43,10 @@ ON: Final = "on"
 SCHEMA: Final = "kubetee.provider-evidence.v1"
 RESERVED: Final = frozenset({"schema", "kind", "provider"})
 # The module that knows what was verified for a call, by the provider's name. Each has
-# ``provider_evidence(call_id, answer) -> ProviderEvidence | None`` and ``hold_stream(call_id) -> bool``: whether
-# the rest of a stream's call will stay with what its headers say.
-SOURCES: Final[Mapping[str, str]] = {"chutes": "kubetee_chutes_e2ee"}
+# ``provider_evidence(call_id, answer) -> ProviderEvidence | None`` (or an awaitable of it) and
+# ``hold_stream(call_id) -> bool``: whether the rest of a stream's call will stay with what its headers say.
+SOURCES: Final[Mapping[str, str]] = {
+    "chutes": "kubetee_chutes_e2ee", "phala": "kubetee_aci_evidence", "redpill": "kubetee_aci_evidence"}
 
 _log: Final = logging.getLogger("kubetee.provider_evidence")
 
@@ -113,7 +117,7 @@ def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
     }
 
 
-def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, stream: bool, budget: int) -> dict[str, str]:
+async def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, stream: bool, budget: int) -> dict[str, str]:
     """The evidence headers of the response to this call; none while off, or where there is no evidence.
 
     ``call_id`` is the id the gateway generated for the call (``kubetee_privacy``); no client can choose one.
@@ -126,8 +130,11 @@ def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, st
         return {}
     try:
         source: Final = importlib.import_module(module)
-        evidence: Final = source.provider_evidence(call_id, answer)
-        made: Final = {} if evidence is None else headers(evidence, budget)
+        evidence = source.provider_evidence(call_id, answer)
+        if inspect.isawaitable(evidence):
+            evidence = await evidence
+        # One module can serve two providers: what it found has to be about the one named in X-KubeTEE-Provider.
+        made: Final = {} if evidence is None or evidence.provider != provider else headers(evidence, budget)
         # Last: a stream is held to its headers only where they name instances.
         return {} if stream and EVIDENCE in made and not source.hold_stream(call_id) else made
     except Exception as error:  # noqa: BLE001 -- an answer is never failed over its evidence

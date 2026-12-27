@@ -1,0 +1,330 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
+"""Evidence of Phala's and RedPill's TEE for the client that asks for it (``kubetee_provider_evidence``).
+
+Both providers answer through the same attested service, a TDX guest that speaks ACI (``aci/1``) and signs a
+receipt for every answer. This module keeps, for each client call, the exchanges the gateway had with it, has
+their receipts checked by ``kubetee_redpill_receipts`` when a client asked, and states the result in an envelope
+of kind ``aci-receipt/1``. Only with ``KUBETEE_PROVIDER_EVIDENCE=on``; off, nothing here runs.
+
+Facts of the envelope: ``exchanges``, every request of the call that was, or may have been, sent to one of the
+two hosts, in order. Each has:
+
+- ``host``, ``endpoint``, ``sent_at``, ``status`` (null: no answer came) and ``answered``: whether this is the
+  exchange the client's answer is made from;
+- ``request_sha256`` and ``response_sha256`` (null unless read whole): of the bytes between this gateway and the
+  provider. They are not the client's bytes: LiteLLM writes its own request and answer. That these belong to the
+  client's request is the gateway's word, signed with the envelope's digest;
+- ``tls_spki_sha256``: the key of the TLS connection; ``keyset_digest``: the attested keyset that lists it;
+- ``receipt``: the provider's signed receipt, with its signature, and ``receipt_id``; ``session_id``: the public
+  record of the upstream it names, ``GET https://<host>/v1/aci/sessions/<session_id>``. Null unless the receipt's
+  signature, hashes and connection verified;
+- ``upstream``: who ran the model behind the provider's gateway, which verifier the provider used for it, its
+  claims (``status:source``) and their ``scope``. This is the provider's statement, read from that record: only the
+  record's hash is checked. Some upstreams prove a router in front of the model and not the model's machine
+  (``scope`` says so), and some prove nothing by hardware: a strict client refuses by these fields;
+- ``outcome`` and ``verified``.
+
+``verified`` needs the outcome of a pass of ``kubetee_redpill_receipts`` (quote, evidence, signed release and
+receipt), a session record that matches its id, and an upstream whose ``tee_attested`` is ``asserted:hardware_proven``.
+An exchange that ended in an error status has no receipt: it needs a connection to the attested gateway. The label
+says ``provider-evidence`` only where every exchange is verified. An attempt at a provider of another kind is not
+listed here.
+
+The answer waits for these checks, at most ``WAIT_SECONDS``; then the label says that they did not finish, and
+they go on. A stream has no evidence: its receipt exists only after its last byte, its headers go out before.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import functools
+import logging
+import time
+import weakref
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Final
+
+import kubetee_provider_evidence
+import kubetee_redpill_receipts as receipts
+
+KIND: Final = "aci-receipt/1"
+PROVIDERS: Final[Mapping[str, str]] = {receipts.HOST: "redpill", receipts.PHALA_HOST: "phala"}  # as in X-KubeTEE-Provider
+WAIT_SECONDS: float = 10.0
+MAX_CALL_DEPTH: Final = 8  # calls inside calls whose exchanges are still counted for the outer ones
+HARDWARE: Final = "asserted:hardware_proven"
+
+NO_ANSWER: Final = "no_answer"  # sent, or partly, and nothing came back that shows to which key
+NOT_FINISHED: Final = "check_not_finished"
+UPSTREAM_NOT_ATTESTED: Final = "upstream_not_hardware_attested"
+
+_log: Final = logging.getLogger("kubetee.provider_evidence")
+
+
+# --- the exchanges of one call --------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Exchange:
+    capture: receipts.Capture
+    api_key: str = field(repr=False)  # the row's: its receipt is readable with it only
+
+
+@dataclass
+class _Call:
+    exchanges: list[Exchange] = field(default_factory=list)
+    complete: bool = True
+
+
+# As kubetee_chutes_e2ee keeps its own: by the call id the gateway generates (no client can choose it), for as long
+# as LiteLLM's logging object, which it makes for the request and passes to every provider call of it.
+_calls: Final[weakref.WeakValueDictionary[str, _Call]] = weakref.WeakValueDictionary()
+_held: Final[weakref.WeakKeyDictionary[Any, _Call]] = weakref.WeakKeyDictionary()
+# The calls being made, outermost first, with the task that made each: an exchange counts for all of them. A server
+# can start a connection's next request in the context of the one before, so a call whose task ended is not one.
+_Link = tuple[str, "weakref.ref[asyncio.Task[Any]] | None", _Call]
+_chain: Final[contextvars.ContextVar[tuple[_Link, ...]]] = contextvars.ContextVar("kubetee_aci_calls", default=())
+
+
+def _records() -> bool:
+    return kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF
+
+
+def _this_task() -> weakref.ref[asyncio.Task[Any]] | None:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # no running loop
+        return None
+    return None if task is None else weakref.ref(task)
+
+
+def _runs(link: _Link) -> bool:
+    task: Final = None if link[1] is None else link[1]()
+    return link[1] is None or (task is not None and not task.done())
+
+
+def note_call(kwargs: Mapping[str, Any]) -> None:
+    """A provider call is about to be made: which client call it belongs to."""
+    call_id: Final = kwargs.get("litellm_call_id")
+    request: Final = kwargs.get("litellm_logging_obj")
+    if not _records():
+        return
+    if not isinstance(call_id, str) or not call_id or request is None:
+        _chain.set(())  # what it sends is of no call we can name
+        return
+    call: Final = _calls.get(call_id) or _Call()
+    _calls[call_id] = _held[request] = call
+    around: Final = [link for link in _chain.get() if link[0] != call_id and _runs(link)]
+    for link in around[:-(MAX_CALL_DEPTH - 1)]:
+        link[2].complete = False
+    _chain.set((*around[-(MAX_CALL_DEPTH - 1):], (call_id, _this_task(), call)))
+
+
+def note_exchange(capture: receipts.Capture, api_key: str) -> None:
+    """The transport sent a request of the current call to one of the two hosts, or tried to."""
+    if _records():
+        for _, _, call in _chain.get():
+            call.exchanges.append(Exchange(capture, api_key))
+
+
+def hold_stream(call_id: str) -> bool:  # noqa: ARG001 -- the interface of every source
+    """No headers for a stream: what they would have to say is not known when they go out."""
+    return False
+
+
+# --- what is stated -------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Finding:
+    """The result for one exchange. ``label``: for the header, when this one decides it."""
+    verified: bool
+    outcome: str
+    label: str
+    reason: str
+    upstream: Mapping[str, Any] | None = None
+
+
+def upstream_attested(upstream: Mapping[str, Any] | None) -> bool:
+    """Whether the provider states that a hardware quote proves the TEE of what is behind its gateway."""
+    return upstream is not None and upstream["claims"].get("tee_attested") == HARDWARE
+
+
+def _upstream_text(upstream: Mapping[str, Any]) -> str:
+    return f"{upstream['verifier_id'] or 'unknown verifier'}, scope {upstream['scope'] or 'not stated'}"
+
+
+_waiting: Final[set[asyncio.Future[Any]]] = set()
+
+
+async def _within(until: float, work: Awaitable[Any]) -> Any:
+    """The result of ``work``, or None when it does not come by ``until``; it goes on for the next one who asks."""
+    task: Final = asyncio.ensure_future(work)
+    _waiting.add(task)
+    task.add_done_callback(_waiting.discard)
+    await asyncio.wait({task}, timeout=max(until - time.monotonic(), 0))
+    return task.result() if task.done() else None
+
+
+async def _check(exchange: Exchange, until: float) -> Finding:
+    capture: Final = exchange.capture
+
+    def failed(outcome: str, reason: str) -> Finding:
+        return Finding(False, outcome, f"receipt check: {outcome}", reason)
+    late: Final = failed(NOT_FINISHED, "the checks took longer than the answer may wait")
+    if capture.status is None:
+        return failed(NO_ANSWER, "the request may have been sent and nothing came back")
+    found = await receipts.result(capture, exchange.api_key, until - time.monotonic())
+    error_status: Final = found is not None and found[0] == receipts.NOT_APPLICABLE
+    if error_status:
+        found = await _within(until, receipts.check_connection(capture))
+    if found is None:
+        return late
+    outcome, reason = found
+    if outcome not in receipts.PASSES:
+        return failed(outcome, reason)
+    if error_status:
+        return Finding(True, receipts.NOT_APPLICABLE, "", f"status {capture.status}")
+    session: Final = await _within(until, receipts.sessions(capture.host).read(str(capture.session_id)))
+    if session is None:
+        return late
+    if session.outcome != receipts.SESSION_MATCHES or session.upstream is None:
+        return Finding(False, session.outcome, f"session record: {session.outcome}", session.reason)
+    said: Final = _upstream_text(session.upstream)
+    if not upstream_attested(session.upstream):
+        return Finding(False, UPSTREAM_NOT_ATTESTED,
+                       f"model upstream not attested by hardware, as stated by the provider: {said}", said, session.upstream)
+    return Finding(True, outcome, said, reason, session.upstream)
+
+
+def _facts(exchange: Exchange, finding: Finding, *, answered: bool) -> dict[str, Any]:
+    capture: Final = exchange.capture
+    verified: Final = capture.receipt is not None  # its signature, hashes and connection
+    return {"host": capture.host, "endpoint": capture.endpoint, "sent_at": int(capture.sent_at), "status": capture.status,
+            "answered": answered, "request_sha256": capture.request_sha256,
+            "response_sha256": capture.response_sha256 if capture.completed else None,
+            "tls_spki_sha256": capture.connection_spki_sha256, "keyset_digest": capture.keyset_digest,
+            "receipt_id": capture.receipt_id if verified else None, "receipt": capture.receipt,
+            "session_id": capture.session_id, "upstream": finding.upstream,
+            "outcome": finding.outcome, "verified": finding.verified}
+
+
+def _served(call: _Call, receipt_id: str | None) -> Exchange | None:
+    """The exchange the served answer is made from: the one with its receipt id. LiteLLM keeps no upstream header of
+    a text completion: then the only one that was answered, or none."""
+    answers: Final = [item for item in call.exchanges if item.capture.status == 200]
+    named: Final = answers if receipt_id is None else [
+        item for item in answers if item.capture.receipt_id == receipt_id]
+    return named[0] if len(named) == 1 else None
+
+
+async def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_provider_evidence.ProviderEvidence | None:
+    """What was verified about this call; None where no exchange is known to be the one that is served.
+
+    ``answer``: the upstream headers of the answer that is served.
+    """
+    call: Final = _calls.get(call_id) if _records() else None
+    if call is None or not call.complete:
+        return None
+    served: Final = _served(call, answer.get("x-receipt-id"))
+    if served is None or not served.capture.completed:
+        return None
+    exchanges: Final = tuple(call.exchanges)
+    until: Final = time.monotonic() + WAIT_SECONDS
+    findings: Final = await asyncio.gather(*(_check(item, until) for item in exchanges))
+    if len(call.exchanges) != len(exchanges):
+        return None  # the call went on meanwhile: this list would not be whole
+    provider: Final = PROVIDERS[served.capture.host]
+    failure: Final = next((item for item in findings if not item.verified), None)
+    decides: Final = failure or findings[exchanges.index(served)]
+    _record(provider, decides.outcome, decides.reason, passed=failure is None)
+    if failure is None:
+        upstreams: Final = dict.fromkeys(item.label for item in findings if item.upstream is not None)
+        label = ("gateway quote, signed release and receipt verified by this gateway; model upstream as stated by the "
+                 f"provider: {' and '.join(upstreams)}")
+    else:
+        label = failure.label
+    return kubetee_provider_evidence.ProviderEvidence(
+        provider=provider, kind=KIND, tee="tdx", verified=failure is None, label=label, facts={"exchanges": [
+            _facts(item, finding, answered=item is served) for item, finding in zip(exchanges, findings)]})
+
+
+# --- the outcome, counted and logged --------------------------------------------------------------------------
+
+_counts: Final[Counter[tuple[str, str]]] = Counter()
+_prometheus: Final = receipts._check_counter(
+    "kubetee_provider_evidence_outcomes", "Answers of Phala and RedPill whose evidence a client asked for, by outcome.",
+    ("provider", "outcome"))
+
+
+def _record(provider: str, outcome: str, reason: str, *, passed: bool) -> None:
+    _counts[(provider, outcome)] += 1
+    if _prometheus is not None:
+        try:
+            _prometheus.labels(provider=provider, outcome=outcome).inc()
+        except Exception:  # noqa: BLE001, S110 -- a metrics failure must not reach the request
+            pass
+    _log.log(logging.INFO if passed else logging.WARNING, "provider evidence: provider=%s outcome=%s reason=%s",
+             provider, outcome, reason)
+
+
+def outcome_counts() -> dict[tuple[str, str], int]:
+    return dict(_counts)
+
+
+# --- text completions -----------------------------------------------------------------------------------------
+
+TEXT_CLIENT_BUILDER: Final = "build_async_openai_client"
+MARK: Final = "_kubetee_aci_evidence"
+
+
+def _is_provider(api_base: object) -> bool:
+    import httpx
+    try:
+        return isinstance(api_base, str) and httpx.URL(api_base).host in PROVIDERS
+    except httpx.InvalidURL:
+        return False
+
+
+def install_text_client(build_client: Callable[..., Any]) -> bool:
+    """LiteLLM's text-completion handler builds its client itself: for the two hosts it gets the one chat completions
+    use (``build_client``), whose transport sees the bytes a receipt signs. Nothing is installed while off."""
+    if not _records():
+        return False
+    from litellm.llms.openai.completion import handler as text
+    original: Final = getattr(text, TEXT_CLIENT_BUILDER)
+    if getattr(original, MARK, False):
+        return True
+
+    @functools.wraps(original)  # kubetee_chutes_e2ee reads its signature
+    def guarded_builder(**kwargs: Any) -> Any:
+        if not _is_provider(kwargs.get("api_base")):
+            return original(**kwargs)
+        passed: Final = {name: kwargs[name] for name in ("api_key", "api_base", "timeout", "max_retries", "organization",
+                                                         "litellm_params") if kwargs.get(name) is not None}
+        return build_client(is_async=True, **passed)
+    setattr(guarded_builder, MARK, True)
+    setattr(text, TEXT_CLIENT_BUILDER, guarded_builder)
+    return True
+
+
+def assert_installed(build_client: Callable[..., Any]) -> None:
+    """The clients of a Phala row, for chat and for text completions, match the setting."""
+    row: Final = {"api_base": f"https://{receipts.PHALA_HOST}/v1", "api_key": "assert-installed",
+                  "litellm_params": {"model_info": {"tags": ["origin=phala", "tee"]}}}
+    clients: Final = {"chat": build_client(is_async=True, **row)}
+    if _records():
+        from litellm.llms.openai.completion import handler as text
+        clients["text completion"] = getattr(text, TEXT_CLIENT_BUILDER)(
+            timeout=600, max_retries=0, organization=None, static_key_http_client_factory=lambda **_: None, **row)
+
+    async def close() -> None:
+        for client in clients.values():
+            await client.close()
+    try:
+        for name, client in clients.items():
+            if isinstance(client._client._transport, receipts.ReceiptCapturingTransport) != _records():
+                raise RuntimeError(f"kubetee_aci_evidence: the {name} client of a Phala row does not match "
+                                   f"{kubetee_provider_evidence.MODE_ENV}={kubetee_provider_evidence.MODE}")
+    finally:
+        asyncio.run(close())

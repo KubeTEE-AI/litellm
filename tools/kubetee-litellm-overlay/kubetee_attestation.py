@@ -87,6 +87,7 @@ from collections import OrderedDict
 from typing import Any, Final
 from urllib.parse import urlencode, urlsplit
 
+import kubetee_aci_evidence
 import kubetee_backend_mrconfigid
 import kubetee_binding
 import kubetee_ea
@@ -1961,9 +1962,16 @@ async def _proof_headers(
     route = kubetee_proof.proof_route(data, response)
     if route is None:
         # No recipe for this route (image, video, ...): an error, never a
-        # signature over {messages: null, model}.
-        return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
-    decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
+        # signature over {messages: null, model}. Except where the response
+        # carries a provider's evidence (kubetee_provider_evidence): its digest
+        # is signed with the request, so that the envelope is never unsigned.
+        decision = None
+        if backend_headers.get("X-KubeTEE-Backend-Evidence-Schema") == kubetee_provider_evidence.SCHEMA:
+            decision = kubetee_proof.evidence_proof_inputs(data)
+        if decision is None:
+            return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
+    else:
+        decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
     if decision is not None:
         mode = decision.response_mode
         r_input = decision.response_input
@@ -2264,7 +2272,7 @@ async def _backend_identity_headers(
         # provider's module holds it (kubetee_provider_evidence). It replaces the label with its own.
         request = data if isinstance(data, dict) else {}
         if backend["tee_row"]:
-            headers.update(kubetee_provider_evidence.headers_for(
+            headers.update(await kubetee_provider_evidence.headers_for(
                 str(backend["provider"]), request.get("litellm_call_id"),
                 kubetee_served.upstream_headers(request, response), stream=bool(request.get("stream")),
                 budget=_BACKEND_EVIDENCE_MAX_HEADER_CHARS))
@@ -3001,9 +3009,11 @@ class KubeTEEAttestationLogger(CustomLogger):
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
         """With KUBETEE_BACKEND_PIN set: the merged parameters of this provider call (kubetee_backend_pin.check_call).
 
-        Changes nothing in the call. Notes for the response headers that a new provider call starts (kubetee_served).
+        Changes nothing in the call. Notes for the response headers that a new provider call starts (kubetee_served,
+        kubetee_aci_evidence).
         """
         kubetee_served.note_attempt(kwargs)
+        kubetee_aci_evidence.note_call(kwargs)
         if _BACKEND_PIN is not None:
             _BACKEND_PIN.check_call(kwargs)
         return None

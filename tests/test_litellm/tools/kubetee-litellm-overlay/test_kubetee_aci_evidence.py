@@ -1,0 +1,582 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
+"""Evidence of Phala's and RedPill's TEE for the client (kubetee_aci_evidence), without the proxy.
+
+Real documents: Phala's public attestation and two public session records (fixtures/phala_aci) go through the
+checks written for RedPill, which runs the same service. A stand-in (aci_support.FakeAci) signs receipts for the
+bytes it really received, for whole exchanges. The proxy tests are in test_kubetee_aci_evidence_proxy.py.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import gc
+import hashlib
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import aci_support as support  # noqa: E402
+from aci_support import KEYS, MODEL, PHALA, REDPILL, FakeAci  # noqa: E402
+
+sys.path.insert(0, str(support.OVERLAY / "client_checks"))
+
+import check_provider_evidence as client_check  # noqa: E402
+import kubetee_aci_evidence as aci  # noqa: E402
+import kubetee_provider_evidence as provider  # noqa: E402
+import kubetee_redpill_receipts as receipts  # noqa: E402
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+META = json.loads((FIXTURES / "phala_aci/exchange.json").read_text())
+ATTESTATION = (FIXTURES / "phala_aci/attestation.json").read_bytes()
+CHAT = {"model": MODEL, "messages": [{"role": "user", "content": "SECRET-PROMPT"}]}
+
+
+@pytest.fixture(autouse=True)
+def on(monkeypatch):
+    monkeypatch.setattr(provider, "MODE", "on")
+    aci._calls.clear()  # every test has a "call-1", which pytest keeps in the context the next test runs in
+
+
+@pytest.fixture
+def fake(monkeypatch) -> FakeAci:
+    return support.install(monkeypatch)
+
+
+# --- Phala's real documents -----------------------------------------------------------------------------------
+
+def test_phalas_attestation_passes_with_the_tls_key_of_phalas_own_host():
+    gateway = receipts.verify_attestation(ATTESTATION, META["nonce"], META["received_at"], PHALA)
+    assert gateway.keyset_digest == META["keyset_digest"]
+    assert gateway.tls_spki_sha256 == {META["tls_spki_sha256"]}
+    # The keyset lists RedPill's hosts too: a connection to one is not a connection to the other.
+    assert receipts.verify_attestation(ATTESTATION, META["nonce"], META["received_at"]).tls_spki_sha256.isdisjoint(
+        gateway.tls_spki_sha256)
+
+
+async def test_phalas_real_gateway_passes_the_quote_the_evidence_and_the_release_check(monkeypatch):
+    """Everything but the receipt, on real bytes; only an answer on a Phala key has one of those."""
+    tq = pytest.importorskip("kubetee_tdx_quote")
+    pytest.importorskip("dcap_qvl")
+    import kubetee_redpill_release as release
+    from test_kubetee_redpill_quote import collateral
+    from test_kubetee_redpill_release import RECORDED, signed_tag
+    monkeypatch.delenv(receipts.TCB_POLICY_ENV, raising=False)
+    monkeypatch.delenv(tq.COLLATERAL_URL_ENV, raising=False)
+    real_quote, now = receipts.check_quote, float(META["received_at"])
+
+    async def serve(_: str) -> bytes:
+        return ATTESTATION
+
+    async def quote(raw: bytes, expected: bytes, at: float) -> receipts.QuoteCheck:
+        return await real_quote(raw, expected, at, collateral(clock=lambda: at))
+
+    async def statements(_: str) -> tuple[int, bytes]:
+        return 200, (RECORDED / "statements.json").read_bytes()
+    monkeypatch.setattr(receipts.secrets, "token_hex", lambda size: META["nonce"])
+    monkeypatch.setitem(receipts._other_releases, PHALA, release.Releases(PHALA, fetch=statements, verify=signed_tag))
+    cache = receipts.AttestationCache(fetch=serve, clock=lambda: now, quote_check=quote, host=PHALA)
+    gateway = await cache.get()
+    assert gateway.quote.outcome == receipts.QUOTE_VERIFIED, gateway.quote.reason
+    assert gateway.evidence.outcome == receipts.EVIDENCE_CONSISTENT, gateway.evidence.reason
+    assert gateway.release == receipts.ReleaseCheck(receipts.RELEASE_MATCHES, f"signed release {META['release']}")
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("tinfoil", {"name": "tinfoil", "verifier_id": "private-ai-verifier/tinfoil/v1", "scope": "router", "claims": {
+        "tee_attested": "asserted:hardware_proven", "tcb_up_to_date": "asserted:verifier_derived",
+        "no_unattested_accelerators": "asserted:verifier_derived", "os_known_good": "unknown",
+        "serving_software_known_good": "asserted:verifier_derived", "model_weights_provenance": "unknown"}}),
+    ("privatemode", {"name": "privatemode", "verifier_id": "privatemode-proxy/co-deployed-contrast/v1",
+                     "scope": "attested-compose-privatemode-proxy", "claims": {
+                         "tee_attested": "asserted:verifier_derived", "tcb_up_to_date": "unknown",
+                         "no_unattested_accelerators": "unknown", "os_known_good": "unknown",
+                         "serving_software_known_good": "unknown", "model_weights_provenance": "unknown"}}),
+])
+def test_a_real_session_record_says_which_upstream_served_and_how_strong_its_evidence_is(name, expected):
+    body = (FIXTURES / f"phala_aci/sessions/{META[name]}.json").read_bytes()
+    found = receipts.check_session(META[name], body)
+    assert found.outcome == receipts.SESSION_MATCHES and found.upstream == expected
+    assert aci.upstream_attested(found.upstream) is (name == "tinfoil")
+
+
+@pytest.mark.parametrize("claims", [None, [], {"tee_attested": None}, {"tee_attested": {"status": "asserted\r\nx: y"}},
+                                    {"tee_attested": {"status": "asserted"}},
+                                    {"tee_attested": {"status": ["asserted"], "source": "hardware_proven"}},
+                                    {"tee_attested": {"status": "refuted", "source": "hardware_proven"}},
+                                    {f"claim_{n}": {"status": "asserted"} for n in range(500)}])
+def test_claims_of_another_form_never_count_as_attested_and_stay_short(claims):
+    record = {**support.session_record(*support.PHALA_DIRECT), "claims": claims}
+    found = receipts.check_session(receipts.sha256_hex(receipts.jcs(record)), json.dumps(record).encode())
+    assert found.outcome == receipts.SESSION_MATCHES and not aci.upstream_attested(found.upstream)
+    stated = json.dumps(found.upstream)
+    assert len(stated) < 1_500 and "\\r" not in stated
+
+
+# --- the two hosts are kept apart -----------------------------------------------------------------------------
+
+async def test_each_host_is_asked_for_its_own_attestation_and_session(fake):
+    for host in (PHALA, REDPILL):
+        gateway = await receipts.attestations(host).get()
+        assert gateway.tls_spki_sha256 == {fake.spki(host)}
+        await receipts.sessions(host).read("0" * 64)
+    assert fake.calls == {f"{host} {route}": 1 for host in (PHALA, REDPILL) for route in ("attestation", "sessions")}
+
+
+async def test_phalas_checks_do_not_count_as_redpills(fake, caplog):
+    before = receipts.refresh_failure_count(), receipts.outcome_counts(), receipts.fetch_failure_counts()
+    fake.certificates[PHALA] = fake.certificates[REDPILL]
+    fake.not_after = 0
+    with caplog.at_level(logging.INFO, logger="kubetee.redpill_receipts"):
+        with pytest.raises(receipts.Rejected):
+            await receipts.attestations(PHALA).get()
+        with pytest.raises(receipts.Rejected):
+            await receipts.fetch_receipt("rcpt-00000000", KEYS[PHALA], PHALA)
+        await receipts.sessions(PHALA).read("0" * 64)
+    assert (receipts.refresh_failure_count(), receipts.outcome_counts(), receipts.fetch_failure_counts()) == before
+    assert caplog.records and not any("redpill" in line.getMessage() for line in caplog.records)
+
+
+def test_no_receipt_url_of_either_host_is_logged():
+    for host in (PHALA, REDPILL):
+        line = logging.LogRecord("httpx", logging.INFO, "", 0, "HTTP Request: %s %s", (
+            "GET", httpx.URL(f"https://{host}/v1/aci/receipts/rcpt-00000000")), None)
+        assert not receipts._HIDE_RECEIPT_REQUESTS.filter(line)
+
+
+# --- reading a session record for an answer that waits --------------------------------------------------------
+
+async def test_reading_a_session_joins_a_check_that_already_runs_and_keeps_its_result():
+    record = support.session_record(*support.PHALA_DIRECT)
+    session_id, gate, fetched = receipts.sha256_hex(receipts.jcs(record)), asyncio.Event(), []
+
+    async def fetch(asked: str) -> tuple[int, bytes]:
+        fetched.append(asked)
+        await gate.wait()
+        return 200, json.dumps(record).encode()
+    records = receipts.SessionRecords(fetch=fetch, clock=lambda: 0.0)
+    records.note(session_id)
+    readers = [asyncio.create_task(records.read(session_id)) for _ in range(3)]
+    await asyncio.sleep(0)
+    gate.set()
+    for found in (*await asyncio.gather(*readers), await records.read(session_id)):
+        assert found.outcome == receipts.SESSION_MATCHES and found.upstream["name"] == "phala-426"
+    assert fetched == [session_id]
+
+
+async def test_more_sessions_than_run_at_once_are_read_in_turn_and_the_minutes_bound_holds():
+    fetched: list[str] = []
+
+    async def fetch(asked: str) -> tuple[int, bytes]:
+        fetched.append(asked)
+        await asyncio.sleep(0)
+        return 404, b""
+    records = receipts.SessionRecords(fetch=fetch, clock=lambda: 0.0)
+    ids = [f"{index:064x}" for index in range(receipts.SESSION_CHECKS_PER_MINUTE + 5)]
+    found = await asyncio.gather(*(records.read(session_id) for session_id in ids))
+    assert len(fetched) == receipts.SESSION_CHECKS_PER_MINUTE
+    assert {item.outcome for item in found} == {receipts.SESSION_UNCHECKED}
+    assert sum("too many" in item.reason for item in found) == 5
+
+
+# --- one exchange ---------------------------------------------------------------------------------------------
+
+class Request:
+    """What LiteLLM's logging object is here: something that lives as long as the request."""
+
+
+def client(host: str) -> httpx.AsyncClient:
+    """The client of a row of this provider (redpill_tee)."""
+    return httpx.AsyncClient(base_url=f"https://{host}/v1", headers={"Authorization": f"Bearer {KEYS[host]}"},
+                             transport=receipts.ReceiptCapturingTransport(
+                                 api_key=KEYS[host], enforce=False, on_demand=host == PHALA, note=aci.note_exchange))
+
+
+async def call(host: str, *, call_id: str = "call-1", request: Any = None) -> httpx.Response:
+    aci.note_call({"litellm_call_id": call_id, "litellm_logging_obj": request})
+    async with client(host) as http:
+        return await http.post("/chat/completions", json=CHAT)
+
+
+async def evidence_of(response: httpx.Response, call_id: str = "call-1") -> provider.ProviderEvidence | None:
+    return await aci.provider_evidence(call_id, {name.lower(): value for name, value in response.headers.items()})
+
+
+@pytest.mark.parametrize(("host", "name"), [(PHALA, "phala"), (REDPILL, "redpill")])
+async def test_the_envelope_holds_what_the_receipt_and_the_connection_say(fake, host, name):
+    request = Request()
+    response = await call(host, request=request)
+    found = await evidence_of(response)
+    (seen,) = fake.inference
+    assert (found.provider, found.kind, found.tee, found.verified) == (name, "aci-receipt/1", "tdx", True)
+    assert found.label == ("gateway quote, signed release and receipt verified by this gateway; model upstream as stated "
+                           "by the provider: private-ai-verifier/phala-direct/v1, scope model_instance")
+    (exchange,) = found.facts["exchanges"]
+    receipt, upstream = exchange.pop("receipt"), exchange.pop("upstream")
+    sent_at = exchange.pop("sent_at")
+    assert abs(sent_at - receipt["served_at"]) <= 2
+    assert exchange == {
+        "host": host, "endpoint": "/v1/chat/completions", "status": 200, "answered": True, "verified": True,
+        "outcome": receipts.PASSED, "tls_spki_sha256": fake.spki(host), "keyset_digest": fake.keyset_digest,
+        "request_sha256": seen["request_sha256"], "response_sha256": seen["response_sha256"],
+        "receipt_id": seen["receipt_id"],
+        "session_id": next(e["session_id"] for e in receipt["event_log"] if e["type"] == "upstream.verified")}
+    assert upstream == {"name": "phala-426", "verifier_id": "private-ai-verifier/phala-direct/v1", "scope": "model_instance",
+                        "claims": {"tee_attested": "asserted:hardware_proven", "tcb_up_to_date": "asserted:hardware_proven",
+                                   "model_weights_provenance": "unknown"}}
+    assert receipt == json.loads(fake.receipts[seen["receipt_id"]])
+    stated = json.dumps(found.facts)
+    assert "SECRET" not in stated and KEYS[host] not in stated
+
+
+async def test_the_receipt_in_the_envelope_still_verifies_after_the_header(fake):
+    """The envelope carries it as JSON: its signature is over the canonical form, not over the bytes served."""
+    request = Request()
+    found = await evidence_of(await call(PHALA, request=request))
+    text = provider.headers(found, 24_000)["X-KubeTEE-Backend-Evidence"]
+    exchange = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))["exchanges"][0]
+    gateway = await receipts.attestations(PHALA).get()
+    expected = receipts.Expectation(exchange["receipt_id"], exchange["endpoint"], MODEL, exchange["request_sha256"],
+                                    exchange["response_sha256"], exchange["tls_spki_sha256"], exchange["sent_at"],
+                                    exchange["sent_at"] + 1)
+    assert receipts.verify_receipt(json.dumps(exchange["receipt"]).encode(), gateway, expected).session_id == exchange["session_id"]
+
+
+async def test_nothing_is_fetched_for_a_phala_answer_nobody_asks_about(fake):
+    request = Request()
+    response = await call(PHALA, request=request)
+    await receipts.drain()
+    assert response.status_code == 200 and fake.inference[0]["accept_encoding"] == "identity"
+    assert fake.calls == {f"{PHALA} /v1/chat/completions": 1}
+
+
+async def test_redpills_own_check_and_the_clients_question_share_one_receipt_fetch(fake):
+    request = Request()
+    before = receipts.outcome_counts().get(receipts.PASSED, 0)
+    assert (await evidence_of(await call(REDPILL, request=request))).verified
+    await receipts.drain()
+    assert fake.calls[f"{REDPILL} receipts"] == fake.calls[f"{REDPILL} sessions"] == 1
+    assert receipts.outcome_counts()[receipts.PASSED] == before + 1
+
+
+def wrong(kind: str, field: str, value: Any) -> Any:
+    def change(receipt: dict[str, Any]) -> None:
+        next(event for event in receipt["event_log"] if event["type"] == kind)[field] = value
+    return change
+
+
+async def refused(fake: FakeAci, host: str = PHALA) -> provider.ProviderEvidence:
+    request = Request()
+    found = await evidence_of(await call(host, request=request))
+    assert found is not None and not found.verified
+    label = provider.headers(found, 24_000)["X-KubeTEE-Backend-Attested"]
+    assert label.startswith(f"not available (provider: {aci.PROVIDERS[host]}; ")
+    return found
+
+
+@pytest.mark.parametrize(("change", "outcome"), [
+    (wrong("request.received", "body_hash", "sha256:" + "0" * 64), "request_hash_mismatch"),
+    (wrong("response.returned", "body_hash", "sha256:" + "0" * 64), "response_hash_mismatch"),
+    (wrong("upstream.verified", "result", "failed"), "upstream_not_verified"),
+    (wrong("upstream.verified", "required", False), "upstream_not_required"),
+    (lambda receipt: receipt.update(model="another/model"), "receipt_mismatch"),
+    (lambda receipt: receipt.update(served_at=1), "served_at_out_of_window"),
+])
+async def test_a_receipt_for_anything_else_is_named_and_never_reads_as_attested(fake, change, outcome):
+    fake.change = change
+    found = await refused(fake)
+    (exchange,) = found.facts["exchanges"]
+    assert found.label == f"receipt check: {outcome}" and exchange["outcome"] == outcome
+    assert (exchange["verified"], exchange["receipt"], exchange["session_id"], exchange["upstream"]) == (
+        False, None, None, None)  # nothing that was not verified is stated
+
+
+async def test_a_forged_signature_is_refused(fake):
+    fake.break_signature = True
+    assert (await refused(fake)).label == "receipt check: signature_invalid"
+
+
+async def test_a_connection_to_another_key_is_refused(fake):
+    fake.served[PHALA] = support.certificate(PHALA)
+    assert (await refused(fake)).label == "receipt check: tls_key_not_attested"
+
+
+async def test_no_receipt_is_no_evidence(fake):
+    fake.receipt_status = 403
+    assert (await refused(fake)).label == "receipt check: receipt_fetch_failed"
+
+
+@pytest.mark.parametrize(("check", "result", "outcome"), [
+    ("check_quote", receipts.QuoteCheck(receipts.QUOTE_INVALID, "x"), receipts.QUOTE_INVALID),
+    ("check_evidence", receipts.EvidenceCheck(receipts.EVIDENCE_UNCHECKED, "x"), receipts.EVIDENCE_UNCHECKED),
+    ("check_release", receipts.ReleaseCheck(receipts.WORKLOAD_DIFFERS, "x"), receipts.WORKLOAD_DIFFERS),
+])
+async def test_a_gateway_that_did_not_pass_its_own_checks_is_not_attested(fake, monkeypatch, check, result, outcome):
+    async def answer(*_: Any) -> Any:
+        return result
+    monkeypatch.setattr(receipts, check, answer)
+    found = await refused(fake)
+    assert found.label == f"receipt check: {outcome}" and found.facts["exchanges"][0]["upstream"] is None
+
+
+async def test_an_upstream_whose_tee_was_not_proven_by_hardware_is_named_and_not_attested(fake):
+    fake.upstream = support.PRIVATEMODE
+    found = await refused(fake)
+    assert found.label == ("model upstream not attested by hardware, as stated by the provider: "
+                           "privatemode-proxy/co-deployed-contrast/v1, scope not stated")
+    (exchange,) = found.facts["exchanges"]
+    assert exchange["outcome"] == "upstream_not_hardware_attested" and exchange["upstream"]["claims"]["tee_attested"] == (
+        "asserted:verifier_derived")
+    assert exchange["receipt"] is not None  # the receipt did verify
+
+
+async def test_a_session_record_that_could_not_be_read_leaves_the_upstream_unknown(fake):
+    fake.session_status = 404
+    found = await refused(fake)
+    assert found.label == "session record: session_record_unchecked"
+    assert found.facts["exchanges"][0]["upstream"] is None
+
+
+async def test_the_answer_does_not_wait_longer_than_the_bound_and_the_check_goes_on(fake, monkeypatch):
+    monkeypatch.setattr(aci, "WAIT_SECONDS", 0.05)
+    gate, real = asyncio.Event(), receipts.fetch_receipt
+
+    async def slow(*args: Any, **more: Any) -> bytes:
+        await gate.wait()
+        return await real(*args, **more)
+    monkeypatch.setattr(receipts, "fetch_receipt", slow)
+    request = Request()
+    response = await call(PHALA, request=request)
+    found = await evidence_of(response)
+    assert found.label == "receipt check: check_not_finished" and not found.verified
+    gate.set()
+    await receipts.drain()
+    assert (await evidence_of(response)).verified
+
+
+# --- every exchange of the call -------------------------------------------------------------------------------
+
+async def test_an_attempt_that_failed_at_the_other_host_is_listed_and_its_connection_checked(fake):
+    fake.fail[PHALA] = [503]
+    request = Request()
+    assert (await call(PHALA, request=request)).status_code == 503
+    found = await evidence_of(await call(REDPILL, request=request))
+    first, second = found.facts["exchanges"]
+    assert found.verified and found.provider == "redpill"
+    assert (first["host"], first["status"], first["answered"], first["verified"], first["outcome"]) == (
+        PHALA, 503, False, True, receipts.NOT_APPLICABLE)
+    assert first["receipt"] is None and first["request_sha256"] and second["answered"]
+
+
+async def test_a_failed_attempt_on_a_key_that_is_not_attested_loses_the_label(fake):
+    fake.served[PHALA], fake.fail[PHALA] = support.certificate(PHALA), [503]
+    request = Request()
+    await call(PHALA, request=request)
+    found = await evidence_of(await call(REDPILL, request=request))
+    assert not found.verified and found.label == "receipt check: tls_key_not_attested"
+    assert [item["verified"] for item in found.facts["exchanges"]] == [False, True]
+
+
+@pytest.mark.parametrize(("error", "listed"), [
+    (httpx.ConnectError("x"), False), (httpx.ConnectTimeout("x"), False), (httpx.PoolTimeout("x"), False),
+    (httpx.ReadTimeout("x"), True), (httpx.RemoteProtocolError("x"), True), (httpx.WriteError("x"), True)])
+async def test_a_request_that_may_have_been_sent_is_listed_and_one_that_was_not_is_left_out(fake, error, listed):
+    fake.fail[PHALA] = [error]
+    request = Request()
+    with pytest.raises(type(error)):
+        await call(PHALA, request=request)
+    found = await evidence_of(await call(REDPILL, request=request))
+    assert found.verified is not listed and len(found.facts["exchanges"]) == 1 + listed
+    if listed:
+        assert found.label == "receipt check: no_answer" and found.facts["exchanges"][0]["status"] is None
+
+
+async def test_a_call_inside_the_call_is_listed_with_it(fake):
+    outer, inner = Request(), Request()
+    aci.note_call({"litellm_call_id": "outer", "litellm_logging_obj": outer})
+    await call(PHALA, call_id="inner", request=inner)
+    served = await call(PHALA, call_id="outer", request=outer)
+    assert len((await evidence_of(served, "outer")).facts["exchanges"]) == 2
+
+
+async def test_two_requests_never_share_a_record(fake):
+    async def one(call_id: str) -> int:
+        request = Request()
+        found = await evidence_of(await call(PHALA, call_id=call_id, request=request), call_id)
+        return len(found.facts["exchanges"])
+    assert await asyncio.gather(*(asyncio.create_task(one(f"call-{n}")) for n in range(5))) == [1] * 5
+    assert await one("call-late") == 1  # made in the context the others ran in
+
+
+async def test_the_record_ends_with_the_request(fake):
+    request = Request()
+    response = await call(PHALA, request=request)
+    assert "call-1" in aci._calls
+    aci._chain.set(())
+    del request
+    gc.collect()
+    assert "call-1" not in aci._calls and await evidence_of(response) is None
+
+
+# --- which exchange the answer is of --------------------------------------------------------------------------
+
+async def test_the_answer_is_found_by_its_receipt_id(fake):
+    request = Request()
+    first, second = await call(PHALA, request=request), await call(PHALA, request=request)
+    for response, answered in ((first, [True, False]), (second, [False, True])):
+        assert [item["answered"] for item in (await evidence_of(response)).facts["exchanges"]] == answered
+
+
+async def test_without_a_receipt_id_only_a_single_answer_is_certain(fake):
+    """LiteLLM keeps no upstream header of a text completion."""
+    request = Request()
+    await call(PHALA, request=request)
+    assert (await aci.provider_evidence("call-1", {})).verified
+    await call(PHALA, request=request)
+    assert await aci.provider_evidence("call-1", {}) is None
+
+
+async def test_an_answer_of_another_receipt_or_a_receipt_id_used_twice_has_no_evidence(fake):
+    fake.receipt_ids = ["rcpt-aaaaaaaa", "rcpt-aaaaaaaa"]
+    request = Request()
+    await call(PHALA, request=request)
+    assert await aci.provider_evidence("call-1", {"x-receipt-id": "rcpt-bbbbbbbb"}) is None
+    response = await call(PHALA, request=request)
+    assert await evidence_of(response) is None
+
+
+async def test_a_stream_has_no_evidence_before_its_end(fake):
+    request = Request()
+    aci.note_call({"litellm_call_id": "call-1", "litellm_logging_obj": request})
+    async with client(PHALA) as http:
+        async with http.stream("POST", "/chat/completions", json={**CHAT, "stream": True}) as response:
+            assert await evidence_of(response) is None
+    assert aci.hold_stream("call-1") is False
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"litellm_call_id": "call-1"}, {"litellm_logging_obj": Request()},
+                                    {"litellm_call_id": 1, "litellm_logging_obj": Request()}])
+async def test_an_exchange_outside_a_known_call_is_kept_nowhere(fake, kwargs):
+    aci._chain.set(())
+    aci.note_call(kwargs)
+    async with client(PHALA) as http:
+        assert (await http.post("/chat/completions", json=CHAT)).status_code == 200
+    assert await aci.provider_evidence("call-1", {}) is None
+
+
+async def test_off_keeps_no_record(fake, monkeypatch):
+    monkeypatch.setattr(provider, "MODE", "off")
+    request = Request()
+    response = await call(PHALA, request=request)
+    assert "call-1" not in aci._calls and await evidence_of(response) is None
+
+
+# --- the outcome is counted -----------------------------------------------------------------------------------
+
+async def test_every_answer_asked_about_is_counted_and_a_failure_is_logged_without_content(fake, caplog):
+    counted = dict(aci.outcome_counts())
+    request = Request()
+    with caplog.at_level(logging.INFO, logger="kubetee.provider_evidence"):
+        await evidence_of(await call(PHALA, request=request))
+        fake.break_signature = True
+        await refused(fake)
+    assert aci.outcome_counts()[("phala", receipts.PASSED)] == counted.get(("phala", receipts.PASSED), 0) + 1
+    assert aci.outcome_counts()[("phala", "signature_invalid")] == counted.get(("phala", "signature_invalid"), 0) + 1
+    (line,) = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert line == ("provider evidence: provider=phala outcome=signature_invalid "
+                    "reason=receipt signature does not verify")
+
+
+# --- the check a client makes (client_checks/check_provider_evidence.py), without the gateway's signature -------
+
+async def received(host: str, call_id: str = "call-1") -> dict[str, Any]:
+    """The envelope of one answer as a client reads it from the header."""
+    request = Request()
+    found = await evidence_of(await call(host, call_id=call_id, request=request), call_id)
+    text = provider.headers(found, 24_000)["X-KubeTEE-Backend-Evidence"]
+    return json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+
+
+@pytest.mark.parametrize("host", [PHALA, REDPILL])
+async def test_a_client_checks_the_receipt_with_an_attestation_of_its_own(fake, host):
+    envelope = await received(host)
+    before, asked_with_key = len(fake.nonces), fake.calls[f"{host} receipts"]
+    outside = client_check.Outside()
+    (result,) = await client_check.check_provider(envelope, outside)
+    assert (result.host, result.status, result.model) == (host, 200, MODEL)
+    assert result.receipt_id == fake.inference[0]["receipt_id"] and result.upstream["scope"] == "model_instance"
+    assert len(fake.nonces) == before + 1 and fake.nonces[-1] not in fake.nonces[:-1]
+    assert fake.calls[f"{host} receipts"] == asked_with_key  # it holds no key of the provider
+
+
+async def test_every_changed_copy_of_a_receipt_is_refused_by_the_client(fake):
+    envelope = await received(PHALA)
+    outside = client_check.Outside()
+    await client_check.check_provider(envelope, outside)
+    before = sum(fake.calls.values())
+    assert dict(await client_check._negative_receipts(envelope, outside)) == {
+        "the hash of another request": "request_hash_mismatch",
+        "the hash of another answer": "response_hash_mismatch",
+        "another TLS key": "tls_key_not_attested",
+        "a receipt for another model": "signature_invalid",
+        "another session": "envelope_differs_from_receipt",
+        "another scope of the upstream": "upstream_mismatch"}
+    assert sum(fake.calls.values()) == before  # the provider is not asked again
+
+
+async def refusal(envelope: dict[str, Any], **more: Any) -> tuple[type, str]:
+    with pytest.raises(client_check.Refused) as raised:
+        await client_check.check_provider(envelope, client_check.Outside(), **more)
+    return raised.type, raised.value.outcome
+
+
+async def test_a_strict_client_refuses_an_upstream_by_its_scope_or_its_missing_hardware_proof(fake):
+    envelope = await received(PHALA)
+    await client_check.check_provider(envelope, client_check.Outside(), scope="model_instance")
+    assert await refusal(envelope, scope="router") == (client_check.Refused, "upstream_scope")
+    fake.upstream = support.PRIVATEMODE
+    weak = await received(PHALA, "call-2")
+    assert await refusal(weak) == (client_check.Refused, "upstream_not_hardware_attested")
+
+
+async def test_the_client_does_not_take_the_gateways_word_for_a_receipt_that_failed(fake):
+    fake.break_signature = True
+    envelope = await received(PHALA)
+    assert await refusal(envelope) == (client_check.Refused, "signature_invalid")
+    envelope["exchanges"][0] |= {"verified": True, "outcome": receipts.PASSED}
+    assert (await refusal(envelope))[0] is client_check.Refused
+
+
+@pytest.mark.parametrize(("change", "kind", "outcome"), [
+    ({"host": "attacker.example"}, "Refused", "host_unknown"),
+    ({"status": None, "answered": False}, "Refused", "envelope_malformed"),
+    ({"answered": False}, "Refused", "envelope_malformed")])
+async def test_the_client_refuses_an_envelope_that_names_something_else(fake, change, kind, outcome):
+    envelope = await received(PHALA)
+    envelope["exchanges"][0] |= change
+    assert await refusal(envelope) == (getattr(client_check, kind), outcome)
+
+
+async def test_what_the_client_could_not_read_is_unverified_and_not_refused(fake):
+    envelope = await received(PHALA)
+    fake.session_status = 404
+    assert await refusal(envelope) == (client_check.Unverified, receipts.SESSION_UNCHECKED)
+    fake.session_status = 200
+    fake.not_after += 1  # another keyset now: the receipt's key is not in what the client can attest
+    assert await refusal(envelope) == (client_check.Unverified, "keyset_changed")
+
+
+async def test_the_client_refuses_a_gateway_that_does_not_pass_its_own_checks(fake, monkeypatch):
+    envelope = await received(PHALA)
+
+    async def differs(*_: Any) -> receipts.ReleaseCheck:
+        return receipts.ReleaseCheck(receipts.WORKLOAD_DIFFERS, "another image")
+    monkeypatch.setattr(receipts, "check_release", differs)
+    assert await refusal(envelope) == (client_check.Refused, receipts.WORKLOAD_DIFFERS)

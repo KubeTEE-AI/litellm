@@ -537,6 +537,45 @@ def decision_proof_inputs(data: Mapping[str, Any] | None, response: Any) -> Deci
 
 
 # ---------------------------------------------------------------------------
+# Routes without a recipe of their own whose response carries a provider's
+# evidence (kubetee_provider_evidence): the statement binds the request, and
+# with it the envelope's digest. The answer is not covered; a receipt in the
+# envelope hashes the provider's bytes, not the client's.
+#
+# Only used there. Without such evidence these routes keep the proof error.
+# ---------------------------------------------------------------------------
+_EVIDENCE_REQUEST_FIELDS: Final = (
+    ("/completions", ("model", "prompt")),  # not /chat/completions, which has the chat recipe
+    ("/embeddings", ("input", "model")),
+    ("/responses", ("input", "model")),
+)
+
+
+def evidence_request_recipe(path: str) -> tuple[tuple[str, ...], str] | None:
+    """(request fields, recipe) for a request path; None for one without."""
+    for suffix, fields in _EVIDENCE_REQUEST_FIELDS:
+        if path.rstrip("/").endswith(suffix) and not path.rstrip("/").endswith(_CHAT_PATH_SUFFIXES):
+            return fields, f"sha256(utf8(jcs(pick(request,[{','.join(fields)}]))))"
+    return None
+
+
+def picked_request_digest(request: Mapping[str, Any], fields: tuple[str, ...]) -> str:
+    """The digest of those request fields the request has. Also the client's recomputation."""
+    return _sha256_jcs({name: json_tree(request[name]) for name in fields if name in request})
+
+
+def evidence_proof_inputs(data: Mapping[str, Any] | None) -> DecisionProof | None:
+    """Request-bound proof inputs for such a route; None where the path has no recipe or the request lacks a field."""
+    path = _request_path(data)
+    recipe = None if path is None else evidence_request_recipe(path)
+    if data is None or path is None or recipe is None or any(name not in data for name in recipe[0]):
+        return None
+    digest = picked_request_digest(data, recipe[0])
+    return DecisionProof(route=path, response_mode=MODE_REQUEST_BOUND, response_input=recipe[1], response_digest=digest,
+                         request_digest=digest, request_input=recipe[1])
+
+
+# ---------------------------------------------------------------------------
 # Fresh-mint rate limiting (X-KubeTEE-Nonce only) — 1 fresh mint / minute / key
 # ---------------------------------------------------------------------------
 class FreshMintLimiter:
