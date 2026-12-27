@@ -140,7 +140,7 @@ def check_statement(asked: Asked) -> dict[str, Any]:
     spki: Final = hashlib.sha256(key.public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
     if spki not in [item["spki_sha256"] for item in keyset["tls_public_keys"]]:
-        raise Refused("gateway_key_mismatch", "the attested keyset does not hold the key of the TLS certificate "
+        raise Unverified("gateway_key_mismatch", "the attested keyset does not hold the key of the TLS certificate "
                       "(another replica may have answered: run again)")
     if (keyset_digest(keyset) != asked.bundle["bindings"]["keyset_digest"]
             or keyset_digest(plain) != signed["keyset_digest"]):

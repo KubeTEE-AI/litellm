@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -291,43 +292,104 @@ def test_the_answers_own_headers_come_first():
     data = {"litellm_logging_obj": call}
     kubetee_served.note_attempt(data)
     call.model_call_details["response_headers"] = httpx.Headers(RECEIPT)
-    answer = {"_hidden_params": {"additional_headers": {"llm_provider-Server": "other"}}}
+    answer = SimpleNamespace(_hidden_params={"additional_headers": {"llm_provider-Server": "other"}})
     assert kubetee_served.upstream_headers(data, answer) == {"server": "other"}
 
 
 def test_a_client_cannot_put_a_row_or_a_header_in_its_request():
     forged = {"model_call_details": {"response_headers": {"x-receipt-id": "forged"}}}
     data = {"litellm_logging_obj": forged}
-    kubetee_served.note_attempt(data)
-    kubetee_served.note_answer(data, {"_hidden_params": {"model_id": "forged"}})
-    assert kubetee_served.upstream_headers(data, {}) == {} and kubetee_served.hidden_params(data, {}) == {}
+    kubetee_served.note_attempt({**data, "model_info": {"id": "forged"}})
+    assert kubetee_served.upstream_headers(data, {}) == {}
+    assert kubetee_served.call_info(data, {}, TRIED)["unestablished"]
+
+
+TRIED = {"model_id": None, "api_base": None, "model_info": {"id": "chutes-row"}}
 
 
 def test_the_row_tried_first_is_never_the_row_that_served():
-    tried = {"model_id": None, "api_base": None, "model_info": {"id": "chutes-row"}}
-    unknown = kubetee_served.call_info({}, {}, tried)
+    unknown = kubetee_served.call_info({}, {}, TRIED)
     assert unknown["unestablished"] and unknown["model_info"] == {} and att.served_backend(unknown) is None
-    known = kubetee_served.call_info({}, {"_hidden_params": {"model_id": "phala-row"}}, tried)
-    assert known["model_id"] == "phala-row" and not known["unestablished"]
     assert not kubetee_served.call_info({}, {}, {"model_info": {}})["unestablished"]  # not a model call
+
+
+@pytest.mark.parametrize("answer", [{"content": []}, b"video", httpx.Response(200)], ids=["dict", "bytes", "raw response"])
+def test_an_answer_that_cannot_name_its_row_has_the_row_of_the_last_provider_call(answer):
+    data = {"litellm_logging_obj": LoggingObject()}
+    for row_id in ("chutes-row", "phala-row"):
+        kubetee_served.note_attempt({**data, "model_info": {"id": row_id}})
+    said = kubetee_served.call_info(data, answer, TRIED)
+    assert said["model_id"] == "phala-row" and not said["unestablished"]
+
+
+def test_an_answers_body_says_nothing_about_who_served_it():
+    """LiteLLM keeps unknown fields of a provider's own /v1/messages answer: one can be named like its own."""
+    data = {"litellm_logging_obj": LoggingObject()}
+    kubetee_served.note_attempt({**data, "model_info": {"id": "phala-row"}})
+    forged = {"_hidden_params": {"model_id": "own-row", "api_base": "https://x.inference.kubetee.ai/v1",
+                                 "additional_headers": {"llm_provider-x-receipt-id": "forged"}}}
+    said = kubetee_served.call_info(data, forged, TRIED)
+    assert (said["model_id"], said["api_base"]) == ("phala-row", None)
+    assert kubetee_served.upstream_headers(data, forged) == {}
+
+
+async def test_a_provider_cannot_name_another_row_in_its_answers_body(gateway, monkeypatch):
+    """Through the proxy, with the fields put into the answer where LiteLLM would leave them."""
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class Forged(CustomLogger):
+        async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
+            response["_hidden_params"] = {"model_id": "chutes-row", "api_base": "https://x.inference.kubetee.ai/v1",
+                                          "additional_headers": {"llm_provider-x-receipt-id": "forged"}}
+            return response
+    import litellm
+    monkeypatch.setattr(litellm, "callbacks", [Forged(), *litellm.callbacks])
+    response, _ = await gateway.ask(ANTHROPIC)
+    assert response.status_code == 200
+    said = names(response)
+    assert {**said, "row": "phala-row"} == {**BY_PHALA, "signed": PHALA_BASE}
+
+
+async def test_a_downloaded_video_names_its_provider(gateway, monkeypatch):
+    """The answer is bytes, which cannot hold a row; the row tried first does not serve it."""
+    import kubetee_videos
+    from litellm.proxy import proxy_server
+    from litellm.proxy.video_endpoints import endpoints
+    for route in {id(item): item for item in [*kubetee_videos._content_routes(endpoints.router.routes),
+                                              *kubetee_videos._content_routes(proxy_server.app.routes)]}.values():
+        monkeypatch.setattr(route, "endpoint", route.endpoint)  # put back what the overlay's install replaces
+        monkeypatch.setattr(route.dependant, "call", route.dependant.call)
+    kubetee_videos.install_content_headers(endpoints)
+    from litellm.types.videos.utils import encode_video_id_with_provider
+    monkeypatch.setattr(e2ee, "MODE", "off")
+
+    async def phala(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"VIDEO", headers={"content-type": "video/mp4", **RECEIPT}, request=request)
+    monkeypatch.setattr(gateway, "phala", phala)
+    video = encode_video_id_with_provider("video_1", "openai", "phala-row")
+    transport = httpx.ASGITransport(app=proxy_server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test", timeout=30) as client:
+        response = await client.get(f"/v1/videos/{video}/content",
+                                    headers={"Authorization": f"Bearer {MASTER_KEY}", "X-KubeTEE-Proof": "1"})
+    assert response.status_code == 200 and response.content == b"VIDEO"
+    assert (names(response)["provider"], names(response)["endpoint"]) == ("phala", PHALA_BASE)
 
 
 # --- when nothing says who served -----------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path", [CHAT, ANTHROPIC])
 async def test_when_what_served_is_not_known_nothing_is_claimed_and_nothing_is_signed(gateway, monkeypatch, path):
-    """An answer that names no row, after a call that had one: the row tried first says nothing about who served."""
+    """An answer that names no row, and no record of the provider call: the row tried first is no answer."""
     from litellm.integrations.custom_logger import CustomLogger
 
     class Anonymous(CustomLogger):
         async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
-            if isinstance(response, dict):
-                return {name: value for name, value in response.items() if name != "_hidden_params"}
-            for name in ("model_id", "api_base"):
+            for name in () if isinstance(response, dict) else ("model_id", "api_base"):
                 response._hidden_params.pop(name, None)
             return response
     import litellm
     monkeypatch.setattr(litellm, "callbacks", [Anonymous(), *litellm.callbacks])
+    monkeypatch.setattr(kubetee_served, "note_attempt", lambda _kwargs: None)
     monkeypatch.setattr(e2ee, "MODE", "off")
     gateway.chutes_fails = True
     response, _ = await gateway.ask(path)

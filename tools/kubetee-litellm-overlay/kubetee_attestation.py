@@ -3000,11 +3000,6 @@ class KubeTEEAttestationLogger(CustomLogger):
             _BACKEND_PIN.check_call(kwargs)
         return None
 
-    async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
-        """Keeps which row served an answer LiteLLM strips of it before the headers are written; changes nothing."""
-        kubetee_served.note_answer(data, response)
-        return response
-
     async def async_post_call_response_headers_hook(
         self,
         data: dict,

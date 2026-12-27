@@ -480,8 +480,13 @@ ROW = {"api_base": "https://llm.chutes.ai/v1", "model_info": {"tags": ["origin=c
 
 
 def outcome(call_id: str, answered_by: int = 0) -> list[str] | None:
-    found = e2ee.provider_evidence(call_id, token(answered_by), stream=False)
+    found = e2ee.provider_evidence(call_id, token(answered_by))
     return None if found is None else [item["instance_id"] for item in found.facts["exchanges"]]
+
+
+def streamed(call_id: str, answered_by: int) -> dict[str, str]:
+    """The evidence headers of a stream: with them out, the call is held to them."""
+    return provider.headers_for("chutes", call_id, token(answered_by), stream=True, budget=24_000)
 
 
 def test_a_call_made_inside_another_counts_for_both(calls):
@@ -513,8 +518,8 @@ def test_an_answer_of_another_row_has_none_whatever_the_call_did(calls):
     calls.note_call({**ROW, "litellm_call_id": "a"})
     calls.note_exchange(exchange(0), answered=True)
     for answer in ({}, {e2ee.STATE_HEADER: "record"}, {e2ee.STATE_HEADER: "forged"}, token(1)):
-        assert e2ee.provider_evidence("a", answer, stream=False) is None
-        assert e2ee.provider_evidence("a", answer, stream=True) is None
+        assert e2ee.provider_evidence("a", answer) is None
+        assert provider.headers_for("chutes", "a", answer, stream=True, budget=24_000) == {}
     assert e2ee._named == {} and outcome("a") == ["instance-0"]
 
 
@@ -538,7 +543,7 @@ def test_what_a_streams_headers_named_outlives_the_records_of_other_calls(calls,
     monkeypatch.setattr(e2ee, "MAX_MARKERS", 3)
     calls.note_call({**ROW, "litellm_call_id": "stream"})
     calls.note_exchange(exchange(0), answered=True)
-    assert e2ee.provider_evidence("stream", token(0), stream=True) is not None
+    assert streamed("stream", 0)
     around = calls._call_ids.get()
     now[0] += 3 * e2ee.MARKER_TTL
     for index in range(9):
@@ -556,14 +561,29 @@ def test_what_a_streams_headers_named_outlives_the_records_of_other_calls(calls,
     assert calls.pinned() == {exchange(0)}
 
 
+@pytest.mark.parametrize("call_id", ["stream", "inner"])
+def test_no_call_inside_such_a_stream_goes_to_another_kind_of_row(calls, call_id):
+    """A tool loop's next turn is part of the stream, whatever id it runs under."""
+    calls.note_call({**ROW, "litellm_call_id": "stream"})
+    calls.note_exchange(exchange(0), answered=True)
+    elsewhere = {"litellm_call_id": call_id, "api_base": "https://inference.phala.com/v1", "model_info": {"tags": ["tee"]}}
+    plain = {**ROW, "litellm_call_id": call_id, "model_info": {"tags": ["origin=chutes"]}}
+    assert not calls.leaves_named_instances(elsewhere) and not calls.leaves_named_instances(plain)
+    assert streamed("stream", 0)
+    assert calls.leaves_named_instances(elsewhere) and calls.leaves_named_instances(plain)
+    assert not calls.leaves_named_instances({**ROW, "litellm_call_id": call_id})
+    calls._call_ids.set(())
+    assert not calls.leaves_named_instances({**elsewhere, "litellm_call_id": "another request"})
+
+
 def test_a_stream_that_could_not_be_held_to_its_headers_gets_none(calls, monkeypatch):
     monkeypatch.setattr(e2ee, "MAX_NAMED", 1)
     for index, call_id in enumerate(("first", "second")):
         calls._call_ids.set(())
         calls.note_call({**ROW, "litellm_call_id": call_id})
         calls.note_exchange(exchange(index), answered=True)
-    assert e2ee.provider_evidence("first", token(0), stream=True) is not None
-    assert e2ee.provider_evidence("second", token(1), stream=True) is None
+    assert streamed("first", 0)
+    assert not streamed("second", 1)
     assert outcome("second", 1) == ["instance-1"]  # not streamed, nothing follows the headers
 
 
@@ -575,7 +595,7 @@ async def test_a_request_started_in_the_context_of_an_earlier_one_is_not_held_to
     async def first() -> None:
         calls.note_call({**ROW, "litellm_call_id": "earlier"})
         calls.note_exchange(exchange(0), answered=True)
-        assert e2ee.provider_evidence("earlier", token(0), stream=True) is not None
+        assert streamed("earlier", 0)
 
         async def inside() -> None:  # a task of the same call, while it runs
             calls.note_call({**ROW, "litellm_call_id": "nested"})
@@ -625,8 +645,9 @@ def test_a_list_over_that_limit_is_left_out(calls):
         served = e2ee.Exchange(evidence.Instance(CHUTE_ID, f"i-{index}", support.FakeInstance(f"s-{index}").e2e_pubkey,
                                                  "\u00e9" * 256, "\u00e9" * 256), evidence.Admission(True, "admitted", ""))
         calls.note_exchange(served, answered=True)
-    assert provider.headers_for("chutes", "a", {e2ee.STATE_HEADER: e2ee._mark("record", served)}, stream=False,
+    assert provider.headers_for("chutes", "a", {e2ee.STATE_HEADER: e2ee._mark("record", served)}, stream=True,
                                 budget=24_000) == {}
+    assert calls.pinned() is None  # its client was told nothing
 
 
 # --- a stream whose headers are out ---------------------------------------------------------------------------
@@ -644,7 +665,7 @@ async def test_after_a_streams_headers_only_the_named_instances_serve_the_same_c
         e2ee.note_call({**ROW, "litellm_call_id": "stream"})
         answer = await link.handle_async_request(request())
         named = gateway.chutes.invoked[0]
-        assert e2ee.provider_evidence("stream", answer.headers, stream=True) is not None
+        assert provider.headers_for("chutes", "stream", answer.headers, stream=True, budget=24_000)
         for _ in range(6):
             assert (await link.handle_async_request(request())).status_code == 200
         assert set(gateway.chutes.invoked) == {named}
@@ -842,7 +863,6 @@ async def test_the_client_refuses_a_gateway_it_cannot_tie_to_the_signature(gatew
     answer["choices"][0]["message"]["content"] = "another answer"
     for changed, outcome in (
             (altered(kept, certificate=certificate(other).public_bytes(serialization.Encoding.DER)), "proof_signature_invalid"),
-            (altered(kept, bundle=another_key), "gateway_key_mismatch"),
             (altered(kept, bundle=another_keyset), "keyset_digest_mismatch"),
             (altered(kept, bundle={**kept.bundle, "nonce": "cd" * 32}), "nonce_mismatch"),
             (altered(kept, nonce="cd" * 32, bundle=bundle("cd" * 32)), "nonce_mismatch"),
@@ -852,6 +872,9 @@ async def test_the_client_refuses_a_gateway_it_cannot_tie_to_the_signature(gatew
         with pytest.raises(client.Refused) as raised:
             client.check_gateway(changed)
         assert raised.value.outcome == outcome
+    with pytest.raises(client.Unverified) as unsure:  # another replica may have given the attestation
+        client.check_gateway(altered(kept, bundle=another_key))
+    assert unsure.value.outcome == "gateway_key_mismatch"
 
 
 async def test_the_client_does_not_accept_an_instance_the_gateway_did_not_admit(gateway, asked):

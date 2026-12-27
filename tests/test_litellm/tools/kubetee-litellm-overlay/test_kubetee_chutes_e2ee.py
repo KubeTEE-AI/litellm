@@ -1746,7 +1746,7 @@ def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
         return types.SimpleNamespace(_hidden_params={"additional_headers": headers})
     name = f"llm_provider-{e2ee.STATE_HEADER}"
     monkeypatch.setattr(e2ee, "MODE", "record")
-    recorded, enforced = e2ee._mark("record"), e2ee._mark("enforce")
+    recorded, enforced = e2ee._mark("record", None), e2ee._mark("enforce", None)
     assert recorded != enforced and len(recorded) >= 32
     assert e2ee.response_headers(response({name: recorded})) == {"X-KubeTEE-Upstream-E2EE": "record"}
     assert e2ee.response_headers(response({name: enforced})) == {"X-KubeTEE-Upstream-E2EE": "enforce"}
@@ -1766,7 +1766,7 @@ def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
     monkeypatch.setattr(e2ee.time, "monotonic", lambda: now + e2ee.MARKER_TTL + 1)
     assert e2ee.response_headers(response({name: recorded})) == {} and e2ee.marker_state(enforced) is None
     monkeypatch.setattr(e2ee, "MAX_MARKERS", 4)
-    issued = [e2ee._mark("record") for _ in range(9)]
+    issued = [e2ee._mark("record", None) for _ in range(9)]
     assert len(e2ee._markers) <= 4 and e2ee.marker_state(issued[-1]) == "record" and e2ee.marker_state(issued[0]) is None
 
 

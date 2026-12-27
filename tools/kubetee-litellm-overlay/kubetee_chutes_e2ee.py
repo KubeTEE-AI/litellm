@@ -1293,18 +1293,23 @@ def leaves_named_instances(kwargs: Mapping[str, Any]) -> bool:
     """Whether this provider call would take a stream whose headers name its instances to a row without them.
 
     ``pinned`` holds the encrypted route to those instances. A row that does not use that route (another
-    provider, or a Chutes row without ``tee``) is not to get the call at all.
+    provider, or a Chutes row without ``tee``) is not to get the call at all, nor one made inside it under an id
+    of its own.
     """
-    call_id: Final = kwargs.get("litellm_call_id")
-    if not isinstance(call_id, str) or call_id not in _named:
+    around: Final = {link[0] for link in _call_ids.get() if _around(link)}
+    if not any(isinstance(call_id, str) and call_id in _named for call_id in (kwargs.get("litellm_call_id"), *around)):
         return False
     return _api_host(kwargs.get("api_base")) != PLAIN_HOST or "tee" not in _row_tags(kwargs)
 
 
-def _name(call_id: str, call: _Call) -> bool:
-    """Hold the rest of the call to its list from here on; False where there is no room to keep that promise."""
+def hold_stream(call_id: str) -> bool:
+    """Hold the rest of the call to its list, which goes out in a stream's headers now (``pinned``,
+    ``leaves_named_instances``); False where there is no room to keep that promise, or no list."""
     if call_id in _named:
         return True
+    call: Final = _calls.get(call_id)
+    if call is None:
+        return False
     now: Final = time.monotonic()
     _drop_expired(_named, now)
     if len(_named) >= MAX_NAMED:
@@ -1315,22 +1320,17 @@ def _name(call_id: str, call: _Call) -> bool:
     return True
 
 
-def provider_evidence(
-    call_id: str, answer: Mapping[str, str], *, stream: bool
-) -> kubetee_provider_evidence.ProviderEvidence | None:
+def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_provider_evidence.ProviderEvidence | None:
     """The instances this call's request was encrypted to; None where the encrypted route did not serve it.
 
     ``answer``: the upstream headers of the answer that is served. They have to hold the token the transport
     gave the answer of one of these instances: the same call can have an answer of another row as well.
-    None too where the list would leave an instance out. ``stream``: the headers go out before the answer ends,
-    and the rest of the call is held to what they say (``pinned``, ``leaves_named_instances``).
+    None too where the list would leave an instance out.
     """
     marker: Final = _marker(answer.get(STATE_HEADER))
     call: Final = _call(call_id)
     if (MODE == OFF or marker is None or call is None or call.expires <= time.monotonic()
             or not call.complete or marker[2] not in call.exchanges):
-        return None
-    if stream and not _name(call_id, call):
         return None
     refused: Final = [item.admission.outcome for item in call.exchanges if not item.admission.ok]
     platform_only: Final = any(item.admission.outcome == evidence.ADMITTED_PLATFORM_ONLY for item in call.exchanges)

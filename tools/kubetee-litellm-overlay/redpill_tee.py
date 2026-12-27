@@ -873,7 +873,7 @@ def phala_receipt_headers(
     received: Final = kubetee_served.upstream_headers(data, response)
     if not received:
         return {}
-    hidden: Final = kubetee_served.hidden_params(data, response)
+    hidden: Final = kubetee_served.hidden_params(response)
     try:
         if _served_upstream(hidden, litellm_call_info) is not PHALA:
             return {}
@@ -1198,7 +1198,6 @@ class RedPillTee(CustomLogger):
         apply_redpill_tee_trust()
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
-        kubetee_served.note_answer(data, response)
         stamp_charged_usage_cost(response)
         return response
 

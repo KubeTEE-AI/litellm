@@ -40,7 +40,8 @@ ON: Final = "on"
 SCHEMA: Final = "kubetee.provider-evidence.v1"
 RESERVED: Final = frozenset({"schema", "kind", "provider"})
 # The module that knows what was verified for a call, by the provider's name. Each has
-# ``provider_evidence(call_id, answer, *, stream) -> ProviderEvidence | None``.
+# ``provider_evidence(call_id, answer) -> ProviderEvidence | None`` and ``hold_stream(call_id) -> bool``: whether
+# the rest of a stream's call will stay with what its headers say.
 SOURCES: Final[Mapping[str, str]] = {"chutes": "kubetee_chutes_e2ee"}
 
 _log: Final = logging.getLogger("kubetee.provider_evidence")
@@ -59,8 +60,9 @@ def assert_from_env() -> str:
     mode: Final = mode_from_env()
     if mode == ON:
         for name, module in SOURCES.items():
-            if not callable(getattr(importlib.import_module(module), "provider_evidence", None)):
-                raise RuntimeError(f"kubetee_provider_evidence: {module} has no evidence for {name}")
+            for needed in ("provider_evidence", "hold_stream"):
+                if not callable(getattr(importlib.import_module(module), needed, None)):
+                    raise RuntimeError(f"kubetee_provider_evidence: {module} has no {needed} for {name}")
     return f"provider evidence {mode}"
 
 
@@ -115,8 +117,11 @@ def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, st
     if MODE == OFF or module is None or not isinstance(call_id, str) or not call_id:
         return {}
     try:
-        evidence: Final = importlib.import_module(module).provider_evidence(call_id, answer, stream=stream)
-        return {} if evidence is None else headers(evidence, min(budget, MAX_HEADER_CHARS))
+        source: Final = importlib.import_module(module)
+        evidence: Final = source.provider_evidence(call_id, answer)
+        made: Final = {} if evidence is None else headers(evidence, min(budget, MAX_HEADER_CHARS))
+        # Last: a stream is held to its headers only where it has them.
+        return {} if stream and made and not source.hold_stream(call_id) else made
     except Exception as error:  # noqa: BLE001 -- an answer is never failed over its evidence
         _log.error("provider evidence: none for a response of %s: %s", provider, type(error).__name__)
         return {}

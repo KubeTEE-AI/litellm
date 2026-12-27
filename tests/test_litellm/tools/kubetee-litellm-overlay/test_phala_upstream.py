@@ -284,7 +284,7 @@ def test_the_response_headers_hook_merges_phala_and_chutes_headers(no_router, mo
     hook = logger.async_post_call_response_headers_hook
     assert asyncio.run(hook({}, None, response_with(RECEIPT))) == RECEIPT
     assert asyncio.run(hook({}, None, response_with(RECEIPT, api_base=redpill_tee.TEE_API_BASE))) is None
-    monkeypatch.setattr(redpill_tee.kubetee_chutes_e2ee, "response_headers", lambda response: {"X-KubeTEE-Upstream-E2EE": "enforce"})
+    monkeypatch.setattr(redpill_tee.kubetee_chutes_e2ee, "response_headers", lambda response, data: {"X-KubeTEE-Upstream-E2EE": "enforce"})
     assert asyncio.run(hook({}, None, response_with({}, api_base="https://llm.chutes.ai/v1"))) == {"X-KubeTEE-Upstream-E2EE": "enforce"}
 
 
