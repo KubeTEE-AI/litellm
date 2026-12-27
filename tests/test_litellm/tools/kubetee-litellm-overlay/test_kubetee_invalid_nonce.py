@@ -108,7 +108,7 @@ def gateway(monkeypatch):
     monkeypatch.setattr(att, "_attestation_headers", Mints.headers)
     monkeypatch.setattr(att, "_fresh_mint_limiter", limiter)
 
-    async def backend_headers(data, litellm_call_info, nonce=None):
+    async def backend_headers(data, litellm_call_info, nonce=None, response=None):
         return {"X-KubeTEE-Backend-Attested": "unit-test-backend"}
 
     monkeypatch.setattr(att, "_backend_identity_headers", backend_headers)
