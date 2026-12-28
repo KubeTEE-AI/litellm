@@ -249,6 +249,10 @@ COPY --chmod=0644 kubetee_client_e2ee.py /app/.venv/lib/python3.13/site-packages
 #   kubetee_attestation imports it always. No setting, no package added.
 COPY --chmod=0644 kubetee_evidence_format.py /app/.venv/lib/python3.13/site-packages/
 
+# kubetee_token_count.py: always on; token counts are computed on the gateway. The entrypoint asserts it. No
+#   setting, no package added.
+COPY --chmod=0644 kubetee_token_count.py /app/.venv/lib/python3.13/site-packages/
+
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.
 ENTRYPOINT ["/app/docker/kubetee-entrypoint.sh"]

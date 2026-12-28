@@ -461,10 +461,12 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     proxy_server = _fake_native_header_modules(monkeypatch)
     proxy_server.app = app
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
-    # The fake ``litellm`` above is not LiteLLM: the Chutes image provider registers on the real one only.
-    chutes_image = ModuleType("kubetee_chutes_image")
-    chutes_image.install_on_import = lambda: None
-    monkeypatch.setitem(sys.modules, "kubetee_chutes_image", chutes_image)
+    # The fake ``litellm`` above is not LiteLLM: the Chutes image provider registers on the real one only, and
+    # the token count module patches the real proxy only.
+    for name in ("kubetee_chutes_image", "kubetee_token_count"):
+        stub = ModuleType(name)
+        stub.install_on_import = lambda: None
+        monkeypatch.setitem(sys.modules, name, stub)
     factory_calls = []
     _configure_factory(monkeypatch, _valid_provider_bindings(), factory_calls)
 
@@ -479,7 +481,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
     # The custom-code refusal, the metrics identity, the MCP call check, the connection-setting refusal, the video fixes, the privacy
-    # invariants and the client error text install themselves on every start; record that sitecustomize asks,
+    # invariants, the local token counts and the client error text install themselves on every start; record that sitecustomize asks,
     # without hooking this process (their own tests cover what they install).
     installs = []
     for name in (
@@ -490,6 +492,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_videos",
         "kubetee_chutes_image",
         "kubetee_privacy",
+        "kubetee_token_count",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ):
@@ -520,6 +523,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_videos",
         "kubetee_chutes_image",
         "kubetee_privacy",
+        "kubetee_token_count",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ]

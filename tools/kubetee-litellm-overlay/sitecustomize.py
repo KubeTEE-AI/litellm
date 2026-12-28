@@ -130,6 +130,12 @@ import kubetee_privacy  # noqa: E402
 
 kubetee_privacy.install_on_import()
 
+# Always on: token counts are computed on the gateway, for every row and on
+# every count route (kubetee_token_count). kubetee-entrypoint.sh asserts it.
+import kubetee_token_count  # noqa: E402
+
+kubetee_token_count.install_on_import()
+
 # Always on: errors returned to clients on inference routes keep the field and
 # the reason but lose backend internals (paths, tracebacks, engine and provider
 # names, internal rows, fallback narration), and every response loses the
