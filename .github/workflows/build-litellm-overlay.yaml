@@ -419,6 +419,7 @@ jobs:
           kubetee_skill_scanner_trust.py
           kubetee_stream_evidence.py
           kubetee_tdx_quote.py
+          kubetee_token_count.py
           kubetee_videos.py
           redpill_tee.py
           sitecustomize.py'
@@ -450,6 +451,10 @@ jobs:
           grep -q 'COPY.*kubetee_mcp_decision_guard' Dockerfile
           grep -q '^kubetee_mcp_decision_guard.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_mcp_decision_guard.assert_installed()' kubetee-entrypoint.sh
+          # Token counts are computed on the gateway: copied, installed and asserted.
+          grep -q 'COPY.*kubetee_token_count' Dockerfile
+          grep -q '^kubetee_token_count.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_token_count.assert_installed()' kubetee-entrypoint.sh
           # The opt-in east-west scanner lane is copied, installed and asserted.
           # The Skills Hub download gate is always on: copied, installed, asserted.
           grep -q 'COPY.*kubetee_skill_download_gate' Dockerfile
@@ -683,6 +688,9 @@ jobs:
           # sitecustomize (imported above) lets the decision model check MCP tool calls.
           import kubetee_mcp_decision_guard
           kubetee_mcp_decision_guard.assert_installed()
+          # sitecustomize (imported above) computes token counts on the gateway.
+          import kubetee_token_count
+          kubetee_token_count.assert_installed()
           # sitecustomize (imported above) patches the video create path.
           import kubetee_videos
           kubetee_videos.assert_installed()
