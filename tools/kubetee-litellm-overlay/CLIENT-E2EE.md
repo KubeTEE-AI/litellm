@@ -11,7 +11,7 @@ connection ends inside the gateway's TEE, on a key that the attestation binds.
 This format is for an application that stands between its users and the
 gateway: a server of its own that holds the API key and relays requests. That
 server can read everything it relays. With `kubetee-e2ee/1` the user's client
-(a browser, for example) encrypts the chat request to a key that exists only
+(a browser, for example) encrypts the request to a key that exists only
 inside the gateway's TEE, and gets the answer encrypted back. The application in
 the middle relays ciphertext and adds its API key.
 
@@ -27,7 +27,7 @@ nothing in this document says anything about what the model provider can read.
 
 | | |
 |---|---|
-| Route | `POST /v1/chat/completions`, non-streaming and streaming |
+| Routes | seven JSON `POST` routes, non-streaming and streaming (see Routes) |
 | Opt-in | `Content-Type: application/kubetee-e2ee+json` on the request |
 | Gateway key | one X25519 key per gateway instance, made inside the guest at container start, listed in that instance's attestation |
 | Key wrap | HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256) `0x0020`, HKDF-SHA256 `0x0001`, AES-256-GCM `0x0002` |
@@ -42,6 +42,143 @@ Notation: `||` is concatenation. `b64url` is base64url without padding
 (RFC 4648 section 5); the gateway refuses padding and the standard alphabet.
 `hex` is lower case. `HKDF(ikm, salt, info, L)` is HKDF-SHA256 extract then
 expand (RFC 5869). Text constants are ASCII without a terminator.
+
+## Routes
+
+| Route | Streams | Which model answered, in the meta record | Signed proof (`X-KubeTEE-Proof`) |
+|---|---|---|---|
+| `POST /v1/chat/completions` | yes | group and row | over the answer; on a stream, over the request |
+| `POST /v1/responses` | yes, named events | group and row | none for the route itself; where the answer carries a model provider's own evidence, over `input` and `model` of the request |
+| `POST /v1/messages` | yes, named events | group and row | as chat completions |
+| `POST /v1/embeddings` | no | group and row | as `/v1/responses` |
+| `POST /v1/decisions` | no | group and row | over the answers to the questions |
+| `POST /v1/systemone` | no | group and row | over the answers to the questions |
+| `POST /v1/images/generations` | yes, named events | row only | none |
+
+"Group and row" are `x-litellm-model-group` and `x-litellm-model-id`. The wire
+format is the same on every route; only the path in the associated data
+differs. The body is what the route takes in a plain call, and the answer, its
+events and its error form (`/v1/messages` has Anthropic's) are the plain ones,
+encrypted.
+
+- **One name for each route: the one in the table.** The path is part of what
+  the client encrypts. The gateway also serves most of them under other names
+  (`/chat/completions`, `/responses`, `/openai/v1/responses`,
+  `/openai/deployments/<model>/embeddings`, and so on), for plain requests
+  only: an encrypted request there is answered
+  `415 kubetee_e2ee_unsupported_route`. A client library whose base address
+  has no `/v1` needs it for encrypted requests.
+- **A document is for one route.** Sent to another route in the table, it does
+  not open (`kubetee_e2ee_decrypt_failed`).
+
+### What a client can check on each route
+
+On every route, an answer that opens as described under Response came from the
+gateway instance whose key the client verified, for exactly this request on
+this route, unaltered and complete. That does not depend on the proof. Beyond
+that:
+
+- **Which model.** The client compares the model group in the meta record with
+  the model it asked for. `/v1/images/generations` names no group, encrypted or
+  plain: there the client has the row id only, which it can compare with the
+  row id of earlier answers but not with a model name. An error may name
+  neither.
+- **The proof** adds a statement signed with the gateway's key that a client
+  can keep and show to someone else, and that names the backend. Chat
+  completions, Messages and the two decision routes have one over the answer,
+  or over the request when the answer is a stream. (`X-KubeTEE-Proof: 1` puts
+  a digest of the request in it as well; a nonce in that header takes its
+  place.) Embeddings and Responses have one only where the answer carries a
+  model provider's evidence, and it covers `input` and `model` of the request,
+  not the answer. In every other case the
+  meta record has `x-kubetee-proof-error` in place of a proof, and the client
+  has the encryption alone to go by.
+- **Nowhere** does the encryption say what the model provider did with the
+  request.
+
+### Responses: only answers that are not kept
+
+A provider of the Responses API keeps each answer unless the request says
+`"store": false`. `GET /v1/responses/<id>` then gives the kept answer, and
+`GET /v1/responses/<id>/input_items` the request, **in clear**, to the API key
+that made it. In the case this format is for, that key belongs to the
+application in the middle, which also finds the id in the usage records of its
+key. It could read everything it relayed.
+
+An encrypted request to `/v1/responses` must therefore be a JSON object with
+`"store": false`, and without `"background": true` (an answer made in the
+background is one that is fetched later). It must not have the members
+`extra_body`, `kwargs` or `additional_drop_params` either, whatever is in them:
+the gateway applies them after the others, so they can undo `"store": false`.
+They are not part of the Responses API. Any other request is answered with HTTP 400
+and nothing is sent to a model. This is an ordinary **encrypted** answer, not a
+refusal of the encryption layer: the client can trust it, and finds in it
+
+```json
+{"error": {"message": "...", "type": "invalid_request_error", "param": "store", "code": "kubetee_e2ee_store"}}
+```
+
+The gateway does not add the member itself: it never changes what the client
+encrypted. An answer that is not kept cannot be continued with
+`previous_response_id`; the client sends the earlier items again in `input`.
+Reading, deleting and cancelling a response (`GET`, `DELETE`,
+`POST .../cancel`) have no encrypted form.
+
+### Messages
+
+- The gateway may answer `/v1/messages` through a provider's Responses API,
+  and the provider may then keep the answer, as for a plain request. The API
+  key cannot read it back: the gateway refuses the id (403). A client that
+  wants nothing kept adds `"store": false` to the body here too; the gateway
+  passes it on where the provider's API has it.
+- Anthropic's clients can send the API key in `x-api-key`, which works here.
+  Some of their calls add `?beta=true` to the URL: an encrypted request has no
+  query string, and the `anthropic-beta` header does the same. That header is
+  in clear, so the application in the middle can see it, set it and remove it.
+
+### Images
+
+- Ask for `"response_format": "b64_json"` where the model takes it. An answer
+  with a `url` is encrypted too, but the image behind the URL is fetched from
+  elsewhere, outside this encryption.
+- The cost of an image in the clear headers tells the application in the
+  middle about how many were made, or in what size and quality, where the price
+  depends on that.
+
+### What is not covered, and what it would need
+
+**Image edits and other uploads** (`/v1/images/edits`, audio transcription,
+files). These routes take `multipart/form-data`: several parts, some of them
+binary, each with a name, a file name and a type. This format carries one JSON
+body, in a document of at most 16 MiB that is opened before the API key is
+checked. A later version would need an encrypted form of a multipart body (at
+the least the inner content type, bound into the ciphertext), and a way to take
+large files that does not hold and open them whole for callers without a key:
+a sequence of request records, as answers have, or a check of the key first.
+
+**Video** (`/v1/videos`). A video is made by one request, asked about with
+several `GET` requests and downloaded, as a large file, with another. A `GET`
+has no body, so it has nothing to carry the content key in, and the status and the finished file would go through the application in the
+middle in clear. A later version would need an encrypted form for a request
+without a body (the document in a `POST` that names the inner method and path,
+for example), and a download in records that never holds the whole file. When
+this was written the one public video model of the gateway also ran outside a
+TEE, so the gain would have been small.
+
+**MCP** (`/mcp` and the servers' own paths). MCP is a session and not a
+request: the client opens it with one call, gets a session id in a header,
+keeps a stream open on a `GET`, and the server can send requests of its own.
+The tools it calls are other services, which get their arguments in clear. A
+later version would need a content key that lasts for a session, with record
+numbers in both directions and protection against replay inside it, an
+encrypted form of the `GET` stream, and the session id among the authenticated
+data.
+
+**Other routes** (`/v1/completions`, `/v1/rerank`, `/v1/audio/speech`,
+`/v1/messages/count_tokens`, `/v1/responses/compact`, the Responses
+WebSocket). The JSON routes among them would fit the format; each needs its own
+check of what it keeps, what its headers say and how it fails before it is
+added.
 
 ## Gateway keys
 
@@ -248,10 +385,10 @@ a JSON parser the remaining kilobytes only. A document of megabytes that is
 not the format is refused after one pass over its bytes.
 
 The document is at most 16 MiB (16,777,216 bytes), which carries about 12 MiB
-of chat JSON. The plain route has no fixed limit of this kind; this one exists
+of JSON. The plain route has no fixed limit of this kind; this one exists
 because a document is parsed and opened before the API key is checked, and
-anyone can encrypt to a public key. A chat request that does not fit (very
-large inline images or files) cannot be sent encrypted in this version.
+anyone can encrypt to a public key. A request that does not fit (very large
+inline images or files, very long lists of texts to embed) cannot be sent encrypted in this version.
 
 Send the document as it is, without `Content-Encoding`. What happens with one:
 the gateway's HTTP layer, in front of this layer, undoes the encodings it
@@ -262,15 +399,16 @@ document, and that HTTP layer has limits of its own on decoded size and
 compression ratio, which it answers with a plain 413. Any other encoding, or
 more than one, reaches this layer and is refused (`kubetee_e2ee_malformed`).
 
-**The URL has no query string.** On this route a query can name the model, so
-the gateway refuses an encrypted request that has one
+**The URL has no query string.** On some of these routes a query can name the
+model, so the gateway refuses an encrypted request that has one
 (`kubetee_e2ee_malformed`): nothing outside the ciphertext changes what the
 request asks for. The model is read from the encrypted body.
 
 To build it, the client:
 
-1. Makes the plaintext `P`: the chat request as JSON in UTF-8, exactly what it
-   would send in a plain call (`model`, `messages`, `stream`, tools, and so on).
+1. Makes the plaintext `P`: the request as JSON in UTF-8, exactly what it
+   would send in a plain call of this route (`model`, `messages` or `input`,
+   `stream`, tools, and so on).
 2. Makes a content key `K`: 32 new random bytes. **A new `K` for every request
    document**, a second attempt included. `K` is never sent in clear and never
    reused, because the request key and nonce below depend on `K` alone.
@@ -284,7 +422,9 @@ To build it, the client:
 5. Pads `P` (see Padding) and encrypts:
    `ct = AES-256-GCM(request_key, nonce = request_iv, aad = A, pad(P))`, tag
    appended, with
-   `A = "kubetee-e2ee/1\nrequest\nPOST\n/v1/chat/completions\n" || ts`.
+   `A = "kubetee-e2ee/1\nrequest\nPOST\n" || path || "\n" || ts`, where `path`
+   is the path of the route as in the table under Routes, for example
+   `/v1/chat/completions`.
 
 The method, the path and the time are bound into the ciphertext: a request
 cannot be moved to another route, and its time cannot be changed.
@@ -298,7 +438,8 @@ It decrypts, and hands the application behind it a plain request: body `P`,
 `Content-Type: application/json`, the matching `Content-Length`, and every
 other request header as sent, except `Accept-Encoding` and the
 `X-KubeTEE-E2EE*` headers, which are removed. From there on nothing differs
-from a plain call.
+from a plain call. (On `/v1/responses` it looks at `store` and `background`
+first; see Routes.)
 
 ## Response
 
@@ -330,7 +471,8 @@ Record 0 is the **meta** record, never final. Its content is JSON:
 `status` is the HTTP status, `content_type` the content type of the decrypted
 body, `headers` the response headers that are not sent in clear (see What stays
 in clear; names in lower case) together with a copy of `x-litellm-model-group`
-and `x-litellm-model-id`, which are also sent in clear, and `kid` the key id of
+and `x-litellm-model-id` (where the plain answer has them), which are also sent
+in clear, and `kid` the key id of
 the instance that opened the request. The client takes these from the meta
 record, not from the HTTP response, and refuses an answer whose `kid` is not
 one of the keys it wrapped this request to.
@@ -367,7 +509,10 @@ X-KubeTEE-E2EE: kubetee-e2ee/1
 {"v":"kubetee-e2ee/1","kid":"<key id>","salt":"<b64url>","meta":"<b64url record 0>","data":"<b64url record 1>"}
 ```
 
-Record 1 holds the whole body and is final.
+Record 1 holds the whole body and is final. There is no limit on its size: an
+answer with images or many embeddings is several megabytes, and a third larger
+encrypted than plain. The gateway sends a large document in pieces, which a
+client that reads the body to its end does not notice.
 
 ### Streaming
 
@@ -387,11 +532,13 @@ data: {"t":"end","d":"<b64url final record>"}
 
 The first event is `start`. Each `data` event is the next record. The `end`
 event is the final record; its content is empty. The contents of the records
-after the meta record, concatenated, are the bytes of the plain event stream
-(`data: {...}\n\n` chunks and `data: [DONE]\n\n`), which the client then reads
-as it reads a plain stream. A record boundary is not an event boundary of the
-inner stream: the client decrypts each record as it arrives and feeds the bytes
-to its stream reader.
+after the meta record, concatenated, are the bytes of the plain event stream of
+the route, which the client then reads as it reads a plain stream: `data: {...}`
+chunks and `data: [DONE]` on chat completions, named events (`event:` and
+`data:` lines) on Responses, Messages and images. A record boundary is not an
+event boundary of the inner stream: the client decrypts each record as it
+arrives and feeds the bytes to its stream reader. A large inner event, such as
+one with an image, comes in several records.
 
 ### What a client must check on a response
 
@@ -406,7 +553,8 @@ to its stream reader.
   the body is not that: it keeps the name the request used even when a
   setting of the API key sent that name to another model (see What stays in
   clear). The same two headers in clear are for the application in the middle
-  and are not authenticated.
+  and are not authenticated. `/v1/images/generations` has the row id only (see
+  Routes).
 - Anything that is not an encrypted answer that opens is **not authenticated**:
   a refusal of the encryption layer (below), or an error from in front of it (a
   load balancer, a size limit, an unexpected failure answered as a plain 500).
@@ -434,7 +582,7 @@ the number of stream events, or their timing.
 |---|---|
 | Method and path | the route decides what the gateway does; both are bound into the ciphertext |
 | `Authorization` | the application in the middle adds it; the gateway authenticates and bills on it. The API key it names has settings of its own, kept in the gateway and applied as for a plain call: the models the key may call, its budget, guardrails attached to the key or its team, and **model aliases of the key or its team, which send the model name in the request to another model**. Whoever manages that key decides them. The client sees which model group answered in the meta record |
-| Other request headers | they are not part of the chat request; a client must not put secrets in them. The application in the middle can set them, and some change how the gateway handles the call (tags that choose among the instances of the named model, retries, timeouts, a team or an agent id that a call is attributed to). None of them changes the model or the content |
+| Other request headers | they are not part of the request document; a client must not put secrets in them. The application in the middle can set them, and some change how the gateway handles the call (tags that choose among the instances of the named model, retries, timeouts, a team or an agent id that a call is attributed to). None of them changes the model or the content. `anthropic-beta` on `/v1/messages` is passed on to models of Anthropic, where it turns features on |
 | The four members of the request document (version, time, key ids, sizes) | needed to choose the key and to refuse old requests |
 | HTTP status | the application in the middle needs it to relay and retry; the client reads the status in the meta record |
 | Response headers for routing and billing: `x-litellm-call-id`, `x-litellm-model-group`, `x-litellm-model-id`, `x-litellm-version`, `x-litellm-response-cost*`, `x-litellm-key-*`, `x-litellm-attempted-*`, the three `x-litellm-*-duration-ms`, `x-ratelimit-*`, `retry-after` | the application in the middle bills its users and retries with them. This list is closed: a response header that is not on it is encrypted |
@@ -455,9 +603,10 @@ cost shows. The application needs both to bill.
 
 A client asks for the proof as on a plain call, with the `X-KubeTEE-Proof`
 request header. The gateway computes it after decryption, on the plaintext:
-its request digest covers the chat request `P` and its response digest the
+its request digest covers the request `P` and its response digest the
 plaintext answer, **exactly as for a plain call**, and it is signed the same
-way. The proof headers come back inside the meta record (`headers`), and a
+way. Which routes have a proof, and over what, is in the table under Routes.
+The proof headers come back inside the meta record (`headers`), and a
 proof event of a stream is inside the encrypted stream. The proof says nothing
 about the encrypted form.
 
@@ -552,7 +701,12 @@ The limits, stated plainly:
   reading it. A document that is the format and carries a wrapped key for
   the instance costs what decoding and decrypting its ciphertext costs, with
   or without a valid API key: some tens of milliseconds of one processor at
-  16 MiB.
+  16 MiB. The gateway then parses the JSON that was in it, also before the key
+  is checked, exactly as it parses a plain request. The rule on `store` for
+  `/v1/responses` (see Routes) reads the result of that parse and adds none of
+  its own. JSON made to be slow is what costs most here: 11 MiB of empty
+  objects or lists with a wrong key took 0.2 to 0.5 seconds to refuse in a
+  test, plain or encrypted.
 - A document of 256 KiB or more is opened in a worker thread, one at a time
   per gateway process, and eight more wait with their bodies in memory (nine
   documents of at most 16 MiB each). The next one is answered
@@ -562,8 +716,13 @@ The limits, stated plainly:
   way between steps of a few milliseconds at most. While a large document is
   opened, other requests on that process are therefore delayed by some
   milliseconds at a time, as behind any thread that computes. A document
-  under 256 KiB, which is every chat request without large inline files, is
-  opened in place in well under a millisecond.
+  under 256 KiB, which is every request without large inline files or long
+  lists of texts, is opened in place in well under a millisecond.
+- An answer is encrypted on the event loop. At 16 MiB that is about 3
+  milliseconds in one step for the cipher; the encoding, which costs more, is
+  done in pieces of 768 KiB of about a millisecond each, with a turn for other
+  requests between them. An answer that is not a stream is held whole in
+  memory while it is encrypted and sent.
 - The limit of nine is on documents that are being opened or wait for it.
   Bodies that are still arriving are not counted, here as for a plain request:
   each is at most 16 MiB, and is held in pieces of 64 KiB or more however
@@ -578,6 +737,9 @@ The limits, stated plainly:
   traffic of an earlier container.
 
 ## Test vector
+
+The vector is for `/v1/chat/completions`. On another route only the path in the
+request associated data differs.
 
 `tests/test_litellm/tools/kubetee-litellm-overlay/fixtures/client_e2ee/vector.json`
 holds the complete vector, a stream included; the tests rebuild it, open it

@@ -59,6 +59,9 @@ FILTER = "outside-content-filter"
 GUARDED = "outside/guarded"
 PLAIN = "outside/plain"
 DOWN = "inside/down"
+DECIDES = "outside/decides"
+DECIDES_DOWN = "inside/decides-down"
+CLAUDE = "outside/claude"
 TEXT = "a lighthouse at dusk, plan 4711"
 
 BACKEND = Backend()
@@ -93,7 +96,8 @@ USAGE = Usage()
 
 @pytest.fixture
 def proxy(monkeypatch):
-    BACKEND.calls.clear()
+    for recorded in (BACKEND.calls, BACKEND.headers, BACKEND.stored, BACKEND.instead):
+        recorded.clear()
     USAGE.calls.clear()
     handler = guardrail_registry.InMemoryGuardrailHandler()
     usage = USAGE
@@ -122,6 +126,17 @@ def proxy(monkeypatch):
                 BACKEND.row(GUARDED, "row-guarded", tags=["origin=saygm"], guardrails=[FILTER], input_cost_per_token=0.001),
                 BACKEND.row(PLAIN, "row-plain", tags=["origin=saygm"], input_cost_per_token=0.002),
                 BACKEND.row(DOWN, "row-down", tags=["origin=saygm"], prefix="down"),
+                # Rows of the decision routes, and one of a provider that speaks the Messages API itself.
+                *(
+                    BACKEND.row(
+                        group, row, tags=["origin=saygm"], mode="decisions", model="eu_jev/backend",
+                        api_base=f"{BACKEND.url}/{prefix}", input_cost_per_token=0.003,
+                    )
+                    for group, row, prefix in ((DECIDES, "row-decides", "ok"), (DECIDES_DOWN, "row-decides-down", "down"))
+                ),
+                BACKEND.row(
+                    CLAUDE, "row-claude", tags=["origin=saygm"], model="anthropic/claude", api_base=f"{BACKEND.url}/ok"
+                ),
             ],
             num_retries=0,
         ),
@@ -137,22 +152,30 @@ def _auth(key: str | None) -> dict[str, str]:
     return {} if key is None else {"Authorization": f"Bearer {key}"}
 
 
-async def _send(content: bytes, headers: dict[str, str]) -> httpx.Response:
+async def _send(content: bytes, headers: dict[str, str], *, path: str = s.PATH) -> httpx.Response:
     transport = httpx.ASGITransport(app=proxy_server.app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
-        return await client.post(s.PATH, content=content, headers=headers)
+        return await client.post(path, content=content, headers=headers)
 
 
-async def _plain(payload: Any, *, key: str | None = MASTER_KEY, **headers: str) -> httpx.Response:
-    return await _send(json.dumps(payload).encode(), {**_auth(key), "Content-Type": "application/json", **headers})
-
-
-async def _encrypted(payload: Any, *, key: str | None = MASTER_KEY, **headers: str) -> s.Opened:
-    pod = gateway.pod_key()
-    document, content_key = s.seal_request(
-        json.dumps(payload).encode(), {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(time.time()))
+async def _plain(payload: Any, *, key: str | None = MASTER_KEY, path: str = s.PATH, **headers: str) -> httpx.Response:
+    return await _send(
+        payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
+        {**_auth(key), "Content-Type": "application/json", **headers},
+        path=path,
     )
-    response = await _send(document, {**_auth(key), "Content-Type": s.CONTENT_TYPE, **headers})
+
+
+def _sealed(payload: Any, *, path: str = s.PATH) -> tuple[bytes, bytes]:
+    """``(request document, content key)`` for this process's key."""
+    pod = gateway.pod_key()
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return s.seal_request(body, {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(time.time())), path=path)
+
+
+async def _encrypted(payload: Any, *, key: str | None = MASTER_KEY, path: str = s.PATH, **headers: str) -> s.Opened:
+    document, content_key = _sealed(payload, path=path)
+    response = await _send(document, {**_auth(key), "Content-Type": s.CONTENT_TYPE, **headers}, path=path)
     # Nothing of the request or of the answer is readable on the wire.
     for readable in (b"lighthouse", b"4711", b"hello", b"error", SECRET.encode(), MASKED.encode(), b"outside/"):
         assert readable not in response.content, readable
@@ -160,7 +183,8 @@ async def _encrypted(payload: Any, *, key: str | None = MASTER_KEY, **headers: s
     return s.open_http_response(response, content_key)
 
 
-_VOLATILE = re.compile(rb'"(request_id|created)":\s*("[0-9a-f-]+"|[0-9]+)')
+# Members that differ, and the ids the gateway makes itself: of a streamed message, and of a response for one key.
+_VOLATILE = re.compile(rb'"(request_id|created)":\s*("[0-9a-f-]+"|[0-9]+)|(?<=")msg_[0-9a-f-]{36}(?=")|(?<=")resp_[^"]+(?=")')
 
 
 def _stable(body: bytes) -> bytes:
@@ -181,17 +205,19 @@ BILLING = (
 )
 
 
-async def _both(usage: Usage, payload: Any, *, key: str | None = MASTER_KEY) -> tuple[httpx.Response, s.Opened]:
+async def _both(
+    usage: Usage, payload: Any, *, key: str | None = MASTER_KEY, path: str = s.PATH, **headers: str
+) -> tuple[httpx.Response, s.Opened]:
     """One call plain and once more encrypted; asserts that the two were handled alike."""
     BACKEND.calls.clear()
     usage.calls.clear()
-    plain = await _plain(payload, key=key)
+    plain = await _plain(payload, key=key, path=path, **headers)
     await _settled(usage, plain.status_code)
     plain_backend, plain_usage = list(BACKEND.calls), list(usage.calls)
 
     BACKEND.calls.clear()
     usage.calls.clear()
-    opened = await _encrypted(payload, key=key)
+    opened = await _encrypted(payload, key=key, path=path, **headers)
     await _settled(usage, opened.status)
 
     assert opened.http_status == opened.status == plain.status_code
@@ -204,13 +230,13 @@ async def _both(usage: Usage, payload: Any, *, key: str | None = MASTER_KEY) -> 
     return plain, opened
 
 
-async def _settled(usage: Usage, status: int) -> None:
+async def _settled(usage: Usage, status: int, calls: int = 1) -> None:
     """The accounting callback runs after the answer is sent: wait for it."""
     if status != 200:
         await asyncio.sleep(0.2)
         return
     for _ in range(200):
-        if usage.calls:
+        if len(usage.calls) >= calls:
             return
         await asyncio.sleep(0.05)
     raise AssertionError("the gateway accounted nothing for an answered call")
@@ -357,16 +383,14 @@ async def test_a_query_string_cannot_change_the_model_of_an_encrypted_request(pr
 
 @on_module_loop
 async def test_other_routes_refuse_the_content_type_and_plain_requests_on_them_are_untouched(proxy):
-    pod = gateway.pod_key()
-    document, _ = s.seal_request(b"{}", {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(time.time())))
-    transport = httpx.ASGITransport(app=proxy_server.app, raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
-        for path in ("/v1/embeddings", "/v1/responses", "/chat/completions", "/key/generate"):
-            refused = await client.post(path, content=document, headers={**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE})
-            assert refused.status_code == 415 and refused.json()["error"]["code"] == gateway.CODE_ROUTE, path
-    embeddings = await call("POST", "/v1/embeddings", json={"model": PLAIN, "input": "a lighthouse"})
-    assert embeddings.status_code == 200 and "x-kubetee-e2ee" not in embeddings.headers
-    assert BACKEND.calls[-1][1].endswith("/embeddings")
+    for path in ("/v1/completions", "/v1/rerank", "/v1/images/edits", "/v1/videos", "/v1/messages/count_tokens", "/key/generate"):
+        document, _ = _sealed({"model": PLAIN}, path=path)
+        refused = await _send(document, {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE}, path=path)
+        assert refused.status_code == 415 and refused.json()["error"]["code"] == gateway.CODE_ROUTE, path
+    assert BACKEND.calls == []
+    completion = await call("POST", "/v1/completions", json={"model": PLAIN, "prompt": "a lighthouse"})
+    assert completion.status_code == 200 and "x-kubetee-e2ee" not in completion.headers
+    assert BACKEND.calls[-1][1].endswith("/completions")
 
 
 @on_module_loop
@@ -392,6 +416,7 @@ BUDGET_KEY = "sk-e2ee-test-over-budget"
 ALLOW_KEY = "sk-e2ee-test-one-model"
 ALIAS_KEY = "sk-e2ee-test-alias"
 TEAM_ALIAS_KEY = "sk-e2ee-test-team-alias"
+USER_KEY = "sk-e2ee-test-ordinary-user"
 
 
 class _NoDatabase:
@@ -406,9 +431,9 @@ class _NoDatabase:
 
 @pytest.fixture
 async def keys(proxy, monkeypatch):
-    """Four virtual keys, where the proxy keeps the keys it has read: one over its budget, one allowed a single
-    model, one with a model alias, one whose team has a model alias. The budget refusal has the status both
-    gateways configure."""
+    """Virtual keys, where the proxy keeps the keys it has read: one over its budget, one allowed a single
+    model, one with a model alias, one whose team has a model alias, one of an ordinary user. The budget refusal
+    has the status both gateways configure."""
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import hash_token
     from litellm.redis.stores.auth_cache import AuthObject
@@ -421,6 +446,7 @@ async def keys(proxy, monkeypatch):
         ALIAS_KEY: {"aliases": {PLAIN: GUARDED}},
         # Where the proxy's key lookup puts the aliases of the key's team.
         TEAM_ALIAS_KEY: {"team_model_aliases": {PLAIN: GUARDED}},
+        USER_KEY: {"user_id": "user-1"},
     }.items():
         token = hash_token(key)
         await proxy_server.user_api_key_cache.async_set_cache(
@@ -662,3 +688,426 @@ async def test_a_miss_carries_the_attestation_the_real_attestation_code_makes(pr
     with pytest.raises(s.ClientRefusal):
         s.verify_envelope(envelope, s.random_nonce(), root.public, ka._TLS_DOMAIN)
     assert BACKEND.calls == []
+
+
+# --- the other routes -------------------------------------------------------------------------------------------------
+
+RESPONSES, MESSAGES, EMBEDDINGS = "/v1/responses", "/v1/messages", "/v1/embeddings"
+DECISIONS, SYSTEMONE, IMAGES = "/v1/decisions", "/v1/systemone", "/v1/images/generations"
+
+
+def _ask(path: str, text: str = TEXT, model: str | None = None, **more: Any) -> dict[str, Any]:
+    """A request of the route that carries ``text``."""
+    question = {"instructions": "Is it dark?"}
+    body = {
+        RESPONSES: {"input": text, "store": False},
+        MESSAGES: {"max_tokens": 64, "messages": [{"role": "user", "content": text}]},
+        EMBEDDINGS: {"input": text},
+        DECISIONS: {"input": text, "questions": [{"type": "predicate", "name": "dark", **question}]},
+        SYSTEMONE: {"state": text, "questions": {"dark": {"type": "noul", **question}}},
+        IMAGES: {"prompt": text},
+    }[path]
+    return {"model": model or (DECIDES if path in (DECISIONS, SYSTEMONE) else PLAIN), **body, **more}
+
+
+# What only the answer of the route holds.
+ANSWERS = {
+    RESPONSES: b'"text":"hello"',
+    MESSAGES: b'"text":"hello"',
+    EMBEDDINGS: b'"embedding":[0.1]',
+    DECISIONS: b'"name":"dark"',
+    SYSTEMONE: b'"dark":{"type":"noul"',
+    IMAGES: b'"b64_json":"aGk="',
+}
+on_each_route = pytest.mark.parametrize("path", list(ANSWERS))
+
+
+@on_module_loop
+@on_each_route
+async def test_an_answer_of_each_route_is_the_plain_answer_and_is_accounted_the_same(proxy, path):
+    plain, opened = await _both(proxy, _ask(path), path=path)
+    assert plain.status_code == 200 and opened.content_type == "application/json", plain.text
+    assert ANSWERS[path] in opened.body
+    assert len(BACKEND.calls) == 1 and TEXT.encode() in BACKEND.calls[0][2]
+    assert len(proxy.calls) == 1 and proxy.calls[0]["model_group"] == _ask(path)["model"]
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    ("path", "model", "events"),
+    [
+        (RESPONSES, PLAIN, ["response.created", "response.output_text.delta", "response.completed"]),
+        (MESSAGES, PLAIN, ["message_start", "content_block_delta", "message_stop"]),
+        (MESSAGES, CLAUDE, ["message_start", "content_block_delta", "message_stop"]),
+        (IMAGES, PLAIN, ["image_generation.partial_image", "image_generation.completed"]),
+    ],
+    ids=["responses", "messages", "messages of an Anthropic row", "images"],
+)
+async def test_a_stream_of_each_route_keeps_its_named_events(proxy, path, model, events):
+    plain, opened = await _both(proxy, _ask(path, model=model, stream=True), path=path)
+    assert plain.status_code == 200 and opened.content_type.startswith("text/event-stream"), plain.text
+    names = [line[len(b"event: ") :].decode() for line in opened.body.split(b"\n") if line.startswith(b"event: ")]
+    assert [name for name in names if name in events] == events
+    assert len(proxy.calls) == 1 and proxy.calls[0]["model_group"] == model
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    ("path", "case"),
+    [
+        (path, case)
+        for path in ANSWERS
+        for case in ("the provider fails", "an unknown model", "not an object", "a wrong key", "no key")
+        # A Responses request that is not an object does not say "store": false: the layer answers it itself.
+        if (path, case) != (RESPONSES, "not an object")
+    ],
+)
+async def test_an_error_of_each_route_is_the_plain_error_of_that_route_encrypted(proxy, path, case):
+    down = DECIDES_DOWN if path in (DECISIONS, SYSTEMONE) else DOWN
+    payload = {"the provider fails": _ask(path, model=down), "an unknown model": _ask(path, model="no/such-model")}.get(case, _ask(path))
+    if case == "not an object":
+        payload = ["not", "an", "object"]
+    key = {"a wrong key": "sk-not-a-key", "no key": None}.get(case, MASTER_KEY)
+    BACKEND.calls.clear()
+    plain, opened = await _both(proxy, payload, key=key, path=path)
+    expected = {"the provider fails": 500, "a wrong key": 401, "no key": 401}.get(case, 400)
+    assert plain.status_code == expected, plain.text
+    document = json.loads(opened.body)
+    assert document["error"]["message"]
+    if path == MESSAGES and case == "the provider fails":
+        assert document["type"] == "error" and document["error"]["type"] == "api_error"  # Anthropic's form
+    assert proxy.calls == [] and bool(BACKEND.calls) is (case == "the provider fails")
+
+
+@on_module_loop
+@on_each_route
+async def test_the_encrypted_part_of_each_route_says_which_row_answered(proxy, path):
+    plain, opened = await _both(proxy, _ask(path), path=path)
+    row = "row-decides" if path in (DECISIONS, SYSTEMONE) else "row-plain"
+    assert opened.sealed_headers["x-litellm-model-id"] == plain.headers["x-litellm-model-id"] == row
+    # The image route names no model group, plain or encrypted: there the client can read the row only.
+    group = None if path == IMAGES else _ask(path)["model"]
+    assert opened.sealed_headers.get("x-litellm-model-group") == plain.headers.get("x-litellm-model-group") == group
+
+
+@on_module_loop
+@on_each_route
+async def test_only_routing_and_billing_headers_of_each_route_are_in_clear(proxy, path, monkeypatch):
+    """Everything else the plain answer has in headers is inside, on every route. A proof header is a digest of the
+    text: in clear it would let the application in the middle test a guess."""
+
+    class Proof(CustomLogger):
+        async def async_post_call_response_headers_hook(self, *arguments: Any, **named: Any) -> dict[str, str]:
+            return {"X-KubeTEE-Proof": "sha256-of-the-text", "X-Of-A-Later-Release": "1"}
+
+    monkeypatch.setattr(litellm, "callbacks", [proxy, Proof()])
+    plain, opened = await _both(proxy, _ask(path), path=path)
+    assert plain.status_code == 200 and plain.headers["x-kubetee-proof"] == "sha256-of-the-text"
+    # What the proxy puts on every answer, whatever it is about: the ones on an answer that has no content.
+    refused = await _send(b"{}", {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE}, path="/v1/rerank")
+
+    everywhere = {name for name, value in refused.headers.items() if opened.clear_headers.get(name) == value}
+
+    def listed(name: str) -> bool:
+        return name.encode() in gateway.CLEAR_HEADERS or name.encode().startswith(gateway.CLEAR_HEADER_PREFIXES)
+
+    framing = {"content-type", "content-length", "x-kubetee-e2ee", "x-kubetee-e2ee-key-id"}
+    assert [name for name in set(opened.clear_headers) - framing - everywhere if not listed(name)] == []
+    copies = {name.decode() for name in gateway.SEALED_COPIES}
+    inside = {name for name in plain.headers if not listed(name) or name in copies} - framing - everywhere
+    assert {"x-kubetee-proof", "x-of-a-later-release", "x-litellm-model-id"} <= inside <= set(opened.sealed_headers)
+
+
+@on_module_loop
+@pytest.mark.parametrize("path", [RESPONSES, MESSAGES, EMBEDDINGS])
+async def test_the_content_filter_of_a_row_works_on_each_route_as_for_a_plain_request(proxy, path):
+    """On the routes where LiteLLM runs it at all (``test_kubetee_content_filter.py`` lists the others)."""
+    plain, opened = await _both(proxy, _ask(path, f"use {SECRET} now", GUARDED), path=path)
+    assert plain.status_code == 400 and BACKEND.calls == []
+    assert b"aws_access_key" in opened.body and SECRET.encode() not in opened.body
+    plain, _ = await _both(proxy, _ask(path, f"the {MASKED} lighthouse", GUARDED), path=path)
+    assert plain.status_code == 200 and MASKED.encode() not in BACKEND.calls[0][2] and b"lighthouse" in BACKEND.calls[0][2]
+
+
+@on_module_loop
+@on_each_route
+async def test_a_key_over_its_budget_is_refused_on_each_route_as_for_a_plain_request(keys, path):
+    plain, opened = await _both(keys, _ask(path), key=BUDGET_KEY, path=path)
+    assert plain.status_code == 402 and "Budget has been exceeded" in json.loads(opened.body)["error"]["message"]
+    assert BACKEND.calls == [] and keys.calls == []
+
+
+@on_module_loop
+@pytest.mark.parametrize("path", [RESPONSES, MESSAGES, EMBEDDINGS, IMAGES])
+async def test_a_model_alias_on_the_key_shows_in_the_encrypted_part_of_each_route(keys, path):
+    _, opened = await _both(keys, _ask(path), key=ALIAS_KEY, path=path)
+    assert opened.status == 200 and opened.sealed_headers["x-litellm-model-id"] == "row-guarded"
+    assert opened.sealed_headers.get("x-litellm-model-group") == (None if path == IMAGES else GUARDED)
+
+
+@on_module_loop
+@on_each_route
+async def test_a_request_encrypted_for_one_route_is_refused_on_every_other(proxy, path):
+    document, content_key = _sealed(_ask(path), path=path)
+    headers = {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE}
+    for other in {s.PATH, *ANSWERS} - {path}:
+        refused = await _send(document, headers, path=other)
+        assert refused.status_code == 400 and refused.json()["error"]["code"] == gateway.CODE_DECRYPT, other
+    assert BACKEND.calls == []
+    accepted = await _send(document, headers, path=path)
+    assert s.open_http_response(accepted, content_key).status == 200
+    await _settled(proxy, 200)
+
+
+@on_module_loop
+@on_each_route
+async def test_the_name_of_a_route_without_v1_takes_plain_requests_only(proxy, path):
+    """The path is bound into the ciphertext, so each route has one name for encrypted requests: the one with ``/v1``."""
+    alias = path.removeprefix("/v1")
+    document, _ = _sealed(_ask(path), path=alias)
+    refused = await _send(document, {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE}, path=alias)
+    assert refused.status_code == 415 and refused.json()["error"]["code"] == gateway.CODE_ROUTE
+    assert BACKEND.calls == []
+    plain = await _plain(_ask(path), path=alias)
+    # Every route but Messages has the short name for plain requests.
+    assert plain.status_code == (404 if path == MESSAGES else 200), plain.text
+    await _settled(proxy, plain.status_code)
+
+
+@on_module_loop
+async def test_messages_headers_of_an_anthropic_client_work_and_its_query_does_not(proxy):
+    """Anthropic's own clients send the key in ``x-api-key`` and betas in ``anthropic-beta``; some add ``?beta=true``."""
+    headers = {"x-api-key": MASTER_KEY, "anthropic-version": "2023-06-01", "anthropic-beta": "context-1m-2025-08-07"}
+    BACKEND.headers.clear()
+    plain, opened = await _both(proxy, _ask(MESSAGES, model=CLAUDE), key=None, path=MESSAGES, **headers)
+    assert plain.status_code == 200 and ANSWERS[MESSAGES] in opened.body, plain.text
+    assert [sent.get("anthropic-beta") for sent in BACKEND.headers] == ["context-1m-2025-08-07"] * 2
+    document, _ = _sealed(_ask(MESSAGES, model=CLAUDE), path=MESSAGES)
+    refused = await _send(document, {**headers, "Content-Type": s.CONTENT_TYPE}, path=MESSAGES + "?beta=true")
+    assert refused.status_code == 400 and refused.json()["error"]["code"] == gateway.CODE_MALFORMED
+
+
+# --- answers a provider keeps ------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def ids_belong_to_keys(keys, monkeypatch):
+    """The proxy's own check of who may read a stored response, as both gateways run it."""
+    from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+
+    monkeypatch.setattr(litellm, "callbacks", [keys, ResponsesIDSecurity()])
+    return keys
+
+
+async def _read_back(response_id: str) -> httpx.Response:
+    return await call("GET", f"{RESPONSES}/{response_id}", headers=_auth(USER_KEY))
+
+
+NOT_KEPT = {"store": False}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "asked",
+    [{}, {"store": True}, {"store": None}, {"store": 0}, {"store": "false"}, {**NOT_KEPT, "background": True}],
+    ids=["nothing said", "true", "null", "zero", "a string", "in the background"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_a_response_the_provider_would_keep_is_refused_when_it_is_encrypted(ids_belong_to_keys, asked, stream):
+    """A provider keeps a response unless the request says ``"store": false``, and whoever holds the API key reads it
+    back in clear: the application in the middle, which is the party the encryption keeps out."""
+    payload = {"model": PLAIN, "input": TEXT, "stream": stream, **asked}
+
+    opened = await _encrypted(payload, key=USER_KEY, path=RESPONSES)
+    assert opened.status == opened.http_status == 400 and opened.content_type == "application/json"
+    error = json.loads(opened.body)["error"]
+    assert (error["type"], error["param"], error["code"]) == ("invalid_request_error", "store", gateway.CODE_STORE)
+    assert '"store": false' in error["message"]
+    assert BACKEND.calls == [] and BACKEND.stored == {}
+
+
+# Members with which LiteLLM changes the body it sends to the provider, after the client's own members.
+REWRITES = [
+    {"extra_body": {"store": True}},
+    {"kwargs": {"store": True}},
+    {"additional_drop_params": ["store"]},
+]
+
+
+@on_module_loop
+@pytest.mark.parametrize("more", REWRITES, ids=lambda more: next(iter(more)))
+async def test_a_member_that_undoes_store_false_is_refused_when_it_is_encrypted(ids_belong_to_keys, more):
+    payload = {"model": PLAIN, "input": TEXT, **NOT_KEPT, **more}
+    await _plain(payload, key=USER_KEY, path=RESPONSES)
+    await _settled(ids_belong_to_keys, 200)
+    # Plain, the provider is not told "store": false any more and keeps the answer.
+    assert json.loads(BACKEND.calls[0][2]).get("store") is not False and len(BACKEND.stored) == 1
+    BACKEND.calls.clear()
+    BACKEND.stored.clear()
+    opened = await _encrypted(payload, key=USER_KEY, path=RESPONSES)
+    assert opened.status == 400 and json.loads(opened.body)["error"]["code"] == gateway.CODE_STORE
+    assert BACKEND.calls == [] and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "more",
+    [
+        {"drop_params": True},
+        {"metadata": {"store": "true"}},
+        {"litellm_metadata": {"store": True}},
+        {"litellm_params": {"store": True}},
+        {"optional_params": {"store": True}},
+        {"extra_json": {"store": True}},
+    ],
+    ids=lambda more: next(iter(more)),
+)
+async def test_no_other_member_undoes_store_false(ids_belong_to_keys, more):
+    """If this fails after a base update, the member belongs in ``kubetee_client_e2ee.REWRITING_MEMBERS``."""
+    opened = await _encrypted({"model": PLAIN, "input": TEXT, **NOT_KEPT, **more}, key=USER_KEY, path=RESPONSES)
+    await _settled(ids_belong_to_keys, 200)
+    assert opened.status == 200 and json.loads(BACKEND.calls[0][2])["store"] is False and BACKEND.stored == {}
+
+
+def _written(members: str) -> bytes:
+    """A Responses request with ``members`` as they are written here, which ``json.dumps`` would not write."""
+    return f'{{"model":{json.dumps(PLAIN)},"input":{json.dumps(TEXT)},{members}}}'.encode()
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "members",
+    ['"store":true,"store":false', '"st\\u006fre":false', '"background":true,"background":false,"store":false',
+     '"store":false,"metadata":{"store":true,"background":true}'],
+    ids=["the last store is false", "an escaped name", "the last background is false", "nested members"],
+)
+async def test_a_request_litellm_reads_as_not_kept_is_answered(ids_belong_to_keys, members):
+    opened = await _encrypted(_written(members), key=USER_KEY, path=RESPONSES)
+    await _settled(ids_belong_to_keys, 200)
+    assert opened.status == 200 and json.loads(BACKEND.calls[0][2])["store"] is False and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "members",
+    ['"store":false,"store":true', '"store":false,"st\\u006fre":true', '"store":false,"background":true',
+     '"store":false,"background":false,"b\\u0061ckground":true', '"store":false,"extr\\u0061_body":{"store":true}'],
+    ids=["the last store is true", "an escaped store", "background", "an escaped background", "an escaped extra_body"],
+)
+async def test_a_request_litellm_reads_as_kept_is_refused(ids_belong_to_keys, members):
+    opened = await _encrypted(_written(members), key=USER_KEY, path=RESPONSES)
+    assert opened.status == 400 and json.loads(opened.body)["error"]["code"] == gateway.CODE_STORE
+    assert BACKEND.calls == [] and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "body",
+    [
+        _written('"store":false,"metadata":{"a":"\\ud800"}'),
+        b"\xef\xbb\xbf" + _written('"store":false'),
+        _written('"store":false,"pad":"' + "p" * (1 << 20) + '","top_p":NaN'),
+    ],
+    ids=["half a surrogate pair", "a byte order mark", "NaN in a large body"],
+)
+async def test_a_body_only_the_standard_parser_reads_is_refused(ids_belong_to_keys, body):
+    """Python's ``json`` reads each of these and finds ``"store": false``; LiteLLM's reader refuses them."""
+    assert json.loads(body)["store"] is False
+    assert (await _plain(body, key=USER_KEY, path=RESPONSES)).status_code == 400
+    opened = await _encrypted(body, key=USER_KEY, path=RESPONSES)
+    assert opened.status == 400 and json.loads(opened.body)["error"]["code"] == gateway.CODE_STORE
+    assert BACKEND.calls == [] and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "key, status", [(None, 401), ("sk-e2ee-test-nobody", 401), (USER_KEY, 200)], ids=["no key", "wrong key", "good key"]
+)
+async def test_an_encrypted_request_is_parsed_as_often_as_a_plain_one(ids_belong_to_keys, monkeypatch, key, status):
+    """The storage rule reads the body before the key is checked: that must not add a second parse of it."""
+    import meteorjson
+
+    body = _written('"store":false,"metadata":{},"tools":[],"pad":[' + "{}," * 100_000 + "0]")
+    parses: list[str] = []
+
+    def count(module: Any) -> None:
+        read = module.loads
+
+        def loads(document: Any, *args: Any, **kwargs: Any) -> Any:
+            if len(document) >= 300_000:
+                parses.append(module.__name__)
+            return read(document, *args, **kwargs)
+
+        monkeypatch.setattr(module, "loads", loads)
+
+    count(json)
+    count(meteorjson)
+    plain = await _plain(body, key=key, path=RESPONSES)
+    await _settled(ids_belong_to_keys, status)
+    of_plain = list(parses)
+    parses.clear()
+    ids_belong_to_keys.calls.clear()
+    opened = await _encrypted(body, key=key, path=RESPONSES)
+    await _settled(ids_belong_to_keys, status)
+    assert plain.status_code == opened.status == status
+    assert parses == of_plain and (status == 200 or parses == ["meteorjson"])
+
+
+@on_module_loop
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_the_key_that_made_a_response_reads_it_back_in_clear_if_the_provider_kept_it(ids_belong_to_keys, stream):
+    """Why the rule exists. If this fails after a base update, the rule for Responses may no longer be needed."""
+    kept = await _plain({"model": PLAIN, "input": TEXT, "stream": stream}, key=USER_KEY, path=RESPONSES)
+    await _settled(ids_belong_to_keys, 200)
+    response_id = re.search(rb'"id": ?"(resp_[^"]+)"', kept.content).group(1).decode()
+    read = await _read_back(response_id)
+    await _settled(ids_belong_to_keys, 200, calls=2)
+    assert read.status_code == 200 and b"hello" in read.content and len(BACKEND.stored) == 1
+
+
+@on_module_loop
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_a_response_that_is_not_kept_cannot_be_read_back(ids_belong_to_keys, stream):
+    payload = {"model": PLAIN, "input": TEXT, "stream": stream, **NOT_KEPT}
+    plain, opened = await _both(ids_belong_to_keys, payload, key=USER_KEY, path=RESPONSES)
+    assert plain.status_code == 200 and json.loads(BACKEND.calls[0][2])["store"] is False
+    response_id = re.search(rb'"id":"(resp_[^"]+)"', opened.body).group(1).decode()
+    assert (await _read_back(response_id)).status_code == 404 and BACKEND.stored == {}
+
+
+@on_module_loop
+async def test_a_key_cannot_read_back_a_message_the_provider_kept(ids_belong_to_keys):
+    """The gateway may answer Messages through the provider's Responses API, which keeps the answer. The id of that
+    answer is not one the gateway gave to this key, so the key is refused it: Messages needs no rule of its own."""
+    plain, opened = await _both(ids_belong_to_keys, _ask(MESSAGES), key=USER_KEY, path=MESSAGES)
+    assert plain.status_code == 200 and BACKEND.calls[0][1].endswith("/responses") and len(BACKEND.stored) == 1
+    for response_id in (json.loads(opened.body)["id"], *BACKEND.stored):
+        refused = await _read_back(response_id)
+        assert refused.status_code == 403 and b"hello" not in refused.content
+    # A client that wants nothing kept says so here too, and the provider is told.
+    BACKEND.stored.clear()
+    await _both(ids_belong_to_keys, _ask(MESSAGES, **NOT_KEPT), key=USER_KEY, path=MESSAGES)
+    assert json.loads(BACKEND.calls[0][2])["store"] is False and BACKEND.stored == {}
+
+
+# --- large answers -----------------------------------------------------------------------------------------------------
+
+
+@on_module_loop
+@pytest.mark.parametrize("path", [IMAGES, EMBEDDINGS])
+async def test_a_large_answer_comes_back_whole(proxy, path):
+    if path == IMAGES:
+        answer = {"created": 1, "data": [{"b64_json": s.base64.b64encode(os.urandom(6 * 1024 * 1024)).decode()}]}
+    else:
+        vector = [round(index / 7, 6) for index in range(1024)]
+        rows = [{"object": "embedding", "index": index, "embedding": vector} for index in range(256)]
+        answer = {"object": "list", "model": "backend", "usage": {"prompt_tokens": 1, "total_tokens": 1}, "data": rows}
+    BACKEND.instead[path.removeprefix("/v1")] = json.dumps(answer).encode()
+    plain = await _plain(_ask(path), path=path)
+    document, content_key = _sealed(_ask(path), path=path)
+    response = await _send(document, {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE}, path=path)
+    opened = s.open_http_response(response, content_key)
+    assert plain.status_code == opened.status == 200 and len(plain.content) > 2 * 1024 * 1024
+    assert _stable(opened.body) == _stable(plain.content)
+    assert int(response.headers["content-length"]) == len(response.content)
+    await _settled(proxy, 200, calls=2)

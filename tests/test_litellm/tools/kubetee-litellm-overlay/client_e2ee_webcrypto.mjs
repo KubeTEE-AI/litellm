@@ -7,7 +7,7 @@
 //
 //   {"mode":"vectors", "vector": {...}}            reproduce the published test vector byte for byte
 //   {"mode":"chat", "base": "http://...", "root": "<base64url Ed25519 key>", "apiKey": "...",
-//    "requests": [{"payload": {...}, "headers": {...}}]}
+//    "requests": [{"payload": {...}, "headers": {...}, "path": "/v1/..."}]}     path: chat completions unless given
 //                                                  full round trips against a gateway, keys learned on the way
 //
 // HPKE base mode (RFC 9180) with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM is written out
@@ -164,7 +164,7 @@ async function sealRequest(plaintext, keys, ts, fixed = {}) {
   const zeroSalt = new Uint8Array(32);
   const key = await hkdf(contentKey, zeroSalt, enc.encode(`${VERSION} request key`), 32);
   const iv = await hkdf(contentKey, zeroSalt, enc.encode(`${VERSION} request iv`), 12);
-  const aad = enc.encode(`${VERSION}\nrequest\nPOST\n${PATH}\n${ts}`);
+  const aad = enc.encode(`${VERSION}\nrequest\nPOST\n${fixed.path ?? PATH}\n${ts}`);
   const ct = await aesGcm("encrypt", key, iv, aad, pad(plaintext));
   return { document: JSON.stringify({ v: VERSION, ts, recipients, ct: b64u(ct) }), contentKey };
 }
@@ -323,14 +323,14 @@ class Client {
     const response = await fetch(`${this.base}/v1/attestation?nonce=${nonce}&e2ee=1`);
     return this.learn(await response.json(), nonce);
   }
-  async chat(payload, headers = {}) {
+  async chat(payload, headers = {}, path = PATH) {
     const learned = [];
     if (this.keys.size === 0) learned.push(await this.fetchKey());
     const plaintext = enc.encode(JSON.stringify(payload));
     for (let attempt = 1; attempt <= 6; attempt++) {
       const nonce = this.nonce();
-      const { document, contentKey } = await sealRequest(plaintext, this.keys, String(Math.floor(Date.now() / 1000)));
-      const response = await fetch(this.base + PATH, {
+      const { document, contentKey } = await sealRequest(plaintext, this.keys, String(Math.floor(Date.now() / 1000)), { path });
+      const response = await fetch(this.base + path, {
         method: "POST",
         headers: { "content-type": CONTENT_TYPE, authorization: `Bearer ${this.apiKey}`, "x-kubetee-e2ee-nonce": nonce, ...headers },
         body: document,
@@ -406,7 +406,7 @@ try {
     const results = [];
     for (const request of input.requests) {
       try {
-        results.push(await client.chat(request.payload, request.headers));
+        results.push(await client.chat(request.payload, request.headers, request.path));
       } catch (error) {
         if (!(error instanceof Refusal)) throw error;
         results.push({ refused: error.message });

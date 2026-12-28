@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
 # Copyright (c) 2026 KubeTEE AI LTD
-"""Client-to-gateway encryption for chat completions (``kubetee-e2ee/1``).
+"""Client-to-gateway encryption for the JSON POST routes (``kubetee-e2ee/1``).
 
 What it is for
 --------------
@@ -35,12 +35,14 @@ The wire format, the test vectors and what a client must check are in
   listed in ``keyset.e2ee_keys`` of that pod's attestation when the client asks
   with ``e2ee=1``, so it is under the keyset digest the hardware report binds.
 - A request opts in with ``Content-Type: application/kubetee-e2ee+json`` on
-  ``POST /v1/chat/completions``. Every other request is passed on untouched,
-  with the same ``scope``, ``receive`` and ``send`` objects.
+  one of the routes in ``ROUTES``: chat completions, Responses, Messages,
+  embeddings, the two decision routes and image generation. Every other
+  request is passed on untouched, with the same ``scope``, ``receive`` and
+  ``send`` objects.
 - The client makes a fresh 32-byte content key per request and wraps it to
   every pod key it holds (HPKE base mode, RFC 9180: DHKEM(X25519,
-  HKDF-SHA256), HKDF-SHA256, AES-256-GCM). The body is the whole chat JSON
-  under AES-256-GCM with a key derived from the content key.
+  HKDF-SHA256), HKDF-SHA256, AES-256-GCM). The body is the whole request
+  JSON under AES-256-GCM with a key derived from the content key.
 - Three replicas, no shared key and no pod-to-pod path: a pod that holds none
   of the keys a request names answers ``409 kubetee_e2ee_key_unknown`` and
   puts its own attestation, bound to the nonce the client sent in
@@ -54,7 +56,10 @@ The wire format, the test vectors and what a client must check are in
   plaintext). The HTTP status and the routing and billing headers stay in
   clear; the model group and the row that answered are repeated inside, where
   the application in the middle cannot change them.
-- An encrypted request has no query string: on this route a query can name the
+- An encrypted Responses request must say ``"store": false``: a provider keeps
+  any other answer, and the gateway gives a kept answer in clear to the API key
+  that made it, which is the application's in the middle.
+- An encrypted request has no query string: on some routes a query can name the
   model, and nothing outside the ciphertext may change what the request asks.
 
 Order on the application: inside btauth/1 (it verifies a signature over the
@@ -119,7 +124,27 @@ import kubetee_error_text
 VERSION: Final = "kubetee-e2ee/1"
 SUITE: Final = "hpke-base-x25519-hkdf-sha256-aes-256-gcm"
 CONTENT_TYPE: Final = "application/kubetee-e2ee+json"
-ROUTES: Final = frozenset({("POST", "/v1/chat/completions")})
+# The routes that take an encrypted request: a JSON body in, one JSON document or an event stream out.
+# Each has one name, the one with ``/v1``: the path is bound into the ciphertext.
+ROUTES: Final = frozenset(
+    {
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/responses"),
+        ("POST", "/v1/messages"),
+        ("POST", "/v1/embeddings"),
+        ("POST", "/v1/decisions"),
+        ("POST", "/v1/systemone"),
+        ("POST", "/v1/images/generations"),
+    }
+)
+# A provider of the Responses API keeps every answer unless the request says ``"store": false``, and the
+# gateway gives a kept answer in clear to the API key that made it (``GET /v1/responses/{id}``). In the case
+# this module is for, that key is the application's in the middle.
+STORING_PATH: Final = "/v1/responses"
+# Members of a request with which LiteLLM changes what it sends to the provider after it has read the
+# others: each can undo ``"store": false``. They are controls of LiteLLM and of client libraries, not of
+# the Responses API, so a request that has one is refused whatever is in it.
+REWRITING_MEMBERS: Final = frozenset({"extra_body", "kwargs", "additional_drop_params"})
 
 MODE_ENV: Final = "KUBETEE_CLIENT_E2EE"
 KEY_FILE_ENV: Final = "KUBETEE_CLIENT_E2EE_KEY_FILE"
@@ -160,8 +185,8 @@ SEALED_COPIES: Final = frozenset({b"x-litellm-model-group", b"x-litellm-model-id
 # Framing of the plaintext answer: replaced by the framing of the encrypted one.
 _FRAMING_HEADERS: Final = frozenset({b"content-length", b"content-encoding", b"transfer-encoding", b"connection"})
 
-# The largest request document. A chat request is kilobytes of text, or a few megabytes with images in
-# it; 16 MiB of document carries about 12 MiB of chat JSON. The limit is checked before anything is
+# The largest request document. A request is kilobytes of text, or a few megabytes with images in
+# it; 16 MiB of document carries about 12 MiB of JSON. The limit is checked before anything is
 # parsed: a document is opened before authentication, and anyone can encrypt to a public key.
 MAX_ENVELOPE: Final = 16 * 1024 * 1024
 # Everything in a document but the characters of its ciphertext: the largest valid one without
@@ -187,6 +212,9 @@ OFF_LOOP_WAITING: Final = 8
 READ_PIECE: Final = 64 * 1024
 # The ciphertext is decoded from base64url in pieces of this many characters (a multiple of four).
 DECODE_PIECE: Final = 256 * 1024
+# An answer is encrypted and encoded in pieces of this many bytes, and the event loop gets its turn between
+# them: an answer with images or embeddings is megabytes. A multiple of three: base64 of a piece has no padding.
+ENCODE_PIECE: Final = 768 * 1024
 # A document is searched for a byte in pieces of this many bytes.
 SEARCH_PIECE: Final = 1024 * 1024
 # Where btauth/1 leaves its mapping of LiteLLM's own key and budget refusals (401, 402) to
@@ -228,7 +256,11 @@ CODE_BUSY: Final = "kubetee_e2ee_busy"
 REFUSALS: Final[Mapping[str, tuple[int, str]]] = {
     CODE_MALFORMED: (400, "The encrypted request is not a valid kubetee-e2ee/1 document, or it has a query string."),
     CODE_VERSION: (400, "This gateway reads kubetee-e2ee/1 only."),
-    CODE_ROUTE: (415, "Encrypted requests are accepted on POST /v1/chat/completions only."),
+    CODE_ROUTE: (
+        415,
+        "Encrypted requests are accepted on POST /v1/chat/completions, /v1/responses, /v1/messages, /v1/embeddings, "
+        "/v1/decisions, /v1/systemone and /v1/images/generations only.",
+    ),
     CODE_TOO_LARGE: (413, "The encrypted request is larger than this gateway accepts."),
     CODE_STALE: (400, "The request time is outside the accepted window; see server_time."),
     CODE_KEY_UNKNOWN: (
@@ -243,6 +275,17 @@ REFUSALS: Final[Mapping[str, tuple[int, str]]] = {
         "This gateway instance is opening as many large encrypted requests as it holds at a time. "
         "Send the request again.",
     ),
+}
+# The answer to a Responses request that the provider would keep. It is not a refusal of the layer above:
+# the request was opened, so this is an answer like the application's own, encrypted, in the route's error form.
+CODE_STORE: Final = "kubetee_e2ee_store"
+STORE_ERROR: Final[Mapping[str, str]] = {
+    "message": 'An encrypted request to /v1/responses must be a JSON object with "store": false, and without '
+    '"background": true, "extra_body", "kwargs" and "additional_drop_params". Otherwise the provider can keep the '
+    "answer, and the API key that sent the request can read it back unencrypted.",
+    "type": "invalid_request_error",
+    "param": "store",
+    "code": CODE_STORE,
 }
 # What a client waits before it sends a document again after ``kubetee_e2ee_busy``, in seconds.
 BUSY_RETRY_AFTER: Final = b"1"
@@ -858,13 +901,43 @@ def _route_path(scope: Mapping[str, Any]) -> str:
     return re.sub(r"/{2,}", "/", path) or "/"
 
 
+async def _is_not_kept(scope: dict[str, Any], plaintext: bytes) -> bool:
+    """True for a Responses request that plainly says that its answer is not to be kept.
+
+    LiteLLM's own reader reads the body, and leaves what it read in ``scope``. The proxy is
+    given the same scope and takes it from there, as it does between its own two reads of a
+    plain request. So the rule judges the very members LiteLLM will act on, with no second
+    parser to disagree with it, and a body is parsed once, as on the plain route: this runs
+    before the API key is checked, where a second parse would be work for anyone who asks.
+    """
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+    from starlette.requests import Request
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": plaintext, "more_body": False}
+
+    try:
+        body: Final = await read_request_body(Request(scope, receive))
+    except Exception:  # noqa: BLE001  # a body LiteLLM refuses says nothing plainly
+        return False
+    return REWRITING_MEMBERS.isdisjoint(body) and body.get("store") is False and not body.get("background")
+
+
+async def _refuse_to_store(scope: Any, receive: Any, send: Any) -> None:
+    """Stands in for the application when a provider would keep the answer of an encrypted request."""
+    _LOG.info("kubetee_client_e2ee refused code=%s", CODE_STORE)
+    body: Final = json.dumps({"error": STORE_ERROR}, separators=(",", ":")).encode("ascii")
+    await send({"type": "http.response.start", "status": 400, "headers": [(b"content-type", b"application/json")]})
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
 def _media_type(headers: list[tuple[bytes, bytes]]) -> str:
     value: Final = _header(headers, b"content-type") or b""
     return value.split(b";", 1)[0].strip().lower().decode("latin-1")
 
 
 class ClientE2EEMiddleware:
-    """Decrypt a ``kubetee-e2ee/1`` chat request, run the application on it, encrypt the answer."""
+    """Decrypt a ``kubetee-e2ee/1`` request, run the application on it, encrypt the answer."""
 
     def __init__(
         self,
@@ -934,7 +1007,10 @@ class ClientE2EEMiddleware:
         responder: Final = _EncryptedResponse(
             send, ResponseSealer(opened.content_key, self.rng(32)), key.kid, lambda: _own_answer(scope)
         )
-        await self.inner({**scope, "headers": inner_headers, "query_string": b""}, plaintext_receive, responder)
+        inner_scope: Final = {**scope, "headers": inner_headers, "query_string": b""}
+        kept: Final = _route_path(scope) == STORING_PATH and not await _is_not_kept(inner_scope, opened.plaintext)
+        application: Final = _refuse_to_store if kept else self.inner
+        await application(inner_scope, plaintext_receive, responder)
 
     async def _accept(
         self, scope: Mapping[str, Any], headers: list[tuple[bytes, bytes]], receive: Any
@@ -953,7 +1029,7 @@ class ClientE2EEMiddleware:
             if (method, path) not in ROUTES:
                 raise E2EEError(CODE_ROUTE)
             if scope.get("query_string"):
-                # On this route a query can name the model (and the API version): nothing
+                # On some routes a query can name the model (and the API version): nothing
                 # outside the ciphertext may change what the request asks for.
                 raise E2EEError(CODE_MALFORMED)
             if (_header(headers, b"content-encoding") or b"identity").strip().lower() != b"identity":
@@ -1211,16 +1287,25 @@ class _EncryptedResponse:
             self._done = True
             record = self._sealer.record(b"".join(self._body), final=True)
             self._body.clear()
-            encoded = json.dumps(self._document(meta=b64url(self._meta), data=b64url(record)), separators=(",", ":")).encode(
-                "ascii"
-            )
-            headers = [*self._start["headers"], (b"content-length", str(len(encoded)).encode("ascii"))]
+            # The document up to its last value, the record: that value is encoded and sent in pieces.
+            document = self._document(meta=b64url(self._meta), data="")
+            head, tail = json.dumps(document, separators=(",", ":")).encode("ascii")[:-2], b'"}'
+            size = len(head) + -(-len(record) * 4 // 3) + len(tail)
+            headers = [*self._start["headers"], (b"content-length", str(size).encode("ascii"))]
             self._own_answer()
             await self._send({**self._start, "headers": headers})
-            await self._send({"type": "http.response.body", "body": encoded, "more_body": False})
+            for at in range(0, len(record), ENCODE_PIECE):
+                last = at + ENCODE_PIECE >= len(record)
+                text = base64.urlsafe_b64encode(memoryview(record)[at : at + ENCODE_PIECE]).rstrip(b"=")
+                body = (b"" if at else head) + text + (tail if last else b"")
+                await self._send({"type": "http.response.body", "body": body, "more_body": not last})
+                if not last:
+                    await asyncio.sleep(0)
             return
-        if chunk:
-            event = self._event({"t": "data", "d": b64url(self._sealer.record(chunk))})
+        for at in range(0, len(chunk), ENCODE_PIECE):
+            if at:
+                await asyncio.sleep(0)
+            event = self._event({"t": "data", "d": b64url(self._sealer.record(chunk[at : at + ENCODE_PIECE]))})
             await self._send({"type": "http.response.body", "body": event, "more_body": True})
         if not more:
             self._done = True

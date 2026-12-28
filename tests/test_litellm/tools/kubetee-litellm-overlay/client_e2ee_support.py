@@ -58,6 +58,16 @@ VERSION = "kubetee-e2ee/1"
 SUITE = "hpke-base-x25519-hkdf-sha256-aes-256-gcm"
 CONTENT_TYPE = "application/kubetee-e2ee+json"
 PATH = "/v1/chat/completions"
+# Every route that takes an encrypted request, as CLIENT-E2EE.md lists them.
+PATHS = (
+    PATH,
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/embeddings",
+    "/v1/decisions",
+    "/v1/systemone",
+    "/v1/images/generations",
+)
 DOMAIN = "llm.test.example"
 CONTEXT = "kubetee.test/context"
 API_KEY = "sk-test-key"
@@ -384,16 +394,23 @@ class E2EEClient:
         response = await self.http.get("/v1/attestation", params={"nonce": nonce, "e2ee": "1"})
         return self._learn(response.json(), nonce)
 
-    async def chat(self, payload: Mapping[str, Any], *, headers: Mapping[str, str] | None = None, attempts: int = 6) -> ChatResult:
+    async def chat(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str] | None = None,
+        attempts: int = 6,
+        path: str = PATH,
+    ) -> ChatResult:
         learned: list[str] = []
         if not self.keys:
             learned.append(await self.fetch_key())
         plaintext = json.dumps(payload).encode()
         for attempt in range(1, attempts + 1):
             nonce = secrets.token_hex(32)
-            document, content_key = seal_request(plaintext, self.keys, ts=str(int(self.clock())))
+            document, content_key = seal_request(plaintext, self.keys, ts=str(int(self.clock())), path=path)
             response = await self.http.post(
-                PATH,
+                path,
                 content=document,
                 headers={
                     "content-type": CONTENT_TYPE,

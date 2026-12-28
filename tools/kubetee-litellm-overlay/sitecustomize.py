@@ -164,7 +164,7 @@ from kubetee_skill_download_gate import install_on_import as _install_skill_down
 
 _install_skill_download_gate()
 
-# Opt-in client-to-gateway encryption for chat completions
+# Opt-in client-to-gateway encryption for the JSON POST routes
 # (kubetee_client_e2ee, KUBETEE_CLIENT_E2EE=on). Unset, the module is not even
 # imported; "off" imports it and installs nothing. It installs itself
 # innermost, inside btauth/1 and the error text middleware.

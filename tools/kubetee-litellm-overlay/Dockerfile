@@ -238,8 +238,8 @@ COPY --chmod=0644 kubetee_provider_evidence.py kubetee_aci_evidence.py kubetee_s
 # kubetee_served.py: which row served an answer, from the answer itself, for kubetee_attestation and redpill_tee.
 COPY --chmod=0644 kubetee_served.py /app/.venv/lib/python3.13/site-packages/
 
-# kubetee_client_e2ee.py: KUBETEE_CLIENT_E2EE (off unless set to on). Client-to-gateway encryption for
-#   POST /v1/chat/completions (kubetee-e2ee/1, CLIENT-E2EE.md): a request that opts in with its content
+# kubetee_client_e2ee.py: KUBETEE_CLIENT_E2EE (off unless set to on). Client-to-gateway encryption for the
+#   JSON POST routes that CLIENT-E2EE.md lists (kubetee-e2ee/1): a request that opts in with its content
 #   type is decrypted inside the gateway with a per-pod X25519 key made at container start, and its
 #   answer is encrypted back. The gateway then handles the plaintext as it does any request and sends it
 #   on to the model provider as before: this is not encryption to the model. No package is added: HPKE
