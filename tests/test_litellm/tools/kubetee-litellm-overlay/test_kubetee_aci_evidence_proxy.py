@@ -264,14 +264,16 @@ async def test_a_nonce_header_asks_as_well(gateway, monkeypatch):
 @pytest.mark.parametrize("path", [CHAT, TEXT, EMBEDDINGS, RESPONSES, ANTHROPIC])
 async def test_an_attempt_on_the_other_provider_is_listed_with_the_answer(gateway, monkeypatch, path):
     serve(monkeypatch, row(PHALA, "both", order=1), row(REDPILL, "both", order=2))
-    gateway.fake.fail[PHALA] = [500]
+    gateway.fake.fail[PHALA] = [500] * 9  # LiteLLM's client of embeddings tries again itself
     asked = await gateway.ask(path, model="both")
     assert asked.headers["x-kubetee-provider"] == "redpill"
     assert asked.headers["x-kubetee-backend-attested"] == VERIFIED.format("redpill")
-    first, second = client.check_gateway(asked)["exchanges"]
-    assert (first["host"], first["status"], first["answered"], first["receipt"]) == (PHALA, 500, False, None)
-    assert (second["host"], second["status"], second["answered"]) == (REDPILL, 200, True)
-    assert len(await client.check_provider(client.check_gateway(asked), client.Outside())) == 2
+    *failed, served = client.check_gateway(asked)["exchanges"]
+    assert len(failed) == 9 - len(gateway.fake.fail[PHALA]) >= 1  # every request Phala had is listed
+    for exchange in failed:
+        assert (exchange["host"], exchange["status"], exchange["answered"], exchange["receipt"]) == (PHALA, 500, False, None)
+    assert (served["host"], served["status"], served["answered"]) == (REDPILL, 200, True)
+    assert len(await client.check_provider(client.check_gateway(asked), client.Outside())) == len(failed) + 1
 
 
 @pytest.mark.parametrize(("harm", "label"), [

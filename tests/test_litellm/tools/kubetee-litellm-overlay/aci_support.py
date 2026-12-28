@@ -239,6 +239,7 @@ def forget() -> None:
     """Nothing attested and no session read, as after a start."""
     for host in receipts.HOSTS:
         receipts.attestations(host).clear()
+        receipts.attestations(host)._lock = None  # it belongs to the event loop of the test before
         receipts.sessions(host).clear()
 
 
