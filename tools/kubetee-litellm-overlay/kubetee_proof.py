@@ -72,6 +72,7 @@ import math
 import time
 import weakref
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -441,7 +442,22 @@ def jcs_pieces(value: Any) -> Iterator[str]:
 
     For values as large as a request. The pieces keep any one call into C short: it holds the interpreter lock, and
     with it the event loop, from another thread as well. Runs of integers and of strings are written by the C encoder.
+    The open levels are on a stack here, not on Python's: a piece costs the same at every depth.
     """
+    levels = [_level(value)]
+    while levels:
+        for part in levels[-1]:
+            if type(part) is str:
+                yield part
+            else:
+                levels.append(_level(part))
+                break
+        else:
+            levels.pop()
+
+
+def _level(value: Any) -> Iterator[Any]:
+    """The pieces of one value; an object or array in it comes as it is, to be written in its place."""
     kind: Final = type(value)
     if kind is str:
         yield '"'
@@ -453,7 +469,7 @@ def jcs_pieces(value: Any) -> Iterator[str]:
         for index, (name, item) in enumerate(sorted(
                 ((str(name), item) for name, item in value.items()), key=lambda pair: pair[0].encode("utf-16-be"))):
             yield f"{',' if index else ''}{jcs_json(name)}:"
-            yield from jcs_pieces(item)
+            yield from _item(item)
         yield "}"
     elif kind is list or kind is tuple:
         yield "["
@@ -469,10 +485,14 @@ def jcs_pieces(value: Any) -> Iterator[str]:
             for index, item in enumerate(run):
                 if index:
                     yield ","
-                yield from jcs_pieces(item)
+                yield from _item(item)
         yield "]"
     else:
-        yield jcs_json(json_tree(value))
+        yield jcs_json(value if value is None or kind in (bool, int, float) else json_tree(value))
+
+
+def _item(value: Any) -> Iterator[Any]:
+    return iter((value,)) if type(value) in (dict, list, tuple) else _level(value)
 
 
 def _plain(value: Any) -> str:
@@ -632,6 +652,9 @@ def picked_request_digest(request: Mapping[str, Any], fields: tuple[str, ...]) -
 
 # By the logging object the gateway makes for the request, for as long as it lives. A string: why there is no digest.
 _evidence_requests: Final[weakref.WeakKeyDictionary[Any, DecisionProof | str]] = weakref.WeakKeyDictionary()
+# Not the event loop's own pool, which also looks up the names of the providers. One thread: the work is Python's,
+# so a second one would only take turns with it, and with the event loop.
+_hasher: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kubetee-request-digest")
 
 
 async def keep_evidence_request(data: Mapping[str, Any]) -> None:
@@ -639,14 +662,15 @@ async def keep_evidence_request(data: Mapping[str, Any]) -> None:
 
     LiteLLM edits the items of ``input`` in place for the provider it tries (encrypted reasoning, item ids): read
     after the answer, the request would no longer be the one the client sent. The caller waits for the digest, so
-    nothing changes the request meanwhile; a request can have megabytes, so a worker thread makes it.
+    nothing changes the request meanwhile; a request can have megabytes, so another thread makes it. A client that
+    leaves before its turn takes no turn.
     """
     request = data.get("litellm_logging_obj")
     if request is None:
         return
     found: DecisionProof | str | None
     try:
-        found = await asyncio.to_thread(_evidence_request_inputs, data)
+        found = await asyncio.get_running_loop().run_in_executor(_hasher, _evidence_request_inputs, data)
     except Exception as error:  # noqa: BLE001 -- the request goes on; its evidence is left out
         found = "the request could not be hashed"
         _log.warning("proof: %s: %s", found, type(error).__name__)

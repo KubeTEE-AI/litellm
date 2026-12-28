@@ -17,6 +17,7 @@ import logging
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -820,19 +821,86 @@ def test_the_hash_is_fed_in_large_batches(monkeypatch):
 @pytest.mark.parametrize("value", [
     None, True, 0, -1, 1.0, 1e21, 1.5e-7, 2**53 - 1, 2**53, -(2**64), float("inf"), "", "é\u2028\"\\\n\x00😀", [], {}, [[]],
     [1, True, 2], [1, 2.0, None], [2**60, 1], ["a", 1], {"b": 1, "a": [1, {"c": "d"}]}, {"\U00010000": 1, "\uffff": 2},
-    {"tuple": (1, "x", ())}, [0] * 5000, ["é"] * 5000])
+    {"tuple": (1, "x", ())}, [0] * 5000, ["é"] * 5000, [[1, "a", {"b": [None, {}]}], 2] * 1500])
 def test_the_pieces_are_the_canonical_form(value):
     assert "".join(proof.jcs_pieces(value)) == proof.jcs_json(value)
 
 
-def nested(levels: int) -> list[Any]:
-    value: list[Any] = []
+def nested(levels: int, value: Any, *, named: bool = False) -> Any:
     for _ in range(levels):
-        value = [value]
+        value = {"a": value} if named else [value]
     return value
 
 
-@pytest.mark.parametrize("value", ["a\ud83d", [10**400], nested(100_000), {"a": object()}])
+def steps(value: Any) -> int:
+    """How often Python enters or resumes a function while the pieces are made."""
+    count = 0
+
+    def seen(_frame: Any, event: str, _arg: Any) -> None:
+        nonlocal count
+        count += event == "call"
+    sys.setprofile(seen)
+    try:
+        for _ in proof.jcs_pieces(value):
+            pass
+    finally:
+        sys.setprofile(None)
+    return count
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_the_work_does_not_grow_with_the_depth_of_the_request(named):
+    """A small body can be nested as deep as the JSON reader allows: size times depth would be seconds of work."""
+    flat = [1, "a"] * 2_000
+    assert steps(nested(400, flat, named=named)) < 2 * steps(flat)
+
+
+def test_a_request_deeper_than_pythons_stack_is_written():
+    depth = 5 * sys.getrecursionlimit()
+    try:
+        written = "".join(proof.jcs_pieces(nested(depth, "x"))) == "[" * depth + '"x"' + "]" * depth
+    except RecursionError:
+        written = False
+    assert written  # a plain bool: pytest would take minutes to print the values
+
+
+async def test_the_digests_never_take_the_threads_others_need(monkeypatch):
+    """The loop's own pool also looks up names for every new connection to a provider."""
+    name_found, real = threading.Event(), proof.picked_request_digest
+
+    def digest(*asked: Any) -> str:
+        assert name_found.wait(5), "the default pool was taken"
+        return real(*asked)
+    monkeypatch.setattr(proof, "picked_request_digest", digest)
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+    asked = [sent("hello", Request()) for _ in range(4)]
+    keeping = [asyncio.create_task(proof.keep_evidence_request(data)) for data in asked]
+    await asyncio.sleep(0.01)
+    await asyncio.get_running_loop().run_in_executor(None, name_found.set)
+    await asyncio.gather(*keeping)
+    assert [proof.evidence_request_error(data) for data in asked] == [None] * 4
+
+
+async def test_a_client_that_left_before_its_turn_costs_no_digest(monkeypatch):
+    begun, go, made = threading.Event(), threading.Event(), []
+
+    def digest(request: Any, _fields: Any) -> str:
+        made.append(request["input"])
+        begun.set()
+        assert go.wait(5)
+        return "sha256:"
+    monkeypatch.setattr(proof, "picked_request_digest", digest)
+    first, gone = [asyncio.create_task(proof.keep_evidence_request(sent(text, Request()))) for text in ("first", "gone")]
+    assert await asyncio.to_thread(begun.wait, 5)
+    gone.cancel()
+    await asyncio.gather(gone, return_exceptions=True)
+    go.set()
+    await first
+    await proof.keep_evidence_request(sent("last", Request()))
+    assert made == ["first", "last"]
+
+
+@pytest.mark.parametrize("value", ["a\ud83d", [10**400], {"a": object()}])
 async def test_a_request_that_cannot_be_hashed_goes_on_without_a_statement(value, caplog):
     data = sent(value, Request())
     await proof.keep_evidence_request(data)
