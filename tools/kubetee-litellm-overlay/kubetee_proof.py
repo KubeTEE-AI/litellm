@@ -435,46 +435,66 @@ def jcs_json(obj: Any) -> str:
 PIECE: Final = 65_536  # characters
 _PIECE_ITEMS: Final = 1_024
 HASHED_AT_ONCE: Final = 2**20  # characters
+# What is done of a digest on the event loop, before the rest goes to its thread: at most about a millisecond.
+BRIEF_TEXT: Final = 65_536  # characters
+BRIEF_WORK: Final = 1_000  # pieces, and what ``_Work`` counts
 
 
-def jcs_pieces(value: Any) -> Iterator[str]:
+class _Work:
+    """What a walk did besides writing its pieces, in units about as long as a piece takes."""
+
+    __slots__ = ("done",)
+
+    def __init__(self) -> None:
+        self.done = 0
+
+
+def jcs_pieces(value: Any, work: _Work | None = None) -> Iterator[str]:
     """The text of ``jcs_json(json_tree(value))`` for a parsed JSON value, in pieces of bounded size.
 
     For values as large as a request. The pieces keep any one call into C short: it holds the interpreter lock, and
     with it the event loop, from another thread as well. Runs of integers and of strings are written by the C encoder.
-    The open levels are on a stack here, not on Python's: a piece costs the same at every depth.
+    The open levels are on a stack here, not on Python's: a piece costs the same at every depth. ``work`` counts what
+    is done before anything is written, ahead of doing it; an empty piece only gives the caller the chance to stop.
     """
-    levels = [_level(value)]
+    work = work or _Work()
+    levels = [_level(value, work)]
     while levels:
         for part in levels[-1]:
             if type(part) is str:
                 yield part
             else:
-                levels.append(_level(part))
+                levels.append(_level(part, work))
                 break
         else:
             levels.pop()
 
 
-def _level(value: Any) -> Iterator[Any]:
+def _level(value: Any, work: _Work) -> Iterator[Any]:
     """The pieces of one value; an object or array in it comes as it is, to be written in its place."""
     kind: Final = type(value)
-    if kind is str:
+    if kind is str and len(value) <= PIECE:
+        yield jcs_json(value)
+    elif kind is str:
         yield '"'
         for start in range(0, len(value), PIECE):
             yield _plain(value[start:start + PIECE])
         yield '"'
     elif kind is dict:
+        work.done += len(value)
         yield "{"
+        work.done += sum(len(str(name)) for name in value) // 64
+        yield ""
         for index, (name, item) in enumerate(sorted(
                 ((str(name), item) for name, item in value.items()), key=lambda pair: pair[0].encode("utf-16-be"))):
             yield f"{',' if index else ''}{jcs_json(name)}:"
-            yield from _item(item)
+            yield from _item(item, work)
         yield "}"
     elif kind is list or kind is tuple:
         yield "["
         for start in range(0, len(value), _PIECE_ITEMS):
             run = value[start:start + _PIECE_ITEMS]
+            work.done += len(run) // 8
             kinds = set(map(type, run))
             if start:
                 yield ","
@@ -485,14 +505,18 @@ def _level(value: Any) -> Iterator[Any]:
             for index, item in enumerate(run):
                 if index:
                     yield ","
-                yield from _item(item)
+                yield from _item(item, work)
         yield "]"
+    elif value is None or kind in (bool, int, float):
+        yield jcs_json(value)
     else:
-        yield jcs_json(value if value is None or kind in (bool, int, float) else json_tree(value))
+        work.done += BRIEF_WORK  # not JSON: how long this takes is not known
+        yield ""
+        yield jcs_json(json_tree(value))
 
 
-def _item(value: Any) -> Iterator[Any]:
-    return iter((value,)) if type(value) in (dict, list, tuple) else _level(value)
+def _item(value: Any, work: _Work) -> Iterator[Any]:
+    return iter((value,)) if type(value) in (dict, list, tuple) else _level(value, work)
 
 
 def _plain(value: Any) -> str:
@@ -635,19 +659,48 @@ def evidence_request_recipe(path: str) -> tuple[tuple[str, ...], str] | None:
 
 def picked_request_digest(request: Mapping[str, Any], fields: tuple[str, ...]) -> str:
     """The digest of those request fields the request has. Also the client's recomputation."""
-    digest = hashlib.sha256()
-    batch: list[str] = []
-    size = 0
-    # In large batches: hashlib lets go of the interpreter lock in every update, and each time the wait of another
-    # thread for its turn starts again. Fed piece by piece, a worker thread would keep the event loop out throughout.
-    for piece in jcs_pieces({name: request[name] for name in fields if name in request}):
-        batch.append(piece)
-        size += len(piece)
-        if size >= HASHED_AT_ONCE:
-            digest.update("".join(batch).encode("utf-8"))
-            batch, size = [], 0
-    digest.update("".join(batch).encode("utf-8"))
-    return f"sha256:{digest.hexdigest()}"
+    return RequestDigest(request, fields).finish()
+
+
+class RequestDigest:
+    """The digest of ``picked_request_digest``, which can be begun in one thread and finished in another."""
+
+    def __init__(self, request: Mapping[str, Any], fields: tuple[str, ...]) -> None:
+        self._work: Final = _Work()
+        self._pieces: Final = jcs_pieces({name: request[name] for name in fields if name in request}, self._work)
+        self._hash: Final = hashlib.sha256()
+        self.batch: list[str] = []  # written, not hashed yet
+
+    def begin(self) -> str | None:
+        """A bounded part of the work: the digest of a small request, or None for one that has to be finished."""
+        size = 0
+        for piece in self._pieces:
+            self.batch.append(piece)
+            size += len(piece)
+            if size >= BRIEF_TEXT or len(self.batch) + self._work.done >= BRIEF_WORK:
+                return None
+        return self._end()
+
+    def finish(self) -> str:
+        """The rest, however long. The hash is fed in large batches: hashlib lets go of the interpreter lock in every
+        update, and each time the wait of another thread for its turn starts again. Fed piece by piece, a thread would
+        keep the event loop out throughout."""
+        size = 0
+        for piece in self._pieces:
+            self.batch.append(piece)
+            size += len(piece)
+            if size >= HASHED_AT_ONCE:
+                self._feed()
+                size = 0
+        return self._end()
+
+    def _feed(self) -> None:
+        self._hash.update("".join(self.batch).encode("utf-8"))
+        self.batch = []
+
+    def _end(self) -> str:
+        self._feed()
+        return f"sha256:{self._hash.hexdigest()}"
 
 
 # By the logging object the gateway makes for the request, for as long as it lives. A string: why there is no digest.
@@ -662,20 +715,26 @@ async def keep_evidence_request(data: Mapping[str, Any]) -> None:
 
     LiteLLM edits the items of ``input`` in place for the provider it tries (encrypted reasoning, item ids): read
     after the answer, the request would no longer be the one the client sent. The caller waits for the digest, so
-    nothing changes the request meanwhile; a request can have megabytes, so another thread makes it. A client that
-    leaves before its turn takes no turn.
+    nothing changes the request meanwhile. A small request is hashed here; one that can have megabytes is finished in
+    a thread, one after the other. A client that leaves before its turn takes no turn.
     """
     request = data.get("litellm_logging_obj")
     if request is None:
         return
-    found: DecisionProof | str | None
+    found: DecisionProof | str
     try:
-        found = await asyncio.get_running_loop().run_in_executor(_hasher, _evidence_request_inputs, data)
+        path = _request_path(data)
+        recipe = None if path is None else evidence_request_recipe(path)
+        if path is None or recipe is None or any(name not in data for name in recipe[0]):
+            return
+        work: Final = RequestDigest(data, recipe[0])
+        digest: Final = work.begin() or await asyncio.get_running_loop().run_in_executor(_hasher, work.finish)
+        found = DecisionProof(route=path, response_mode=MODE_REQUEST_BOUND, response_input=recipe[1],
+                              response_digest=digest, request_digest=digest, request_input=recipe[1])
     except Exception as error:  # noqa: BLE001 -- the request goes on; its evidence is left out
         found = "the request could not be hashed"
         _log.warning("proof: %s: %s", found, type(error).__name__)
-    if found is not None:
-        _evidence_requests[request] = found
+    _evidence_requests[request] = found
 
 
 def _kept(data: Mapping[str, Any] | None) -> DecisionProof | str | None:
@@ -693,17 +752,6 @@ def evidence_request_error(data: Mapping[str, Any] | None) -> str | None:
     """Why the digest of this request could not be made; None where that did not happen."""
     kept = _kept(data)
     return kept if isinstance(kept, str) else None
-
-
-def _evidence_request_inputs(data: Mapping[str, Any]) -> DecisionProof | None:
-    """Request-bound proof inputs for such a route; None where the path has no recipe or the request lacks a field."""
-    path = _request_path(data)
-    recipe = None if path is None else evidence_request_recipe(path)
-    if path is None or recipe is None or any(name not in data for name in recipe[0]):
-        return None
-    digest = picked_request_digest(data, recipe[0])
-    return DecisionProof(route=path, response_mode=MODE_REQUEST_BOUND, response_input=recipe[1], response_digest=digest,
-                         request_digest=digest, request_input=recipe[1])
 
 
 # ---------------------------------------------------------------------------

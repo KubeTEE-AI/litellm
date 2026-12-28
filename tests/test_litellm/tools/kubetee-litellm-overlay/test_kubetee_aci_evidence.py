@@ -776,19 +776,19 @@ async def test_a_request_that_was_not_kept_is_not_read_later():
 
 async def test_other_requests_run_while_a_request_is_hashed(monkeypatch):
     """The digest ends only once the event loop has done something else meanwhile."""
-    others_ran, real = threading.Event(), proof.picked_request_digest
+    others_ran, real = threading.Event(), proof.RequestDigest.finish
 
-    def digest(*asked: Any) -> str:
+    def finish(work: Any) -> str:
         assert others_ran.wait(5), "the event loop stood still"
-        return real(*asked)
-    monkeypatch.setattr(proof, "picked_request_digest", digest)
+        return real(work)
+    monkeypatch.setattr(proof.RequestDigest, "finish", finish)
     data = sent([[1234] * 512] * 2048, Request())
     keeping = asyncio.create_task(proof.keep_evidence_request(data))
     await asyncio.sleep(0.01)
     others_ran.set()
     await keeping
     assert proof.evidence_request_error(data) is None
-    assert proof.evidence_proof_inputs(data).request_digest == real(data, ("input", "model"))
+    assert proof.evidence_proof_inputs(data).request_digest == proof._sha256_jcs({"input": data["input"], "model": MODEL})
 
 
 @pytest.mark.parametrize("value", [[1234] * 300_000, [[1234] * 512] * 600, ["word"] * 100_000, "x" * 3_000_000,
@@ -832,8 +832,15 @@ def nested(levels: int, value: Any, *, named: bool = False) -> Any:
     return value
 
 
+LARGE = ["x" * 500_000]  # more than what is hashed on the event loop
+
+
 def steps(value: Any) -> int:
-    """How often Python enters or resumes a function while the pieces are made."""
+    return calls(lambda: [None for _ in proof.jcs_pieces(value)])
+
+
+def calls(work: Any) -> int:
+    """How often Python enters or resumes a function during ``work``."""
     count = 0
 
     def seen(_frame: Any, event: str, _arg: Any) -> None:
@@ -841,8 +848,7 @@ def steps(value: Any) -> int:
         count += event == "call"
     sys.setprofile(seen)
     try:
-        for _ in proof.jcs_pieces(value):
-            pass
+        work()
     finally:
         sys.setprofile(None)
     return count
@@ -866,14 +872,14 @@ def test_a_request_deeper_than_pythons_stack_is_written():
 
 async def test_the_digests_never_take_the_threads_others_need(monkeypatch):
     """The loop's own pool also looks up names for every new connection to a provider."""
-    name_found, real = threading.Event(), proof.picked_request_digest
+    name_found, real = threading.Event(), proof.RequestDigest.finish
 
-    def digest(*asked: Any) -> str:
+    def finish(work: Any) -> str:
         assert name_found.wait(5), "the default pool was taken"
-        return real(*asked)
-    monkeypatch.setattr(proof, "picked_request_digest", digest)
+        return real(work)
+    monkeypatch.setattr(proof.RequestDigest, "finish", finish)
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
-    asked = [sent("hello", Request()) for _ in range(4)]
+    asked = [sent(LARGE, Request()) for _ in range(4)]
     keeping = [asyncio.create_task(proof.keep_evidence_request(data)) for data in asked]
     await asyncio.sleep(0.01)
     await asyncio.get_running_loop().run_in_executor(None, name_found.set)
@@ -884,23 +890,78 @@ async def test_the_digests_never_take_the_threads_others_need(monkeypatch):
 async def test_a_client_that_left_before_its_turn_costs_no_digest(monkeypatch):
     begun, go, made = threading.Event(), threading.Event(), []
 
-    def digest(request: Any, _fields: Any) -> str:
-        made.append(request["input"])
+    def finish(work: Any) -> str:
+        made.append(work)
         begun.set()
         assert go.wait(5)
         return "sha256:"
-    monkeypatch.setattr(proof, "picked_request_digest", digest)
-    first, gone = [asyncio.create_task(proof.keep_evidence_request(sent(text, Request()))) for text in ("first", "gone")]
+    monkeypatch.setattr(proof.RequestDigest, "finish", finish)
+    first, gone = [asyncio.create_task(proof.keep_evidence_request(sent(LARGE, Request()))) for _ in range(2)]
     assert await asyncio.to_thread(begun.wait, 5)
     gone.cancel()
     await asyncio.gather(gone, return_exceptions=True)
     go.set()
     await first
-    await proof.keep_evidence_request(sent("last", Request()))
-    assert made == ["first", "last"]
+    await proof.keep_evidence_request(sent(LARGE, Request()))
+    assert len(made) == 2
 
 
-@pytest.mark.parametrize("value", ["a\ud83d", [10**400], {"a": object()}])
+async def test_a_small_request_does_not_wait_for_a_large_one(monkeypatch):
+    begun, small_done, real = threading.Event(), threading.Event(), proof.RequestDigest.finish
+
+    def finish(work: Any) -> str:
+        begun.set()
+        assert small_done.wait(5), "the small request waited"
+        return real(work)
+    monkeypatch.setattr(proof.RequestDigest, "finish", finish)
+    large, small = sent(LARGE, Request()), sent([{"role": "user", "content": "hello"}] * 50, Request())
+    keeping = asyncio.create_task(proof.keep_evidence_request(large))
+    assert await asyncio.to_thread(begun.wait, 5)
+    await proof.keep_evidence_request(small)
+    small_done.set()
+    await keeping
+    for data in (large, small):
+        assert proof.evidence_proof_inputs(data).request_digest == proof._sha256_jcs(
+            {"input": data["input"], "model": MODEL})
+
+
+@pytest.mark.parametrize("value", [
+    "x" * 3_000_000, "\x00" * 3_000_000, [1234] * 500_000, [1, "a"] * 100_000, [[]] * 100_000, [1.5] * 100_000,
+    {str(n): n for n in range(100_000)}, [{str(n): n for n in range(100_000)}], {"k" * 3_000_000: 1}, ["word"] * 500_000,
+    [{"role": "user", "content": "hello"}] * 50_000, [object()] * 10],
+    ids=lambda value: f"{type(value).__name__}-{len(value)}")
+def test_what_is_done_on_the_event_loop_is_bounded(value):
+    """In text and in pieces: neither a long text nor many tiny items can hold it."""
+    work = proof.RequestDigest({"input": value}, ("input",))
+    count = calls(work.begin)
+    assert count < 10 * proof.BRIEF_WORK
+    assert sum(map(len, work.batch)) <= proof.BRIEF_TEXT + 6 * proof.PIECE and len(work.batch) <= proof.BRIEF_WORK
+
+
+@pytest.mark.parametrize("around", [
+    lambda inner: {"\x00": inner, **{str(n): 0 for n in range(1_000)}},
+    lambda inner: {"\x00": inner, "k" * 60_000: 0},
+    lambda inner: [inner, *range(1_000)],
+    lambda inner: [inner, *["word"] * 1_000]], ids=["names", "long-name", "numbers", "texts"])
+def test_work_that_writes_nothing_yet_counts_as_well(around):
+    """The names of an object are sorted, and a list is looked through, before the first thing in it is written."""
+    value: Any = 0
+    for _ in range(300):
+        value = around(value)
+    work = proof.RequestDigest({"input": value}, ("input",))
+    assert work.begin() is None
+    assert "".join(work.batch).count("[") + "".join(work.batch).count("{") < 15
+    assert work.finish() == proof.RequestDigest({"input": value}, ("input",)).finish()
+
+
+async def test_an_address_that_cannot_be_read_costs_the_statement_only():
+    data = {**sent("hello", Request()), "proxy_server_request": {"url": "http://[gateway/v1/responses"}}
+    await proof.keep_evidence_request(data)
+    assert proof.evidence_proof_inputs(data) is None
+
+
+@pytest.mark.parametrize("value", ["a\ud83d", [10**400], {"a": object()}, ["x" * 500_000, "a\ud83d"], ["x" * 500_000, 10**400]],
+                         ids=["surrogate", "number", "object", "surrogate-late", "number-late"])
 async def test_a_request_that_cannot_be_hashed_goes_on_without_a_statement(value, caplog):
     data = sent(value, Request())
     await proof.keep_evidence_request(data)
