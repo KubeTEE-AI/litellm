@@ -617,8 +617,11 @@ async def run(arguments: argparse.Namespace) -> int:
         if at_the_end:
             print("gateway says of the end of the stream:", asked.headers.get(STREAM))
             envelope = check_stream(asked)
-            print(f"gateway signature: verified over the envelope, the request and all {len(events(asked.raw)) - 2} events "
-                  "before it; the gateway received the bytes the provider's receipt signs")
+            *before, chunk, _done = events(asked.raw)
+            compared: Final = json.loads(_data(chunk)[stream_evidence.FIELD]["statement"])["response_hash"]
+            print(f"gateway signature: verified over the envelope, the request and all {len(before)} events before it; "
+                  + ("the gateway received the bytes the provider's receipt signs" if compared == aci_evidence.MATCH else
+                     "the bytes the gateway received were not compared with a receipt of the provider"))
         else:
             envelope = check_gateway(asked)
             signed: Final = check_statement(asked)

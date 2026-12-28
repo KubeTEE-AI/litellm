@@ -8,6 +8,7 @@ script reads the raw stream. The proxy tests are in test_kubetee_aci_evidence_pr
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import datetime
@@ -466,6 +467,24 @@ async def test_a_client_that_hangs_up_does_not_end_a_check_another_one_waits_for
 
 
 # --- what is not attested -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_the_script_says_that_the_bytes_were_compared_only_when_they_were(fake, monkeypatch, capsys, late):
+    if late:
+        held(monkeypatch)
+        monkeypatch.setattr(stream, "WAIT_SECONDS", 0.05)
+    answer = await ask(Proxy())
+
+    async def asked(*_: Any, **__: Any) -> client.Asked:
+        return answer.asked()
+    monkeypatch.setattr(client, "ask", asked)
+    monkeypatch.setenv("KUBETEE_API_KEY", "sk-test")
+    code = await client.run(argparse.Namespace(gateway="https://gateway.test", model=MODEL, stream=True, negative=False))
+    printed = capsys.readouterr().out
+    assert code == (2 if late else 0)
+    assert ("the gateway received the bytes the provider's receipt signs" in printed) is not late
+    assert ("not compared" in printed) is late
+
 
 def _event(kind: str, field: str, value: Any) -> Callable[[dict[str, Any]], None]:
     def change(receipt: dict[str, Any]) -> None:
