@@ -1438,6 +1438,7 @@ class Capture:
     keyset_digest: str | None = None
     session_id: str | None = None
     checking: asyncio.Task[Any] | None = field(default=None, repr=False)  # the check that sets them
+    ended: asyncio.Event = field(default_factory=asyncio.Event, repr=False)  # no more of the body comes
     _hasher: Any = field(default_factory=hashlib.sha256)
 
     def update(self, chunk: bytes) -> None:
@@ -1576,12 +1577,19 @@ def schedule(capture: Capture, api_key: str) -> None:
 
 async def result(capture: Capture, api_key: str, seconds: float) -> tuple[str, str] | None:
     """(outcome, reason) of the check of this exchange's receipt, made once: the one that runs already, or one
-    started now. None when it does not end in ``seconds``; it goes on. For a client that asked for the evidence.
+    started now. None when it does not end in ``seconds``; it goes on. For a client that asked for the evidence:
+    a check started here ends with a client that hangs up.
     """
-    if capture.checked is None and capture.checking is None:
+    own = capture.checked is None and capture.checking is None
+    if own:
         capture.checked = _start(lambda: _verify_and_keep(capture, api_key), capture)
     if capture.checked is None and capture.checking is not None:
-        await asyncio.wait({capture.checking}, timeout=max(seconds, 0))
+        try:
+            await asyncio.wait({capture.checking}, timeout=max(seconds, 0))
+        except asyncio.CancelledError:
+            if own:
+                capture.checking.cancel()
+            raise
     return capture.checked
 
 
@@ -1689,6 +1697,7 @@ class ObservedStream(httpx.AsyncByteStream):
     def _finish(self) -> None:
         if not self._done:
             self._done = True
+            self._capture.ended.set()
             self._on_done(self._capture)
 
     async def _next(self) -> bytes | None:
@@ -1805,6 +1814,7 @@ class EnforcedStream(httpx.AsyncByteStream):
         if pending:
             held.append(pending)
         self._capture.completed = True
+        self._capture.ended.set()
         outcome, reason = await self._verify(self._capture)
         self._recorded = True
         record(self._capture.model, outcome, reason)
@@ -1817,6 +1827,7 @@ class EnforcedStream(httpx.AsyncByteStream):
         try:
             await self._inner.aclose()
         finally:
+            self._capture.ended.set()
             if not self._recorded:
                 self._recorded = True
                 record(self._capture.model, "capture_incomplete", "stream closed before its end")
@@ -1894,12 +1905,14 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             refusal = await self._known_refusal()
             if refusal is not None:
                 record(_request_fields(body)[0], refusal[0], f"{refusal[1]}; refused before it was sent")
+                self._note_not_sent(request, body)
                 return _refusal(request, _NOT_SENT_BODY)
             try:
                 body = with_aci_verified(body)
             except (Rejected, ValueError, RecursionError):
                 model, _ = _request_fields(body)
                 record(model, "verifier_error", "request body cannot carry provider.aci_verified")
+                self._note_not_sent(request, body)
                 return _refusal(request)
             headers = httpx.Headers(request.headers)
             headers.pop("content-length", None)
@@ -1942,6 +1955,13 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             response.stream = EnforcedStream(response.stream, capture, self._verify)
             return response
         return await self._hold(request, response, capture)
+
+    def _note_not_sent(self, request: httpx.Request, body: bytes) -> None:
+        """No server had it: the list of the call's exchanges is whole without it."""
+        if self._note is not None:
+            model, stream = _request_fields(body)
+            self._note(Capture(endpoint=request.url.path, model=model, stream=stream, host=request.url.host,
+                               request_sha256=sha256_hex(body), sent_at=time.time(), sent=False), self._api_key)
 
     def _captured(self, capture: Capture) -> None:
         if not self._on_demand:

@@ -110,6 +110,7 @@ class FakeAci:
         self.receipt_status = 200
         self.receipt_ids: list[str] = []  # the next receipt ids; then fresh ones
         self.answer_headers: dict[str, str] = {}
+        self.words = [ANSWER]  # the text of a streamed answer, one event each
         self.session_status = 200
         self.calls: Counter[str] = Counter()  # "<host> <route>"
         self.inference: list[dict[str, Any]] = []  # each request it answered with 200, and its hashes
@@ -167,11 +168,12 @@ class FakeAci:
             return "application/json", [json.dumps({"object": "list", "model": asked["model"], "data": [
                 {"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}], "usage": usage}).encode()]
         chat = path.endswith("/chat/completions")
-        common = {"id": "aci-1", "created": 1, "model": asked["model"]}
+        common = {"id": f"aci-{len(self.inference) + 1}", "created": 1, "model": asked["model"]}
         if asked.get("stream"):
-            part = {"delta": {"role": "assistant", "content": ANSWER}} if chat else {"text": ANSWER}
+            parts = [{"delta": {"role": "assistant", "content": word}} if chat else {"text": word} for word in self.words]
             end = {"delta": {}} if chat else {"text": ""}
-            events = [{"index": 0, **part, "finish_reason": None}, {"index": 0, **end, "finish_reason": "stop"}]
+            events = [*({"index": 0, **part, "finish_reason": None} for part in parts),
+                      {"index": 0, **end, "finish_reason": "stop"}]
             kind = "chat.completion.chunk" if chat else "text_completion"
             return "text/event-stream", [b"data: " + json.dumps({**common, "object": kind, "choices": [event]}).encode()
                                          + b"\n\n" for event in events] + [b"data: [DONE]\n\n"]

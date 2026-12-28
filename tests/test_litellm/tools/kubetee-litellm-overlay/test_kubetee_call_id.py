@@ -785,7 +785,8 @@ def test_attestation_reads_the_call_id_only_for_the_refusal_mark_and_the_provide
     lines = (OVERLAY / "kubetee_attestation.py").read_text(encoding="utf-8").splitlines()
     code = [n for n, line in enumerate(lines) if (FIELD in line or HEADER in line) and not line.lstrip().startswith("#")]
     starts = [lines[max(n for n in range(at) if lines[n].startswith(("def ", "async def ")))] for at in code]
-    assert [start.split("(")[0] for start in starts] == ["def _refusal_key", "async def _backend_identity_headers"]
+    assert [start.split("(")[0] for start in starts] == [
+        "def _refusal_key", "def _follow_stream", "async def _backend_identity_headers"]
     # And only the mark's own two functions use that helper.
     callers = [n for n, line in enumerate(lines) if "_refusal_key" in line and not line.lstrip().startswith("#")]
     assert len(callers) == 3

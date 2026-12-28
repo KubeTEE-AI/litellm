@@ -34,7 +34,8 @@ client of its own, RedPill with its receipts off, one that still runs) leaves th
 would not be whole.
 
 The answer waits for these checks, at most ``WAIT_SECONDS``; then the label says that they did not finish, and
-they go on. A stream has no evidence: its receipt exists only after its last byte, its headers go out before.
+they go on. The headers of a stream carry no evidence: its receipt exists only after its last byte, and they go out
+before. ``follow_stream`` keeps what the last chunk of a stream says instead (``kubetee_stream_evidence``).
 """
 from __future__ import annotations
 
@@ -62,6 +63,14 @@ TEXT_PATH: Final = "/v1/completions"
 NO_ANSWER: Final = "no_answer"  # sent, or partly, and nothing came back that shows to which key
 NOT_FINISHED: Final = "check_not_finished"
 UPSTREAM_NOT_ATTESTED: Final = "upstream_not_hardware_attested"
+# Why a stream has no envelope.
+CONTINUED: Final = "answered_more_than_once"
+NOT_WHOLE: Final = "attempt_not_captured"
+NOT_READ: Final = "answer_not_read_whole"
+# What the receipt's hash of the answer says of the bytes this gateway received.
+MATCH: Final = "match"
+DIFFERS: Final = "differs"
+NOT_COMPARED: Final = "not_compared"
 
 _log: Final = logging.getLogger("kubetee.provider_evidence")
 
@@ -86,6 +95,7 @@ class _Call:
     exchanges: list[Exchange] = field(default_factory=list)
     attempts: list[_Attempt] = field(default_factory=list)
     complete: bool = True
+    made: int = 0  # provider calls of any host
 
     def whole(self) -> bool:
         """Whether ``exchanges`` has every request that this call sent to one of the two hosts."""
@@ -144,6 +154,7 @@ def note_call(kwargs: Mapping[str, Any] | None, call_type: object = None) -> Non
         return
     call: Final = _calls.get(call_id) or _Call()
     _calls[call_id] = _held[request] = call
+    call.made += 1
     around: Final = [link for link in _chain.get() if link[0] != call_id and _runs(link)]
     for link in around[:-(MAX_CALL_DEPTH - 1)]:
         link[2].complete = False
@@ -194,11 +205,16 @@ _waiting: Final[set[asyncio.Future[Any]]] = set()
 
 
 async def _within(until: float, work: Awaitable[Any]) -> Any:
-    """The result of ``work``, or None when it does not come by ``until``; it goes on for the next one who asks."""
+    """The result of ``work``, or None when it does not come by ``until``; it goes on for the next one who asks.
+    With a client that hangs up it ends."""
     task: Final = asyncio.ensure_future(work)
     _waiting.add(task)
     task.add_done_callback(_waiting.discard)
-    await asyncio.wait({task}, timeout=max(until - time.monotonic(), 0))
+    try:
+        await asyncio.wait({task}, timeout=max(until - time.monotonic(), 0))
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
     return task.result() if task.done() else None
 
 
@@ -268,8 +284,11 @@ async def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_
     served: Final = _served(call, answer)
     if served is None or not served.capture.completed:
         return None
+    return await _stated(call, served, time.monotonic() + WAIT_SECONDS)
+
+
+async def _stated(call: _Call, served: Exchange, until: float) -> kubetee_provider_evidence.ProviderEvidence | None:
     exchanges: Final = tuple(call.exchanges)
-    until: Final = time.monotonic() + WAIT_SECONDS
     findings: Final = await asyncio.gather(*(_check(item, until) for item in exchanges))
     if len(call.exchanges) != len(exchanges) or not call.whole():
         return None  # the call went on meanwhile: this list would not be whole
@@ -284,8 +303,63 @@ async def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_
     else:
         label = failure.label
     return kubetee_provider_evidence.ProviderEvidence(
-        provider=provider, kind=KIND, tee="tdx", verified=failure is None, label=label, facts={"exchanges": [
+        provider=provider, kind=KIND, tee="tdx", verified=failure is None, label=label, outcome=decides.outcome,
+        facts={"exchanges": [
             _facts(item, finding, answered=item is served) for item, finding in zip(exchanges, findings)]})
+
+
+# --- streams --------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class StreamFinding:
+    """What is known of a streamed answer at its end. ``evidence`` is None where ``outcome`` says why."""
+    evidence: kubetee_provider_evidence.ProviderEvidence | None
+    outcome: str
+    received_sha256: str | None = None  # of the bytes this gateway received; None unless read whole
+    response_hash: str = NOT_COMPARED
+    receipt: Mapping[str, Any] | None = None
+
+
+class FollowedStream:
+    """One streamed answer, from its headers to its last byte. It holds the call's record for that long."""
+
+    def __init__(self, call: _Call, served: Exchange) -> None:
+        self._call: Final = call
+        self._served: Final = served
+        self._made: Final = call.made
+
+    async def finish(self, until: float) -> StreamFinding:
+        """Called at the end of the stream; answers by ``until``, a ``time.monotonic()``."""
+        capture: Final = self._served.capture
+        # LiteLLM closes a stream at [DONE]; the last bytes of the body are read after that, off the request path.
+        try:
+            await asyncio.wait_for(capture.ended.wait(), max(until - time.monotonic(), 0))
+        except TimeoutError:
+            return self._without(NOT_FINISHED, "the provider did not end its answer in time")
+        if not capture.completed:
+            return self._without(NOT_READ, "the provider's answer was not read to its end")
+        # A provider call after the headers, to any host, can have continued the text.
+        if self._call.made != self._made or [
+                item for item in self._call.exchanges if item.capture.status == 200] != [self._served]:
+            return self._without(CONTINUED, "more than one answer was made for this request")
+        evidence: Final = await _stated(self._call, self._served, until) if self._call.whole() else None
+        if evidence is None:
+            return self._without(NOT_WHOLE, "a request of this call was not captured")
+        compared: Final = (MATCH if capture.receipt is not None else DIFFERS if capture.checked is not None
+                           and capture.checked[0] == "response_hash_mismatch" else NOT_COMPARED)
+        return StreamFinding(evidence, evidence.outcome, capture.response_sha256, compared, capture.receipt)
+
+    def _without(self, outcome: str, reason: str) -> StreamFinding:
+        capture: Final = self._served.capture
+        _record(PROVIDERS[capture.host], outcome, reason, passed=False)
+        return StreamFinding(None, outcome, capture.response_sha256 if capture.completed else None)
+
+
+def follow_stream(call_id: str, answer: Mapping[str, str]) -> FollowedStream | None:
+    """The streamed answer with these upstream headers; None where no exchange is known to be the one served."""
+    call: Final = _calls.get(call_id) if _records() else None
+    served: Final = None if call is None or not call.whole() else _served(call, answer)
+    return None if call is None or served is None else FollowedStream(call, served)
 
 
 # --- the outcome, counted and logged --------------------------------------------------------------------------

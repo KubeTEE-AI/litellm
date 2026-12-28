@@ -96,6 +96,7 @@ import kubetee_ephemeral
 import kubetee_evidence_format
 import kubetee_proof
 import kubetee_provider_evidence
+import kubetee_stream_evidence
 import kubetee_served
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -2022,6 +2023,22 @@ async def _proof_headers(
     return out
 
 
+def _follow_stream(data: Any, response: Any, info: Any, proof: dict[str, str]) -> None:
+    """The client may have asked for evidence at the end of its stream (kubetee_stream_evidence): name this answer.
+
+    A failure costs that evidence, never the answer: the response header then says that there is none.
+    """
+    if kubetee_provider_evidence.MODE == kubetee_provider_evidence.OFF or not (data or {}).get("stream"):
+        return
+    try:
+        backend = served_backend(info)
+        if backend is not None and backend["tee_row"]:
+            kubetee_stream_evidence.follow(str(backend["provider"]), data.get("litellm_call_id"),
+                                           kubetee_served.upstream_headers(data, response), proof, _load_serving_key())
+    except Exception as error:  # noqa: BLE001 -- see above
+        logger.error("kubetee: the end of a stream gets no evidence: %s", type(error).__name__)
+
+
 async def get_attestation_payload(nonce: str | None, *, e2ee: bool = False) -> dict[str, Any] | None:
     """Mint fresh AMD SEV-SNP v2 evidence for this gateway request.
 
@@ -3117,6 +3134,7 @@ class KubeTEEAttestationLogger(CustomLogger):
                 )
             except Exception as e:
                 out["X-KubeTEE-Proof-Error"] = f"proof unavailable: {e}"
+            _follow_stream(data, response, litellm_call_info, out)
         if wants_proof and "X-KubeTEE-Proof-Signature" not in out:
             # A client that asked for the signature gets no provider's envelope without it.
             out = kubetee_provider_evidence.unsigned(

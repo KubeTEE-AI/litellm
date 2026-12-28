@@ -32,7 +32,8 @@ pytestmark = pytest.mark.kubetee_isolated_protocol_fixture
 
 def load():
     for name in ("kubetee_backend_mrconfigid", "kubetee_binding", "kubetee_ea", "kubetee_ear", "kubetee_proof", "kubetee_ephemeral",
-                 "kubetee_provider_evidence", "kubetee_redpill_receipts", "kubetee_aci_evidence", "kubetee_served"):
+                 "kubetee_provider_evidence", "kubetee_stream_evidence", "kubetee_redpill_receipts", "kubetee_aci_evidence",
+                 "kubetee_served"):
         spec = importlib.util.spec_from_file_location(name, OVERLAY / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module

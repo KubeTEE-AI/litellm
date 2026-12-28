@@ -748,6 +748,23 @@ async def test_receipt_fetches_of_one_host_never_take_the_places_of_the_other(fa
     await asyncio.gather(*held)
 
 
+@pytest.mark.parametrize("content", [b'{"model": "m", "messages": []}', b"[]"])
+async def test_a_request_refused_before_it_was_sent_costs_the_call_no_evidence(fake, monkeypatch, content):
+    """In RedPill's enforce mode: no server had it, and another provider can still answer the call."""
+    if content != b"[]":  # which cannot carry provider.aci_verified
+        async def refused() -> tuple[str, str]:
+            return "quote_invalid", "known"
+        monkeypatch.setattr(receipts.ATTESTATIONS, "known_refusal", refused)
+    request = Request()
+    aci.note_call({"litellm_call_id": "refused", "litellm_logging_obj": request,
+                   "api_base": f"https://{REDPILL}/v1"}, "acompletion")
+    transport = receipts.ReceiptCapturingTransport(api_key=KEYS[REDPILL], enforce=True, note=aci.note_exchange)
+    response = await transport.handle_async_request(httpx.Request(
+        "POST", f"https://{REDPILL}/v1/chat/completions", content=content))
+    assert response.status_code >= 400 and fake.inference == []
+    assert aci._calls["refused"].whole() and aci._calls["refused"].exchanges == []
+
+
 # --- the request the signature covers -------------------------------------------------------------------------
 
 def sent(value: Any, request: Any) -> dict[str, Any]:

@@ -87,6 +87,25 @@ class ProviderEvidence:
     verified: bool  # every check the gateway makes for this kind passed
     label: str  # what was verified or, where ``verified`` is false, the outcome that says why not
     facts: Mapping[str, Any]
+    outcome: str = ""  # the result that decides ``verified``, as one word
+
+
+def envelope(evidence: ProviderEvidence) -> bytes:
+    """The bytes a digest is signed over."""
+    if RESERVED & set(evidence.facts):
+        raise ValueError(f"reserved envelope fields: {sorted(RESERVED & set(evidence.facts))}")
+    return json.dumps({"schema": SCHEMA, "kind": evidence.kind, "provider": evidence.provider, **evidence.facts},
+                      separators=(",", ":"), sort_keys=True).encode()
+
+
+def encoded(document: bytes) -> str:
+    return base64.urlsafe_b64encode(document).decode().rstrip("=")
+
+
+def attested(evidence: ProviderEvidence) -> str:
+    """The two labels never share a beginning: one that did not verify starts like that of a provider without evidence."""
+    said: Final = "provider-evidence" if evidence.verified else "not available"
+    return f"{said} (provider: {evidence.provider}; {evidence.label})"
 
 
 def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
@@ -95,25 +114,19 @@ def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
     An envelope over ``budget`` or ``MAX_HEADER_CHARS`` is left out whole and the label says so; it is never cut
     to a shorter list.
     """
-    if RESERVED & set(evidence.facts):
-        raise ValueError(f"reserved envelope fields: {sorted(RESERVED & set(evidence.facts))}")
-    envelope: Final = json.dumps(
-        {"schema": SCHEMA, "kind": evidence.kind, "provider": evidence.provider, **evidence.facts},
-        separators=(",", ":"), sort_keys=True).encode()
-    encoded: Final = base64.urlsafe_b64encode(envelope).decode().rstrip("=")
-    if len(encoded) > min(budget, MAX_HEADER_CHARS):
+    document: Final = envelope(evidence)
+    text: Final = encoded(document)
+    if len(text) > min(budget, MAX_HEADER_CHARS):
         why: Final = LEFT_OUT if evidence.verified else f"{evidence.label}; {LEFT_OUT}"
         return {ATTESTED: f"not available (provider: {evidence.provider}; {why})"}
-    # The two labels never share a beginning: one that did not verify starts like that of a provider without evidence.
-    label: Final = "provider-evidence" if evidence.verified else "not available"
     return {
-        ATTESTED: f"{label} (provider: {evidence.provider}; {evidence.label})",
+        ATTESTED: attested(evidence),
         "X-KubeTEE-Backend-Evidence-Schema": SCHEMA,
         "X-KubeTEE-Backend-Evidence-Subject": f"provider:{evidence.provider}",
         "X-KubeTEE-Backend-Evidence-Tee": evidence.tee,
         "X-KubeTEE-Backend-Evidence-Source": "gateway-check",
-        "X-KubeTEE-Backend-Evidence-Digest": hashlib.sha256(envelope).hexdigest(),
-        EVIDENCE: encoded,
+        "X-KubeTEE-Backend-Evidence-Digest": hashlib.sha256(document).hexdigest(),
+        EVIDENCE: text,
     }
 
 

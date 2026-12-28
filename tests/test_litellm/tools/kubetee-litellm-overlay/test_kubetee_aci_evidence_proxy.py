@@ -58,6 +58,7 @@ import kubetee_binding  # noqa: E402
 import kubetee_proof  # noqa: E402
 import kubetee_provider_evidence as provider  # noqa: E402
 import kubetee_redpill_receipts as receipts  # noqa: E402
+import kubetee_stream_evidence as stream_evidence  # noqa: E402
 import redpill_tee  # noqa: E402
 
 import litellm  # noqa: E402
@@ -136,18 +137,19 @@ class Gateway:
         response = await self.post(path, json.dumps(request).encode(), {
             "content-type": "application/json", **({"X-KubeTEE-Proof": NONCE} if headers is None else headers)})
         assert response.status_code == 200, response.text
-        return client.Asked(path, request, dict(response.headers), response.text, NONCE, DER, bundle())
+        return client.Asked(path, request, dict(response.headers), response.text, NONCE, DER, bundle(), raw=response.content)
 
-    async def ask_encrypted(self, *, model: str = PHALA, **body: Any) -> tuple[client.Asked, httpx.Response]:
+    async def ask_encrypted(self, *, model: str = PHALA, headers: dict[str, str] | None = None, **body: Any) -> tuple[client.Asked, httpx.Response]:
         request = {"model": model, **BODIES[CHAT], **body}
         pod = encryption.pod_key()
         document, key = sealed.seal_request(json.dumps(request).encode(), {
             pod.kid: pod.spki[len(sealed.SPKI_PREFIX):]}, ts=str(int(time.time())))
-        response = await self.post(CHAT, document, {"content-type": sealed.CONTENT_TYPE, "X-KubeTEE-Proof": NONCE})
+        response = await self.post(CHAT, document, {"content-type": sealed.CONTENT_TYPE, "X-KubeTEE-Proof": NONCE,
+                                                  **(headers or {})})
         opened = sealed.open_http_response(response, key)
         assert opened.status == 200, opened.body
         inside = {name.lower(): value for name, value in opened.sealed_headers.items()}
-        return client.Asked(CHAT, request, inside, opened.body.decode(), NONCE, DER, bundle()), response
+        return client.Asked(CHAT, request, inside, opened.body.decode(), NONCE, DER, bundle(), raw=opened.body), response
 
 
 @pytest.fixture
@@ -338,11 +340,114 @@ def none_for(asked: client.Asked, name: str = "phala") -> None:
 
 
 @pytest.mark.parametrize("path", [CHAT, TEXT, RESPONSES, ANTHROPIC])
-async def test_a_stream_has_none_yet(gateway, path):
+async def test_the_headers_of_a_stream_have_none_and_the_proof_alone_adds_no_chunk(gateway, path):
     """Its receipt exists after its last byte."""
     asked = await gateway.ask(path, stream=True)
-    assert support.ANSWER in asked.body
+    assert support.ANSWER in asked.body and "kubetee_evidence" not in asked.body
+    assert client.STREAM not in asked.headers and f"{PHALA} receipts" not in gateway.fake.calls
     none_for(asked)
+
+
+# --- the evidence chunk of a stream ---------------------------------------------------------------------------
+
+STREAMED = {"X-KubeTEE-Proof": NONCE, "X-KubeTEE-Stream-Evidence": "1"}
+
+
+@pytest.mark.parametrize("host", [PHALA, REDPILL])
+@pytest.mark.parametrize("more", [{}, {"stream_options": {"include_usage": True}}])
+async def test_a_stream_ends_with_its_evidence_and_the_clients_check_passes(gateway, host, more):
+    gateway.fake.words = ["one", " two", " three"]
+    asked, other = [await gateway.ask(model=host, headers=STREAMED, stream=True, **more) for _ in range(2)]
+    assert asked.headers[client.STREAM] == "kubetee.stream-proof.v1"
+    envelope, outside = client.check_stream(asked), client.Outside()
+    (result,) = await client.check_provider(envelope, outside, scope="model_instance")
+    seen = gateway.fake.inference[0]
+    assert (result.receipt_id, envelope["exchanges"][0]["response_sha256"]) == (seen["receipt_id"], seen["response_sha256"])
+    refused = dict(await client.negative_stream_runs(asked, other, outside))
+    assert len(refused) == 13 and "accepted" not in refused.values() and "not_applicable" not in refused.values()
+    *text, chunk, _done = client.events(asked.raw)
+    assert b" three" in b"".join(text) and b"three" not in chunk and PROMPT.encode() not in chunk
+
+
+async def test_an_sdk_client_reads_the_chunk_as_one_without_choices(gateway):
+    from openai.types.chat import ChatCompletionChunk
+    asked = await gateway.ask(headers=STREAMED, stream=True)
+    chunks = [ChatCompletionChunk.model_validate_json(event.removeprefix(b"data: "))
+              for event in client.events(asked.raw)[:-1]]
+    assert chunks[-1].choices == [] and chunks[-1].id == chunks[0].id and chunks[-1].model == chunks[0].model
+    assert chunks[-1].kubetee_evidence["spec"] == "kubetee.stream-proof.v1"
+
+
+async def test_an_encrypted_stream_has_the_chunk_inside_and_a_cut_one_is_still_seen(gateway):
+    asked, wire = await gateway.ask_encrypted(headers={"X-KubeTEE-Stream-Evidence": "1"}, stream=True)
+    assert b"kubetee_evidence" not in wire.content and client.STREAM not in wire.headers
+    assert asked.headers[client.STREAM] == "kubetee.stream-proof.v1"
+    (result,) = await client.check_provider(client.check_stream(asked), client.Outside())
+    assert result.receipt_id == gateway.fake.inference[0]["receipt_id"]
+    *records, end = client.events(wire.content)
+    assert json.loads(end.removeprefix(b"data: "))["t"] == "end"
+    assert [json.loads(record.removeprefix(b"data: "))["t"] for record in records].count("end") == 0
+
+
+@pytest.mark.parametrize("path", [TEXT, RESPONSES, ANTHROPIC])
+async def test_a_stream_of_another_route_says_why_it_has_no_chunk(gateway, path):
+    asked = await gateway.ask(path, headers=STREAMED, stream=True)
+    assert asked.headers[client.STREAM] == "not available (only on chat completion streams)"
+    assert support.ANSWER in asked.body and "kubetee_evidence" not in asked.body
+
+
+async def test_the_question_without_a_proof_is_answered_in_the_header(gateway):
+    asked = await gateway.ask(headers={"X-KubeTEE-Stream-Evidence": "1"}, stream=True)
+    assert asked.headers[client.STREAM] == "not available (send X-KubeTEE-Proof with this header)"
+    assert "kubetee_evidence" not in asked.body
+
+
+async def test_an_answer_that_is_not_streamed_keeps_its_evidence_in_the_headers(gateway):
+    asked = await gateway.ask(headers=STREAMED)
+    assert client.STREAM not in asked.headers and client.check_gateway(asked)["kind"] == "aci-receipt/1"
+
+
+async def test_an_attempt_on_the_other_provider_is_in_the_chunk_as_well(gateway, monkeypatch):
+    serve(monkeypatch, row(PHALA, "both", order=1), row(REDPILL, "both", order=2))
+    gateway.fake.fail[PHALA] = [500] * 9
+    asked = await gateway.ask(model="both", headers=STREAMED, stream=True)
+    envelope = client.check_stream(asked)
+    *failed, served = envelope["exchanges"]
+    assert envelope["provider"] == "redpill" and served["host"] == REDPILL and served["answered"]
+    assert failed and {exchange["host"] for exchange in failed} == {PHALA}
+
+
+async def test_the_question_changes_neither_the_usage_nor_the_number_of_log_entries(gateway, monkeypatch):
+    logged = []
+
+    class Logs(CustomLogger):
+        async def async_log_success_event(self, kwargs: Any, response_obj: Any, start_time: Any, end_time: Any) -> None:
+            # A logger gets the accounting of a call, not its response (kubetee_privacy).
+            entry = kwargs["standard_logging_object"]
+            logged.append({name: entry.get(name) for name in (
+                "prompt_tokens", "completion_tokens", "total_tokens", "response_cost", "call_type", "status")})
+    monkeypatch.setattr(litellm, "callbacks", [att.kubetee_attestation_logger, Logs()])
+    counts = []
+    for headers in ({"X-KubeTEE-Proof": NONCE}, STREAMED):
+        logged.clear()
+        await gateway.ask(headers=headers, stream=True)
+        for _ in range(200):
+            if logged:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        counts.append(list(logged))
+    assert len(counts[0]) == 1 and counts[0] == counts[1]
+    assert counts[0][0]["status"] == "success" and counts[0][0]["total_tokens"] > 0
+
+
+def test_the_layer_is_the_innermost_one_inside_client_encryption():
+    classes = [middleware.cls for middleware in proxy_server.app.user_middleware]
+    assert classes[-2:] == [encryption.ClientE2EEMiddleware, stream_evidence.StreamEvidence]
+    assert stream_evidence.assert_installed(proxy_server.app) == "stream evidence on"
+
+
+# --- where there is none ---------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("path", [RESPONSES, ANTHROPIC])
@@ -430,13 +535,14 @@ async def test_two_clients_at_once_get_each_their_own_receipt(gateway):
 def test_the_overlay_starts_with_either_setting_and_the_clients_match_it(mode):
     code = ("from content_filter_support import load_overlay\nload_overlay()\nimport redpill_tee, kubetee_aci_evidence as a\n"
             "redpill_tee.assert_installed()\nfrom litellm.llms.openai.completion import handler\n"
-            "print('text client:', getattr(handler.build_async_openai_client, a.MARK, False))")
+            "print('text client:', getattr(handler.build_async_openai_client, a.MARK, False))\n"
+            "from litellm.proxy.proxy_server import app\nimport kubetee_stream_evidence as s\nprint(s.assert_installed(app))")
     here = str(Path(__file__).resolve().parent)
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300, env={
         **os.environ, "KUBETEE_PROVIDER_EVIDENCE": mode,
         "PYTHONPATH": os.pathsep.join([here, str(support.OVERLAY), os.environ.get("PYTHONPATH", "")])})
     assert done.returncode == 0, done.stderr[-3000:]
-    assert f"text client: {mode == 'on'}" in done.stdout
+    assert f"text client: {mode == 'on'}" in done.stdout and f"stream evidence {mode}" in done.stdout
 
 
 def test_a_client_that_does_not_match_the_setting_stops_the_start():

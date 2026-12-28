@@ -170,7 +170,7 @@ spec() {
         test_kubetee_provider_evidence.py | test_kubetee_served_row.py)
           NET=off ;;
         # The same for Phala's and RedPill's service: a stand-in for both hosts behind the real client.
-        test_kubetee_aci_evidence.py | test_kubetee_aci_evidence_proxy.py)
+        test_kubetee_aci_evidence.py | test_kubetee_aci_evidence_proxy.py | test_kubetee_stream_evidence.py)
           NET=off ;;
         # The real image dispatch and router; every Chutes answer comes from a mock transport.
         test_kubetee_chutes_image.py)
