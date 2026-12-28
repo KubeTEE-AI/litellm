@@ -85,12 +85,6 @@
 # whose every row declares a mode, none of them a decisions mode, is refused
 # with a 400. A row without a mode could be anything, so its group is left to
 # the router.
-#
-# Every other kind of model on the wrong route (2026-12-28): the row the router
-# has chosen is compared with the call (_ROUTE_KINDS) before each attempt, so a
-# fallback, a list of models or an alias in the request is read the same way.
-# The request is a client mistake: it ends with LiteLLM's own
-# UnsupportedEndpointError, a 400 that names the right route.
 
 import functools
 import importlib
@@ -217,49 +211,6 @@ def _is_other_mode_group(model: Any) -> bool:
     return bool(modes) and all(mode and not is_decisions_model_mode(mode) for mode in modes)
 
 
-# The kinds of model (model_info.mode) each group of call types accepts, by the name of LiteLLM's function.
-_ROUTE_KINDS = (
-    (_CHAT_SHAPED_CALL_TYPES | {"atext_completion", "text_completion", "aanthropic_messages", "acompact_responses",
-                                "agenerate_content", "agenerate_content_stream", "_aresponses_websocket"},
-     frozenset({"chat", "completion", "responses"})),
-    (frozenset({"aembedding", "embedding"}), frozenset({"embedding"})),
-    (frozenset({"aimage_generation", "image_generation", "aimage_edit", "image_edit"}),
-     frozenset({"image_generation", "image_edit"})),
-    (frozenset({"avideo_generation", "avideo_remix", "avideo_edit", "avideo_extension"}),
-     frozenset({"video_generation"})),
-    (frozenset({"aspeech", "speech"}), frozenset({"audio_speech"})),
-    (frozenset({"atranscription", "transcription"}), frozenset({"audio_transcription"})),
-    (frozenset({"arerank", "rerank"}), frozenset({"rerank"})),
-    (frozenset({"amoderation", "moderation"}), frozenset({"moderation"})),
-    (frozenset({"aocr", "ocr"}), frozenset({"ocr"})),
-)
-_KIND_AND_ROUTE = {
-    "chat": ("a chat model", "POST /v1/chat/completions"),
-    "completion": ("a chat model", "POST /v1/chat/completions"),
-    "responses": ("a chat model", "POST /v1/responses"),
-    "embedding": ("an embedding model", "POST /v1/embeddings"),
-    "image_generation": ("an image model", "POST /v1/images/generations or POST /v1/images/edits"),
-    "image_edit": ("an image model", "POST /v1/images/edits"),
-    "video_generation": ("a video model", "POST /v1/videos"),
-    "audio_speech": ("a speech model", "POST /v1/audio/speech"),
-    "audio_transcription": ("a transcription model", "POST /v1/audio/transcriptions"),
-    "rerank": ("a rerank model", "POST /v1/rerank"),
-    "decisions": ("a decisions model", "POST /v1/decisions"),
-    "evaluation": ("a decisions model", "POST /v1/decisions"),
-}
-
-
-def is_wrong_kind(call_type: Any, mode: Any) -> bool:
-    """Whether a row of this mode cannot answer this call. A row without a mode, or an unlisted call, is let through."""
-    accepted = next((kinds for call_types, kinds in _ROUTE_KINDS if call_type in call_types), None)
-    return bool(mode) and accepted is not None and mode not in accepted
-
-
-def wrong_kind_message(mode: str) -> str:
-    kind, route = _KIND_AND_ROUTE.get(mode, ("another kind of model", ""))
-    return f"This model is {kind} and does not answer on this route." + (f" Send it to {route}." if route else "")
-
-
 def _model_refusal(message: str, code: str) -> HTTPException:
     """A 400 in the OpenAI error shape that names the `model` parameter."""
     refusal = HTTPException(
@@ -302,8 +253,8 @@ def _video_id_is_resolvable(video_id: Any) -> bool:
 
 
 class KubeTEERouteGuard(CustomLogger):
-    """Rejects, before routing: blocked call_types, unresolvable video polls, and a decisions model on a chat route or
-    any other model on a decision route. Rejects, before each attempt on a row: a call that kind of model cannot answer."""
+    """Rejects, before routing: blocked call_types, unresolvable video polls, and a model on the wrong kind of route
+    (a decisions model on a chat route, any other model on a decision route)."""
 
     async def async_pre_call_hook(
         self,
@@ -356,17 +307,6 @@ class KubeTEERouteGuard(CustomLogger):
                 other_mode = False
             if other_mode:
                 raise _model_refusal(NOT_A_DECISIONS_MODEL_MESSAGE, NOT_A_DECISIONS_MODEL_CODE)
-
-    async def async_pre_call_deployment_hook(self, kwargs: Any, call_type: Any) -> None:
-        """Before each attempt on a row: refuse the call when the row holds another kind of model."""
-        info = kwargs.get("model_info")
-        mode = info.get("mode") if isinstance(info, dict) else None
-        if is_wrong_kind(getattr(call_type, "value", call_type), mode):
-            import litellm
-
-            # The router neither retries this error nor counts it against the row.
-            raise litellm.UnsupportedEndpointError(
-                message=wrong_kind_message(mode), model=str(kwargs.get("model") or ""), llm_provider="")
 
 
 kubetee_route_guard_logger = KubeTEERouteGuard()
