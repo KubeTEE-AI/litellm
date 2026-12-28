@@ -107,7 +107,10 @@ key. It could read everything it relayed.
 
 An encrypted request to `/v1/responses` must therefore be a JSON object with
 `"store": false`, and without `"background": true` (an answer made in the
-background is one that is fetched later). Any other is answered with HTTP 400
+background is one that is fetched later). It must not have the members
+`extra_body`, `kwargs` or `additional_drop_params` either, whatever is in them:
+the gateway applies them after the others, so they can undo `"store": false`.
+They are not part of the Responses API. Any other request is answered with HTTP 400
 and nothing is sent to a model. This is an ordinary **encrypted** answer, not a
 refusal of the encryption layer: the client can trust it, and finds in it
 

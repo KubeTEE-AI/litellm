@@ -141,6 +141,10 @@ ROUTES: Final = frozenset(
 # gateway gives a kept answer in clear to the API key that made it (``GET /v1/responses/{id}``). In the case
 # this module is for, that key is the application's in the middle.
 STORING_PATH: Final = "/v1/responses"
+# Members of a request with which LiteLLM changes what it sends to the provider after it has read the
+# others: each can undo ``"store": false``. They are controls of LiteLLM and of client libraries, not of
+# the Responses API, so a request that has one is refused whatever is in it.
+REWRITING_MEMBERS: Final = frozenset({"extra_body", "kwargs", "additional_drop_params"})
 
 MODE_ENV: Final = "KUBETEE_CLIENT_E2EE"
 KEY_FILE_ENV: Final = "KUBETEE_CLIENT_E2EE_KEY_FILE"
@@ -276,9 +280,9 @@ REFUSALS: Final[Mapping[str, tuple[int, str]]] = {
 # the request was opened, so this is an answer like the application's own, encrypted, in the route's error form.
 CODE_STORE: Final = "kubetee_e2ee_store"
 STORE_ERROR: Final[Mapping[str, str]] = {
-    "message": 'An encrypted request to /v1/responses must be a JSON object with "store": false and without '
-    '"background": true. Otherwise the provider keeps the answer, and the API key that sent the request can read it '
-    "back unencrypted.",
+    "message": 'An encrypted request to /v1/responses must be a JSON object with "store": false, and without '
+    '"background": true, "extra_body", "kwargs" and "additional_drop_params". Otherwise the provider can keep the '
+    "answer, and the API key that sent the request can read it back unencrypted.",
     "type": "invalid_request_error",
     "param": "store",
     "code": CODE_STORE,
@@ -903,7 +907,9 @@ def _is_not_kept(plaintext: bytes) -> bool:
         body: Final = json.loads(plaintext)
     except (ValueError, RecursionError):
         return False
-    return isinstance(body, dict) and body.get("store") is False and not body.get("background")
+    if not isinstance(body, dict) or not REWRITING_MEMBERS.isdisjoint(body):
+        return False
+    return body.get("store") is False and not body.get("background")
 
 
 async def _refuse_to_store(scope: Any, receive: Any, send: Any) -> None:

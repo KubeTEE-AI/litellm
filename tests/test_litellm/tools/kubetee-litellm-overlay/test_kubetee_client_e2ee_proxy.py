@@ -925,6 +925,49 @@ async def test_a_response_the_provider_would_keep_is_refused_when_it_is_encrypte
     assert BACKEND.calls == [] and BACKEND.stored == {}
 
 
+# Members with which LiteLLM changes the body it sends to the provider, after the client's own members.
+REWRITES = [
+    {"extra_body": {"store": True}},
+    {"kwargs": {"store": True}},
+    {"additional_drop_params": ["store"]},
+]
+
+
+@on_module_loop
+@pytest.mark.parametrize("more", REWRITES, ids=lambda more: next(iter(more)))
+async def test_a_member_that_undoes_store_false_is_refused_when_it_is_encrypted(ids_belong_to_keys, more):
+    payload = {"model": PLAIN, "input": TEXT, **NOT_KEPT, **more}
+    await _plain(payload, key=USER_KEY, path=RESPONSES)
+    await _settled(ids_belong_to_keys, 200)
+    # Plain, the provider is not told "store": false any more and keeps the answer.
+    assert json.loads(BACKEND.calls[0][2]).get("store") is not False and len(BACKEND.stored) == 1
+    BACKEND.calls.clear()
+    BACKEND.stored.clear()
+    opened = await _encrypted(payload, key=USER_KEY, path=RESPONSES)
+    assert opened.status == 400 and json.loads(opened.body)["error"]["code"] == gateway.CODE_STORE
+    assert BACKEND.calls == [] and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "more",
+    [
+        {"drop_params": True},
+        {"metadata": {"store": "true"}},
+        {"litellm_metadata": {"store": True}},
+        {"litellm_params": {"store": True}},
+        {"optional_params": {"store": True}},
+        {"extra_json": {"store": True}},
+    ],
+    ids=lambda more: next(iter(more)),
+)
+async def test_no_other_member_undoes_store_false(ids_belong_to_keys, more):
+    """If this fails after a base update, the member belongs in ``kubetee_client_e2ee.REWRITING_MEMBERS``."""
+    opened = await _encrypted({"model": PLAIN, "input": TEXT, **NOT_KEPT, **more}, key=USER_KEY, path=RESPONSES)
+    await _settled(ids_belong_to_keys, 200)
+    assert opened.status == 200 and json.loads(BACKEND.calls[0][2])["store"] is False and BACKEND.stored == {}
+
+
 @on_module_loop
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_the_key_that_made_a_response_reads_it_back_in_clear_if_the_provider_kept_it(ids_belong_to_keys, stream):
