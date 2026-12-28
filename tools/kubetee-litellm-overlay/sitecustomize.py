@@ -130,6 +130,12 @@ import kubetee_privacy  # noqa: E402
 
 kubetee_privacy.install_on_import()
 
+# Always on: token counts are computed on the gateway, for every row and on
+# every count route (kubetee_token_count). kubetee-entrypoint.sh asserts it.
+import kubetee_token_count  # noqa: E402
+
+kubetee_token_count.install_on_import()
+
 # Always on: errors returned to clients on inference routes keep the field and
 # the reason but lose backend internals (paths, tracebacks, engine and provider
 # names, internal rows, fallback narration), and every response loses the
@@ -176,3 +182,13 @@ if os.environ.get("KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS") is not None:
     from kubetee_skill_scanner_trust import install_on_import as _install_skill_scanner_trust  # noqa: E402
 
     _install_skill_scanner_trust()
+
+# Opt-in evidence of a provider's TEE at the end of a streamed chat completion
+# (kubetee_stream_evidence, KUBETEE_PROVIDER_EVIDENCE=on). Unset, the module is
+# not imported here; "off" installs nothing. Registered after client encryption,
+# whose hook it runs after: it installs itself innermost, inside that layer.
+# kubetee-entrypoint.sh asserts it.
+if os.environ.get("KUBETEE_PROVIDER_EVIDENCE") is not None:
+    from kubetee_stream_evidence import install_on_import as _install_stream_evidence  # noqa: E402
+
+    _install_stream_evidence()

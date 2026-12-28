@@ -369,7 +369,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_chutes_image.py kubetee_client_e2ee.py kubetee_provider_evidence.py kubetee_served.py Dockerfile; do
+          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_chutes_image.py kubetee_client_e2ee.py kubetee_aci_evidence.py kubetee_provider_evidence.py kubetee_stream_evidence.py kubetee_served.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -378,7 +378,8 @@ jobs:
           # Exhaustive non-empty inventory of the committed measured modules.
           # This is a shell manifest, not part of the base-image Python -c;
           # the following step imports each named module from this directory.
-          expected='kubetee_acme.py
+          expected='kubetee_aci_evidence.py
+          kubetee_acme.py
           kubetee_attestation.py
           kubetee_backend_mrconfigid.py
           kubetee_backend_pin.py
@@ -416,7 +417,9 @@ jobs:
           kubetee_served.py
           kubetee_skill_download_gate.py
           kubetee_skill_scanner_trust.py
+          kubetee_stream_evidence.py
           kubetee_tdx_quote.py
+          kubetee_token_count.py
           kubetee_videos.py
           redpill_tee.py
           sitecustomize.py'
@@ -448,6 +451,10 @@ jobs:
           grep -q 'COPY.*kubetee_mcp_decision_guard' Dockerfile
           grep -q '^kubetee_mcp_decision_guard.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_mcp_decision_guard.assert_installed()' kubetee-entrypoint.sh
+          # Token counts are computed on the gateway: copied, installed and asserted.
+          grep -q 'COPY.*kubetee_token_count' Dockerfile
+          grep -q '^kubetee_token_count.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_token_count.assert_installed()' kubetee-entrypoint.sh
           # The opt-in east-west scanner lane is copied, installed and asserted.
           # The Skills Hub download gate is always on: copied, installed, asserted.
           grep -q 'COPY.*kubetee_skill_download_gate' Dockerfile
@@ -542,7 +549,13 @@ jobs:
           # Provider evidence (KUBETEE_PROVIDER_EVIDENCE, off by default): the module is copied and the
           # entrypoint checks the setting. The client's check script stays out of the image.
           grep -q 'COPY.*kubetee_provider_evidence.py' Dockerfile
+          grep -q 'COPY.*kubetee_aci_evidence.py' Dockerfile
+          grep -qF 'kubetee_aci_evidence.assert_installed(build_public_upstream_client)' redpill_tee.py
           grep -q 'COPY.*kubetee_served.py' Dockerfile
+          # The evidence chunk of a stream (same setting): registered after client encryption, asserted innermost.
+          grep -q 'COPY.*kubetee_stream_evidence.py' Dockerfile
+          grep -q '^    from kubetee_stream_evidence import install_on_import' sitecustomize.py
+          grep -qF 'kubetee_stream_evidence.assert_installed(_app)' kubetee-entrypoint.sh
           grep -qF 'kubetee_provider_evidence.assert_from_env()' kubetee-entrypoint.sh
           test -s client_checks/check_provider_evidence.py
           ! grep -q '^COPY.*client_checks' Dockerfile
@@ -675,6 +688,9 @@ jobs:
           # sitecustomize (imported above) lets the decision model check MCP tool calls.
           import kubetee_mcp_decision_guard
           kubetee_mcp_decision_guard.assert_installed()
+          # sitecustomize (imported above) computes token counts on the gateway.
+          import kubetee_token_count
+          kubetee_token_count.assert_installed()
           # sitecustomize (imported above) patches the video create path.
           import kubetee_videos
           kubetee_videos.assert_installed()
@@ -937,7 +953,7 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_backend_pin, kubetee_tdx_quote, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_redpill_evidence, kubetee_redpill_release, kubetee_videos, kubetee_privacy, kubetee_error_text, kubetee_client_tls, kubetee_client_e2ee, kubetee_provider_evidence, kubetee_served; assert kubetee_provider_evidence.MODE == 'off'; print('verify: import OK')"
+            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_backend_pin, kubetee_tdx_quote, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_redpill_evidence, kubetee_redpill_release, kubetee_videos, kubetee_privacy, kubetee_error_text, kubetee_client_tls, kubetee_client_e2ee, kubetee_aci_evidence, kubetee_provider_evidence, kubetee_stream_evidence, kubetee_served; assert kubetee_provider_evidence.MODE == 'off'; print('verify: import OK')"
           # The SDK .pth is global at interpreter startup and must follow base
           # site-packages. Adapter import remains packaging proof, not factory wiring.
           docker run --rm --entrypoint /app/.venv/bin/python \
@@ -947,7 +963,7 @@ jobs:
           from importlib.metadata import version
           from pathlib import Path
           assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-gamma-sdk')
-          assert version('bittensor') == '11.3.15'
+          assert version('bittensor') == '11.3.18'
           import bittensor
           import fastapi
           import httpx
@@ -968,7 +984,7 @@ jobs:
           assert Path(kubetee_gamma_gateway.__file__).resolve().is_relative_to(base)
           for module in (fastapi, httpx, pydantic):
               assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
-          print('Gamma SDK 11.3.15, adapter and gateway factory import with base dependency precedence verified')
+          print('Gamma SDK 11.3.18, adapter and gateway factory import with base dependency precedence verified')
           "
           # The quote verification library is the pinned release, in its own target
           # after base site-packages, and the entrypoint's backend pin assertion
@@ -1066,7 +1082,7 @@ jobs:
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py', 'kubetee_redpill_receipts.py', 'kubetee_redpill_evidence.py', 'kubetee_redpill_release.py', 'kubetee_sigstore_trusted_root.json', 'kubetee_videos.py', 'kubetee_privacy.py', 'kubetee_error_text.py', 'kubetee_client_tls.py', 'kubetee_client_e2ee.py', 'kubetee_provider_evidence.py', 'kubetee_served.py'):
+          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py', 'kubetee_redpill_receipts.py', 'kubetee_redpill_evidence.py', 'kubetee_redpill_release.py', 'kubetee_sigstore_trusted_root.json', 'kubetee_videos.py', 'kubetee_privacy.py', 'kubetee_error_text.py', 'kubetee_client_tls.py', 'kubetee_client_e2ee.py', 'kubetee_aci_evidence.py', 'kubetee_provider_evidence.py', 'kubetee_stream_evidence.py', 'kubetee_served.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')

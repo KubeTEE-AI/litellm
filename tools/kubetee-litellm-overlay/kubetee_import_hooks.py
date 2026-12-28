@@ -54,6 +54,48 @@ class _AfterImport(importlib.abc.MetaPathFinder):
         return spec
 
 
+class _AfterHooks(importlib.abc.MetaPathFinder):
+    """Runs one callback after the module and every hook on it that is further back in ``sys.meta_path``."""
+
+    def __init__(self, module_name: str, callback: Callable[[Any], object]) -> None:
+        self.module_name = module_name
+        self.callback = callback
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> importlib.machinery.ModuleSpec | None:
+        if fullname != self.module_name:
+            return None
+        finders = list(sys.meta_path)
+        for finder in finders[finders.index(self) + 1:] if self in finders else finders:
+            find_spec = getattr(finder, "find_spec", None)
+            spec = None if find_spec is None else find_spec(fullname, path, target)
+            if spec is not None:
+                break
+        else:
+            return None
+        if spec.loader is None:
+            return None
+        loader = spec.loader
+        execute = loader.exec_module
+
+        def exec_module(module: Any) -> None:
+            execute(module)
+            if self in sys.meta_path:
+                sys.meta_path.remove(self)
+            self.callback(module)
+
+        loader.exec_module = exec_module  # type: ignore[method-assign]
+        return spec
+
+
+def after_import_and_hooks(module_name: str, callback: Callable[[Any], object]) -> None:
+    """As ``after_import``, but after every hook on ``module_name`` registered before this one, of any overlay module."""
+    module = sys.modules.get(module_name)
+    if module is not None:
+        callback(module)
+        return
+    sys.meta_path.insert(0, _AfterHooks(module_name, callback))
+
+
 def after_import(module_name: str, callback: Callable[[Any], object]) -> None:
     """Call ``callback(module)`` now if ``module_name`` is loaded, else right after it executes."""
     module = sys.modules.get(module_name)

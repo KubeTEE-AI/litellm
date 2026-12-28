@@ -392,9 +392,10 @@ async def test_an_uploaded_file_is_not_read(gateway):
 
 
 @on_module_loop
-async def test_counting_tokens_skips_the_filter(gateway):
-    await call("POST", "/v1/messages/count_tokens", json={"model": CLAUDE, **_chat(SECRET)})
-    assert _sent(SECRET)
+async def test_counting_tokens_is_local(gateway):
+    response = await call("POST", "/v1/messages/count_tokens", json={"model": CLAUDE, **_chat(SECRET)})
+    assert response.status_code == 200 and response.json()["litellm_count_source"] == "local_estimate", response.text
+    assert not _sent(SECRET)  # computed on the gateway (kubetee_token_count)
 
 
 @on_module_loop

@@ -98,6 +98,7 @@ def test_the_entrypoint_assertion_lines_are_found():
         "assert_hotkey_auth(_app)",
         "redpill_tee.assert_installed()",
         "kubetee_client_tls.assert_installed(_app)",
+        "kubetee_token_count.assert_installed()",
         "kubetee_route_guard.assert_installed(_app)",
         "kubetee_attestation.assert_installed()",
         "kubetee_client_e2ee.assert_installed(_app)",

@@ -263,7 +263,7 @@ async def test_the_envelope_names_the_instance_that_opened_the_request(gateway, 
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("path", [CHAT, ANTHROPIC])
+@pytest.mark.parametrize("path", [CHAT, ANTHROPIC, RESPONSES])
 async def test_the_proof_signs_the_envelopes_digest(gateway, path, stream):
     await gateway.admitted()
     response, _ = await gateway.ask(path, stream=stream)
@@ -405,10 +405,15 @@ async def test_off_changes_no_response_and_keeps_no_record(gateway, monkeypatch,
         assert json.loads(response.headers["x-kubetee-proof-statement"])["backend_evidence_digest"] == ""
     monkeypatch.setattr(provider, "MODE", "on")
     on, _ = await gateway.ask(path, stream=stream)
-    # On: the evidence headers, the label and the digest the proof signs. Nothing else.
+    # On: the evidence headers, the label and the proof that signs the digest. Nothing else.
     differs = {name for name in {*shape(on), *shape(response)} if shape(on).get(name) != shape(response).get(name)}
-    assert differs == {"x-kubetee-backend-attested", *evidence_headers(on)} | (
-        {"x-kubetee-proof-backend-evidence-digest"} if path in (CHAT, ANTHROPIC) else set())
+    changed = {"x-kubetee-proof-backend-evidence-digest"}
+    if path == RESPONSES:  # a route without a recipe for its answer: signed only where there is evidence to sign
+        assert response.headers["x-kubetee-proof-error"] == kubetee_proof.PROOF_ERROR_NO_RECIPE
+        assert "x-kubetee-proof-statement" not in response.headers
+        changed = {name for name in shape(on) if name.startswith("x-kubetee-proof")} | {"x-kubetee-proof-error"}
+    assert differs == {"x-kubetee-backend-attested", *evidence_headers(on)} | changed
+    assert json.loads(on.headers["x-kubetee-proof-statement"])["backend_evidence_digest"] == on.headers[f"{PREFIX}-digest"]
 
 
 async def test_an_upstream_cannot_write_the_evidence(gateway, monkeypatch):
@@ -500,9 +505,16 @@ def outcome(call_id: str, answered_by: int = 0) -> list[str] | None:
     return None if found is None else [item["instance_id"] for item in found.facts["exchanges"]]
 
 
+def headers_now(call_id: str, answer: Any) -> dict[str, str]:
+    """The evidence headers of a stream, in this context: what Chutes' module knows needs no waiting."""
+    with pytest.raises(StopIteration) as done:
+        provider.headers_for("chutes", call_id, answer, stream=True, budget=24_000).send(None)
+    return done.value.value
+
+
 def streamed(call_id: str, answered_by: int) -> dict[str, str]:
     """The evidence headers of a stream: with them out, the call is held to them."""
-    return provider.headers_for("chutes", call_id, token(answered_by), stream=True, budget=24_000)
+    return headers_now(call_id, token(answered_by))
 
 
 def test_a_call_made_inside_another_counts_for_both(calls):
@@ -531,7 +543,7 @@ def test_an_answer_of_another_row_has_none_whatever_the_call_did(calls):
     calls.note_exchange(exchange(0), answered=True)
     for answer in ({}, {e2ee.STATE_HEADER: "record"}, {e2ee.STATE_HEADER: "forged"}, token(1)):
         assert e2ee.provider_evidence("a", answer) is None
-        assert provider.headers_for("chutes", "a", answer, stream=True, budget=24_000) == {}
+        assert headers_now("a", answer) == {}
     assert calls.pinned() is None and outcome("a") == ["instance-0"]
 
 
@@ -643,7 +655,7 @@ def test_a_list_goes_out_whole_or_not_at_all(calls, instances, sent):
                                evidence.Admission(True, "admitted", "", check))
         calls.note_exchange(served, answered=True)
     answer = {e2ee.STATE_HEADER: e2ee._mark("record", served)}
-    headers = provider.headers_for("chutes", "a", answer, stream=True, budget=24_000)
+    headers = headers_now("a", answer)
     if sent:
         assert len(opened(headers)["exchanges"]) == instances and calls.pinned() is not None
     else:
@@ -667,7 +679,7 @@ async def test_after_a_streams_headers_only_the_named_instances_serve_the_same_c
         e2ee.note_call(call("stream"))
         answer = await link.handle_async_request(request())
         named = gateway.chutes.invoked[0]
-        assert provider.headers_for("chutes", "stream", answer.headers, stream=True, budget=24_000)
+        assert await provider.headers_for("chutes", "stream", answer.headers, stream=True, budget=24_000)
         for _ in range(6):
             assert (await link.handle_async_request(request())).status_code == 200
         assert set(gateway.chutes.invoked) == {named}
@@ -960,7 +972,7 @@ def outside() -> client.Outside:
     return client.Outside(verify_quote=support.shell_quote_verifier)
 
 
-@pytest.mark.parametrize(("path", "stream"), [(CHAT, False), (CHAT, True), (ANTHROPIC, False), (ANTHROPIC, True)])
+@pytest.mark.parametrize(("path", "stream"), ROUTES)
 async def test_the_client_check_passes_on_a_real_response_with_its_own_nonce(gateway, asked, path, stream):
     await gateway.admitted()
     kept = await asked(path, stream=stream)

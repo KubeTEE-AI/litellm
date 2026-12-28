@@ -20,8 +20,10 @@ TEE chutes only.
 """
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import dataclasses
+import functools
 import hmac
 import importlib
 import inspect
@@ -45,6 +47,8 @@ from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
+import kubetee_aci_evidence
+import kubetee_provider_evidence
 import kubetee_redpill_receipts
 import kubetee_served
 
@@ -179,9 +183,14 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
         # receipt (kubetee_redpill_receipts, KUBETEE_REDPILL_RECEIPTS=off|observe|enforce, default observe).
         if is_async:
             http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
-                verify=context, api_key=api_key))
+                verify=context, api_key=api_key, note=kubetee_aci_evidence.note_exchange))
         else:
             http = httpx.Client(transport=kubetee_redpill_receipts.UncoveredSyncTransport(verify=context))
+    elif upstream is PHALA and is_async and kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF:
+        # KUBETEE_PROVIDER_EVIDENCE=on: the same service signs the same receipts under Phala's name. They are
+        # captured here and read only when a client asks for the evidence (kubetee_aci_evidence).
+        http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
+            verify=context, api_key=api_key, enforce=False, on_demand=True, note=kubetee_aci_evidence.note_exchange))
     elif is_async:
         transport = httpx.AsyncHTTPTransport(verify=context)
         http = httpx.AsyncClient(transport=transport)
@@ -532,6 +541,60 @@ def apply_registry_row_guard() -> None:
         host.replace_model_list = guarded_replace
 
 
+def apply_text_completion_clients() -> None:
+    """Text completions (``/v1/completions``) use the clients of chat completions, streamed or not.
+
+    A row of an outside provider gets that provider's client, with its row checks and receipts; every other row
+    gets the client factory chat completions use. ``kubetee_chutes_e2ee.install_guards`` wraps the same two
+    names afterwards.
+    """
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+    from litellm.llms.openai.completion import handler as text
+
+    hosts: Final = frozenset(upstream.host for upstream in UPSTREAMS)
+    for name, is_async, http_client in (
+        ("build_openai_client", False, BaseOpenAILLM.get_sync_http_client),
+        ("build_async_openai_client", True, BaseOpenAILLM.get_async_http_client),
+    ):
+        original = getattr(text, name)
+        inner = original
+        while inner is not None and not getattr(inner, "_redpill_guard", False):
+            inner = getattr(inner, "_kubetee_original", None)
+        if inner is not None:
+            continue  # in place, alone or under the encrypted transport's guard
+
+        @functools.wraps(original)
+        def guarded_builder(*, _original: Any = original, _is_async: bool = is_async,
+                            _http_client: Any = http_client, **kwargs: Any) -> Any:
+            if _host(kwargs.get("api_base")) not in hosts:
+                return _original(**{**kwargs, "static_key_http_client_factory": _http_client})
+            given = {key: value for key, value in kwargs.items() if key != "static_key_http_client_factory"}
+            if given.get("max_retries") is None:
+                given.pop("max_retries", None)
+            return build_redpill_tee_client(is_async=_is_async, **given)
+        guarded_builder._redpill_guard = True
+        setattr(text, name, guarded_builder)
+
+
+def assert_text_completion_clients() -> None:
+    """Raise unless text completions get their clients from the builders above."""
+    from litellm.llms.openai.completion import handler as text
+
+    source: Final = inspect.getsource(text.OpenAITextCompletion)
+
+    def other_factory() -> None:
+        raise RuntimeError("redpill_tee: text completions do not use the clients of chat completions")
+
+    row: Final = {"model_info": {"tags": [PHALA.origin_tag, "tee"]}}
+    for name, is_async in (("build_openai_client", False), ("build_async_openai_client", True)):
+        if source.count(f"else {name}(") != 2:  # a whole answer and a stream
+            raise RuntimeError(f"redpill_tee: LiteLLM's text-completion handler no longer builds its clients with {name}")
+        for api_base in (PHALA.api_base, "https://probe.invalid/v1"):
+            client = getattr(text, name)(api_key="assert-installed", api_base=api_base, timeout=5.0, max_retries=0,
+                                         organization=None, litellm_params=row, static_key_http_client_factory=other_factory)
+            asyncio.run(client.close()) if is_async else client.close()
+
+
 def apply_redpill_tee_trust() -> bool:
     """Activate from the startup hook, before Router creation/import."""
     from litellm.litellm_core_utils import get_litellm_params
@@ -549,6 +612,8 @@ def apply_redpill_tee_trust() -> bool:
         guarded_get_params._redpill_original = original_get_params
         get_litellm_params.get_litellm_params = guarded_get_params
 
+    apply_text_completion_clients()
+
     original_get_client = OpenAIChatCompletion._get_openai_client
     if not getattr(original_get_client, "_redpill_guard", False):
         hosts: Final = frozenset(upstream.host for upstream in UPSTREAMS)
@@ -559,6 +624,8 @@ def apply_redpill_tee_trust() -> bool:
             return original_get_client(self, *args, **kwargs)
         guarded_get_client._redpill_guard = True
         OpenAIChatCompletion._get_openai_client = guarded_get_client
+    # KUBETEE_PROVIDER_EVIDENCE=on only: text completions on Phala's and RedPill's hosts get this client as well.
+    kubetee_aci_evidence.install_text_client(lambda **kwargs: build_redpill_tee_client(**kwargs))
     # KUBETEE_CHUTES_E2EE record/enforce only: text completions on Chutes' host get this client as well, and
     # call types LiteLLM sends through other clients are refused on a Chutes TEE row. Off installs nothing.
     kubetee_chutes_e2ee.install_guards(lambda **kwargs: build_redpill_tee_client(**kwargs))
@@ -693,6 +760,7 @@ def assert_installed() -> None:
     that moved an upstream symbol, or stopped calling a guarded one, stops the start.
     """
     kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)
+    kubetee_aci_evidence.assert_installed(build_public_upstream_client)
     import litellm
     from litellm.litellm_core_utils import get_litellm_params
     from litellm.proxy import health_check
@@ -721,6 +789,7 @@ def assert_installed() -> None:
     if missing:
         raise RuntimeError(f"redpill_tee: guard not installed in pid {os.getpid()}: {', '.join(missing)}")
     _probe_build_paths()
+    assert_text_completion_clients()
     kubetee_redpill_receipts.assert_installed(build_public_upstream_client, {
         "model_info": {"tags": [REDPILL.origin_tag, "tee"]},
     })
