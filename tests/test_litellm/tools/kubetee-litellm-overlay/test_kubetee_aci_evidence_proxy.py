@@ -242,6 +242,42 @@ async def test_the_signature_covers_the_items_the_client_sent_also_when_a_hook_e
     assert edited and client.covered(client.check_statement(asked)) == "the request (not the answer)"
 
 
+def left_out(asked: client.Asked, why: str) -> None:
+    assert asked.headers["x-kubetee-backend-attested"] == f"not available (provider: phala; evidence left out, {why})"
+    assert evidence_headers(asked) == [] and "x-kubetee-proof-signature" not in asked.headers
+    with pytest.raises(client.Unverified, match="envelope_left_out"):
+        client.check_gateway(asked)
+
+
+@pytest.mark.parametrize("path", [TEXT, EMBEDDINGS, RESPONSES])
+async def test_an_answer_never_fails_over_a_request_that_cannot_be_hashed(gateway, monkeypatch, path):
+    plain = await gateway.ask(path, headers={})
+    monkeypatch.setattr(kubetee_proof, "jcs_pieces", lambda _value: iter(["a\ud83d"]))  # cannot be written as UTF-8
+    asked = await gateway.ask(path)
+    assert len(gateway.fake.inference) == 2 and (support.ANSWER in asked.body) == (support.ANSWER in plain.body)
+    left_out(asked, "the request could not be hashed")
+    assert asked.headers["x-kubetee-proof-error"] == "no proof: the request could not be hashed"
+
+
+@pytest.mark.parametrize(("path", "field"), [(TEXT, "prompt"), (EMBEDDINGS, "input"), (RESPONSES, "input")])
+@pytest.mark.parametrize("text", ['["a", 1' + "0" * 400 + "]", '"a\\ud83d"'])
+async def test_what_a_client_sends_is_answered_the_same_with_and_without_the_question(gateway, path, field, text):
+    """A number no double holds, and half of a surrogate pair (LiteLLM itself refuses that one)."""
+    body = f'{{"model": "{PHALA}", "{field}": {text}}}'.encode()
+    plain, asked = [await gateway.post(path, body, {"content-type": "application/json", **more})
+                    for more in ({}, {"X-KubeTEE-Proof": NONCE})]
+    assert plain.status_code == asked.status_code, asked.text
+    assert "provider-evidence (" not in asked.headers.get("x-kubetee-backend-attested", "")
+    assert "x-kubetee-proof-signature" not in asked.headers and PREFIX not in asked.headers
+
+
+async def test_an_envelope_comes_only_with_the_proof_a_client_asked_for(gateway, monkeypatch):
+    def fails(**_: Any) -> dict[str, str]:
+        raise RuntimeError("no key")
+    monkeypatch.setattr(kubetee_proof, "proof_headers", fails)
+    left_out(await gateway.ask(), "it could not be signed")
+
+
 async def test_the_evidence_of_an_encrypted_request_travels_in_the_encrypted_part(gateway):
     asked, wire = await gateway.ask_encrypted()
     assert not any(name.startswith((PREFIX, "x-kubetee-proof", "x-kubetee-backend")) for name in wire.headers)

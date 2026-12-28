@@ -63,18 +63,22 @@ assembles the response and silicon cannot sign arbitrary post-hoc data).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 import kubetee_binding
+
+_log: Final = logging.getLogger("kubetee.proof")
 
 PROOF_PURPOSE: Final = "kubetee.proof.v1"
 PROOF_VERSION: Final = "kubetee.proof.v1"
@@ -427,6 +431,55 @@ def jcs_json(obj: Any) -> str:
     raise TypeError(f"JCS: unsupported type {type(obj).__name__}")
 
 
+PIECE: Final = 65_536  # characters
+_PIECE_ITEMS: Final = 1_024
+HASHED_AT_ONCE: Final = 2**20  # characters
+
+
+def jcs_pieces(value: Any) -> Iterator[str]:
+    """The text of ``jcs_json(json_tree(value))`` for a parsed JSON value, in pieces of bounded size.
+
+    For values as large as a request. The pieces keep any one call into C short: it holds the interpreter lock, and
+    with it the event loop, from another thread as well. Runs of integers and of strings are written by the C encoder.
+    """
+    kind: Final = type(value)
+    if kind is str:
+        yield '"'
+        for start in range(0, len(value), PIECE):
+            yield _plain(value[start:start + PIECE])
+        yield '"'
+    elif kind is dict:
+        yield "{"
+        for index, (name, item) in enumerate(sorted(
+                ((str(name), item) for name, item in value.items()), key=lambda pair: pair[0].encode("utf-16-be"))):
+            yield f"{',' if index else ''}{jcs_json(name)}:"
+            yield from jcs_pieces(item)
+        yield "}"
+    elif kind is list or kind is tuple:
+        yield "["
+        for start in range(0, len(value), _PIECE_ITEMS):
+            run = value[start:start + _PIECE_ITEMS]
+            kinds = set(map(type, run))
+            if start:
+                yield ","
+            if (kinds == {int} and -(2**53) < min(run) and max(run) < 2**53) or (
+                    kinds == {str} and sum(map(len, run)) <= PIECE):
+                yield _plain(run)
+                continue
+            for index, item in enumerate(run):
+                if index:
+                    yield ","
+                yield from jcs_pieces(item)
+        yield "]"
+    else:
+        yield jcs_json(json_tree(value))
+
+
+def _plain(value: Any) -> str:
+    """A string, or a run of integers or strings, as canonical JSON without its quotes or brackets."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))[1:-1]
+
+
 def json_tree(obj: Any) -> Any:
     """The JSON value tree the proxy serializes for `obj`.
 
@@ -562,33 +615,67 @@ def evidence_request_recipe(path: str) -> tuple[tuple[str, ...], str] | None:
 
 def picked_request_digest(request: Mapping[str, Any], fields: tuple[str, ...]) -> str:
     """The digest of those request fields the request has. Also the client's recomputation."""
-    return _sha256_jcs({name: json_tree(request[name]) for name in fields if name in request})
+    digest = hashlib.sha256()
+    batch: list[str] = []
+    size = 0
+    # In large batches: hashlib lets go of the interpreter lock in every update, and each time the wait of another
+    # thread for its turn starts again. Fed piece by piece, a worker thread would keep the event loop out throughout.
+    for piece in jcs_pieces({name: request[name] for name in fields if name in request}):
+        batch.append(piece)
+        size += len(piece)
+        if size >= HASHED_AT_ONCE:
+            digest.update("".join(batch).encode("utf-8"))
+            batch, size = [], 0
+    digest.update("".join(batch).encode("utf-8"))
+    return f"sha256:{digest.hexdigest()}"
 
 
-# By the logging object the gateway makes for the request, for as long as it lives.
-_evidence_requests: Final[weakref.WeakKeyDictionary[Any, DecisionProof]] = weakref.WeakKeyDictionary()
+# By the logging object the gateway makes for the request, for as long as it lives. A string: why there is no digest.
+_evidence_requests: Final[weakref.WeakKeyDictionary[Any, DecisionProof | str]] = weakref.WeakKeyDictionary()
 
 
-def keep_evidence_request(data: Mapping[str, Any]) -> None:
-    """Keep the digest of the request as it came in, before a provider is chosen.
+async def keep_evidence_request(data: Mapping[str, Any]) -> None:
+    """Keep the digest of the request as it came in, before a provider is chosen. Never raises.
 
     LiteLLM edits the items of ``input`` in place for the provider it tries (encrypted reasoning, item ids): read
-    after the answer, the request would no longer be the one the client sent.
+    after the answer, the request would no longer be the one the client sent. The caller waits for the digest, so
+    nothing changes the request meanwhile; a request can have megabytes, so a worker thread makes it.
     """
     request = data.get("litellm_logging_obj")
-    found = None if request is None else evidence_proof_inputs(data)
+    if request is None:
+        return
+    found: DecisionProof | str | None
+    try:
+        found = await asyncio.to_thread(_evidence_request_inputs, data)
+    except Exception as error:  # noqa: BLE001 -- the request goes on; its evidence is left out
+        found = "the request could not be hashed"
+        _log.warning("proof: %s: %s", found, type(error).__name__)
     if found is not None:
         _evidence_requests[request] = found
 
 
-def evidence_proof_inputs(data: Mapping[str, Any] | None) -> DecisionProof | None:
-    """Request-bound proof inputs for such a route; None where the path has no recipe or the request lacks a field."""
+def _kept(data: Mapping[str, Any] | None) -> DecisionProof | str | None:
     request = None if data is None else data.get("litellm_logging_obj")
-    if request is not None and (kept := _evidence_requests.get(request)) is not None:
-        return kept
+    return None if request is None else _evidence_requests.get(request)
+
+
+def evidence_proof_inputs(data: Mapping[str, Any] | None) -> DecisionProof | None:
+    """The proof inputs ``keep_evidence_request`` kept; None where it kept none. Never made from the request now."""
+    kept = _kept(data)
+    return kept if isinstance(kept, DecisionProof) else None
+
+
+def evidence_request_error(data: Mapping[str, Any] | None) -> str | None:
+    """Why the digest of this request could not be made; None where that did not happen."""
+    kept = _kept(data)
+    return kept if isinstance(kept, str) else None
+
+
+def _evidence_request_inputs(data: Mapping[str, Any]) -> DecisionProof | None:
+    """Request-bound proof inputs for such a route; None where the path has no recipe or the request lacks a field."""
     path = _request_path(data)
     recipe = None if path is None else evidence_request_recipe(path)
-    if data is None or path is None or recipe is None or any(name not in data for name in recipe[0]):
+    if path is None or recipe is None or any(name not in data for name in recipe[0]):
         return None
     digest = picked_request_digest(data, recipe[0])
     return DecisionProof(route=path, response_mode=MODE_REQUEST_BOUND, response_input=recipe[1], response_digest=digest,

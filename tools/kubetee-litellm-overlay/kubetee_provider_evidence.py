@@ -117,6 +117,18 @@ def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
     }
 
 
+def unsigned(headers: Mapping[str, str], why: str) -> dict[str, str]:
+    """The headers of a response whose client asked for a signature that could not be made: without the envelope."""
+    if headers.get("X-KubeTEE-Backend-Evidence-Schema") != SCHEMA:
+        return dict(headers)
+    said: Final = headers[ATTESTED]
+    verified: Final = said.startswith("provider-evidence (")
+    provider: Final = headers["X-KubeTEE-Backend-Evidence-Subject"].removeprefix("provider:")
+    kept: Final = f"not available (provider: {provider}" if verified else said.removesuffix(")")
+    return {**{name: value for name, value in headers.items() if not name.startswith(EVIDENCE)},
+            ATTESTED: f"{kept}; evidence left out, {why})"}
+
+
 async def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, stream: bool, budget: int) -> dict[str, str]:
     """The evidence headers of the response to this call; none while off, or where there is no evidence.
 

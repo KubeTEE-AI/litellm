@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -753,18 +754,102 @@ def sent(value: Any, request: Any) -> dict[str, Any]:
             "litellm_logging_obj": request}
 
 
-def test_the_signature_covers_the_request_as_it_came_in(fake):
+async def test_the_signature_covers_the_request_as_it_came_in(fake):
     """LiteLLM edits the items of ``input`` in place for the provider it tries: encrypted reasoning is taken out."""
     request = Request()
     data = sent([{"type": "reasoning", "encrypted_content": "x"}, {"role": "user", "content": "hello"}], request)
     client_side = proof.picked_request_digest(json.loads(json.dumps({"input": data["input"], "model": MODEL})), ("input", "model"))
-    proof.keep_evidence_request(data)
+    await proof.keep_evidence_request(data)
     del data["input"][0]
     assert proof.evidence_proof_inputs(data).request_digest == client_side
-    assert proof.evidence_proof_inputs(sent("another", Request())).request_digest != client_side
+    assert proof.evidence_request_error(data) is None
 
 
-def test_a_request_that_was_not_kept_is_read_when_it_is_signed():
-    data = sent("hello", None)
-    proof.keep_evidence_request(data)
-    assert proof.evidence_proof_inputs(data).request_digest == proof.picked_request_digest(data, ("input", "model"))
+async def test_a_request_that_was_not_kept_is_not_read_later():
+    """After the answer it may no longer be the one the client sent, and reading it would hold the event loop."""
+    for request in (None, Request()):
+        data = sent("hello", request)
+        assert proof.evidence_proof_inputs(data) is None and proof.evidence_request_error(data) is None
+    await proof.keep_evidence_request(sent("hello", None))  # nothing to keep it by: no error
+
+
+async def test_other_requests_run_while_a_request_is_hashed(monkeypatch):
+    """The digest ends only once the event loop has done something else meanwhile."""
+    others_ran, real = threading.Event(), proof.picked_request_digest
+
+    def digest(*asked: Any) -> str:
+        assert others_ran.wait(5), "the event loop stood still"
+        return real(*asked)
+    monkeypatch.setattr(proof, "picked_request_digest", digest)
+    data = sent([[1234] * 512] * 2048, Request())
+    keeping = asyncio.create_task(proof.keep_evidence_request(data))
+    await asyncio.sleep(0.01)
+    others_ran.set()
+    await keeping
+    assert proof.evidence_request_error(data) is None
+    assert proof.evidence_proof_inputs(data).request_digest == real(data, ("input", "model"))
+
+
+@pytest.mark.parametrize("value", [[1234] * 300_000, [[1234] * 512] * 600, ["word"] * 100_000, "x" * 3_000_000,
+                                   [{"content": "x" * 2_000_000}]])
+def test_a_large_request_is_written_in_small_pieces(value):
+    """One call into C over the whole request would hold every other thread, the event loop's too."""
+    pieces = list(proof.jcs_pieces(value))
+    assert max(map(len, pieces)) <= 6 * proof.PIECE
+    assert "".join(pieces) == json.dumps(value, separators=(",", ":"))
+
+
+def test_the_hash_is_fed_in_large_batches(monkeypatch):
+    """hashlib lets go of the interpreter lock in every update, and every time the wait of the event loop's thread for
+    its turn starts again: many short updates keep it out for as long as the digest takes."""
+    fed: list[int] = []
+
+    class Hash:
+        def update(self, data: bytes) -> None:
+            fed.append(len(data))
+
+        def hexdigest(self) -> str:
+            return ""
+    request = {"input": [[1234] * 512] * 2048}
+    monkeypatch.setattr(proof.hashlib, "sha256", Hash)
+    proof.picked_request_digest(request, ("input",))
+    assert sum(fed) == len(json.dumps(request, separators=(",", ":"))) and len(fed) > 1
+    assert min(fed[:-1]) >= proof.HASHED_AT_ONCE >= 2**19
+
+
+@pytest.mark.parametrize("value", [
+    None, True, 0, -1, 1.0, 1e21, 1.5e-7, 2**53 - 1, 2**53, -(2**64), float("inf"), "", "é\u2028\"\\\n\x00😀", [], {}, [[]],
+    [1, True, 2], [1, 2.0, None], [2**60, 1], ["a", 1], {"b": 1, "a": [1, {"c": "d"}]}, {"\U00010000": 1, "\uffff": 2},
+    {"tuple": (1, "x", ())}, [0] * 5000, ["é"] * 5000])
+def test_the_pieces_are_the_canonical_form(value):
+    assert "".join(proof.jcs_pieces(value)) == proof.jcs_json(value)
+
+
+def nested(levels: int) -> list[Any]:
+    value: list[Any] = []
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize("value", ["a\ud83d", [10**400], nested(100_000), {"a": object()}])
+async def test_a_request_that_cannot_be_hashed_goes_on_without_a_statement(value, caplog):
+    data = sent(value, Request())
+    await proof.keep_evidence_request(data)
+    assert proof.evidence_proof_inputs(data) is None
+    assert proof.evidence_request_error(data) == "the request could not be hashed"
+    assert "a\ud83d" not in caplog.text and "could not be hashed" in caplog.text
+
+
+@pytest.mark.parametrize(("verified", "label"), [
+    (True, "not available (provider: phala; evidence left out, WHY)"),
+    (False, "not available (provider: phala; receipt check: x; evidence left out, WHY)")])
+def test_an_envelope_that_cannot_be_signed_is_left_out_whole(verified, label):
+    made = provider.headers(provider.ProviderEvidence("phala", aci.KIND, "tdx", verified, "ok" if verified else "receipt check: x",
+                                                      {"exchanges": []}), 8_000)
+    assert provider.unsigned({"X-Other": "1", **made}, "WHY") == {"X-Other": "1", "X-KubeTEE-Backend-Attested": label}
+
+
+def test_headers_without_a_providers_envelope_are_left_alone():
+    own = {"X-KubeTEE-Backend-Attested": "tdx", "X-KubeTEE-Backend-Evidence-Schema": "kubetee.other.v1"}
+    assert provider.unsigned(own, "WHY") == own

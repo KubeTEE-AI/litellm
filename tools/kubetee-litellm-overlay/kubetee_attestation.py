@@ -1969,7 +1969,8 @@ async def _proof_headers(
         if backend_headers.get("X-KubeTEE-Backend-Evidence-Schema") == kubetee_provider_evidence.SCHEMA:
             decision = kubetee_proof.evidence_proof_inputs(data)
         if decision is None:
-            return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
+            failed = kubetee_proof.evidence_request_error(data)
+            return {"X-KubeTEE-Proof-Error": f"no proof: {failed}" if failed else kubetee_proof.PROOF_ERROR_NO_RECIPE}
     else:
         decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
     if decision is not None:
@@ -2950,7 +2951,7 @@ class KubeTEEAttestationLogger(CustomLogger):
             raise refusal
         if kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF and (
                 _request_header(headers, _PROOF_HEADER) or "").strip():
-            kubetee_proof.keep_evidence_request(data)
+            await kubetee_proof.keep_evidence_request(data)
         raw_nonce = _nonce_header(headers)
         if raw_nonce is None:
             return None  # no fresh mint requested — nothing to rate-limit
@@ -3116,6 +3117,10 @@ class KubeTEEAttestationLogger(CustomLogger):
                 )
             except Exception as e:
                 out["X-KubeTEE-Proof-Error"] = f"proof unavailable: {e}"
+        if wants_proof and "X-KubeTEE-Proof-Signature" not in out:
+            # A client that asked for the signature gets no provider's envelope without it.
+            out = kubetee_provider_evidence.unsigned(
+                out, kubetee_proof.evidence_request_error(data) or "it could not be signed")
         try:
             return kubetee_evidence_format.shorten(_latin1_headers(out), headers)
         except ValueError as e:
