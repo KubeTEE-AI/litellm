@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
+from fastapi import APIRouter, HTTPException
 
 module_path = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay/kubetee_route_guard.py"
 spec = importlib.util.spec_from_file_location("kubetee_route_guard", module_path)
@@ -124,9 +124,9 @@ print("REPORT " + json.dumps(report))
 
 
 @functools.cache
-def _fresh_proxy(before: str) -> dict:
+def _fresh_proxy(before: str, script: str = _FRESH) -> dict:
     result = subprocess.run(
-        [sys.executable, "-c", _FRESH.format(before=before), str(module_path.parent)],
+        [sys.executable, "-c", script.format(before=before), str(module_path.parent)],
         capture_output=True,
         text=True,
         timeout=600,
@@ -199,3 +199,102 @@ for name in kubetee_route_guard.RELAY_MODULES:
 def test_a_module_without_a_router_is_refused():
     with pytest.raises(RuntimeError, match="some.relay.router is not an APIRouter"):
         route_guard.remove_relay_routes(SimpleNamespace(__name__="some.relay", router=None))
+
+
+# --- the public price list (GET /public/litellm_model_cost_map) ---
+
+_FRESH_COST_MAP = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+{before}
+import litellm
+from fastapi.testclient import TestClient
+from litellm.proxy import proxy_server
+from litellm.proxy.public_endpoints import public_endpoints
+import kubetee_route_guard
+litellm.Router(model_list=[{{
+    "model_name": "kt-own-group",
+    "litellm_params": {{"model": "openai/kt-own-upstream", "api_key": "sk-kt-own", "input_cost_per_token": 0.5}},
+    "model_info": {{"id": "kt-own-row", "db_model": True, "access_via_team_ids": ["kt-own-team"]}},
+}}])
+app, path = proxy_server.app, "/public/litellm_model_cost_map"
+report = {{"registered": sorted(name for name in litellm.model_cost if "kt-own" in name)}}
+key = proxy_server.master_key = "sk-cost-map-test"
+client = TestClient(app, raise_server_exceptions=False)
+bodies = {{
+    "default": client.get(path),
+    "catalog_only=false": client.get(path + "?catalog_only=false"),
+    "catalog_only=true": client.get(path + "?catalog_only=true"),
+    "admin key": client.get(path, headers={{"Authorization": "Bearer " + key}}),
+}}
+report["status"] = {{name: answer.status_code for name, answer in bodies.items()}}
+report["shown"] = {{name: "kt-own" in answer.text for name, answer in bodies.items()}}
+report["models"] = {{name: len(answer.json()) for name, answer in bodies.items()}}
+report["same"] = {{name: answer.json() == bodies["catalog_only=true"].json() for name, answer in bodies.items()}}
+report["gpt-4o"] = bodies["default"].json().get("gpt-4o", {{}}).get("litellm_provider")
+report["described"] = proxy_server.get_openapi_schema()["paths"].get(path)
+try:
+    kubetee_route_guard.assert_installed(app)
+except RuntimeError as error:
+    report["check"] = str(error)
+else:
+    report["check"] = "asserted"
+report["left behind"] = sorted(name for name in litellm.model_cost if "kubetee" in name)
+print("REPORT " + json.dumps(report))
+"""
+_ONLY_THE_RELAYS = """
+import kubetee_import_hooks, kubetee_route_guard
+for name in kubetee_route_guard.RELAY_MODULES:
+    kubetee_import_hooks.after_import(name, kubetee_route_guard.remove_relay_routes)
+kubetee_import_hooks.after_import(
+    kubetee_route_guard.LAZY_FEATURES_MODULE, kubetee_route_guard.hide_relay_descriptions
+)
+"""
+
+
+def test_the_public_price_list_holds_no_row_of_the_gateway():
+    """A row the router registers never shows, however the list is asked for; LiteLLM's own catalog still does."""
+    report = _fresh_proxy("import sitecustomize", _FRESH_COST_MAP)
+    assert "kt-own-row" in report["registered"]
+    assert set(report["status"].values()) == {200}, report["status"]
+    assert not any(report["shown"].values()), report["shown"]
+    assert all(report["same"].values()), report["same"]
+    assert report["models"]["default"] > 1000
+    assert report["gpt-4o"] == "openai"
+    assert report["check"] == "asserted"
+    assert report["left behind"] == []
+
+
+def test_the_api_description_of_the_price_list_is_unchanged():
+    described = _fresh_proxy("import sitecustomize", _FRESH_COST_MAP)["described"]
+    assert described is not None
+    assert described == _fresh_proxy(_ONLY_THE_RELAYS, _FRESH_COST_MAP)["described"]
+
+
+def test_without_the_change_the_price_list_shows_a_row_and_the_check_refuses():
+    report = _fresh_proxy(_ONLY_THE_RELAYS, _FRESH_COST_MAP)
+    assert report["shown"] == {
+        "default": True,
+        "catalog_only=false": True,
+        "catalog_only=true": False,
+        "admin key": True,
+    }
+    assert report["check"] == "kubetee_route_guard: /public/litellm_model_cost_map shows the gateway's own rows"
+    assert report["left behind"] == []
+
+
+@pytest.mark.parametrize("paths", [[], ["/public/other"], ["/public/litellm_model_cost_map"] * 2])
+def test_a_base_without_exactly_one_price_list_route_is_refused(paths):
+    router = APIRouter()
+    for path in paths:
+        router.add_api_route(path, lambda catalog_only=False: {}, methods=["GET"])
+    with pytest.raises(RuntimeError, match="does not mount /public/litellm_model_cost_map once"):
+        route_guard.serve_only_the_catalog(SimpleNamespace(__name__="public", router=router))
+
+
+def test_a_price_list_route_without_the_catalog_choice_is_refused():
+    """Asked for the catalog, the new base would answer with something else: read its new place first."""
+    router = APIRouter()
+    router.add_api_route("/public/litellm_model_cost_map", lambda: {}, methods=["GET"])
+    with pytest.raises(RuntimeError, match="no longer takes catalog_only"):
+        route_guard.serve_only_the_catalog(SimpleNamespace(__name__="public", router=router))

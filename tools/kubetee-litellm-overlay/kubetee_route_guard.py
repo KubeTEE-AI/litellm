@@ -57,6 +57,15 @@
 # lists the features it has not loaded. assert_installed checks the real app.
 # Codex CLI users reach our models through POST /v1/responses.
 #
+# The public price list (2026-12-28, LiteLLM 1.115.1): GET
+# /public/litellm_model_cost_map asks for no key and by default returns the live
+# cost map, in which the router registers an entry for each of the gateway's own
+# rows. Only catalog_only=true returns LiteLLM's catalog alone, and no setting
+# makes that the default. serve_only_the_catalog makes every call answer as
+# catalog_only=true does: the admin UI looks up catalog names only, and
+# /model/info shows a key its own models with their prices. assert_installed
+# asks the real route with a row of its own in the live map.
+#
 # How: CustomLogger.async_pre_call_hook fires inside
 # base_process_llm_request BEFORE provider routing, with a call_type unique
 # to the list route ("avideo_list" — distinct from "avideo_generation" used
@@ -86,8 +95,10 @@
 # with a 400. A row without a mode could be anything, so its group is left to
 # the router.
 
+import asyncio
 import functools
 import importlib
+import inspect
 import threading
 from typing import Any
 
@@ -114,6 +125,8 @@ RELAY_MODULES = (
     "litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
 )
 _RELAY_PATHS = ("/antigravity", "/backend-api/codex", "/cursor-cli")
+_COST_MAP_PATH = "/public/litellm_model_cost_map"
+_COST_MAP_CHECK_ROW = "kubetee-start-check-row"
 
 
 def remove_relay_routes(module: Any) -> None:
@@ -138,11 +151,57 @@ def _relay_paths(paths: Any) -> list:
     return sorted({path for path in paths if any(relay in path for relay in _RELAY_PATHS)})
 
 
+def _cost_map_routes(routes: Any) -> list:
+    return [route for route in routes if getattr(route, "path", None) == _COST_MAP_PATH]
+
+
+def serve_only_the_catalog(module: Any) -> None:
+    """Make the public price list answer with LiteLLM's catalog alone, whatever ``catalog_only`` says.
+
+    Changes the route on the module's router: LiteLLM includes it in the app after this has run.
+    """
+    routes = _cost_map_routes(module.router.routes)
+    if len(routes) != 1:
+        raise RuntimeError(
+            f"kubetee_route_guard: {module.__name__} does not mount {_COST_MAP_PATH} once; read its new place"
+        )
+    upstream = routes[0].endpoint
+    if "catalog_only" not in inspect.signature(upstream).parameters:
+        raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} no longer takes catalog_only; read its new form")
+
+    @functools.wraps(upstream)
+    async def catalog(catalog_only: bool = False) -> Any:
+        return await upstream(catalog_only=True)
+
+    routes[0].endpoint = catalog
+
+
+def _assert_only_the_catalog(app: Any) -> None:
+    import litellm
+
+    routes = _cost_map_routes(app.routes)
+    if not routes:
+        raise RuntimeError(f"kubetee_route_guard: the app does not serve {_COST_MAP_PATH}; read its new place")
+    litellm.model_cost[_COST_MAP_CHECK_ROW] = {}
+    try:
+        # Looked up while the row is there: the answer may be the live map itself.
+        shown = any(
+            _COST_MAP_CHECK_ROW in asyncio.run(route.endpoint(catalog_only=catalog_only))
+            for route in routes
+            for catalog_only in (False, True)
+        )
+    finally:
+        del litellm.model_cost[_COST_MAP_CHECK_ROW]
+    if shown:
+        raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} shows the gateway's own rows")
+
+
 def assert_installed(app: Any) -> None:
     """Fail unless the app, with every lazily mounted route on it, serves and describes no subscription relay.
 
-    Mounts the lazy routes on ``app`` (as kubetee_client_tls.assert_route_list does): call it in the process that
-    runs the start checks, not in a serving one.
+    Fails too when the public price list holds more than LiteLLM's catalog. Mounts the lazy routes on ``app`` (as
+    kubetee_client_tls.assert_route_list does) and calls the price list: call it in the process that runs the start
+    checks, not in a serving one.
     """
     features = importlib.import_module(LAZY_FEATURES_MODULE)
     moved = [name for name in RELAY_MODULES if all(feature.module_path != name for feature in features.LAZY_FEATURES)]
@@ -155,6 +214,7 @@ def assert_installed(app: Any) -> None:
     described = _relay_paths(features.inject_lazy_stubs({}, frozenset()).get("paths", {}))
     if described:
         raise RuntimeError(f"kubetee_route_guard: the API description lists {described}")
+    _assert_only_the_catalog(app)
 
 
 _RULES_LOCK = threading.Lock()

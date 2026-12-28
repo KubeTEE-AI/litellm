@@ -73,6 +73,7 @@ fi
 # with its list of report routes checked on the app, token counts computed on
 # the gateway (kubetee_token_count), the Antigravity, Codex and
 # Cursor CLI relay routes absent from the app and its API description
+# (kubetee_route_guard), the public price list without the gateway's own rows
 # (kubetee_route_guard), and the guard that keeps a verification stream on its
 # provider (kubetee_attestation), and client-to-gateway encryption
 # (kubetee_client_e2ee): absent unless KUBETEE_CLIENT_E2EE=on, and then inside
