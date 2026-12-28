@@ -158,22 +158,24 @@ class Stack:
         await send({"type": "http.response.body", "body": encoded[:17], "more_body": True})
         await send({"type": "http.response.body", "body": encoded[17:], "more_body": False})
 
-    def seal(self, payload: Any) -> tuple[bytes, bytes]:
+    def seal(self, payload: Any, path: str = s.PATH) -> tuple[bytes, bytes]:
         return s.seal_request(
-            json.dumps(payload).encode(), {self.key.kid: self.key.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(NOW))
+            json.dumps(payload).encode(), {self.key.kid: self.key.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(NOW)), path=path
         )
 
-    def plain(self, payload: Any, *, signed: bool = True, **headers: str) -> s.RawResponse:
+    def plain(self, payload: Any, *, signed: bool = True, path: str = s.PATH, **headers: str) -> s.RawResponse:
         body = json.dumps(payload).encode()
-        signature = self.signer.headers(body) if signed else {"authorization": "Bearer sk-not-a-key"}
+        signature = self.signer.headers(body, path) if signed else {"authorization": "Bearer sk-not-a-key"}
         sent = {**signature, "content-type": "application/json", **headers}
-        return asyncio.run(s.call_asgi(self.app, headers=sent, body=body))
+        return asyncio.run(s.call_asgi(self.app, path=path, headers=sent, body=body))
 
-    def encrypted(self, payload: Any, *, signed: bool = True, **headers: str) -> tuple[s.RawResponse, dict[str, Any], bytes]:
-        document, content_key = self.seal(payload)
-        signature = self.signer.headers(document) if signed else {"authorization": "Bearer sk-not-a-key"}
+    def encrypted(
+        self, payload: Any, *, signed: bool = True, path: str = s.PATH, **headers: str
+    ) -> tuple[s.RawResponse, dict[str, Any], bytes]:
+        document, content_key = self.seal(payload, path)
+        signature = self.signer.headers(document, path) if signed else {"authorization": "Bearer sk-not-a-key"}
         sent = {**signature, "content-type": s.CONTENT_TYPE, **headers}
-        raw = asyncio.run(s.call_asgi(self.app, headers=sent, body=document))
+        raw = asyncio.run(s.call_asgi(self.app, path=path, headers=sent, body=document))
         assert raw.header("x-kubetee-e2ee") == s.VERSION, raw
         for readable in (b"insufficient_balance", b"Budget", b"auth_error", b"db.internal", b"4711", b"hello"):
             assert readable not in raw.body, readable
@@ -216,6 +218,18 @@ def test_a_refused_key_or_budget_is_402_insufficient_balance_for_an_encrypted_bt
     assert [json.loads(call["body"]) for call in stack.seen] == [chat(model, stream=stream)] * 2
     assert {call["headers"]["authorization"] for call in stack.seen} == {f"Bearer {DERIVED_KEY}"}
     assert all(not name.startswith("x-bittensor") for call in stack.seen for name in call["headers"])
+
+
+@pytest.mark.parametrize("path", s.PATHS[1:])
+def test_a_signed_request_on_each_other_route_is_answered_or_refused_as_a_plain_one(path):
+    stack = Stack()
+    for model, status in (("m1", 200), ("never-paid", 402), ("over-budget", 402)):
+        plain = stack.plain(chat(model, store=False), path=path)
+        raw, meta, body = stack.encrypted(chat(model, store=False), path=path)
+        assert plain.status == raw.status == meta["status"] == status
+        assert json.loads(body) == json.loads(plain.body)
+        assert (json.loads(body).get("error") == "insufficient_balance") is (status == 402)
+    assert {call["scope"]["path"] for call in stack.seen} == {path} and len(stack.seen) == 6
 
 
 def test_a_401_that_is_not_litellms_own_refusal_stays_as_it_is():
