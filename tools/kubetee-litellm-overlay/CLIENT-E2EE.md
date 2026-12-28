@@ -701,10 +701,12 @@ The limits, stated plainly:
   reading it. A document that is the format and carries a wrapped key for
   the instance costs what decoding and decrypting its ciphertext costs, with
   or without a valid API key: some tens of milliseconds of one processor at
-  16 MiB. A request to `/v1/responses` is also parsed, for `store`, before the
-  key is checked: 12 MiB of JSON made to be slow takes some 0.2 seconds. The
-  gateway parses a plain request before it checks the key too, at about that
-  cost.
+  16 MiB. The gateway then parses the JSON that was in it, also before the key
+  is checked, exactly as it parses a plain request. The rule on `store` for
+  `/v1/responses` (see Routes) reads the result of that parse and adds none of
+  its own. JSON made to be slow is what costs most here: 11 MiB of empty
+  objects or lists with a wrong key took 0.2 to 0.5 seconds to refuse in a
+  test, plain or encrypted.
 - A document of 256 KiB or more is opened in a worker thread, one at a time
   per gateway process, and eight more wait with their bodies in memory (nine
   documents of at most 16 MiB each). The next one is answered

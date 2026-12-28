@@ -2070,6 +2070,7 @@ def _responses(world: World, body: bytes) -> tuple[s.RawResponse, dict[str, Any]
     [
         b'{"model":"m1","input":"plan 4711"}',
         b'{"model":"m1","store":false,"store":true}',
+        b'{"model":"m1","store":false,"st\\u006fre":true}',
         b'{"model":"m1","store":false,"background":true}',
         b'{"model":"m1","store":false,"extra_body":{"background":true}}',
         b'{"model":"m1","store":false,"extra_body":"store"}',
@@ -2081,7 +2082,7 @@ def _responses(world: World, body: bytes) -> tuple[s.RawResponse, dict[str, Any]
         b"\xff\xfe\xfd",
         b'{"store":false,"input":' + b"[" * 200_000,
     ],
-    ids=["no store", "store twice", "in the background", "extra body", "extra body that is no object", "kwargs",
+    ids=["no store", "store twice", "store twice, once escaped", "in the background", "extra body", "extra body that is no object", "kwargs",
          "dropped parameters", "cut", "a list", "empty", "not text", "nested without end"],
 )
 def test_a_responses_request_that_does_not_plainly_say_store_false_is_refused(body, caplog):

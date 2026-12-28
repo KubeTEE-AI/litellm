@@ -160,16 +160,17 @@ async def _send(content: bytes, headers: dict[str, str], *, path: str = s.PATH) 
 
 async def _plain(payload: Any, *, key: str | None = MASTER_KEY, path: str = s.PATH, **headers: str) -> httpx.Response:
     return await _send(
-        json.dumps(payload).encode(), {**_auth(key), "Content-Type": "application/json", **headers}, path=path
+        payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
+        {**_auth(key), "Content-Type": "application/json", **headers},
+        path=path,
     )
 
 
 def _sealed(payload: Any, *, path: str = s.PATH) -> tuple[bytes, bytes]:
     """``(request document, content key)`` for this process's key."""
     pod = gateway.pod_key()
-    return s.seal_request(
-        json.dumps(payload).encode(), {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(time.time())), path=path
-    )
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return s.seal_request(body, {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}, ts=str(int(time.time())), path=path)
 
 
 async def _encrypted(payload: Any, *, key: str | None = MASTER_KEY, path: str = s.PATH, **headers: str) -> s.Opened:
@@ -966,6 +967,90 @@ async def test_no_other_member_undoes_store_false(ids_belong_to_keys, more):
     opened = await _encrypted({"model": PLAIN, "input": TEXT, **NOT_KEPT, **more}, key=USER_KEY, path=RESPONSES)
     await _settled(ids_belong_to_keys, 200)
     assert opened.status == 200 and json.loads(BACKEND.calls[0][2])["store"] is False and BACKEND.stored == {}
+
+
+def _written(members: str) -> bytes:
+    """A Responses request with ``members`` as they are written here, which ``json.dumps`` would not write."""
+    return f'{{"model":{json.dumps(PLAIN)},"input":{json.dumps(TEXT)},{members}}}'.encode()
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "members",
+    ['"store":true,"store":false', '"st\\u006fre":false', '"background":true,"background":false,"store":false',
+     '"store":false,"metadata":{"store":true,"background":true}'],
+    ids=["the last store is false", "an escaped name", "the last background is false", "nested members"],
+)
+async def test_a_request_litellm_reads_as_not_kept_is_answered(ids_belong_to_keys, members):
+    opened = await _encrypted(_written(members), key=USER_KEY, path=RESPONSES)
+    await _settled(ids_belong_to_keys, 200)
+    assert opened.status == 200 and json.loads(BACKEND.calls[0][2])["store"] is False and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "members",
+    ['"store":false,"store":true', '"store":false,"st\\u006fre":true', '"store":false,"background":true',
+     '"store":false,"background":false,"b\\u0061ckground":true', '"store":false,"extr\\u0061_body":{"store":true}'],
+    ids=["the last store is true", "an escaped store", "background", "an escaped background", "an escaped extra_body"],
+)
+async def test_a_request_litellm_reads_as_kept_is_refused(ids_belong_to_keys, members):
+    opened = await _encrypted(_written(members), key=USER_KEY, path=RESPONSES)
+    assert opened.status == 400 and json.loads(opened.body)["error"]["code"] == gateway.CODE_STORE
+    assert BACKEND.calls == [] and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "body",
+    [
+        _written('"store":false,"metadata":{"a":"\\ud800"}'),
+        b"\xef\xbb\xbf" + _written('"store":false'),
+        _written('"store":false,"pad":"' + "p" * (1 << 20) + '","top_p":NaN'),
+    ],
+    ids=["half a surrogate pair", "a byte order mark", "NaN in a large body"],
+)
+async def test_a_body_only_the_standard_parser_reads_is_refused(ids_belong_to_keys, body):
+    """Python's ``json`` reads each of these and finds ``"store": false``; LiteLLM's reader refuses them."""
+    assert json.loads(body)["store"] is False
+    assert (await _plain(body, key=USER_KEY, path=RESPONSES)).status_code == 400
+    opened = await _encrypted(body, key=USER_KEY, path=RESPONSES)
+    assert opened.status == 400 and json.loads(opened.body)["error"]["code"] == gateway.CODE_STORE
+    assert BACKEND.calls == [] and BACKEND.stored == {}
+
+
+@on_module_loop
+@pytest.mark.parametrize(
+    "key, status", [(None, 401), ("sk-e2ee-test-nobody", 401), (USER_KEY, 200)], ids=["no key", "wrong key", "good key"]
+)
+async def test_an_encrypted_request_is_parsed_as_often_as_a_plain_one(ids_belong_to_keys, monkeypatch, key, status):
+    """The storage rule reads the body before the key is checked: that must not add a second parse of it."""
+    import meteorjson
+
+    body = _written('"store":false,"metadata":{},"tools":[],"pad":[' + "{}," * 100_000 + "0]")
+    parses: list[str] = []
+
+    def count(module: Any) -> None:
+        read = module.loads
+
+        def loads(document: Any, *args: Any, **kwargs: Any) -> Any:
+            if len(document) >= 300_000:
+                parses.append(module.__name__)
+            return read(document, *args, **kwargs)
+
+        monkeypatch.setattr(module, "loads", loads)
+
+    count(json)
+    count(meteorjson)
+    plain = await _plain(body, key=key, path=RESPONSES)
+    await _settled(ids_belong_to_keys, status)
+    of_plain = list(parses)
+    parses.clear()
+    ids_belong_to_keys.calls.clear()
+    opened = await _encrypted(body, key=key, path=RESPONSES)
+    await _settled(ids_belong_to_keys, status)
+    assert plain.status_code == opened.status == status
+    assert parses == of_plain and (status == 200 or parses == ["meteorjson"])
 
 
 @on_module_loop

@@ -901,15 +901,26 @@ def _route_path(scope: Mapping[str, Any]) -> str:
     return re.sub(r"/{2,}", "/", path) or "/"
 
 
-def _is_not_kept(plaintext: bytes) -> bool:
-    """True for a Responses request that plainly says that its answer is not to be kept."""
+async def _is_not_kept(scope: dict[str, Any], plaintext: bytes) -> bool:
+    """True for a Responses request that plainly says that its answer is not to be kept.
+
+    LiteLLM's own reader reads the body, and leaves what it read in ``scope``. The proxy is
+    given the same scope and takes it from there, as it does between its own two reads of a
+    plain request. So the rule judges the very members LiteLLM will act on, with no second
+    parser to disagree with it, and a body is parsed once, as on the plain route: this runs
+    before the API key is checked, where a second parse would be work for anyone who asks.
+    """
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+    from starlette.requests import Request
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": plaintext, "more_body": False}
+
     try:
-        body: Final = json.loads(plaintext)
-    except (ValueError, RecursionError):
+        body: Final = await read_request_body(Request(scope, receive))
+    except Exception:  # noqa: BLE001  # a body LiteLLM refuses says nothing plainly
         return False
-    if not isinstance(body, dict) or not REWRITING_MEMBERS.isdisjoint(body):
-        return False
-    return body.get("store") is False and not body.get("background")
+    return REWRITING_MEMBERS.isdisjoint(body) and body.get("store") is False and not body.get("background")
 
 
 async def _refuse_to_store(scope: Any, receive: Any, send: Any) -> None:
@@ -996,9 +1007,10 @@ class ClientE2EEMiddleware:
         responder: Final = _EncryptedResponse(
             send, ResponseSealer(opened.content_key, self.rng(32)), key.kid, lambda: _own_answer(scope)
         )
-        kept: Final = _route_path(scope) == STORING_PATH and not _is_not_kept(opened.plaintext)
+        inner_scope: Final = {**scope, "headers": inner_headers, "query_string": b""}
+        kept: Final = _route_path(scope) == STORING_PATH and not await _is_not_kept(inner_scope, opened.plaintext)
         application: Final = _refuse_to_store if kept else self.inner
-        await application({**scope, "headers": inner_headers, "query_string": b""}, plaintext_receive, responder)
+        await application(inner_scope, plaintext_receive, responder)
 
     async def _accept(
         self, scope: Mapping[str, Any], headers: list[tuple[bytes, bytes]], receive: Any
