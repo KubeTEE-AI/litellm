@@ -57,7 +57,7 @@ env:
   # on the east-west CA path only).
   # 1.103.3-kubetee.8 (2026-10-07): route guard also 404s video STATUS/
   # CONTENT polls whose video_id cannot resolve to a router deployment
-  # (raw/unresolvable ids). Hit via Belarel 2026-10-06: 148x 500
+  # (raw/unresolvable ids). Hit by one client 2026-10-06: 148x 500
   # "Cannot connect to api.openai.com:443 [SSLCertVerificationError]" —
   # unresolvable id -> provider defaults to "openai" -> direct
   # litellm.avideo_status dials api.openai.com -> TLS verify fails (TDX pod

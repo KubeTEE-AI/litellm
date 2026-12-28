@@ -27,7 +27,7 @@
 #
 # kubetee.8 (2026-10-07): also 404s video STATUS/CONTENT polls whose
 # video_id cannot resolve to a router deployment. Hit 2026-10-06 20:10-20:20
-# UTC (Belarel): 148x 500 "OpenAIException - Cannot connect to host
+# UTC (one client): 148x 500 "OpenAIException - Cannot connect to host
 # api.openai.com:443 ssl:True [SSLCertVerificationError ...]" — the client
 # polled GET /v1/videos/{id} with raw/unresolvable IDs; the proxy's
 # video_status endpoint defaults custom_llm_provider to "openai" when the
@@ -58,13 +58,9 @@
 # Codex CLI users reach our models through POST /v1/responses.
 #
 # The public price list (2026-12-28, LiteLLM 1.115.1): GET
-# /public/litellm_model_cost_map asks for no key and by default returns the live
-# cost map, in which the router registers an entry for each of the gateway's own
-# rows. Only catalog_only=true returns LiteLLM's catalog alone, and no setting
-# makes that the default. serve_only_the_catalog makes every call answer as
-# catalog_only=true does: the admin UI looks up catalog names only, and
-# /model/info shows a key its own models with their prices. assert_installed
-# asks the real route with a row of its own in the live map.
+# /public/litellm_model_cost_map always answers with LiteLLM's own catalog, as
+# LiteLLM does for catalog_only=true. LiteLLM has no setting for that.
+# serve_only_the_catalog changes the route; assert_installed asks the app.
 #
 # How: CustomLogger.async_pre_call_hook fires inside
 # base_process_llm_request BEFORE provider routing, with a call_type unique
@@ -102,6 +98,7 @@ import inspect
 import threading
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, status
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -127,6 +124,8 @@ RELAY_MODULES = (
 _RELAY_PATHS = ("/antigravity", "/backend-api/codex", "/cursor-cli")
 _COST_MAP_PATH = "/public/litellm_model_cost_map"
 _COST_MAP_CHECK_ROW = "kubetee-start-check-row"
+_COST_MAP_CHECK_ENTRY = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "db_model": True}
+_COST_MAP_TRIES = 5
 
 
 def remove_relay_routes(module: Any) -> None:
@@ -176,24 +175,37 @@ def serve_only_the_catalog(module: Any) -> None:
     routes[0].endpoint = catalog
 
 
+async def _shows_the_check_row(app: Any, paths: list) -> bool:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://start-check") as client:
+        for path in paths:
+            for query in ("", "?catalog_only=false", "?catalog_only=true"):
+                answer = await client.get(path + query)
+                if answer.status_code != 200:
+                    raise RuntimeError(f"kubetee_route_guard: {path}{query} answers {answer.status_code}")
+                if _COST_MAP_CHECK_ROW in answer.text:
+                    return True
+    return False
+
+
 def _assert_only_the_catalog(app: Any) -> None:
+    """Ask the app itself for the price list, on every path it has, while the live map holds a row of this check."""
     import litellm
 
-    routes = _cost_map_routes(app.routes)
-    if not routes:
+    paths = sorted({path for path in (getattr(r, "path", "") for r in app.routes) if path.endswith(_COST_MAP_PATH)})
+    if _COST_MAP_PATH not in paths:
         raise RuntimeError(f"kubetee_route_guard: the app does not serve {_COST_MAP_PATH}; read its new place")
-    litellm.model_cost[_COST_MAP_CHECK_ROW] = {}
-    try:
-        # Looked up while the row is there: the answer may be the live map itself.
-        shown = any(
-            _COST_MAP_CHECK_ROW in asyncio.run(route.endpoint(catalog_only=catalog_only))
-            for route in routes
-            for catalog_only in (False, True)
-        )
-    finally:
-        del litellm.model_cost[_COST_MAP_CHECK_ROW]
-    if shown:
-        raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} shows the gateway's own rows")
+    for _ in range(_COST_MAP_TRIES):
+        litellm.model_cost[_COST_MAP_CHECK_ROW] = dict(_COST_MAP_CHECK_ENTRY)
+        try:
+            shown = asyncio.run(_shows_the_check_row(app, paths))
+        finally:
+            # LiteLLM refreshes the map in a thread at start. A new map does not hold the row: the answers prove nothing.
+            still_there = litellm.model_cost.pop(_COST_MAP_CHECK_ROW, None) is not None
+        if shown:
+            raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} shows the gateway's own rows")
+        if still_there:
+            return
+    raise RuntimeError("kubetee_route_guard: LiteLLM's cost map was replaced during every check")
 
 
 def assert_installed(app: Any) -> None:

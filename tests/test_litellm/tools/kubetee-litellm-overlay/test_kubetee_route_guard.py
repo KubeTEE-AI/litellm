@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
 
 module_path = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay/kubetee_route_guard.py"
 spec = importlib.util.spec_from_file_location("kubetee_route_guard", module_path)
@@ -215,7 +215,7 @@ import kubetee_route_guard
 litellm.Router(model_list=[{{
     "model_name": "kt-own-group",
     "litellm_params": {{"model": "openai/kt-own-upstream", "api_key": "sk-kt-own", "input_cost_per_token": 0.5}},
-    "model_info": {{"id": "kt-own-row", "db_model": True, "access_via_team_ids": ["kt-own-team"]}},
+    "model_info": {{"id": "kt-own-row", "db_model": True}},
 }}])
 app, path = proxy_server.app, "/public/litellm_model_cost_map"
 report = {{"registered": sorted(name for name in litellm.model_cost if "kt-own" in name)}}
@@ -298,3 +298,100 @@ def test_a_price_list_route_without_the_catalog_choice_is_refused():
     router.add_api_route("/public/litellm_model_cost_map", lambda: {}, methods=["GET"])
     with pytest.raises(RuntimeError, match="no longer takes catalog_only"):
         route_guard.serve_only_the_catalog(SimpleNamespace(__name__="public", router=router))
+
+
+_PRICE_LIST = "/public/litellm_model_cost_map"
+
+
+def _catalog():
+    return {"gpt-4o": {"litellm_provider": "openai"}}
+
+
+def _live():
+    import litellm
+
+    return dict(litellm.model_cost)
+
+
+def _app(*routes) -> FastAPI:
+    app = FastAPI()
+    for path, answer in routes:
+        app.add_api_route(path, answer, methods=["GET"])
+    return app
+
+
+def _refreshing(monkeypatch, answer, times):
+    """LiteLLM's refresh at start puts a new map in place while the first ``times`` answers are being made."""
+    import litellm
+
+    monkeypatch.setattr(litellm, "model_cost", _catalog())
+    left = [times]
+
+    def endpoint(catalog_only: bool = False):
+        if left[0]:
+            left[0] -= 1
+            litellm.model_cost = _catalog()
+        return answer()
+
+    return endpoint
+
+
+def test_a_map_replaced_during_the_check_does_not_stop_a_healthy_gateway(monkeypatch):
+    import litellm
+
+    route_guard._assert_only_the_catalog(_app((_PRICE_LIST, _refreshing(monkeypatch, _catalog, times=1))))
+    assert litellm.model_cost == _catalog()
+
+
+def test_a_map_replaced_during_the_check_does_not_hide_a_row(monkeypatch):
+    """The new map does not hold the check's row, so the check asks again."""
+    with pytest.raises(RuntimeError, match="shows the gateway's own rows"):
+        route_guard._assert_only_the_catalog(_app((_PRICE_LIST, _refreshing(monkeypatch, _live, times=2))))
+
+
+def test_a_map_replaced_every_time_is_refused(monkeypatch):
+    with pytest.raises(RuntimeError, match="was replaced during every check"):
+        route_guard._assert_only_the_catalog(_app((_PRICE_LIST, _refreshing(monkeypatch, _catalog, times=1000))))
+
+
+def _served_function_differs() -> FastAPI:
+    app = _app((_PRICE_LIST, _live))
+    app.routes[-1].endpoint = _catalog
+    return app
+
+
+@pytest.mark.parametrize(
+    "app",
+    [
+        pytest.param(lambda: _app((_PRICE_LIST, _catalog), ("/v1" + _PRICE_LIST, _live)), id="second mount"),
+        pytest.param(lambda: _app(("/public/{name}", _live), (_PRICE_LIST, _catalog)), id="a route in front"),
+        pytest.param(_served_function_differs, id="another function is served"),
+        pytest.param(
+            lambda: _app((_PRICE_LIST, lambda: {name: entry for name, entry in _live().items() if entry})),
+            id="empty entries left out",
+        ),
+        pytest.param(
+            lambda: _app((_PRICE_LIST, lambda catalog_only=False: _live() if catalog_only else _catalog())),
+            id="only when asked for the catalog",
+        ),
+    ],
+)
+def test_the_check_refuses_every_way_a_row_could_show(app):
+    import litellm
+
+    with pytest.raises(RuntimeError, match="shows the gateway's own rows"):
+        route_guard._assert_only_the_catalog(app())
+    assert not [name for name in litellm.model_cost if "kubetee" in name]
+
+
+def test_the_check_refuses_an_app_without_the_price_list():
+    with pytest.raises(RuntimeError, match="does not serve /public/litellm_model_cost_map"):
+        route_guard._assert_only_the_catalog(_app(("/public/other", _catalog)))
+
+
+def test_the_check_refuses_a_price_list_that_does_not_answer():
+    def broken():
+        raise HTTPException(status_code=500, detail="no map")
+
+    with pytest.raises(RuntimeError, match="answers 500"):
+        route_guard._assert_only_the_catalog(_app((_PRICE_LIST, broken)))
