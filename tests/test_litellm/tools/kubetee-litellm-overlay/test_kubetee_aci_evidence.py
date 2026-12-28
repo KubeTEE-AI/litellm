@@ -553,6 +553,12 @@ async def test_an_exchange_outside_a_known_call_is_kept_nowhere(fake, kwargs):
     assert await aci.provider_evidence("call-1", {}) is None
 
 
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_a_call_without_parameters_is_no_failure(monkeypatch, mode):
+    monkeypatch.setattr(provider, "MODE", mode)
+    aci.note_call(None)
+
+
 async def test_off_keeps_no_record(fake, monkeypatch):
     monkeypatch.setattr(provider, "MODE", "off")
     request = Request()

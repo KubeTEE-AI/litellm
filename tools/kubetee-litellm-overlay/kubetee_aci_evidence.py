@@ -132,12 +132,13 @@ def _attempt(kwargs: Mapping[str, Any], call_type: object) -> _Attempt | None:
     return None if turned else _Attempt()
 
 
-def note_call(kwargs: Mapping[str, Any], call_type: object = None) -> None:
+def note_call(kwargs: Mapping[str, Any] | None, call_type: object = None) -> None:
     """A provider call is about to be made: which client call it belongs to."""
-    call_id: Final = kwargs.get("litellm_call_id")
-    request: Final = kwargs.get("litellm_logging_obj")
     if not _records():
         return
+    fields: Final = kwargs if isinstance(kwargs, Mapping) else {}
+    call_id: Final = fields.get("litellm_call_id")
+    request: Final = fields.get("litellm_logging_obj")
     if not isinstance(call_id, str) or not call_id or request is None:
         _chain.set(())  # what it sends is of no call we can name
         return
@@ -146,7 +147,7 @@ def note_call(kwargs: Mapping[str, Any], call_type: object = None) -> None:
     around: Final = [link for link in _chain.get() if link[0] != call_id and _runs(link)]
     for link in around[:-(MAX_CALL_DEPTH - 1)]:
         link[2].complete = False
-    attempt: Final = _attempt(kwargs, call_type)
+    attempt: Final = _attempt(fields, call_type)
     if attempt is not None:  # as its exchange will, it counts for the calls around this one as well
         for counted in (call, *(link[2] for link in around)):
             counted.attempts.append(attempt)

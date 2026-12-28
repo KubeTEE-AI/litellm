@@ -252,9 +252,10 @@ async def test_the_evidence_of_an_encrypted_request_travels_in_the_encrypted_par
 
 
 async def test_a_nonce_header_asks_as_well(gateway, monkeypatch):
-    async def payload(*_: Any, **__: Any) -> None:
-        return None
-    monkeypatch.setattr(att, "get_attestation_payload", payload)
+    async def payload(*_: Any, **__: Any) -> dict[str, Any]:
+        return {}
+    monkeypatch.setattr(att, "get_attestation_payload", payload)  # the pod's own evidence needs its hardware
+    monkeypatch.setattr(att, "_attestation_headers", lambda *_: {"X-KubeTEE-Nonce": NONCE})
     asked = await gateway.ask(headers={"X-KubeTEE-Nonce": NONCE})
     assert asked.headers["x-kubetee-backend-attested"] == VERIFIED.format("phala")
     assert envelope_of(asked)["exchanges"][0]["verified"]
