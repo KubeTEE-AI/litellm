@@ -176,3 +176,13 @@ if os.environ.get("KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS") is not None:
     from kubetee_skill_scanner_trust import install_on_import as _install_skill_scanner_trust  # noqa: E402
 
     _install_skill_scanner_trust()
+
+# Opt-in evidence of a provider's TEE at the end of a streamed chat completion
+# (kubetee_stream_evidence, KUBETEE_PROVIDER_EVIDENCE=on). Unset, the module is
+# not imported here; "off" installs nothing. Registered after client encryption,
+# whose hook it runs after: it installs itself innermost, inside that layer.
+# kubetee-entrypoint.sh asserts it.
+if os.environ.get("KUBETEE_PROVIDER_EVIDENCE") is not None:
+    from kubetee_stream_evidence import install_on_import as _install_stream_evidence  # noqa: E402
+
+    _install_stream_evidence()

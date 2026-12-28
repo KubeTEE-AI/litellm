@@ -87,6 +87,7 @@ from collections import OrderedDict
 from typing import Any, Final
 from urllib.parse import urlencode, urlsplit
 
+import kubetee_aci_evidence
 import kubetee_backend_mrconfigid
 import kubetee_binding
 import kubetee_ea
@@ -95,6 +96,7 @@ import kubetee_ephemeral
 import kubetee_evidence_format
 import kubetee_proof
 import kubetee_provider_evidence
+import kubetee_stream_evidence
 import kubetee_served
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -1961,9 +1963,17 @@ async def _proof_headers(
     route = kubetee_proof.proof_route(data, response)
     if route is None:
         # No recipe for this route (image, video, ...): an error, never a
-        # signature over {messages: null, model}.
-        return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
-    decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
+        # signature over {messages: null, model}. Except where the response
+        # carries a provider's evidence (kubetee_provider_evidence): its digest
+        # is signed with the request, so that the envelope is never unsigned.
+        decision = None
+        if backend_headers.get("X-KubeTEE-Backend-Evidence-Schema") == kubetee_provider_evidence.SCHEMA:
+            decision = kubetee_proof.evidence_proof_inputs(data)
+        if decision is None:
+            failed = kubetee_proof.evidence_request_error(data)
+            return {"X-KubeTEE-Proof-Error": f"no proof: {failed}" if failed else kubetee_proof.PROOF_ERROR_NO_RECIPE}
+    else:
+        decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
     if decision is not None:
         mode = decision.response_mode
         r_input = decision.response_input
@@ -2011,6 +2021,22 @@ async def _proof_headers(
         )
     )
     return out
+
+
+def _follow_stream(data: Any, response: Any, info: Any, proof: dict[str, str]) -> None:
+    """The client may have asked for evidence at the end of its stream (kubetee_stream_evidence): name this answer.
+
+    A failure costs that evidence, never the answer: the response header then says that there is none.
+    """
+    if kubetee_provider_evidence.MODE == kubetee_provider_evidence.OFF or not (data or {}).get("stream"):
+        return
+    try:
+        backend = served_backend(info)
+        if backend is not None and backend["tee_row"]:
+            kubetee_stream_evidence.follow(str(backend["provider"]), data.get("litellm_call_id"),
+                                           kubetee_served.upstream_headers(data, response), proof, _load_serving_key())
+    except Exception as error:  # noqa: BLE001 -- see above
+        logger.error("kubetee: the end of a stream gets no evidence: %s", type(error).__name__)
 
 
 async def get_attestation_payload(nonce: str | None, *, e2ee: bool = False) -> dict[str, Any] | None:
@@ -2264,7 +2290,7 @@ async def _backend_identity_headers(
         # provider's module holds it (kubetee_provider_evidence). It replaces the label with its own.
         request = data if isinstance(data, dict) else {}
         if backend["tee_row"]:
-            headers.update(kubetee_provider_evidence.headers_for(
+            headers.update(await kubetee_provider_evidence.headers_for(
                 str(backend["provider"]), request.get("litellm_call_id"),
                 kubetee_served.upstream_headers(request, response), stream=bool(request.get("stream")),
                 budget=_BACKEND_EVIDENCE_MAX_HEADER_CHARS))
@@ -2940,6 +2966,9 @@ class KubeTEEAttestationLogger(CustomLogger):
             refusal = HTTPException(status_code=400, detail=kubetee_evidence_format.unknown_format_error())
             refusal.param = kubetee_evidence_format.REQUEST_HEADER  # read into the OpenAI error's `param`
             raise refusal
+        if kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF and (
+                _request_header(headers, _PROOF_HEADER) or "").strip():
+            await kubetee_proof.keep_evidence_request(data)
         raw_nonce = _nonce_header(headers)
         if raw_nonce is None:
             return None  # no fresh mint requested — nothing to rate-limit
@@ -3001,9 +3030,11 @@ class KubeTEEAttestationLogger(CustomLogger):
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
         """With KUBETEE_BACKEND_PIN set: the merged parameters of this provider call (kubetee_backend_pin.check_call).
 
-        Changes nothing in the call. Notes for the response headers that a new provider call starts (kubetee_served).
+        Changes nothing in the call. Notes for the response headers that a new provider call starts (kubetee_served,
+        kubetee_aci_evidence).
         """
         kubetee_served.note_attempt(kwargs)
+        kubetee_aci_evidence.note_call(kwargs, call_type)
         if _BACKEND_PIN is not None:
             _BACKEND_PIN.check_call(kwargs)
         return None
@@ -3103,6 +3134,11 @@ class KubeTEEAttestationLogger(CustomLogger):
                 )
             except Exception as e:
                 out["X-KubeTEE-Proof-Error"] = f"proof unavailable: {e}"
+            _follow_stream(data, response, litellm_call_info, out)
+        if wants_proof and "X-KubeTEE-Proof-Signature" not in out:
+            # A client that asked for the signature gets no provider's envelope without it.
+            out = kubetee_provider_evidence.unsigned(
+                out, kubetee_proof.evidence_request_error(data) or "it could not be signed")
         try:
             return kubetee_evidence_format.shorten(_latin1_headers(out), headers)
         except ValueError as e:

@@ -1162,7 +1162,7 @@ async def test_a_burst_of_receipt_fetches_queues_and_a_full_queue_is_its_own_out
     monkeypatch.setattr(receipts, "FETCH_QUEUE_SECONDS", 0.05)
     await receipts.aclose()
     fetcher = receipts._current()
-    assert fetcher.client._transport._pool._max_connections == 2 + receipts.SESSION_CONCURRENCY + 1
+    assert fetcher.client._transport._pool._max_connections == len(receipts.HOSTS) * (2 + receipts.SESSION_CONCURRENCY + 1)
     release = asyncio.Event()
     running: list[int] = []
 
@@ -1578,7 +1578,7 @@ def test_a_session_record_matches_the_id_the_receipt_signs():
     found = receipts.check_session(session_id, body)
     assert found == receipts.SessionCheck("session_record_matches", (
         f"session {session_id}, upstream phala-426, verifier private-ai-verifier/phala-direct/v1; its claims are "
-        "RedPill's, not checked"))
+        "the provider's, not checked"))
     named, body = session_record(upstream_name="two\nlines")
     assert "upstream unknown," in receipts.check_session(named, body).reason
 

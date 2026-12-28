@@ -17,7 +17,9 @@ This module holds what is the same for every provider: the setting, the envelope
 checked, and the facts a client needs to check it again, come from the provider's own module (``SOURCES``), as a
 ``ProviderEvidence``. ``kind`` names the layout of the facts:
 
-- ``chutes-e2ee/1``: the Chutes instances the request was encrypted to (``kubetee_chutes_e2ee``).
+- ``chutes-e2ee/1``: the Chutes instances the request was encrypted to (``kubetee_chutes_e2ee``);
+- ``aci-receipt/1``: the signed receipts of Phala's or RedPill's attested service, and the upstream each names
+  (``kubetee_aci_evidence``).
 
 The envelope is the gateway's statement. What it says of a provider's hardware is worth what the client checks
 of it against the provider's own evidence.
@@ -27,6 +29,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -40,9 +43,10 @@ ON: Final = "on"
 SCHEMA: Final = "kubetee.provider-evidence.v1"
 RESERVED: Final = frozenset({"schema", "kind", "provider"})
 # The module that knows what was verified for a call, by the provider's name. Each has
-# ``provider_evidence(call_id, answer) -> ProviderEvidence | None`` and ``hold_stream(call_id) -> bool``: whether
-# the rest of a stream's call will stay with what its headers say.
-SOURCES: Final[Mapping[str, str]] = {"chutes": "kubetee_chutes_e2ee"}
+# ``provider_evidence(call_id, answer) -> ProviderEvidence | None`` (or an awaitable of it) and
+# ``hold_stream(call_id) -> bool``: whether the rest of a stream's call will stay with what its headers say.
+SOURCES: Final[Mapping[str, str]] = {
+    "chutes": "kubetee_chutes_e2ee", "phala": "kubetee_aci_evidence", "redpill": "kubetee_aci_evidence"}
 
 _log: Final = logging.getLogger("kubetee.provider_evidence")
 
@@ -83,6 +87,25 @@ class ProviderEvidence:
     verified: bool  # every check the gateway makes for this kind passed
     label: str  # what was verified or, where ``verified`` is false, the outcome that says why not
     facts: Mapping[str, Any]
+    outcome: str = ""  # the result that decides ``verified``, as one word
+
+
+def envelope(evidence: ProviderEvidence) -> bytes:
+    """The bytes a digest is signed over."""
+    if RESERVED & set(evidence.facts):
+        raise ValueError(f"reserved envelope fields: {sorted(RESERVED & set(evidence.facts))}")
+    return json.dumps({"schema": SCHEMA, "kind": evidence.kind, "provider": evidence.provider, **evidence.facts},
+                      separators=(",", ":"), sort_keys=True).encode()
+
+
+def encoded(document: bytes) -> str:
+    return base64.urlsafe_b64encode(document).decode().rstrip("=")
+
+
+def attested(evidence: ProviderEvidence) -> str:
+    """The two labels never share a beginning: one that did not verify starts like that of a provider without evidence."""
+    said: Final = "provider-evidence" if evidence.verified else "not available"
+    return f"{said} (provider: {evidence.provider}; {evidence.label})"
 
 
 def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
@@ -91,29 +114,35 @@ def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
     An envelope over ``budget`` or ``MAX_HEADER_CHARS`` is left out whole and the label says so; it is never cut
     to a shorter list.
     """
-    if RESERVED & set(evidence.facts):
-        raise ValueError(f"reserved envelope fields: {sorted(RESERVED & set(evidence.facts))}")
-    envelope: Final = json.dumps(
-        {"schema": SCHEMA, "kind": evidence.kind, "provider": evidence.provider, **evidence.facts},
-        separators=(",", ":"), sort_keys=True).encode()
-    encoded: Final = base64.urlsafe_b64encode(envelope).decode().rstrip("=")
-    if len(encoded) > min(budget, MAX_HEADER_CHARS):
+    document: Final = envelope(evidence)
+    text: Final = encoded(document)
+    if len(text) > min(budget, MAX_HEADER_CHARS):
         why: Final = LEFT_OUT if evidence.verified else f"{evidence.label}; {LEFT_OUT}"
         return {ATTESTED: f"not available (provider: {evidence.provider}; {why})"}
-    # The two labels never share a beginning: one that did not verify starts like that of a provider without evidence.
-    label: Final = "provider-evidence" if evidence.verified else "not available"
     return {
-        ATTESTED: f"{label} (provider: {evidence.provider}; {evidence.label})",
+        ATTESTED: attested(evidence),
         "X-KubeTEE-Backend-Evidence-Schema": SCHEMA,
         "X-KubeTEE-Backend-Evidence-Subject": f"provider:{evidence.provider}",
         "X-KubeTEE-Backend-Evidence-Tee": evidence.tee,
         "X-KubeTEE-Backend-Evidence-Source": "gateway-check",
-        "X-KubeTEE-Backend-Evidence-Digest": hashlib.sha256(envelope).hexdigest(),
-        EVIDENCE: encoded,
+        "X-KubeTEE-Backend-Evidence-Digest": hashlib.sha256(document).hexdigest(),
+        EVIDENCE: text,
     }
 
 
-def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, stream: bool, budget: int) -> dict[str, str]:
+def unsigned(headers: Mapping[str, str], why: str) -> dict[str, str]:
+    """The headers of a response whose client asked for a signature that could not be made: without the envelope."""
+    if headers.get("X-KubeTEE-Backend-Evidence-Schema") != SCHEMA:
+        return dict(headers)
+    said: Final = headers[ATTESTED]
+    verified: Final = said.startswith("provider-evidence (")
+    provider: Final = headers["X-KubeTEE-Backend-Evidence-Subject"].removeprefix("provider:")
+    kept: Final = f"not available (provider: {provider}" if verified else said.removesuffix(")")
+    return {**{name: value for name, value in headers.items() if not name.startswith(EVIDENCE)},
+            ATTESTED: f"{kept}; evidence left out, {why})"}
+
+
+async def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, stream: bool, budget: int) -> dict[str, str]:
     """The evidence headers of the response to this call; none while off, or where there is no evidence.
 
     ``call_id`` is the id the gateway generated for the call (``kubetee_privacy``); no client can choose one.
@@ -126,8 +155,11 @@ def headers_for(provider: str, call_id: object, answer: Mapping[str, str], *, st
         return {}
     try:
         source: Final = importlib.import_module(module)
-        evidence: Final = source.provider_evidence(call_id, answer)
-        made: Final = {} if evidence is None else headers(evidence, budget)
+        evidence = source.provider_evidence(call_id, answer)
+        if inspect.isawaitable(evidence):
+            evidence = await evidence
+        # One module can serve two providers: what it found has to be about the one named in X-KubeTEE-Provider.
+        made: Final = {} if evidence is None or evidence.provider != provider else headers(evidence, budget)
         # Last: a stream is held to its headers only where they name instances.
         return {} if stream and EVIDENCE in made and not source.hold_stream(call_id) else made
     except Exception as error:  # noqa: BLE001 -- an answer is never failed over its evidence

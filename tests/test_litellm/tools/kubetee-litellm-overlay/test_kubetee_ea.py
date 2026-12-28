@@ -36,6 +36,9 @@ def _load_gateway():
         "kubetee_proof",
         "kubetee_ephemeral",
         "kubetee_provider_evidence",
+        "kubetee_stream_evidence",
+        "kubetee_redpill_receipts",
+        "kubetee_aci_evidence",
         "kubetee_served",
     ):
         spec = importlib.util.spec_from_file_location(

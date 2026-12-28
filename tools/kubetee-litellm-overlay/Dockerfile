@@ -230,9 +230,11 @@ COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chut
 
 # kubetee_provider_evidence.py: KUBETEE_PROVIDER_EVIDENCE (off unless set to on). A client that asks for a
 #   proof or evidence gets, in the response headers, what the gateway verified of an outside provider's TEE for
-#   that response: today the Chutes instances an encrypted request went to. kubetee_attestation and
-#   kubetee_chutes_e2ee import it always. No package is added. client_checks/ is not copied.
-COPY --chmod=0644 kubetee_provider_evidence.py /app/.venv/lib/python3.13/site-packages/
+#   that response: the Chutes instances an encrypted request went to (kubetee_chutes_e2ee), or the receipts of
+#   Phala's and RedPill's attested service (kubetee_aci_evidence.py), or, for a stream, those in a last chunk
+#   (kubetee_stream_evidence.py). Always imported, by kubetee_attestation
+#   and redpill_tee. No package is added. client_checks/ is not copied.
+COPY --chmod=0644 kubetee_provider_evidence.py kubetee_aci_evidence.py kubetee_stream_evidence.py /app/.venv/lib/python3.13/site-packages/
 # kubetee_served.py: which row served an answer, from the answer itself, for kubetee_attestation and redpill_tee.
 COPY --chmod=0644 kubetee_served.py /app/.venv/lib/python3.13/site-packages/
 

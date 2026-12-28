@@ -45,6 +45,8 @@ from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
+import kubetee_aci_evidence
+import kubetee_provider_evidence
 import kubetee_redpill_receipts
 import kubetee_served
 
@@ -179,9 +181,14 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
         # receipt (kubetee_redpill_receipts, KUBETEE_REDPILL_RECEIPTS=off|observe|enforce, default observe).
         if is_async:
             http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
-                verify=context, api_key=api_key))
+                verify=context, api_key=api_key, note=kubetee_aci_evidence.note_exchange))
         else:
             http = httpx.Client(transport=kubetee_redpill_receipts.UncoveredSyncTransport(verify=context))
+    elif upstream is PHALA and is_async and kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF:
+        # KUBETEE_PROVIDER_EVIDENCE=on: the same service signs the same receipts under Phala's name. They are
+        # captured here and read only when a client asks for the evidence (kubetee_aci_evidence).
+        http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
+            verify=context, api_key=api_key, enforce=False, on_demand=True, note=kubetee_aci_evidence.note_exchange))
     elif is_async:
         transport = httpx.AsyncHTTPTransport(verify=context)
         http = httpx.AsyncClient(transport=transport)
@@ -559,6 +566,8 @@ def apply_redpill_tee_trust() -> bool:
             return original_get_client(self, *args, **kwargs)
         guarded_get_client._redpill_guard = True
         OpenAIChatCompletion._get_openai_client = guarded_get_client
+    # KUBETEE_PROVIDER_EVIDENCE=on only: text completions on Phala's and RedPill's hosts get this client as well.
+    kubetee_aci_evidence.install_text_client(lambda **kwargs: build_redpill_tee_client(**kwargs))
     # KUBETEE_CHUTES_E2EE record/enforce only: text completions on Chutes' host get this client as well, and
     # call types LiteLLM sends through other clients are refused on a Chutes TEE row. Off installs nothing.
     kubetee_chutes_e2ee.install_guards(lambda **kwargs: build_redpill_tee_client(**kwargs))
@@ -693,6 +702,7 @@ def assert_installed() -> None:
     that moved an upstream symbol, or stopped calling a guarded one, stops the start.
     """
     kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)
+    kubetee_aci_evidence.assert_installed(build_public_upstream_client)
     import litellm
     from litellm.litellm_core_utils import get_litellm_params
     from litellm.proxy import health_check
