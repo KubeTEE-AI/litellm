@@ -15,15 +15,15 @@ or not the server is already working on it. With this module:
    and that the server answers with "continue with this state" goes on to its result.
 3. The call keeps its own time limit: the server's ``timeout``, or LiteLLM's default for MCP calls.
 4. Limits, checked before a call is sent, so that a call that was sent always has a place to finish. A key
-   with ``MAX_RUNNING_PER_CALLER`` priced calls running in this process gets a 429 for the next one if it has
-   left some of them, or if the process runs ``MAX_RUNNING`` in total. A key with fewer calls is never
-   refused because of other keys, and a key that waits for its answers only in a full process.
+   that has left ``MAX_RUNNING_PER_CALLER`` priced calls running in this process gets a 429 for the next one.
+   In a process that runs ``MAX_RUNNING`` in total, so does a key with ``MAX_RUNNING_PER_CALLER`` running,
+   left or not. A key with fewer calls is never refused because of other keys.
 5. In an MCP session, a connection to the server that still works on an earlier call is not used for the next
    one: LiteLLM opens a new connection instead of waiting. A connection closes when its call has ended, also
    when the session is deleted before that.
 6. At shutdown the process waits up to ``SHUTDOWN_SECONDS`` for the calls that were sent, before LiteLLM
    writes its last log entries, and then cancels the rest. That wait is not taken from the time LiteLLM has
-   for its own shutdown steps.
+   for its own shutdown steps. After the wait no call is sent any more: its log entry could come too late.
 
 This covers ``/mcp`` (every protocol version, with and without a session, and SSE) and the MCP tools that
 LiteLLM runs inside a model request. ``/mcp-rest/tools/call`` needs nothing: LiteLLM finishes that request
@@ -38,6 +38,7 @@ import functools
 import importlib
 import inspect
 import logging
+import threading
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
@@ -83,8 +84,8 @@ class _Call:
         self.sent = False  # LiteLLM has logged the call before this one
 
     def before_sending(self) -> None:
-        if self.left and not self.sent:
-            raise asyncio.CancelledError("the caller left before the tool call was sent")
+        if not self.sent and (self.left or _sending_ended.is_set()):
+            raise asyncio.CancelledError("the caller left, or the process stops, before the tool call was sent")
         self.sent = True
 
 
@@ -94,6 +95,7 @@ _current: Final[ContextVar[_Call | None]] = ContextVar("kubetee_mcp_started_call
 _tasks: Final[dict[asyncio.Task[Any], _Call]] = {}  # asyncio itself holds tasks weakly
 _running: Final[set[_Call]] = set()  # priced calls, until the server's answer
 _counts: Final[Counter[str]] = Counter()
+_sending_ended: Final = threading.Event()  # set once, when the wait at shutdown is over
 
 
 def counts() -> Mapping[str, int]:
@@ -171,10 +173,11 @@ def _sent() -> tuple[asyncio.Task[Any], ...]:
 
 
 async def finish_sent_calls(seconds: float) -> None:
-    """Wait for the calls that were sent and are still running, then cancel the rest."""
+    """Wait for the calls that were sent and are still running, then cancel the rest and let no other be sent."""
     end: Final = time.monotonic() + seconds
     while (running := _sent()) and (remaining := end - time.monotonic()) > 0:
         await asyncio.wait(running, timeout=remaining)
+    _sending_ended.set()
     unfinished: Final = _sent()
     if not unfinished:
         return
@@ -206,9 +209,8 @@ def _check_limits(caller: str) -> None:
     from fastapi import HTTPException
 
     own: Final = tuple(call for call in _running if call.caller == caller)
-    if len(own) < MAX_RUNNING_PER_CALLER:
-        return
-    if len(_running) < MAX_RUNNING and not any(call.left for call in own):
+    counted: Final = own if len(_running) >= MAX_RUNNING else tuple(call for call in own if call.left)
+    if len(counted) < MAX_RUNNING_PER_CALLER:
         return
     _count("refused")
     reason: Final = "Too many tool calls of this key are still running. Try again when some of them have finished."

@@ -63,6 +63,11 @@ def running(supplier):
     return gateway
 
 
+@pytest.fixture(autouse=True)
+def the_process_is_not_stopping():
+    started._sending_ended.clear()
+
+
 @pytest.fixture
 def gateway(running, supplier):
     supplier.reset()
@@ -476,6 +481,17 @@ def test_a_key_that_waits_for_its_answers_is_not_limited(gateway, supplier, monk
     assert started.counts() == {}
 
 
+def test_one_call_that_was_left_does_not_limit_a_busy_key(gateway, supplier, monkeypatch):
+    monkeypatch.setattr(started, "MAX_RUNNING_PER_CALLER", 2)
+    callers = hold_calls(gateway, supplier, 3, leave=False)
+    callers.pop().leave()
+    assert wait_until(lambda: sum(call.left for call in started._running) == 1)
+    callers.append(gateway.without_session())
+    assert wait_until(lambda: supplier.asked == 4)
+    supplier.answer()
+    assert [refused(caller) for caller in callers] == [False] * 3
+
+
 @pytest.mark.parametrize("leave", [True, False])
 def test_a_full_process_refuses_the_key_that_fills_it_and_no_other(gateway, supplier, monkeypatch, leave):
     monkeypatch.setattr(started, "MAX_RUNNING", 3)
@@ -512,6 +528,43 @@ def test_shutdown_does_not_wait_longer_than_its_limit(gateway, supplier, monkeyp
     assert time.monotonic() - begun < 2.5
     assert not started._tasks and started.counts() == {"stopped": 1}
     assert gateway.booked == []
+
+
+@pytest.mark.parametrize("another_call_runs", [False, True])
+def test_no_call_is_sent_after_the_wait_at_shutdown(gateway, supplier, monkeypatch, another_call_runs):
+    """A session drops while the gateway still connects to the tool server. LiteLLM does not cancel that call."""
+    monkeypatch.setattr(started, "SHUTDOWN_SECONDS", 0.5)
+    if another_call_runs:
+        leave_while_it_runs(gateway, supplier, "no session, drops")
+    sent = supplier.asked
+    session = gateway.open_session()
+    supplier.hold_initialize = threading.Event()
+    before = supplier.initialized
+    caller = gateway.in_session(session)
+    assert wait_until(lambda: supplier.initialized > before)
+    caller.leave()
+    time.sleep(QUIET)
+    shut_down(gateway)
+    assert len(started._tasks) == 1
+    supplier.hold_initialize.set()
+    assert wait_until(lambda: not started._tasks)
+    time.sleep(QUIET)
+    assert (supplier.asked, gateway.booked) == (sent, [])
+
+
+def test_a_call_that_is_sent_during_the_wait_is_waited_for(gateway, supplier):
+    leave_while_it_runs(gateway, supplier, "no session, drops")
+    session = gateway.open_session()
+    supplier.hold_initialize = threading.Event()
+    before = supplier.initialized
+    caller = gateway.in_session(session)
+    assert wait_until(lambda: supplier.initialized > before)
+    caller.leave()
+    threading.Timer(0.3, supplier.hold_initialize.set).start()
+    threading.Timer(1.0, supplier.answer).start()
+    shut_down(gateway)
+    assert supplier.asked == 2 and not started._tasks
+    assert wait_until(lambda: gateway.booked == [(gateway.key, COST)] * 2)
 
 
 def test_the_real_shutdown_logs_the_call_before_the_last_flush(tmp_path):
