@@ -35,6 +35,7 @@ kubetee_error_text = s.kubetee_error_text
 NOW = 1_766_620_800.0
 DERIVED_KEY = "sk-synthetic-mapped-key"
 NATIVE_CREDENTIAL_HEADERS = frozenset({"authorization", "api-key", "x-api-key", "x-litellm-api-key"})
+# Looked for on the wire with its space: a random key id may hold the digits.
 MESSAGES = [{"role": "user", "content": "the secret plan is 4711"}]
 
 # LiteLLM's own refusals, as the proxy words them, and one that only looks alike.
@@ -177,7 +178,7 @@ class Stack:
         sent = {**signature, "content-type": s.CONTENT_TYPE, **headers}
         raw = asyncio.run(s.call_asgi(self.app, path=path, headers=sent, body=document))
         assert raw.header("x-kubetee-e2ee") == s.VERSION, raw
-        for readable in (b"insufficient_balance", b"Budget", b"auth_error", b"db.internal", b"4711", b"hello"):
+        for readable in (b"insufficient_balance", b"Budget", b"auth_error", b"db.internal", b" 4711", b"hello"):
             assert readable not in raw.body, readable
         if (raw.header("content-type") or "").startswith("text/event-stream"):
             meta, body, _ = s.open_stream_response(raw.body, content_key)

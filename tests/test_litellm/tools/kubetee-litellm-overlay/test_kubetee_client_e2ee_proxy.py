@@ -62,6 +62,7 @@ DOWN = "inside/down"
 DECIDES = "outside/decides"
 DECIDES_DOWN = "inside/decides-down"
 CLAUDE = "outside/claude"
+# Looked for on the wire with the space before the number: a random key id may hold the digits.
 TEXT = "a lighthouse at dusk, plan 4711"
 
 BACKEND = Backend()
@@ -177,7 +178,7 @@ async def _encrypted(payload: Any, *, key: str | None = MASTER_KEY, path: str = 
     document, content_key = _sealed(payload, path=path)
     response = await _send(document, {**_auth(key), "Content-Type": s.CONTENT_TYPE, **headers}, path=path)
     # Nothing of the request or of the answer is readable on the wire.
-    for readable in (b"lighthouse", b"4711", b"hello", b"error", SECRET.encode(), MASKED.encode(), b"outside/"):
+    for readable in (b"lighthouse", b" 4711", b"hello", b"error", SECRET.encode(), MASKED.encode(), b"outside/"):
         assert readable not in response.content, readable
     assert response.headers["x-kubetee-e2ee"] == s.VERSION
     return s.open_http_response(response, content_key)
@@ -406,7 +407,7 @@ async def test_the_gateway_logs_nothing_of_an_encrypted_call_that_it_does_not_lo
     assert s.open_http_response(response, content_key).status == 400
     text = "\n".join(record.getMessage() for record in caplog.records)
     envelope = json.loads(document)
-    for secret in (SECRET, "4711", content_key.hex(), s.b64u(content_key), nonce, envelope["ct"][:40], envelope["recipients"][0]["wk"]):
+    for secret in (SECRET, " 4711", content_key.hex(), s.b64u(content_key), nonce, envelope["ct"][:40], envelope["recipients"][0]["wk"]):
         assert secret not in text
 
 

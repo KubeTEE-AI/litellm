@@ -630,12 +630,12 @@ whatever their size.
 | 400 | `kubetee_e2ee_malformed` | the body is not a document as specified, the URL has a query string, or the request has a `Content-Encoding` that the gateway's HTTP layer did not undo |
 | 400 | `kubetee_e2ee_unsupported_version` | `v` is another version, in a document that is otherwise written as this one (a document with a second fault may be answered `kubetee_e2ee_malformed`) |
 | 415 | `kubetee_e2ee_unsupported_route` | the content type on another route or method |
-| 413 | `kubetee_e2ee_too_large` | the document is over 16 MiB |
+| 413 | `kubetee_e2ee_too_large` | the document is over 16 MiB, or what is in it holds more separate values (messages, objects, list entries) than the instance has memory for in one request |
 | 400 | `kubetee_e2ee_stale` | `ts` is more than 300 s from the gateway's time; the answer has `server_time` (see Replay before using it) |
 | 409 | `kubetee_e2ee_key_unknown` | the instance holds none of the keys named; the answer has `attestation` or `attestation_error` |
 | 400 | `kubetee_e2ee_decrypt_failed` | the wrapped key or the ciphertext does not open (wrong key, altered document, wrong route or time) |
 | 400 | `kubetee_e2ee_replay` | the same request document was already received by this instance |
-| 503 | `kubetee_e2ee_busy` | the document is 256 KiB or more and the instance already holds as many of those as it takes at a time (see Limits), or the instance could not start the thread that opens it; the answer has `Retry-After: 1`. The document was not opened and is not remembered: the client sends the same document again, or a new one |
+| 503 | `kubetee_e2ee_busy` | the document is 256 KiB or more and the instance already holds as many of those as it takes at a time (see Limits), or the instance could not start the thread that opens it, or it has no memory free for what the opened document holds; the answer has `Retry-After: 1`. The document was not handled and is not remembered: the client sends the same document again, or a new one |
 
 ## Replay
 
