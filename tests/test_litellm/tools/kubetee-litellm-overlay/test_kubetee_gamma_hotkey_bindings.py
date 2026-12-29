@@ -462,8 +462,8 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     proxy_server.app = app
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
     # The fake ``litellm`` above is not LiteLLM: the Chutes image provider registers on the real one only, and
-    # the token count module patches the real proxy only.
-    for name in ("kubetee_chutes_image", "kubetee_token_count"):
+    # the token count module and the one for sent tool calls patch the real proxy only.
+    for name in ("kubetee_chutes_image", "kubetee_token_count", "kubetee_mcp_started_calls"):
         stub = ModuleType(name)
         stub.install_on_import = lambda: None
         monkeypatch.setitem(sys.modules, name, stub)
@@ -488,6 +488,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_code_guard",
         "kubetee_metrics_auth",
         "kubetee_mcp_decision_guard",
+        "kubetee_mcp_started_calls",
         "kubetee_client_tls",
         "kubetee_videos",
         "kubetee_chutes_image",
@@ -521,6 +522,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_code_guard",
         "kubetee_metrics_auth",
         "kubetee_mcp_decision_guard",
+        "kubetee_mcp_started_calls",
         "kubetee_client_tls",
         "kubetee_videos",
         "kubetee_chutes_image",
