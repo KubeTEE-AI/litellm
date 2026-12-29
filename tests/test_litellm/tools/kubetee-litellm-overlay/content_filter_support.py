@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -42,13 +43,60 @@ _RESPONSE = {
 _IMAGE = {"created": 1, "data": [{"b64_json": "aGk="}]}
 _VIDEO = {"id": "video_1", "object": "video", "status": "queued", "created_at": 1, "model": "backend",
           "progress": 0, "seconds": "4", "size": "720x1280"}
+_MESSAGE = {
+    "id": "msg_1", "type": "message", "role": "assistant", "model": "backend", "stop_reason": "end_turn",
+    "stop_sequence": None, "content": [{"type": "text", "text": "hello"}],
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+_MESSAGE_EVENTS = [
+    {"type": "message_start", "message": {**_MESSAGE, "content": [], "stop_reason": None}},
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello"}},
+    {"type": "content_block_stop", "index": 0},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
+    {"type": "message_stop"},
+]
+_IMAGE_EVENTS = [
+    {"type": "image_generation.partial_image", "b64_json": "aGk=", "partial_image_index": 0, "created_at": 1,
+     "size": "1024x1024", "quality": "high", "background": "opaque", "output_format": "png"},
+    {"type": "image_generation.completed", "b64_json": "aGk=", "created_at": 1, "size": "1024x1024", "quality": "high",
+     "background": "opaque", "output_format": "png",
+     "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+               "input_tokens_details": {"image_tokens": 0, "text_tokens": 1}}},
+]
+
+
+def _response_events(response: dict) -> list[dict]:
+    item = response["output"][0]
+    begun = {**item, "status": "in_progress", "content": []}
+    return [
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress", "output": []}},
+        {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": begun},
+        {"type": "response.output_text.delta", "sequence_number": 2, "item_id": "msg_1", "output_index": 0,
+         "content_index": 0, "delta": "hello"},
+        {"type": "response.output_item.done", "sequence_number": 3, "output_index": 0, "item": item},
+        {"type": "response.completed", "sequence_number": 4, "response": response},
+    ]
+
+
+def _named_events(events: list[dict]) -> bytes:
+    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
 
 
 class Backend:
-    """An OpenAI-shaped model backend. ``/down/...`` answers 500."""
+    """An OpenAI-shaped model backend. ``/down/...`` answers 500.
+
+    As OpenAI's Responses API does, it keeps every answer of ``/responses``
+    unless the request says ``"store": false``, and gives it back on
+    ``GET /responses/{id}``. It also answers Anthropic's ``/messages`` and the
+    decision models' ``/systemone``.
+    """
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, bytes]] = []
+        self.headers: list[dict[str, str]] = []  # the request headers of each call, names in lower case
+        self.stored: dict[str, dict] = {}
+        self.instead: dict[str, bytes] = {}  # the end of a path -> the JSON body to answer there
         backend = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -64,10 +112,25 @@ class Backend:
 
             def _answer(self, body: bytes) -> None:
                 backend.calls.append((self.command, self.path, body))
+                backend.headers.append({name.lower(): value for name, value in self.headers.items()})
                 path = self.path.partition("?")[0]
+                streamed = b'"stream":true' in body.replace(b" ", b"")
+                instead = next((answer for end, answer in backend.instead.items() if path.endswith(end)), None)
                 if path.startswith("/down/"):
                     self._send(500, b'{"error": {"message": "backend is down"}}')
-                elif path.endswith("/chat/completions") and b'"stream":true' in body.replace(b" ", b""):
+                elif instead is not None:
+                    self._send(200, instead)
+                elif path.endswith("/messages"):
+                    if streamed:
+                        self._send(200, _named_events(_MESSAGE_EVENTS), "text/event-stream")
+                    else:
+                        self._send(200, json.dumps(_MESSAGE).encode())
+                elif path.endswith("/systemone"):
+                    self._send(200, json.dumps({"answers": {name: {"type": "noul", "noul": 0.5} for name in json.loads(body)["questions"]},
+                                                "usage": {"input_tokens": 1, "output_tokens": 1}}).encode())
+                elif path.endswith("/images/generations") and streamed:
+                    self._send(200, _named_events(_IMAGE_EVENTS), "text/event-stream")
+                elif path.endswith("/chat/completions") and streamed:
                     chunk = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "backend",
                              "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hello"},
                                           "finish_reason": "stop"}]}
@@ -80,7 +143,19 @@ class Backend:
                         "choices": [{"index": 0, "finish_reason": "stop", "text": "hello"}],
                         "usage": _CHAT["usage"]}).encode())
                 elif path.endswith("/responses"):
-                    self._send(200, json.dumps(_RESPONSE).encode())
+                    response = {**_RESPONSE, "id": f"resp_{hashlib.sha256(body).hexdigest()}"}
+                    if json.loads(body).get("store") is not False:
+                        backend.stored[response["id"]] = response
+                    if streamed:
+                        self._send(200, _named_events(_response_events(response)), "text/event-stream")
+                    else:
+                        self._send(200, json.dumps(response).encode())
+                elif self.command == "GET" and path.rpartition("/")[0].endswith("/responses"):
+                    kept = backend.stored.get(path.rpartition("/")[2])
+                    if kept is None:
+                        self._send(404, b'{"error": {"message": "no such response"}}')
+                    else:
+                        self._send(200, json.dumps(kept).encode())
                 elif path.endswith("/embeddings"):
                     self._send(200, json.dumps({
                         "object": "list", "model": "backend", "usage": {"prompt_tokens": 1, "total_tokens": 1},

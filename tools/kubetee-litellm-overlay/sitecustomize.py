@@ -59,6 +59,14 @@ import kubetee_metrics_auth  # noqa: E402
 kubetee_code_guard.install_on_import()
 kubetee_metrics_auth.install_on_import()
 
+# Always on: a decision-model guardrail in the config may check MCP tool calls
+# (mode pre_mcp_call), with one question about the whole call and a -tee model
+# only (kubetee_mcp_decision_guard). Without such a guardrail it changes
+# nothing. kubetee-entrypoint.sh asserts it.
+import kubetee_mcp_decision_guard  # noqa: E402
+
+kubetee_mcp_decision_guard.install_on_import()
+
 # Always on: a request that carries a connection setting (ssl_verify, a client
 # object, the other TLS setting names) is refused with a 400 at the start of
 # authentication, before a deployment is chosen or a connection is opened; so
@@ -99,6 +107,18 @@ _after_import("litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints"
 _after_import("litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints", _remove_relay_routes)
 _after_import("litellm.proxy._lazy_features", _hide_relay_descriptions)
 
+
+# Always on: the public price list holds LiteLLM's catalog alone, without the entries the
+# router registers for the gateway's own rows (kubetee_route_guard).
+# kubetee-entrypoint.sh asserts it.
+def _serve_only_the_catalog(module):
+    import kubetee_route_guard
+
+    kubetee_route_guard.serve_only_the_catalog(module)
+
+
+_after_import("litellm.proxy.public_endpoints.public_endpoints", _serve_only_the_catalog)
+
 # Always on: repeated input_references uploads reach the vLLM-Omni backend as file parts, and
 # the video download keeps the headers the gateway set (kubetee_videos).
 # kubetee-entrypoint.sh asserts it.
@@ -121,6 +141,20 @@ kubetee_chutes_image.install_on_import()
 import kubetee_privacy  # noqa: E402
 
 kubetee_privacy.install_on_import()
+
+# Always on: token counts are computed on the gateway, for every row and on
+# every count route (kubetee_token_count). kubetee-entrypoint.sh asserts it.
+import kubetee_token_count  # noqa: E402
+
+kubetee_token_count.install_on_import()
+
+# Always on: a large or compressed request body is read only for a caller with a
+# usable key and when there is memory for it (kubetee_request_size). Inside the
+# error text middleware and outside everything else, whatever is installed after
+# it. kubetee-entrypoint.sh asserts it.
+import kubetee_request_size  # noqa: E402
+
+kubetee_request_size.install_on_import()
 
 # Always on: errors returned to clients on inference routes keep the field and
 # the reason but lose backend internals (paths, tracebacks, engine and provider
@@ -150,6 +184,16 @@ from kubetee_skill_download_gate import install_on_import as _install_skill_down
 
 _install_skill_download_gate()
 
+# Opt-in client-to-gateway encryption for the JSON POST routes
+# (kubetee_client_e2ee, KUBETEE_CLIENT_E2EE=on). Unset, the module is not even
+# imported; "off" imports it and installs nothing. It installs itself
+# innermost, inside btauth/1 and the error text middleware.
+# kubetee-entrypoint.sh makes the pod key and asserts the installation.
+if os.environ.get("KUBETEE_CLIENT_E2EE") is not None:
+    from kubetee_client_e2ee import install_on_import as _install_client_e2ee  # noqa: E402
+
+    _install_client_e2ee()
+
 # Opt-in east-west mutual TLS 1.3 for the Skills Hub scanner. Only a gateway
 # with KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS set loads it; the scan client then
 # reaches the named hosts with the east-west CA and client identity and every
@@ -158,3 +202,13 @@ if os.environ.get("KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS") is not None:
     from kubetee_skill_scanner_trust import install_on_import as _install_skill_scanner_trust  # noqa: E402
 
     _install_skill_scanner_trust()
+
+# Opt-in evidence of a provider's TEE at the end of a streamed chat completion
+# (kubetee_stream_evidence, KUBETEE_PROVIDER_EVIDENCE=on). Unset, the module is
+# not imported here; "off" installs nothing. Registered after client encryption,
+# whose hook it runs after: it installs itself innermost, inside that layer.
+# kubetee-entrypoint.sh asserts it.
+if os.environ.get("KUBETEE_PROVIDER_EVIDENCE") is not None:
+    from kubetee_stream_evidence import install_on_import as _install_stream_evidence  # noqa: E402
+
+    _install_stream_evidence()

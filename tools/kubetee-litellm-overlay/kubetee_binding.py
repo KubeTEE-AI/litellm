@@ -225,6 +225,27 @@ def pkix_from_public_key(public_key: object) -> bytes:
     )
 
 
+def keyset_with_e2ee(
+    keyset: dict[str, JsonTree], entry: Mapping[str, str]
+) -> dict[str, JsonTree]:
+    """List one client-to-gateway encryption key in a served keyset.
+
+    ``entry`` is the pod's own key (kubetee_client_e2ee.PodKey.keyset_entry):
+    strings only, with the ``domain`` and ``spki_sha256`` every keyset entry
+    carries. The keyset digest, and through it the hardware report, then
+    commits the key. Only an attestation asked with ``e2ee=1`` uses this; the
+    default keyset keeps ``e2ee_keys`` empty and its digest unchanged.
+    """
+    for name in ("domain", "spki_sha256"):
+        if not isinstance(entry.get(name), str) or not entry[name]:
+            raise ValueError(f"an e2ee_keys entry needs {name}")
+    if not all(isinstance(key, str) and isinstance(value, str) for key, value in entry.items()):
+        raise TypeError("an e2ee_keys entry holds strings only")
+    out: Final = dict(keyset)
+    out["e2ee_keys"] = (dict(entry),)
+    return out
+
+
 def keyset_with_pkix(
     keyset: dict[str, JsonTree], domain: str, pkix_pubkey: bytes
 ) -> dict[str, JsonTree]:

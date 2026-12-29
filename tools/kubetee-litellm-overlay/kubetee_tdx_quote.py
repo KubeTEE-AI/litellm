@@ -20,7 +20,7 @@ TCB policy (``KUBETEE_BACKEND_TCB_POLICY``, a JSON object; every key optional; u
     {"allow_status": ["UpToDate"],            # TCB statuses accepted, for the platform and the QE
      "reject_advisories": [],                 # Intel advisory ids that reject a quote that lists them
      "min_tcb_evaluation_data_number": 0,     # lowest TCB evaluation data number accepted (0: no floor)
-     "platform_grace_period_s": 0,            # seconds an out-of-date platform TCB stays accepted
+     "platform_grace_period_s": 0,            # seconds an out-of-date platform TCB stays accepted, see below
      "qe_grace_period_s": 0,                  # the same for the quoting enclave
      "allow_dynamic_platform": true,          # PCK platform configuration flags that may be set
      "allow_cached_keys": true,
@@ -28,6 +28,11 @@ TCB policy (``KUBETEE_BACKEND_TCB_POLICY``, a JSON object; every key optional; u
 
 The default is the object above: ``UpToDate`` only, no grace period, and the three platform configuration
 flags accepted. ``Revoked`` can never be allowed.
+
+A grace period only matters with ``OutOfDate`` in ``allow_status``. The library counts it from Intel's date of the
+TCB level the platform matches (``tcbDate``), not from the day that level became out of date, and the setting takes
+at most 366 days: a platform whose level is older than that when it becomes out of date is refused under every
+policy this setting can state.
 
 Collateral (``KUBETEE_BACKEND_PIN_COLLATERAL_URL``, default Intel PCS) is fetched by the library, kept in memory
 per FMSPC and PCK CA without the platform's own PCK chain (so every quote is verified with the chain it
@@ -413,10 +418,25 @@ def _rejection(error: BaseException) -> QuoteRejected:
         return QuoteRejected("td_attributes", reason)
     if "expired" in lowered or "in the future" in lowered:
         return QuoteRejected("collateral_expired", reason)
-    if "policy" in lowered or "not in accepted" in lowered or "below minimum" in lowered or "tcb status" in lowered:
+    if any(text in lowered for text in _TCB_REFUSALS):
         return QuoteRejected("tcb_policy", reason)
     return QuoteRejected("quote_invalid", reason)
 
+
+# The library's refusals of a platform, TDX module or quoting enclave for its TCB (dcap-qvl 0.7.1, policy/simple.rs and
+# verify.rs). It reports only the outer text of a nested error, so the two TDX module texts stand for whatever failed
+# inside them: a TCB level that is not met, or a module version Intel's TCB info does not rate.
+_TCB_REFUSALS: Final = (
+    "policy",  # "TCB status … is not acceptable by policy", the advisory list, the platform flags
+    "tcb status",
+    "below minimum",
+    "not in accepted",
+    "platform tcb too old",  # out of date, and past the grace period
+    "qe tcb too old",
+    "no matching tcb level found",
+    "tdx module tcb level check",
+    "failed to evaluate the current tdx tcb",  # the current TCB of a TD 1.5
+)
 
 # The library's other refusals of a TD's attributes (dcap-qvl 0.7.1, verify.rs ``validate_attrs``).
 _TD_ATTRIBUTE_REFUSALS: Final = (

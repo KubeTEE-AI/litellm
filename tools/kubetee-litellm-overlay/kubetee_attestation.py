@@ -87,12 +87,17 @@ from collections import OrderedDict
 from typing import Any, Final
 from urllib.parse import urlencode, urlsplit
 
+import kubetee_aci_evidence
 import kubetee_backend_mrconfigid
 import kubetee_binding
 import kubetee_ea
 import kubetee_ear
 import kubetee_ephemeral
+import kubetee_evidence_format
 import kubetee_proof
+import kubetee_provider_evidence
+import kubetee_stream_evidence
+import kubetee_served
 
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -1958,9 +1963,17 @@ async def _proof_headers(
     route = kubetee_proof.proof_route(data, response)
     if route is None:
         # No recipe for this route (image, video, ...): an error, never a
-        # signature over {messages: null, model}.
-        return {"X-KubeTEE-Proof-Error": kubetee_proof.PROOF_ERROR_NO_RECIPE}
-    decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
+        # signature over {messages: null, model}. Except where the response
+        # carries a provider's evidence (kubetee_provider_evidence): its digest
+        # is signed with the request, so that the envelope is never unsigned.
+        decision = None
+        if backend_headers.get("X-KubeTEE-Backend-Evidence-Schema") == kubetee_provider_evidence.SCHEMA:
+            decision = kubetee_proof.evidence_proof_inputs(data)
+        if decision is None:
+            failed = kubetee_proof.evidence_request_error(data)
+            return {"X-KubeTEE-Proof-Error": f"no proof: {failed}" if failed else kubetee_proof.PROOF_ERROR_NO_RECIPE}
+    else:
+        decision = None if route == kubetee_proof.ROUTE_CHAT else kubetee_proof.decision_proof_inputs(data, response)
     if decision is not None:
         mode = decision.response_mode
         r_input = decision.response_input
@@ -2010,13 +2023,35 @@ async def _proof_headers(
     return out
 
 
-async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
+def _follow_stream(data: Any, response: Any, info: Any, proof: dict[str, str]) -> None:
+    """The client may have asked for evidence at the end of its stream (kubetee_stream_evidence): name this answer.
+
+    A failure costs that evidence, never the answer: the response header then says that there is none.
+    """
+    if kubetee_provider_evidence.MODE == kubetee_provider_evidence.OFF or not (data or {}).get("stream"):
+        return
+    try:
+        backend = served_backend(info)
+        if backend is not None and backend["tee_row"]:
+            kubetee_stream_evidence.follow(str(backend["provider"]), data.get("litellm_call_id"),
+                                           kubetee_served.upstream_headers(data, response), proof, _load_serving_key())
+    except Exception as error:  # noqa: BLE001 -- see above
+        logger.error("kubetee: the end of a stream gets no evidence: %s", type(error).__name__)
+
+
+async def get_attestation_payload(nonce: str | None, *, e2ee: bool = False) -> dict[str, Any] | None:
     """Mint fresh AMD SEV-SNP v2 evidence for this gateway request.
 
     Zero-operator trust (v2 only): the key is generated in-guest per boot and
     the quote commits its DER SPKI, the caller nonce, and the binding context;
     the possession proof signs the quote-bound report_data under that key. No
     env toggle and no legacy v1 / SHA-512(nonce) path remains.
+
+    ``e2ee`` (``GET /v1/attestation?e2ee=1``, and the key-unknown answer of
+    kubetee_client_e2ee) lists this pod's client-to-gateway encryption key in
+    ``keyset.e2ee_keys``, so the keyset digest in the report commits it. It
+    changes nothing while KUBETEE_CLIENT_E2EE is not on, and the default
+    envelope is the same with the feature on or off.
     """
     raw_nonce = _validate_nonce(nonce)
     if raw_nonce is None:
@@ -2027,6 +2062,12 @@ async def get_attestation_payload(nonce: str | None) -> dict[str, Any] | None:
         _TLS_DOMAIN,
         eph.pkix_pubkey,
     )
+    if e2ee:
+        import kubetee_client_e2ee
+
+        e2ee_entry = kubetee_client_e2ee.keyset_entry(_TLS_DOMAIN)
+        if e2ee_entry is not None:
+            keyset = kubetee_binding.keyset_with_e2ee(keyset, e2ee_entry)
     binding_v2 = kubetee_binding.build_binding_v2(
         eph.pkix_pubkey, keyset, raw_nonce, _V2_CONTEXT
     )
@@ -2137,8 +2178,9 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
     on the error path the hook passes no response and there is no backend.
     """
     info = litellm_call_info or {}
-    model_info = info.get("model_info") if isinstance(info.get("model_info"), dict) else {}
-    model_id = info.get("model_id") or model_info.get("id") or model_info.get("model_id")
+    # Never ``info["model_info"]``: LiteLLM takes it from the request, where it is the row tried first, and
+    # after a fallback another row served (kubetee_served.call_info).
+    model_id = info.get("model_id")
     row = _served_row(model_id)
     params: dict[str, Any] = {}
     row_info: dict[str, Any] = {}
@@ -2175,6 +2217,7 @@ def served_backend(litellm_call_info: dict | None) -> dict[str, Any] | None:
         "name": name or model_id,
         "model_id": model_id,
         "api_base": api_base,
+        "tee_row": "tee" in _row_tags(params, row_info),
     }
 
 
@@ -2185,12 +2228,15 @@ def provider_headers(backend: dict[str, Any] | None) -> dict[str, str]:
     return {PROVIDER_HEADER: str(backend["provider"])}
 
 
+_NOT_ESTABLISHED: Final = "serving provider not established"
+
+
 def _not_available_label(provider: str) -> str:
     return f"not available (provider: {provider})"
 
 
 async def _backend_identity_headers(
-    data: dict, litellm_call_info: dict | None, nonce: str | None = None
+    data: dict, litellm_call_info: dict | None, nonce: str | None = None, response: Any = None
 ) -> dict[str, str]:
     """Best-effort backend identity headers for inline evidence.
 
@@ -2213,18 +2259,18 @@ async def _backend_identity_headers(
     """
     headers: dict[str, str] = {}
     info = litellm_call_info or {}
-    model_info = info.get("model_info") or {}
-    model_id = info.get("model_id") or model_info.get("model_id")
-    api_base = info.get("api_base") or model_info.get("api_base")
+    model_id = info.get("model_id")
+    api_base = info.get("api_base")
     backend = served_backend(litellm_call_info)
+    if backend is None and info.get("unestablished"):
+        # A row was tried and the answer does not say which one served: name none.
+        return {"X-KubeTEE-Backend-Attested": f"not available ({_NOT_ESTABLISHED})"}
 
     # The row or group that SERVED, not the one requested: a fallback serves a
     # requested name from another group's row.
     model_name = backend["name"] if backend is not None else None
     if not model_name and isinstance(data, dict):
         model_name = data.get("model")
-    if not model_name and isinstance(model_info, dict):
-        model_name = model_info.get("model_name")
     if backend is not None and backend.get("api_base"):
         api_base = backend["api_base"]
 
@@ -2240,6 +2286,14 @@ async def _backend_identity_headers(
     if backend is not None and backend["provider"] != PROVIDER_KUBETEE:
         headers.update(provider_headers(backend))
         headers["X-KubeTEE-Backend-Attested"] = _not_available_label(str(backend["provider"]))
+        # KUBETEE_PROVIDER_EVIDENCE=on: what this gateway verified of the provider for this call, where the
+        # provider's module holds it (kubetee_provider_evidence). It replaces the label with its own.
+        request = data if isinstance(data, dict) else {}
+        if backend["tee_row"]:
+            headers.update(await kubetee_provider_evidence.headers_for(
+                str(backend["provider"]), request.get("litellm_call_id"),
+                kubetee_served.upstream_headers(request, response), stream=bool(request.get("stream")),
+                budget=_BACKEND_EVIDENCE_MAX_HEADER_CHARS))
         return headers
     if backend is None:
         # No deployment served this response (an error before or at the
@@ -2409,6 +2463,7 @@ def _mount_attestation_route():
     """
     from fastapi import Query
     from fastapi.responses import JSONResponse
+    from starlette.requests import Request
 
     from litellm.proxy.proxy_server import app
 
@@ -2417,9 +2472,12 @@ def _mount_attestation_route():
         if getattr(route, "path", None) == path:
             return  # already mounted (hot reload)
 
-    async def attestation_endpoint(nonce: str = Query(...)):
+    # ``e2ee=1`` is read from the query, not declared: the route's description
+    # is the same with the client E2EE feature on or off.
+    async def attestation_endpoint(nonce: str = Query(...), request: Request = None):  # type: ignore[assignment]
         try:
-            payload = await get_attestation_payload(nonce)
+            e2ee = request is not None and request.query_params.get("e2ee") == "1"
+            payload = await get_attestation_payload(nonce, e2ee=e2ee)
         except Exception as e:  # AA unreachable / quote failed
             return JSONResponse(
                 status_code=502,
@@ -2798,6 +2856,21 @@ def install_verified_stream_guard(streaming_module: Any) -> bool:
     return True
 
 
+def _headers_of_this_answer(built: Any, hidden: Any) -> dict[str, str]:
+    """A stream's headers with the encryption mark and Phala's receipt headers of the answer that serves now."""
+    from types import SimpleNamespace
+
+    import kubetee_chutes_e2ee
+    import redpill_tee
+
+    per_answer = {kubetee_chutes_e2ee.CLIENT_HEADER.lower(), *redpill_tee.PHALA_RECEIPT_HEADERS}
+    kept = {name: value for name, value in built.items() if name.lower() not in per_answer}
+    answer = SimpleNamespace(_hidden_params=hidden)
+    kept.update(kubetee_chutes_e2ee.response_headers(answer))
+    kept.update(redpill_tee.phala_receipt_headers(answer, {"model_id": hidden.get("model_id")}))
+    return kept
+
+
 def install_stream_provider_refresh(processing_cls: Any) -> bool:
     """Keep X-KubeTEE-Provider right when upstream rebuilds a stream's headers.
 
@@ -2806,7 +2879,8 @@ def install_stream_provider_refresh(processing_cls: Any) -> bool:
     (``_stream_response_headers`` called by ``refresh_stream_headers``) and
     reuses the old callback headers. A fallback taken in between (seen on
     ``/v1/messages``, whose preamble is held) left X-KubeTEE-Provider naming the
-    first attempt. Only the provider header is recomputed here; a verification
+    first attempt. The provider header is recomputed here, and the headers that
+    describe one answer (``_headers_of_this_answer``); a verification
     stream never reaches this case with another provider (see above).
     """
     original = getattr(processing_cls, "_stream_response_headers", None)
@@ -2820,6 +2894,11 @@ def install_stream_provider_refresh(processing_cls: Any) -> bool:
         callback_headers = kwargs.get("callback_headers") or {}
         hidden = kwargs.get("hidden_params") or {}
         try:
+            # The first call describes the answer the callback headers are about. Other hidden fields later are
+            # those of another answer: what was said of the first one alone goes.
+            first = self.__dict__.setdefault("_kubetee_first_answer", hidden)
+            if first is not hidden:
+                built = _headers_of_this_answer(built, hidden)
             if PROVIDER_HEADER not in callback_headers or not hasattr(hidden, "get"):
                 return built
             served = provider_headers(
@@ -2874,12 +2953,22 @@ class KubeTEEAttestationLogger(CustomLogger):
         A present, non-empty but malformed X-KubeTEE-Nonce is
         refused first with a 400 (`invalid_nonce_error`), on every route that
         runs this hook, streaming included: the client must not take a normal
-        answer for one that carries request-bound evidence.
+        answer for one that carries request-bound evidence. So is an
+        X-KubeTEE-Evidence-Format this gateway does not have.
 
         Returns None to allow; raises HTTPException(400 or 429) to reject BEFORE
         the model runs (LiteLLM renders `detail` as the JSON body).
         """
         headers = _pre_call_request_headers(data)
+        if kubetee_evidence_format.is_unknown(headers):
+            from fastapi import HTTPException
+
+            refusal = HTTPException(status_code=400, detail=kubetee_evidence_format.unknown_format_error())
+            refusal.param = kubetee_evidence_format.REQUEST_HEADER  # read into the OpenAI error's `param`
+            raise refusal
+        if kubetee_provider_evidence.MODE != kubetee_provider_evidence.OFF and (
+                _request_header(headers, _PROOF_HEADER) or "").strip():
+            await kubetee_proof.keep_evidence_request(data)
         raw_nonce = _nonce_header(headers)
         if raw_nonce is None:
             return None  # no fresh mint requested — nothing to rate-limit
@@ -2941,8 +3030,11 @@ class KubeTEEAttestationLogger(CustomLogger):
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
         """With KUBETEE_BACKEND_PIN set: the merged parameters of this provider call (kubetee_backend_pin.check_call).
 
-        Changes nothing in the call; without the setting it returns at once, like the base class.
+        Changes nothing in the call. Notes for the response headers that a new provider call starts (kubetee_served,
+        kubetee_aci_evidence).
         """
+        kubetee_served.note_attempt(kwargs)
+        kubetee_aci_evidence.note_call(kwargs, call_type)
         if _BACKEND_PIN is not None:
             _BACKEND_PIN.check_call(kwargs)
         return None
@@ -2976,6 +3068,7 @@ class KubeTEEAttestationLogger(CustomLogger):
         # row tried first even when its fallback also failed), so an error is
         # never described as served by any backend.
         was_served = response is not None
+        litellm_call_info = kubetee_served.call_info(data, response, litellm_call_info)
         served = provider_headers(served_backend(litellm_call_info)) if was_served else {}
         nonce = _nonce_header(headers)
         raw_nonce = _validate_nonce(nonce)
@@ -2988,6 +3081,10 @@ class KubeTEEAttestationLogger(CustomLogger):
         wants_proof = proof_val != ""
         if raw_nonce is None and not wants_proof:
             return _latin1_headers(served) if served else None
+        if kubetee_evidence_format.is_unknown(headers):
+            # Before the mint: LiteLLM also calls this hook for the 400 async_pre_call_hook
+            # raised, and that request took no fresh-mint permit.
+            return _latin1_headers({**served, "X-KubeTEE-Attestation-Error": "unknown X-KubeTEE-Evidence-Format"})
 
         out: dict[str, str] = dict(served)
         try:
@@ -3018,14 +3115,17 @@ class KubeTEEAttestationLogger(CustomLogger):
         if raw_nonce is not None or wants_proof:
             if was_served:
                 backend_headers = await _backend_identity_headers(
-                    data, litellm_call_info, nonce=raw_nonce
+                    data, litellm_call_info, nonce=raw_nonce, response=response
                 )
             else:
                 # No deployment served: no backend to name, attest or contact.
                 backend_headers = {"X-KubeTEE-Backend-Attested": "not available (no served backend)"}
             out.update(backend_headers)
 
-        if wants_proof:
+        if wants_proof and was_served and litellm_call_info["unestablished"]:
+            # A signature over an empty or guessed backend would be a statement nobody can stand behind.
+            out["X-KubeTEE-Proof-Error"] = f"no proof: {_NOT_ESTABLISHED}"
+        elif wants_proof:
             try:
                 out.update(
                     await _proof_headers(
@@ -3034,7 +3134,16 @@ class KubeTEEAttestationLogger(CustomLogger):
                 )
             except Exception as e:
                 out["X-KubeTEE-Proof-Error"] = f"proof unavailable: {e}"
-        return _latin1_headers(out)
+            _follow_stream(data, response, litellm_call_info, out)
+        if wants_proof and "X-KubeTEE-Proof-Signature" not in out:
+            # A client that asked for the signature gets no provider's envelope without it.
+            out = kubetee_provider_evidence.unsigned(
+                out, kubetee_proof.evidence_request_error(data) or "it could not be signed")
+        try:
+            return kubetee_evidence_format.shorten(_latin1_headers(out), headers)
+        except ValueError as e:
+            # No part of the evidence is sent when the form the client asked for cannot carry all of it.
+            return _latin1_headers({**served, "X-KubeTEE-Attestation-Error": f"{e}; use GET /v1/attestation"})
 
 
 # Resolved by get_instance_fn("kubetee_attestation.kubetee_attestation_logger").

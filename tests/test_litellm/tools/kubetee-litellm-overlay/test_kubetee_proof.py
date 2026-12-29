@@ -139,7 +139,7 @@ class _Resp:
 def _install_seams():
     """Patch the network + signing seams so the hooks run offline."""
 
-    async def fake_backend(data, litellm_call_info, nonce=None):
+    async def fake_backend(data, litellm_call_info, nonce=None, response=None):
         return {
             "X-KubeTEE-Backend-Evidence-Digest": _BACKEND_DIGEST,
             "X-KubeTEE-Backend-Endpoint": "https://pod.example/v1",

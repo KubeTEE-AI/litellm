@@ -122,6 +122,8 @@ _WEB_ORIGIN = b"https://kubetee.ai"
 _WEB_ROUTES = frozenset({("GET", _BALANCE_PATH), ("POST", "/key/generate")})
 _WEB_ORIGIN_HEADERS = ((b"access-control-allow-origin", _WEB_ORIGIN), (b"vary", b"Origin"))
 _MAPPED_STATUSES = frozenset({401, 402})
+# Scope key under which a btauth/1 request carries ``_native_response_send`` (kubetee_client_e2ee.BTAUTH_MAPPER).
+NATIVE_RESPONSE_SCOPE_KEY = "kubetee.btauth.native_response_send"
 _MAX_MAPPED_ERROR_BYTES = 64 * 1024
 _BUDGET_TEXT = re.compile(r"Budget has been exceeded!|^ExceededBudget:|exceeded budget for model=")
 # LiteLLM's own refusal of the injected key: auth_error (blocked team or key, generic) or, in 1.110.2,
@@ -621,7 +623,13 @@ class GammaHotkeyMiddleware:
             and not pair[0].startswith(_BT_HEADER_PREFIX)
         ]
         native_headers.append((b"authorization", f"Bearer {secret}".encode("ascii")))
-        await self.app({**scope, "headers": native_headers}, authenticated.receive, _native_response_send(send))
+        # The mapping of native refusals is also left on the scope: a layer further in that encrypts
+        # the answer (kubetee_client_e2ee) applies it to the plaintext, where it can still be read.
+        await self.app(
+            {**scope, "headers": native_headers, NATIVE_RESPONSE_SCOPE_KEY: _native_response_send},
+            authenticated.receive,
+            _native_response_send(send),
+        )
 
     async def _forward_key_admin(self, action: str, hotkey: str, body: bytes, scope: Scope, send: Send) -> None:
         request_id = str(uuid.uuid4())
@@ -1351,6 +1359,8 @@ _INFO_DESCRIPTION = (
     " bound to that nonce (X-KubeTEE-* response headers). Fresh evidence is limited to 1 per minute per key:"
     " over the limit the whole request is refused with a 429 before the model runs (the X-KubeTEE-Proof header"
     " below is the unlimited alternative). A nonce of another form returns X-KubeTEE-Attestation-Error and no evidence.\n"
+    "- X-KubeTEE-Evidence-Format: compact. The evidence arrives in header values of at most 6,000 characters instead"
+    " of one of about 26,000, for HTTP clients that refuse a long header value (aiohttp does above 8,190 bytes).\n"
     "- X-KubeTEE-Proof: 1, or 64 hex characters (your nonce as the anchor). The response carries a signed proof"
     " of inference (X-KubeTEE-Proof-* headers) on chat, messages and the decision routes; other routes answer"
     " X-KubeTEE-Proof-Error.\n"

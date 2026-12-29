@@ -12,6 +12,12 @@ What it checks, per request on a RedPill row (chat completions, completions, emb
    bytes themselves and from both served copies (``report_data``, ``evidence.quote_report_data``). The keyset must
    list, for ``tee.redpill.ai``, the SHA-256 of the TLS ``SubjectPublicKeyInfo`` of the connection the request
    actually went over.
+   With each attestation the quote itself is verified (``check_quote``) by the overlay's shared module
+   ``kubetee_tdx_quote`` (the pinned ``dcap-qvl``): its signature, the PCK chain up to the Intel SGX Root CA, the
+   Intel collateral, the TD attributes (no DEBUG) and a TCB policy, ``KUBETEE_REDPILL_TCB_POLICY`` (the JSON object
+   ``KUBETEE_BACKEND_TCB_POLICY`` takes; unset: ``UpToDate`` only, no grace period). REPORTDATA is compared once
+   more as the verified quote states it. The collateral comes from the shared module's source
+   (``KUBETEE_BACKEND_PIN_COLLATERAL_URL``, default Intel PCS), into a cache only RedPill's quotes use.
 2. The signed receipt, ``GET /v1/aci/receipts/{x-receipt-id}`` with the row's own key, fetched after the response:
    Ed25519 over the JCS of the receipt without ``signature``, under a receipt key of the attested keyset (by
    ``key_id``); ``workload_keyset_digest`` equal to the attested one; the receipt id, method, endpoint and model
@@ -22,11 +28,52 @@ What it checks, per request on a RedPill row (chat completions, completions, emb
 
 What it does NOT check, and says so in every recorded outcome:
 
-- The TDX quote's signature and its Intel collateral (DCAP), the gateway's measurements (MRTD/RTMRs), its app id
-  and the compose allow-list on Base. Without them the keyset is bound to the nonce by bytes only, not by a
-  verified quote. The success outcome is therefore ``receipt_verified_quote_unverified``, never "verified".
-- The upstream session (``GET /v1/aci/sessions/{id}``): the model machine's evidence is RedPill's gateway's
-  statement (``upstream.verified``), not re-verified here.
+- Whether the released code is good. After the quote, the rest of the evidence is checked against it
+  (``kubetee_redpill_evidence``: event log, compose file, app id, OS image, KMS custody of the receipt key), and what
+  it names is compared with the release RedPill signed for that compose file (``kubetee_redpill_release``: a lookup
+  at ``api.github.com``, once per new compose hash). A match says that RedPill's release workflow vouches for exactly
+  these measurements, not that anyone reviewed them; the on-chain compose allow-list is not read.
+- The model machine behind RedPill. Its evidence and what it proves are RedPill's gateway's statement
+  (``upstream.verified``), not re-verified here. Only the integrity of the record is checked, apart from the
+  request: the receipt signs a ``session_id``, which is the SHA-256 of the JCS form of the session record. After a
+  receipt verified, a background task reads that record (``GET /v1/aci/sessions/{id}``, public, no key), once per
+  session, and recomputes the id and the digest of the evidence in it (``SessionRecords``). A match says which
+  record RedPill committed to, not that its claims are true. The result never changes a request's outcome, in
+  enforce either: ``kubetee_redpill_session_record_checks_total{outcome}`` and one log line per check, with
+  ``session_record_matches``, ``session_record_mismatch`` or ``session_record_unchecked`` (no statement).
+
+What the checks of the attestation add to the outcome of a request whose receipt passed every check of point 2:
+
+- ``receipt_and_quote_verified_workload_matches_signed_release``: the quote verified, the evidence agrees with it and
+  with itself, and one release RedPill signed has every compared value.
+- ``receipt_and_quote_verified_workload_matches_signed_release_identity_changed``: the same, for a release whose app
+  id, KMS root or OS image is not that of the last accepted one. Enforce lets these two through and nothing else.
+- ``workload_differs_from_signed_release``: the compose file is a released one, another value is not that release's.
+- ``workload_has_no_signed_release``: RedPill's release workflow signed nothing for the running compose file.
+- ``receipt_and_quote_verified_evidence_consistent_workload_not_compared``: the comparison could not be made: GitHub
+  not reachable, or a Sigstore key this image does not know. It says nothing about the workload.
+- ``evidence_contradictory``: the quote verified, but parts of the evidence cannot both be true.
+- ``evidence_unchecked``: the quote verified, but the evidence is incomplete, has a form this module does not know,
+  or a library is missing. It says nothing about the evidence.
+- ``quote_invalid``: a signature, certificate, attribute (DEBUG included) or REPORTDATA check of the quote failed.
+- ``quote_tcb_refused``: a genuine quote from a platform the TCB policy does not accept.
+- ``quote_unchecked``: the quote could not be checked: Intel's collateral could not be fetched or had expired, or
+  the library is missing. It says nothing about the quote.
+
+``receipt_verified_quote_unverified``, the pass of the images before the quote check, is retired: this module never
+emits it, so during a rolling update that label still means what it meant.
+
+Each check of an attestation also increments ``kubetee_redpill_gateway_quote_checks_total{outcome}``, once the quote
+verified ``kubetee_redpill_gateway_evidence_checks_total{outcome}``, and once the evidence was consistent
+``kubetee_redpill_gateway_release_checks_total{outcome}``, with one log line each; the second names the app id, compose
+hash, commit, OS image and KMS root, all public values. An attestation that did not pass all three is replaced by a
+new one at the first receipt that needs it ``QUOTE_RETRY_AFTER`` seconds after its checks ended; that receipt
+waits for it. An earlier keyset kept for long streams is retried after the same pause, in a background task no request
+waits for: the receipt that starts it is judged on the result the keyset had. RedPill chooses the keyset it answers
+with, so one it has rotated away from cannot be attested again and keeps that result.
+``kubetee_redpill_identity_changes_total{value}`` and one WARNING line report an accepted identity change,
+``kubetee_redpill_trust_root_outdated_total`` a check without a verdict because the image is older than Sigstore's
+keys.
 
 Modes: one setting, ``KUBETEE_REDPILL_RECEIPTS`` = ``off`` | ``observe`` (default, also when unset or empty) |
 ``enforce``; any other value, or the removed ``KUBETEE_REDPILL_RECEIPTS_ENFORCE``, stops the gateway at start
@@ -41,17 +88,28 @@ enforce, because its answer is returned to the caller.
 - Observe (default): requests and responses pass unchanged and undelayed. The response body is hashed as it
   passes; the receipt is fetched in a background task once the body has been read to its end (a non-stream body)
   or the stream has ended. Every outcome increments a counter and writes one log line with model, outcome and
-  reason only (no prompt, no response text, no key, no receipt body).
+  reason only (no prompt, no response text, no key, no receipt body). The quote is verified in that same
+  background task; the library's own work is about a millisecond per attestation (it holds the GIL, so a worker
+  thread would not free the event loop). The evidence check is pure Python and runs in a worker thread.
 - Enforce: the request asks RedPill for attested serving (``provider.aci_verified: true``). A non-stream answer is
   held until its receipt verifies; a failure becomes a 502 with ``x-should-retry: false`` and a fixed body. A
   stream passes its content events at once but withholds the first event that carries a non-null ``usage``, every
   event after it, and ``[DONE]`` until the receipt verifies; a failure ends the stream with an error instead.
+  Once the current attestation is known not to pass, the request is refused before it is sent, so no stream starts
+  on a gateway whose answer would be refused; a new attestation that passes ends that.
+  Every outcome of a 200 answer other than the two success outcomes above refuses, also a quote, evidence or release
+  that could not be checked: fail closed. Collateral already in memory carries a running gateway through an outage
+  of its source for up to 7 days (never past Intel's own validity); a gateway that starts during the outage has
+  none and refuses every RedPill answer until the source is back. Letting those answers through instead would let
+  anyone who can block the collateral source switch the quote check off.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import contextvars
+import functools
 import hashlib
 import json
 import logging
@@ -60,7 +118,7 @@ import re
 import secrets
 import ssl
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Final
@@ -69,6 +127,10 @@ import httpx
 
 HOST: Final = "tee.redpill.ai"
 ORIGIN: Final = f"https://{HOST}"
+# Phala's own name for the same service. Its receipts are read only for the evidence a client asks for
+# (kubetee_aci_evidence): no mode of this module applies to them, and none of the RedPill counters counts them.
+PHALA_HOST: Final = "inference.phala.com"
+HOSTS: Final = (HOST, PHALA_HOST)
 API_VERSION: Final = "aci/1"
 REPORT_DATA_PURPOSE: Final = "aci.report_data.v1"
 COVERED_PATHS: Final = frozenset({"/v1/chat/completions", "/v1/completions", "/v1/embeddings"})
@@ -78,12 +140,17 @@ MAX_STREAM_SECONDS: Final = 3_600  # the RedPill rows' timeout: the longest a re
 SERVED_AT_SKEW: Final = 60  # clock skew allowed between RedPill and the gateway, seconds
 ATTESTATION_RETRY_AFTER: Final = 30  # a failed attestation fetch is not retried for this long
 RECEIPT_FETCH_DELAYS: Final = (0.0, 0.25, 1.0)  # a receipt can lag the last byte by a moment
+QUOTE_RETRY_AFTER: Final = 60  # an attestation that did not pass all its checks is replaced this long after them
 FETCH_TIMEOUT: Final = httpx.Timeout(10.0)
 MAX_DOCUMENT_BYTES: Final = 4 * 1024 * 1024
 DRAIN_BYTES: Final = 64 * 1024  # what close reads of a stream its consumer left before the end
 DRAIN_SECONDS: Final = 2.0
 MAX_PENDING: Final = 512  # background verifications in flight; beyond it an outcome is recorded, not run
-FETCH_CONCURRENCY: Final = 32  # receipt fetches at once; the fetch client's pool has one more for the attestation
+FETCH_CONCURRENCY: Final = 32  # receipt fetches at once, per host; the pool has room for the attestation and sessions too
+SESSION_CONCURRENCY: Final = 2  # session record checks at once: each holds a document of up to MAX_DOCUMENT_BYTES
+SESSION_CHECKS_PER_MINUTE: Final = 30  # RedPill chooses the session ids, so their number needs a bound of its own
+SESSION_RETRY_AFTER: Final = 300  # a session record that did not match is read again after this long
+MAX_SESSIONS: Final = 512  # session results kept; the oldest goes first (73 current sessions on 2026-12-24)
 FETCH_QUEUE_SECONDS: Final = 60.0  # a receipt fetch waits this long for a slot, then records fetch_queue_full
 SSE_DONE_TAIL: Final = re.compile(rb"(?:^|\n)data: ?\[DONE\]\s*$")  # SSE allows "data:" with or without a space
 TDX_QUOTE_V4: Final = 4
@@ -98,6 +165,7 @@ MODE_ENV: Final = "KUBETEE_REDPILL_RECEIPTS"
 MODES: Final = ("off", "observe", "enforce")
 DEFAULT_MODE: Final = "observe"
 REMOVED_ENV: Final = "KUBETEE_REDPILL_RECEIPTS_ENFORCE"  # never released; refused at start so it cannot mislead
+TCB_POLICY_ENV: Final = "KUBETEE_REDPILL_TCB_POLICY"  # same JSON object as kubetee_tdx_quote's policy; unset: its default
 
 
 def parse_mode(raw: str | None) -> str:
@@ -128,11 +196,35 @@ def set_mode(value: str) -> None:
     _MODE = parse_mode(value)
 
 
+def tcb_policy() -> Any:
+    """The TCB policy RedPill's platform is held to; ValueError when the setting does not parse."""
+    import kubetee_tdx_quote as shared
+    try:
+        return shared.parse_policy(os.environ.get(TCB_POLICY_ENV))
+    except ValueError as error:  # the shared parser names its own setting
+        raise ValueError(str(error).replace(shared.POLICY_ENV, TCB_POLICY_ENV)) from None
+
+
 def assert_from_env() -> str:
-    """Raise unless the setting is readable; run by kubetee-entrypoint.sh before LiteLLM starts."""
+    """Raise unless the settings are readable; run by kubetee-entrypoint.sh before LiteLLM starts.
+
+    Enforce also needs the pinned quote, key custody and release signature libraries and the Sigstore trust root:
+    without them every answer would be refused.
+    """
     if os.environ.get(REMOVED_ENV) is not None:
         raise RuntimeError(f"{REMOVED_ENV} was replaced by {MODE_ENV}=off|observe|enforce; unset it")
-    return f"{MODE_ENV}={parse_mode(os.environ.get(MODE_ENV))}"
+    value = parse_mode(os.environ.get(MODE_ENV))
+    if value != "off":
+        import kubetee_tdx_quote as shared
+        tcb_policy()
+        shared.collateral_url()
+        if value == "enforce":
+            shared.assert_library()
+            import kubetee_redpill_evidence
+            kubetee_redpill_evidence.assert_library()
+            import kubetee_redpill_release
+            kubetee_redpill_release.assert_library()
+    return f"{MODE_ENV}={value}"
 
 
 # Set while a health call on a RedPill row runs (redpill_tee). SERVER_PROBE: the background health probe, whose
@@ -148,11 +240,35 @@ def _passes_as_probe(enforce: bool) -> bool:
     kind = PROBE.get()
     return kind == SERVER_PROBE or (kind == CALLER_PROBE and not enforce)
 
-# Outcomes: one counter each. Only the first is a pass; it names what was not verified.
-VERIFIED: Final = "receipt_verified_quote_unverified"
+# What the check of a session record found. Never the outcome of a request.
+SESSION_MATCHES: Final = "session_record_matches"
+SESSION_MISMATCH: Final = "session_record_mismatch"
+SESSION_UNCHECKED: Final = "session_record_unchecked"
+
+# Outcomes: one counter each. Only the first two are a pass.
+PASSED: Final = "receipt_and_quote_verified_workload_matches_signed_release"
+PASSED_NEW_IDENTITY: Final = "receipt_and_quote_verified_workload_matches_signed_release_identity_changed"
+PASSES: Final = (PASSED, PASSED_NEW_IDENTITY)
+WORKLOAD_NOT_COMPARED: Final = "receipt_and_quote_verified_evidence_consistent_workload_not_compared"
+WORKLOAD_DIFFERS: Final = "workload_differs_from_signed_release"
+WORKLOAD_UNSIGNED: Final = "workload_has_no_signed_release"
+QUOTE_UNCHECKED: Final = "quote_unchecked"  # the quote could not be checked
+QUOTE_INVALID: Final = "quote_invalid"
+QUOTE_TCB_REFUSED: Final = "quote_tcb_refused"
+EVIDENCE_CONTRADICTORY: Final = "evidence_contradictory"
+EVIDENCE_UNCHECKED: Final = "evidence_unchecked"  # the quote verified; its evidence could not be checked
 NOT_APPLICABLE: Final = "not_applicable_status"  # RedPill answered an error status: no receipt is expected
 OUTCOMES: Final = (
-    VERIFIED,
+    PASSED,
+    PASSED_NEW_IDENTITY,
+    WORKLOAD_NOT_COMPARED,
+    WORKLOAD_DIFFERS,
+    WORKLOAD_UNSIGNED,
+    QUOTE_UNCHECKED,
+    QUOTE_INVALID,
+    QUOTE_TCB_REFUSED,
+    EVIDENCE_CONTRADICTORY,
+    EVIDENCE_UNCHECKED,
     NOT_APPLICABLE,
     "not_covered",  # a request the transport cannot capture (sync client, an endpoint without receipts)
     "unexpected_status",  # a success status other than 200, or a redirect: no receipt is checked for it
@@ -176,7 +292,19 @@ OUTCOMES: Final = (
     "verifier_backlog",
     "verifier_error",
 )
-QUOTE_NOT_VERIFIED: Final = "receipt and keyset binding checked; TDX quote signature and measurements not verified"
+# What a check of the gateway's quote, then of its evidence, then of the release it runs, found, and the outcome each
+# gives a request whose receipt passed. Each is checked only when the one before it passed.
+QUOTE_VERIFIED: Final = "quote_verified_workload_unchecked"
+EVIDENCE_CONSISTENT: Final = "evidence_consistent"
+RELEASE_MATCHES: Final = "workload_matches_signed_release"
+RELEASE_MATCHES_NEW_IDENTITY: Final = "workload_matches_signed_release_identity_changed"
+RELEASE_NOT_COMPARED: Final = "workload_not_compared"
+RELEASE_PASSES: Final = (RELEASE_MATCHES, RELEASE_MATCHES_NEW_IDENTITY)
+_REQUEST_OUTCOMES: Final = {RELEASE_MATCHES: PASSED, RELEASE_MATCHES_NEW_IDENTITY: PASSED_NEW_IDENTITY,
+                            RELEASE_NOT_COMPARED: WORKLOAD_NOT_COMPARED, WORKLOAD_DIFFERS: WORKLOAD_DIFFERS,
+                            WORKLOAD_UNSIGNED: WORKLOAD_UNSIGNED, EVIDENCE_CONTRADICTORY: EVIDENCE_CONTRADICTORY,
+                            EVIDENCE_UNCHECKED: EVIDENCE_UNCHECKED, QUOTE_UNCHECKED: QUOTE_UNCHECKED,
+                            QUOTE_INVALID: QUOTE_INVALID, QUOTE_TCB_REFUSED: QUOTE_TCB_REFUSED}
 
 _log: Final = logging.getLogger("kubetee.redpill_receipts")
 RECEIPT_PATH: Final = "/v1/aci/receipts/"
@@ -187,7 +315,7 @@ class _HideReceiptRequests(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args if isinstance(record.args, tuple) else ()
-        return not any(isinstance(arg, httpx.URL) and arg.host == HOST and arg.path.startswith(RECEIPT_PATH)
+        return not any(isinstance(arg, httpx.URL) and arg.host in HOSTS and arg.path.startswith(RECEIPT_PATH)
                        for arg in args)
 
 
@@ -245,13 +373,63 @@ def record(model: str | None, outcome: str, reason: str) -> None:
             _prometheus.labels(model=label, outcome=outcome).inc()
         except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
             pass
-    level = logging.INFO if outcome in (VERIFIED, NOT_APPLICABLE) else logging.WARNING
+    level = logging.INFO if outcome in (*PASSES, NOT_APPLICABLE) else logging.WARNING
     _log.log(level, "redpill receipt: model=%s outcome=%s reason=%s mode=%s",
              label, outcome, reason, _MODE)
 
 
 def outcome_counts() -> dict[str, int]:
     return dict(_counts)
+
+
+def _check_counter(name: str, text: str, labels: tuple[str, ...] = ("outcome",)) -> Any:
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PromCounter
+    except ImportError:
+        return None
+    existing = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{name}_total")
+    if existing is not None:
+        return existing
+    return PromCounter(name, text, labels)
+
+
+_prometheus_quote: Final = _check_counter(
+    "kubetee_redpill_gateway_quote_checks", "Checks of the TDX quote in RedPill's gateway attestation, by outcome.")
+_prometheus_evidence: Final = _check_counter(
+    "kubetee_redpill_gateway_evidence_checks", "Checks of the evidence in RedPill's gateway attestation, by outcome.")
+_prometheus_release: Final = _check_counter(
+    "kubetee_redpill_gateway_release_checks", "Comparisons of RedPill's gateway with its signed release, by outcome.")
+_prometheus_session: Final = _check_counter(
+    "kubetee_redpill_session_record_checks", "Checks of the session records RedPill's receipts name, by outcome.")
+
+
+_prometheus_phala: Final = _check_counter(
+    "kubetee_phala_gateway_checks", "Checks of Phala's gateway and of what it serves about its answers, by outcome.",
+    ("check", "outcome"))
+
+
+def _count_phala(what: str, outcome: str) -> None:
+    if _prometheus_phala is not None:
+        try:
+            _prometheus_phala.labels(check=what, outcome=outcome).inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+
+
+def _record_check(what: str, counter: Any, check: QuoteCheck | EvidenceCheck | ReleaseCheck | SessionCheck,
+                  *good: str, host: str = HOST) -> None:
+    level = logging.INFO if check.outcome in good else logging.WARNING
+    if host != HOST:
+        _count_phala(what, check.outcome)
+        _log.log(level, "phala %s: outcome=%s reason=%s", what, check.outcome, check.reason)
+        return
+    if counter is not None:
+        try:
+            counter.labels(outcome=check.outcome).inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+    _log.log(level, "redpill %s: outcome=%s reason=%s mode=%s", what, check.outcome, check.reason, _MODE)
 
 
 # --- strict JSON and RFC 8785 ---------------------------------------------------------------------------------
@@ -269,9 +447,17 @@ def _no_constant(_: str) -> Any:
     raise ValueError("NaN or Infinity")
 
 
+def _loads(body: str | bytes, **hooks: Any) -> Any:
+    """``json.loads``, where nesting too deep to parse is malformed input (``ValueError``) like any other."""
+    try:
+        return json.loads(body, **hooks)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+
+
 def parse_json(body: bytes) -> Any:
     """Strict JSON: UTF-8, no duplicate members, no NaN/Infinity."""
-    return json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    return _loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
 
 
 _MAX_SAFE_INTEGER: Final = (1 << 53) - 1
@@ -330,7 +516,10 @@ def _jcs(value: Any, out: list[str]) -> None:
 def jcs(value: Any) -> bytes:
     """RFC 8785 canonical JSON of a parsed document (integers only)."""
     out: list[str] = []
-    _jcs(value, out)
+    try:
+        _jcs(value, out)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
     return "".join(out).encode("utf-8")  # a lone surrogate raises: not valid JSON text either
 
 
@@ -341,19 +530,85 @@ def sha256_hex(data: bytes) -> str:
 # --- gateway attestation --------------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class QuoteCheck:
+    """What checking the gateway's quote found: a ``QUOTE_`` outcome, fixed or library text, and the registers."""
+
+    outcome: str
+    reason: str
+    registers: dict[str, str] | None = field(default=None, repr=False, compare=False)  # only of a verified quote
+
+
+@dataclass(frozen=True)
+class EvidenceCheck:
+    """What checking the evidence against a verified quote found: an ``EVIDENCE_`` outcome and fixed text."""
+
+    outcome: str
+    reason: str
+    workload: Any = field(default=None, repr=False, compare=False)  # kubetee_redpill_evidence.Workload, if consistent
+
+
+@dataclass(frozen=True)
+class ReleaseCheck:
+    """What comparing the workload with RedPill's signed release found: an outcome above and public values."""
+
+    outcome: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SessionCheck:
+    """What checking a session record found: a ``SESSION_`` outcome and text without request content."""
+
+    outcome: str
+    reason: str
+    upstream: dict[str, Any] | None = field(default=None, repr=False, compare=False)  # stated_upstream, if it matches
+
+
+NOT_YET_CHECKED: Final = QuoteCheck(QUOTE_UNCHECKED, "the TDX quote was not checked")
+EVIDENCE_NOT_YET_CHECKED: Final = EvidenceCheck(EVIDENCE_UNCHECKED, "the evidence was not checked")
+RELEASE_NOT_YET_CHECKED: Final = ReleaseCheck(RELEASE_NOT_COMPARED, "the workload was not compared")
+
+
+@dataclass(frozen=True)
 class GatewayAttestation:
     keyset_digest: str
     receipt_keys: dict[str, bytes]  # key_id -> raw Ed25519 public key
-    tls_spki_sha256: frozenset[str]  # for HOST
+    tls_spki_sha256: frozenset[str]  # for the host that was asked
     not_after: int
     attested_at: float
     valid_until: float
-    quote_verified: bool = False  # TDX quote signature, collateral and measurements: not checked here
+    raw_quote: bytes = field(default=b"", repr=False)
+    report_data: bytes = b""  # what the quote's REPORTDATA must be
+    document: dict[str, Any] | None = field(default=None, repr=False, compare=False)  # dropped once it is checked
+    quote: QuoteCheck = NOT_YET_CHECKED
+    evidence: EvidenceCheck = EVIDENCE_NOT_YET_CHECKED
+    release: ReleaseCheck = RELEASE_NOT_YET_CHECKED
+    checked_at: float = 0.0  # when the checks that found the three results above ended
     first_attested_at: float | None = None  # earliest fresh attestation of this keyset by this cache
+
+    @property
+    def check(self) -> QuoteCheck | EvidenceCheck | ReleaseCheck:
+        """What decides a request whose receipt passed: the first of the three checks that did not, or the last."""
+        if self.quote.outcome != QUOTE_VERIFIED:
+            return self.quote
+        return self.release if self.evidence.outcome == EVIDENCE_CONSISTENT else self.evidence
 
     @property
     def current_since(self) -> float:
         return self.attested_at if self.first_attested_at is None else self.first_attested_at
+
+    @property
+    def settled_at(self) -> float:
+        """When its checks ended, from which every pause before a new attestation counts."""
+        return max(self.attested_at, self.checked_at)
+
+    def retry_due(self, now: float) -> bool:
+        """The quote, its evidence or the release comparison did not pass, and long enough ago to try again.
+
+        Counted from the end of the checks: a collateral fetch that failed during it is then past its own retry pause
+        (``COLLATERAL_RETRY_S``), so every new attestation also asks for the collateral again.
+        """
+        return self.check.outcome not in RELEASE_PASSES and now - self.settled_at >= QUOTE_RETRY_AFTER
 
 
 
@@ -366,7 +621,7 @@ def report_data(keyset_digest: str, nonce_hex: str) -> bytes:
 
 
 def quote_report_data(quote_hex: str) -> bytes:
-    """REPORTDATA read from a TDX v4 quote's TD report body. The quote's signature is not checked."""
+    """REPORTDATA read from a TDX v4 quote's TD report body. The quote's signature is not checked here."""
     try:
         raw = bytes.fromhex(quote_hex)
     except (TypeError, ValueError) as error:
@@ -387,8 +642,11 @@ def _hex_field(value: object, size: int, what: str) -> bytes:
         raise Rejected("attestation_failed", f"{what} is not {size} hex bytes") from error
 
 
-def verify_attestation(body: bytes, nonce_hex: str, now: float) -> GatewayAttestation:
-    """The keyset the quote's REPORTDATA binds to our nonce, and the TLS keys it lists for ``HOST``."""
+def verify_attestation(body: bytes, nonce_hex: str, now: float, host: str = HOST) -> GatewayAttestation:
+    """The keyset the quote's REPORTDATA binds to our nonce, and the TLS keys it lists for ``host``.
+
+    Bytes only: ``check_quote`` verifies the quote and compares its REPORTDATA again.
+    """
     if not HEX64.fullmatch(nonce_hex):
         raise Rejected("attestation_failed", "nonce is not 32 hex bytes")
     try:
@@ -428,14 +686,104 @@ def verify_attestation(body: bytes, nonce_hex: str, now: float) -> GatewayAttest
     tls = frozenset(
         str(key.get("spki_sha256", "")).lower()
         for key in keyset.get("tls_public_keys") or []
-        if isinstance(key, dict) and key.get("domain") == HOST and HEX64.fullmatch(str(key.get("spki_sha256", "")).lower())
+        if isinstance(key, dict) and key.get("domain") == host and HEX64.fullmatch(str(key.get("spki_sha256", "")).lower())
     )
     if not tls:
-        raise Rejected("attestation_failed", f"keyset lists no TLS key for {HOST}")
+        raise Rejected("attestation_failed", f"keyset lists no TLS key for {host}")
     return GatewayAttestation(
         keyset_digest=digest, receipt_keys=receipt_keys, tls_spki_sha256=tls, not_after=not_after,
         attested_at=now, valid_until=min(now + GATEWAY_TTL, float(not_after)),
+        raw_quote=bytes.fromhex(evidence["quote"]), report_data=expected, document=attestation,
     )
+
+
+# How a refusal of kubetee_tdx_quote counts here. The two collateral outcomes say nothing about the quote; an
+# outcome not listed is a refusal of the quote.
+_SHARED_OUTCOMES: Final = {
+    "tcb_policy": QUOTE_TCB_REFUSED, "collateral_unavailable": QUOTE_UNCHECKED, "collateral_expired": QUOTE_UNCHECKED,
+}
+_collateral: Any = None
+
+
+def _own_collateral(shared: Any) -> Any:
+    """A collateral cache only RedPill's quotes use, apart from the one KubeTEE's own backends are verified with."""
+    global _collateral
+    if _collateral is None:
+        _collateral = shared.CollateralCache()
+    return _collateral
+
+
+async def check_quote(raw_quote: bytes, expected: bytes, now: float, collateral: Any = None) -> QuoteCheck:
+    """Verify the gateway's quote and that the verified quote carries ``expected``. Raises only on cancellation."""
+    try:
+        import kubetee_tdx_quote as shared
+        await asyncio.to_thread(shared.library)  # its first import loads a compiled extension from disk
+        policy = tcb_policy()
+    except ImportError:
+        return QuoteCheck(QUOTE_UNCHECKED, "the TDX quote library is not installed")
+    except Exception as error:  # noqa: BLE001 -- a policy that does not parse (refused at start) or a broken library
+        return QuoteCheck(QUOTE_UNCHECKED, f"quote check not possible ({type(error).__name__})")
+    try:
+        verified = await shared.verify(raw_quote, now, policy, collateral or _own_collateral(shared))
+    except shared.QuoteRejected as refused:
+        return QuoteCheck(_SHARED_OUTCOMES.get(refused.outcome, QUOTE_INVALID), f"{refused.outcome}: {refused.reason}")
+    except Exception as error:  # noqa: BLE001 -- not a verdict on the quote
+        return QuoteCheck(QUOTE_UNCHECKED, f"quote check failed ({type(error).__name__})")
+    if verified.report_data != expected:
+        return QuoteCheck(QUOTE_INVALID, "REPORTDATA of the verified quote does not bind the keyset and nonce")
+    return QuoteCheck(QUOTE_VERIFIED, f"TCB {verified.tcb_status}, evaluation {verified.tcb_evaluation_data_number}, "
+                                      f"{len(verified.advisory_ids)} advisories; workload identity not checked",
+                      verified.registers())
+
+
+async def check_evidence(document: dict[str, Any] | None, registers: dict[str, str] | None) -> EvidenceCheck:
+    """Check the attestation's evidence against the registers of its verified quote. Raises only on cancellation."""
+    if document is None or registers is None:
+        return EVIDENCE_NOT_YET_CHECKED
+    try:
+        import kubetee_redpill_evidence as evidence
+        found = await asyncio.to_thread(evidence.check, document, registers)
+    except ImportError:
+        return EvidenceCheck(EVIDENCE_UNCHECKED, "the evidence module is not installed")
+    except evidence.Contradiction as contradiction:
+        return EvidenceCheck(EVIDENCE_CONTRADICTORY, str(contradiction))
+    except evidence.Incomplete as incomplete:
+        return EvidenceCheck(EVIDENCE_UNCHECKED, str(incomplete))
+    except Exception as error:  # noqa: BLE001 -- not a verdict on the evidence
+        return EvidenceCheck(EVIDENCE_UNCHECKED, f"evidence check failed ({type(error).__name__})")
+    return EvidenceCheck(EVIDENCE_CONSISTENT, found.describe(), found)
+
+
+_releases: Any = None  # for HOST
+_other_releases: Final[dict[str, Any]] = {}
+
+
+def _releases_for(host: str, release: Any) -> Any:
+    """What the releases say, per host: a release signs one TLS key for each."""
+    global _releases
+    if host != HOST:
+        return _other_releases.setdefault(host, release.Releases(host))
+    if _releases is None:
+        _releases = release.Releases(HOST)
+    return _releases
+
+
+async def check_release(workload: Any, registers: dict[str, str] | None, tls_keys: frozenset[str],
+                        host: str = HOST) -> ReleaseCheck:
+    """Compare what consistent evidence names with the signed release. Raises only on cancellation."""
+    if workload is None or registers is None:
+        return RELEASE_NOT_YET_CHECKED
+    try:
+        import kubetee_redpill_release as release
+        found = await _releases_for(host, release).check(release.Running(
+            compose_hash=workload.compose_hash, app_id=workload.app_id, commit=workload.commit, images=workload.images,
+            kms_root=workload.kms_root, kms_ca=workload.kms_ca, os_image_hash=workload.os_image_hash,
+            registers=registers, tls_keys=tls_keys))
+    except ImportError:
+        return ReleaseCheck(RELEASE_NOT_COMPARED, "the release module is not installed")
+    except Exception as error:  # noqa: BLE001 -- not a verdict on the workload
+        return ReleaseCheck(RELEASE_NOT_COMPARED, f"release check failed ({type(error).__name__})")
+    return ReleaseCheck(found.outcome, found.reason)
 
 
 # --- receipt --------------------------------------------------------------------------------------------------
@@ -563,7 +911,8 @@ _FETCH_SSL: Final = _ssl_context()
 class _Fetcher:
     loop: asyncio.AbstractEventLoop
     client: httpx.AsyncClient
-    slots: asyncio.Semaphore  # receipt fetches; sized with the pool so a burst queues here, not in the pool
+    # Receipt fetches, by host: a burst queues here, not in the pool, and one gateway never waits for the other.
+    slots: dict[str, asyncio.Semaphore]
 
 
 _fetcher: _Fetcher | None = None
@@ -590,12 +939,12 @@ def _current() -> _Fetcher:
     if _fetcher is None or _fetcher.loop is not loop or _fetcher.client.is_closed:
         if _fetcher is not None and _fetcher.loop is not loop:
             _close_replaced(_fetcher)
-        pool = FETCH_CONCURRENCY + 1
+        pool = len(HOSTS) * (FETCH_CONCURRENCY + SESSION_CONCURRENCY + 1)
         _fetcher = _Fetcher(loop, httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(
                 verify=_FETCH_SSL, limits=httpx.Limits(max_connections=pool, max_keepalive_connections=pool)),
             timeout=FETCH_TIMEOUT, base_url=ORIGIN, follow_redirects=False,
-        ), asyncio.Semaphore(FETCH_CONCURRENCY))
+        ), {host: asyncio.Semaphore(FETCH_CONCURRENCY) for host in HOSTS})
     return _fetcher
 
 
@@ -614,6 +963,11 @@ async def aclose() -> None:
             _close_replaced(old)
 
 
+def _at(host: str, path: str) -> str:
+    """What to ask ``_get`` for: a path of RedPill's host, or the address on another host of the service."""
+    return path if host == HOST else f"https://{host}{path}"
+
+
 async def _get(path: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
     async with _client().stream("GET", path, headers=headers) as response:
         chunks: list[bytes] = []
@@ -626,9 +980,9 @@ async def _get(path: str, headers: dict[str, str] | None = None) -> tuple[int, b
         return response.status_code, b"".join(chunks)
 
 
-async def fetch_attestation(nonce_hex: str) -> bytes:
+async def fetch_attestation(nonce_hex: str, host: str = HOST) -> bytes:
     try:
-        status, body = await _get(f"/v1/aci/attestation?nonce={nonce_hex}")
+        status, body = await _get(_at(host, f"/v1/aci/attestation?nonce={nonce_hex}"))
     except httpx.HTTPError as error:
         raise Rejected("attestation_failed", f"attestation fetch failed ({type(error).__name__})") from error
     if status != 200:
@@ -673,7 +1027,10 @@ def _refresh_failure_counter() -> Any:
 _prometheus_refresh: Final = _refresh_failure_counter()
 
 
-def _refresh_failed() -> None:
+def _refresh_failed(host: str = HOST) -> None:
+    if host != HOST:
+        _count_phala("gateway attestation", "attestation_failed")
+        return
     _refresh_failures["failed"] += 1
     if _prometheus_refresh is not None:
         try:
@@ -686,7 +1043,10 @@ def refresh_failure_count() -> int:
     return _refresh_failures["failed"]
 
 
-def _fetch_failed(status: str) -> None:
+def _fetch_failed(status: str, host: str = HOST) -> None:
+    if host != HOST:
+        _count_phala("receipt fetch", status)
+        return
     _fetch_failures[status] += 1
     if _prometheus_fetch is not None:
         try:
@@ -700,9 +1060,9 @@ def fetch_failure_counts() -> dict[str, int]:
 
 
 @contextlib.asynccontextmanager
-async def _slot() -> AsyncIterator[None]:
-    """One of ``FETCH_CONCURRENCY`` receipt fetch slots, held for one GET; not free in time is a queue refusal."""
-    slots = _current().slots
+async def _slot(host: str) -> AsyncIterator[None]:
+    """One of the host's ``FETCH_CONCURRENCY`` receipt fetch slots, held for one GET; not free in time is a queue refusal."""
+    slots = _current().slots[host]
     try:
         await asyncio.wait_for(slots.acquire(), FETCH_QUEUE_SECONDS)
     except asyncio.TimeoutError as error:
@@ -713,47 +1073,55 @@ async def _slot() -> AsyncIterator[None]:
         slots.release()
 
 
-async def fetch_receipt(receipt_id: str, api_key: str) -> bytes:
+async def fetch_receipt(receipt_id: str, api_key: str, host: str = HOST) -> bytes:
     """The signed receipt; a 404 (not yet written) is retried after a pause spent outside any fetch slot."""
     status = 0
     for delay in RECEIPT_FETCH_DELAYS:
         if delay:
             await asyncio.sleep(delay)
-        async with _slot():
-            status, body = await _fetch_once(receipt_id, api_key)
+        async with _slot(host):
+            status, body = await _fetch_once(receipt_id, api_key, host)
         if status == 200:
             return body
-        _fetch_failed(str(status))
+        _fetch_failed(str(status), host)
         if status != 404:
             break
     raise Rejected("receipt_fetch_failed", f"receipt fetch status {status}")
 
 
-async def _fetch_once(receipt_id: str, api_key: str) -> tuple[int, bytes]:
+async def _fetch_once(receipt_id: str, api_key: str, host: str) -> tuple[int, bytes]:
     try:
-        return await _get(f"{RECEIPT_PATH}{receipt_id}", {"Authorization": f"Bearer {api_key}"})
+        return await _get(_at(host, f"{RECEIPT_PATH}{receipt_id}"), {"Authorization": f"Bearer {api_key}"})
     except httpx.PoolTimeout as error:  # not a RedPill failure: our own pool had no connection free
         raise Rejected("fetch_queue_full", "fetch connection pool exhausted") from error
     except httpx.HTTPError as error:
-        _fetch_failed(type(error).__name__)
+        _fetch_failed(type(error).__name__, host)
         raise Rejected("receipt_fetch_failed", f"receipt fetch failed ({type(error).__name__})") from error
 
 
 class AttestationCache:
-    """One verified gateway attestation, reused until ``valid_until``; a failure is retried after a pause."""
+    """One verified attestation of ``host``, reused until ``valid_until``; a failure is retried after a pause."""
 
-    def __init__(self, fetch: Callable[[str], Awaitable[bytes]] = fetch_attestation,
-                 clock: Callable[[], float] = time.time) -> None:
-        self._fetch = fetch
+    def __init__(self, fetch: Callable[[str], Awaitable[bytes]] | None = None,
+                 clock: Callable[[], float] = time.time,
+                 quote_check: Callable[[bytes, bytes, float], Awaitable[QuoteCheck]] | None = None,
+                 host: str = HOST) -> None:
+        self._host = host
+        self._where = () if host == HOST else (host,)  # HOST is every function's own default
+        self._fetch = fetch or functools.partial(fetch_attestation, host=host)
+        self._quote_check = quote_check
         self._clock = clock
         self._value: GatewayAttestation | None = None
         self._failure: Rejected | None = None
         self._retry_at = 0.0
         self._lock: asyncio.Lock | None = None
+        self._retrying = False  # a background retry of an earlier keyset is running
         self._attested: dict[str, GatewayAttestation] = {}  # last attestation per keyset, while a stream may need it
+        self._refused = False  # the last attestation this cache checked did not pass
 
     def clear(self) -> None:
         self._value, self._failure, self._retry_at = None, None, 0.0
+        self._retrying = self._refused = False
         self._attested.clear()
 
     async def for_keyset(self, digest: object) -> GatewayAttestation:
@@ -774,6 +1142,10 @@ class AttestationCache:
                 # once per UNKNOWN_KEYSET_REFRESH seconds); a fresh attestation of that keyset replaces the kept one.
                 current = await self.get(refresh_older_than=UNKNOWN_KEYSET_REFRESH)
                 earlier = self._retained(named)
+            elif named != current.keyset_digest and earlier is not None and earlier.retry_due(self._clock()):
+                # It did not pass all its checks. RedPill may answer with this keyset again (replicas) or no longer
+                # have it (a rotation), so an enforced request does not wait for the attempt.
+                self._retry_in_background()
         except Rejected:
             # The refresh failed (counted in get). A keyset we attested earlier still covers a request sent while it
             # was current: verify_receipt holds it to valid_until and not_after, as on the success path.
@@ -786,27 +1158,87 @@ class AttestationCache:
             return earlier
         raise Rejected("keyset_unknown", "receipt names a keyset this gateway has not attested")
 
+    async def known_refusal(self) -> tuple[str, str] | None:
+        """Why the answer to a request sent now would be refused, if that is known already. For enforce.
+
+        While the last checked attestation is one that did not pass, this attests again when that is due: otherwise
+        nothing would, once no request is sent. A gateway not checked yet is not a known refusal.
+        """
+        if not self._refused:
+            return None
+        try:
+            check = (await self.get()).check
+        except Rejected as rejected:
+            return rejected.outcome, rejected.reason
+        outcome = _REQUEST_OUTCOMES[check.outcome]
+        return None if outcome in PASSES else (outcome, check.reason)
+
+    def _retry_in_background(self) -> None:
+        """One attestation at a time, a pause after the last one ended; its result serves later receipts."""
+        if self._retrying or self._usable(QUOTE_RETRY_AFTER) is not None:
+            return
+
+        async def attest() -> None:
+            try:
+                await self.get(refresh_older_than=QUOTE_RETRY_AFTER)
+            except Rejected:
+                pass  # counted in get
+            finally:
+                self._retrying = False
+
+        self._retrying = True
+        if not _in_background(attest):
+            self._retrying = False
+
+    def _usable(self, refresh_older_than: float | None = None) -> GatewayAttestation | None:
+        """The current attestation, unless it expired, is due for a retry or is older than the caller accepts."""
+        value, now = self._value, self._clock()
+        if value is None or now >= value.valid_until or value.retry_due(now) or (
+                refresh_older_than is not None and now - value.settled_at >= refresh_older_than):
+            return None
+        return value
+
     def _retained(self, digest: str | None) -> GatewayAttestation | None:
         earlier = self._attested.get(digest) if digest is not None else None
         return earlier if earlier is not None and self._clock() < _kept_until(earlier) else None
 
     async def get(self, refresh_older_than: float | None = None) -> GatewayAttestation:
+        # Outside the lock: a request the current attestation covers does not wait for a refresh in progress.
+        if (value := self._usable(refresh_older_than)) is not None:
+            return value
         if self._lock is None:
             self._lock = asyncio.Lock()
         async with self._lock:
+            if (value := self._usable(refresh_older_than)) is not None:
+                return value
             now = self._clock()
-            if self._value is not None and now < self._value.valid_until and (
-                    refresh_older_than is None or now - self._value.attested_at < refresh_older_than):
-                return self._value
             if self._failure is not None and now < self._retry_at:
                 raise self._failure
             nonce = secrets.token_hex(32)
             try:
-                value = verify_attestation(await self._fetch(nonce), nonce, now)
-            except Rejected as rejected:
-                self._value, self._failure, self._retry_at = None, rejected, now + ATTESTATION_RETRY_AFTER
-                _refresh_failed()
-                raise
+                # Up to 0.3 s of Python for a document of MAX_DOCUMENT_BYTES: not on the event loop.
+                value = await asyncio.to_thread(
+                    verify_attestation, await self._fetch(nonce), nonce, now, *self._where)
+            except Exception as error:  # noqa: BLE001 -- also a member of a form verify_attestation does not foresee
+                rejected = error if isinstance(error, Rejected) else Rejected(
+                    "attestation_failed", f"attestation check failed ({type(error).__name__})")
+                # A current attestation that still covers requests is kept: only the refresh failed.
+                self._value, self._failure, self._retry_at = self._usable(), rejected, now + ATTESTATION_RETRY_AFTER
+                _refresh_failed(*self._where)
+                raise rejected from error.__cause__
+            check = await (self._quote_check or check_quote)(value.raw_quote, value.report_data, self._clock())
+            _record_check("gateway quote", _prometheus_quote, check, QUOTE_VERIFIED, host=self._host)
+            evidence, release = EVIDENCE_NOT_YET_CHECKED, RELEASE_NOT_YET_CHECKED
+            if check.outcome == QUOTE_VERIFIED:
+                evidence = await check_evidence(value.document, check.registers)
+                _record_check("gateway evidence", _prometheus_evidence, evidence, EVIDENCE_CONSISTENT,
+                              host=self._host)
+            if evidence.outcome == EVIDENCE_CONSISTENT:
+                release = await check_release(evidence.workload, check.registers, value.tls_spki_sha256, *self._where)
+                _record_check("gateway release", _prometheus_release, release, *RELEASE_PASSES, host=self._host)
+            value = replace(value, quote=check, evidence=evidence, release=release, document=None,
+                            checked_at=self._clock())
+            self._refused = value.check.outcome not in RELEASE_PASSES
             previous = self._attested.get(value.keyset_digest)
             if previous is not None and now < _kept_until(previous):
                 value = replace(value, first_attested_at=previous.current_since)
@@ -823,7 +1255,165 @@ def _kept_until(attestation: GatewayAttestation) -> float:
     return min(attestation.valid_until + MAX_STREAM_SECONDS + SERVED_AT_SKEW, float(attestation.not_after))
 
 
-ATTESTATIONS: Final = AttestationCache()
+ATTESTATIONS: Final = AttestationCache()  # of HOST
+_PHALA_ATTESTATIONS: Final = AttestationCache(host=PHALA_HOST)
+
+
+def attestations(host: str) -> AttestationCache:
+    return ATTESTATIONS if host == HOST else _PHALA_ATTESTATIONS
+
+
+# --- the session record a receipt names -----------------------------------------------------------------------
+
+async def fetch_session(session_id: str, host: str = HOST) -> tuple[int, bytes]:
+    return await _get(_at(host, f"/v1/aci/sessions/{session_id}"))
+
+
+CLAIMS: Final = ("tee_attested", "tcb_up_to_date", "no_unattested_accelerators", "os_known_good",
+                 "serving_software_known_good", "model_weights_provenance")
+SCOPES: Final = ("evidence_scope", "trust_boundary")  # each verifier names it its own way
+
+
+def _stated(value: object) -> str | None:
+    return value if isinstance(value, str) and MODEL_LABEL.fullmatch(value) else None
+
+
+def stated_upstream(document: dict[str, Any]) -> dict[str, Any]:
+    """The upstream a session record names, the verifier the provider used for it, and what that verifier claims.
+
+    A claim reads ``status:source``: ``asserted:hardware_proven`` where the provider says a quote proves it,
+    ``asserted:verifier_derived`` where its verifier concluded it, ``unknown`` where nobody claims it. ``scope`` is
+    what the evidence is about, in the verifier's own word: ``model_instance``, or a router in front of the model.
+    """
+    claims = document.get("claims")
+    claims = claims if isinstance(claims, dict) else {}
+    extra = claims.get("extra")
+    extra = extra if isinstance(extra, dict) else {}
+    stated: dict[str, str] = {}
+    for name in CLAIMS:
+        claim = claims.get(name)
+        if isinstance(claim, dict) and (status := _stated(claim.get("status"))) is not None:
+            source = _stated(claim.get("source"))
+            stated[name] = status if source is None else f"{status}:{source}"
+    return {"name": _stated(document.get("upstream_name")), "verifier_id": _stated(document.get("verifier_id")),
+            "scope": next((scope for key in SCOPES if (scope := _stated(extra.get(key))) is not None), None),
+            "claims": stated}
+
+
+def check_session(session_id: str, body: bytes) -> SessionCheck:
+    """Whether ``body`` is the record ``session_id`` names, and holds the evidence its digest names."""
+    try:
+        document = parse_json(body)
+        named = sha256_hex(jcs(document))
+    except ValueError:
+        return SessionCheck(SESSION_UNCHECKED, "the session record is not JSON this gateway can canonicalize")
+    if named != session_id:
+        return SessionCheck(SESSION_MISMATCH, "the served record is not the one the receipt names")
+    try:
+        if document["api_version"] != API_VERSION:
+            return SessionCheck(SESSION_UNCHECKED, "the session record has another version than aci/1")
+        media, marker, data = document["evidence"]["data"].partition(";base64,")
+        if not (media.startswith("data:") and marker):
+            raise ValueError("not a base64 data URI")
+        evidence = base64.b64decode(data, validate=True)
+        stated = document["evidence"]["digest"]
+    except (LookupError, TypeError, ValueError, AttributeError):
+        return SessionCheck(SESSION_UNCHECKED, "the session record's evidence is missing or malformed")
+    if stated != "sha256:" + sha256_hex(evidence):
+        return SessionCheck(SESSION_MISMATCH, "the record's evidence is not the one its digest names")
+    upstream = stated_upstream(document)
+    return SessionCheck(SESSION_MATCHES, f"session {session_id}, upstream {upstream['name'] or 'unknown'}, verifier "
+                                         f"{upstream['verifier_id'] or 'unknown'}; its claims are the provider's, "
+                                         "not checked", upstream)
+
+
+class SessionRecords:
+    """Checks each session record of ``host`` once, in the background, within bounds.
+
+    ``note``: no request waits for it. A session over a bound is not queued: the next receipt that names it starts
+    its check. ``read`` is for a client that asked what the record says: it waits for the check.
+    """
+
+    def __init__(self, fetch: Callable[[str], Awaitable[tuple[int, bytes]]] | None = None,
+                 clock: Callable[[], float] = time.monotonic, host: str = HOST) -> None:
+        self._host = host
+        self._fetch = fetch or functools.partial(fetch_session, host=host)
+        self._clock = clock
+        self._found: dict[str, SessionCheck] = {}  # the last result of every session in _retry_at
+        self._ended: dict[str, asyncio.Event] = {}  # of every session in _running
+        self._retry_at: dict[str, float] = {}  # session id: when it may be checked again (never, once it matched)
+        self._running: set[str] = set()
+        self._started: deque[float] = deque(maxlen=SESSION_CHECKS_PER_MINUTE)
+
+    def clear(self) -> None:
+        for kept in (self._retry_at, self._running, self._started, self._found, self._ended):
+            kept.clear()
+
+    def note(self, session_id: str) -> None:
+        """A verified receipt names this session: start its check if it is due. Returns at once."""
+        now = self._clock()
+        if session_id in self._running or now < self._retry_at.get(session_id, now):
+            return
+        if len(self._running) >= SESSION_CONCURRENCY or (
+                len(self._started) == SESSION_CHECKS_PER_MINUTE and now - self._started[0] < 60):
+            return
+        self._running.add(session_id)
+        self._ended[session_id] = asyncio.Event()
+        if _in_background(lambda: self._run(session_id)):
+            self._started.append(now)
+        else:
+            self._stopped(session_id)
+
+    def _stopped(self, session_id: str) -> None:
+        self._running.discard(session_id)
+        if (ended := self._ended.pop(session_id, None)) is not None:
+            ended.set()
+
+    async def read(self, session_id: str) -> SessionCheck:
+        """The result for this session: the kept one, or that of a check started, or joined, now."""
+        while True:
+            self.note(session_id)
+            ended = self._ended.get(session_id)
+            if ended is None and session_id in self._retry_at:
+                return self._found[session_id]
+            if ended is None and len(self._running) >= SESSION_CONCURRENCY:
+                ended = next(iter(self._ended.values()), None)  # a place becomes free
+            if ended is None:
+                return SessionCheck(SESSION_UNCHECKED, "too many session records were read in the last minute")
+            await ended.wait()
+
+    async def _run(self, session_id: str) -> None:
+        try:
+            check = await self._check(session_id)
+            self._retry_at.pop(session_id, None)
+            while len(self._retry_at) >= MAX_SESSIONS:
+                oldest = next(iter(self._retry_at))
+                del self._retry_at[oldest], self._found[oldest]
+            self._found[session_id] = check
+            # The id is a hash of the record, so a match holds for good.
+            matched = check.outcome == SESSION_MATCHES
+            self._retry_at[session_id] = float("inf") if matched else self._clock() + SESSION_RETRY_AFTER
+            _record_check("session record", _prometheus_session, check, SESSION_MATCHES, host=self._host)
+        finally:
+            self._stopped(session_id)
+
+    async def _check(self, session_id: str) -> SessionCheck:
+        try:
+            status, body = await self._fetch(session_id)
+            if status != 200:
+                return SessionCheck(SESSION_UNCHECKED, f"session record fetch status {status}")
+            # Up to tens of milliseconds of pure Python for the largest records: not on the event loop.
+            return await asyncio.to_thread(check_session, session_id, body)
+        except Exception as error:  # noqa: BLE001 -- not a verdict on the record
+            return SessionCheck(SESSION_UNCHECKED, f"session record check failed ({type(error).__name__})")
+
+
+SESSIONS: Final = SessionRecords()  # of HOST
+_PHALA_SESSIONS: Final = SessionRecords(host=PHALA_HOST)
+
+
+def sessions(host: str) -> SessionRecords:
+    return SESSIONS if host == HOST else _PHALA_SESSIONS
 
 
 # --- capture --------------------------------------------------------------------------------------------------
@@ -840,6 +1430,15 @@ class Capture:
     connection_spki_sha256: str | None = None
     content_encoding: str | None = None
     completed: bool = False
+    host: str = HOST
+    sent: bool = True  # False: no connection was made, so no server had the request
+    # What the check of its receipt found (``result``): the last three only of a receipt that verified.
+    checked: tuple[str, str] | None = None
+    receipt: dict[str, Any] | None = field(default=None, repr=False)
+    keyset_digest: str | None = None
+    session_id: str | None = None
+    checking: asyncio.Task[Any] | None = field(default=None, repr=False)  # the check that sets them
+    ended: asyncio.Event = field(default_factory=asyncio.Event, repr=False)  # no more of the body comes
     _hasher: Any = field(default_factory=hashlib.sha256)
 
     def update(self, chunk: bytes) -> None:
@@ -869,7 +1468,7 @@ def peer_spki_sha256(response: httpx.Response) -> str | None:
 def _request_fields(body: bytes) -> tuple[str | None, bool]:
     """The upstream model and the stream flag; nothing else of the body is kept."""
     try:
-        document = json.loads(body)
+        document = _loads(body)
     except (ValueError, UnicodeDecodeError):
         return None, False
     if not isinstance(document, dict):
@@ -900,7 +1499,7 @@ def _named_keyset(body: bytes) -> object:
     return document.get("workload_keyset_digest") if isinstance(document, dict) else None
 
 
-async def verify_capture(capture: Capture, api_key: str, attestations: AttestationCache | None = None,
+async def verify_capture(capture: Capture, api_key: str, cache: AttestationCache | None = None,
                          receipt_fetch: Callable[[str, str], Awaitable[bytes]] | None = None,
                          clock: Callable[[], float] = time.time) -> tuple[str, str]:
     """(outcome, reason) for a captured exchange. Never raises."""
@@ -917,18 +1516,23 @@ async def verify_capture(capture: Capture, api_key: str, attestations: Attestati
             return "receipt_id_missing", "no x-receipt-id header"
         if not RECEIPT_ID.fullmatch(capture.receipt_id):
             return "receipt_malformed", "x-receipt-id has an unexpected form"
-        body = await (receipt_fetch or fetch_receipt)(capture.receipt_id, api_key)
-        gateway = await (attestations or ATTESTATIONS).for_keyset(_named_keyset(body))
-        verify_receipt(body, gateway, Expectation(
+        if receipt_fetch is None:
+            receipt_fetch = fetch_receipt if capture.host == HOST else functools.partial(fetch_receipt, host=capture.host)
+        body = await receipt_fetch(capture.receipt_id, api_key)
+        gateway = await (cache or attestations(capture.host)).for_keyset(_named_keyset(body))
+        receipt = verify_receipt(body, gateway, Expectation(
             receipt_id=capture.receipt_id, endpoint=capture.endpoint, model=capture.model,
             request_sha256=capture.request_sha256, response_sha256=capture.response_sha256,
             connection_spki_sha256=capture.connection_spki_sha256, sent_at=capture.sent_at, now=clock(),
         ))
+        capture.receipt, capture.keyset_digest = parse_json(body), gateway.keyset_digest
+        capture.session_id = receipt.session_id
+        sessions(capture.host).note(receipt.session_id)
     except Rejected as rejected:
         return rejected.outcome, rejected.reason
     except Exception as error:  # noqa: BLE001 -- observe mode never lets the verifier reach the request
         return "verifier_error", type(error).__name__
-    return VERIFIED, QUOTE_NOT_VERIFIED
+    return _REQUEST_OUTCOMES[gateway.check.outcome], gateway.check.reason
 
 
 # --- background verification (observe) -----------------------------------------------------------------------
@@ -936,30 +1540,71 @@ async def verify_capture(capture: Capture, api_key: str, attestations: Attestati
 _pending: Final[set[asyncio.Task[Any]]] = set()
 
 
+async def _verify_and_keep(capture: Capture, api_key: str) -> None:
+    capture.checked = await verify_capture(capture, api_key)
+
+
 async def _verify_and_record(capture: Capture, api_key: str) -> None:
     try:
-        outcome, reason = await verify_capture(capture, api_key)
+        await _verify_and_keep(capture, api_key)
     except asyncio.CancelledError:
         record(capture.model, "verifier_shutdown", "cancelled at shutdown")
         raise
-    record(capture.model, outcome, reason)
+    record(capture.model, *capture.checked)
+
+
+def _start(work: Callable[[], Awaitable[None]], capture: Capture) -> tuple[str, str] | None:
+    """Run the check of a captured exchange as a task; or why it cannot run."""
+    if _stopping:
+        return "verifier_shutdown", "the gateway is shutting down"
+    if len(_pending) >= MAX_PENDING:
+        return "verifier_backlog", "too many verifications in flight"
+    try:
+        capture.checking = task = asyncio.get_running_loop().create_task(work())  # type: ignore[arg-type]
+    except RuntimeError:
+        return "verifier_error", "no running event loop"
+    _pending.add(task)
+    task.add_done_callback(_pending.discard)
+    return None
 
 
 def schedule(capture: Capture, api_key: str) -> None:
     """Verify after the client has its answer; the task is never awaited by the request."""
-    if _stopping:
-        record(capture.model, "verifier_shutdown", "the gateway is shutting down")
-        return
-    if len(_pending) >= MAX_PENDING:
-        record(capture.model, "verifier_backlog", "too many verifications in flight")
-        return
+    if (refused := _start(lambda: _verify_and_record(capture, api_key), capture)) is not None:
+        capture.checked = refused
+        record(capture.model, *refused)
+
+
+async def result(capture: Capture, api_key: str, seconds: float) -> tuple[str, str] | None:
+    """(outcome, reason) of the check of this exchange's receipt, made once: the one that runs already, or one
+    started now. None when it does not end in ``seconds``; it goes on. For a client that asked for the evidence:
+    a check started here ends with a client that hangs up.
+    """
+    own = capture.checked is None and capture.checking is None
+    if own:
+        capture.checked = _start(lambda: _verify_and_keep(capture, api_key), capture)
+    if capture.checked is None and capture.checking is not None:
+        try:
+            await asyncio.wait({capture.checking}, timeout=max(seconds, 0))
+        except asyncio.CancelledError:
+            if own:
+                capture.checking.cancel()
+            raise
+    return capture.checked
+
+
+async def check_connection(capture: Capture) -> tuple[str, str]:
+    """(outcome, reason) for an exchange without a receipt (an error status): was the request sent to a gateway
+    that passes every check, over a TLS key its attested keyset lists?"""
     try:
-        task = asyncio.get_running_loop().create_task(_verify_and_record(capture, api_key))
-    except RuntimeError:
-        record(capture.model, "verifier_error", "no running event loop")
-        return
-    _pending.add(task)
-    task.add_done_callback(_pending.discard)
+        gateway = await attestations(capture.host).get()
+        if capture.connection_spki_sha256 not in gateway.tls_spki_sha256:
+            return "tls_key_not_attested", "connection TLS key is not in the attested keyset"
+        if not capture.sent_at < min(gateway.valid_until, gateway.not_after):
+            return "attestation_failed", "request not sent while this keyset was attested as current"
+    except Rejected as rejected:
+        return rejected.outcome, rejected.reason
+    return _REQUEST_OUTCOMES[gateway.check.outcome], gateway.check.reason
 
 
 _closing: Final[set[asyncio.Task[Any]]] = set()  # streams reading their last bytes after the consumer closed them
@@ -1052,6 +1697,7 @@ class ObservedStream(httpx.AsyncByteStream):
     def _finish(self) -> None:
         if not self._done:
             self._done = True
+            self._capture.ended.set()
             self._on_done(self._capture)
 
     async def _next(self) -> bytes | None:
@@ -1133,7 +1779,7 @@ def _sse_holds(event: bytes) -> bool:
         if payload == b"[DONE]":
             return True
         try:
-            document = json.loads(payload)
+            document = _loads(payload)
         except (ValueError, UnicodeDecodeError):
             continue
         if isinstance(document, dict) and document.get("usage") is not None:
@@ -1168,10 +1814,11 @@ class EnforcedStream(httpx.AsyncByteStream):
         if pending:
             held.append(pending)
         self._capture.completed = True
+        self._capture.ended.set()
         outcome, reason = await self._verify(self._capture)
         self._recorded = True
         record(self._capture.model, outcome, reason)
-        if outcome != VERIFIED:
+        if outcome not in PASSES:
             raise ReceiptVerificationFailed("upstream receipt verification failed")
         for event in held:
             yield event
@@ -1180,6 +1827,7 @@ class EnforcedStream(httpx.AsyncByteStream):
         try:
             await self._inner.aclose()
         finally:
+            self._capture.ended.set()
             if not self._recorded:
                 self._recorded = True
                 record(self._capture.model, "capture_incomplete", "stream closed before its end")
@@ -1192,10 +1840,15 @@ _FAILED_BODY: Final = json.dumps({"error": {
     "type": "upstream_attestation_error", "code": "upstream_receipt_unverified",
 }}).encode()
 
+_NOT_SENT_BODY: Final = json.dumps({"error": {
+    "message": "The upstream provider's attestation could not be verified. The request was not sent to it.",
+    "type": "upstream_attestation_error", "code": "upstream_attestation_unverified",
+}}).encode()
 
-def _refusal(request: httpx.Request) -> httpx.Response:
+
+def _refusal(request: httpx.Request, body: bytes = _FAILED_BODY) -> httpx.Response:
     return httpx.Response(502, headers={"content-type": "application/json", "x-should-retry": "false"},
-                          content=_FAILED_BODY, request=request)
+                          content=body, request=request)
 
 
 def _content_length(response: httpx.Response) -> int | None:
@@ -1204,7 +1857,7 @@ def _content_length(response: httpx.Response) -> int | None:
 
 
 def _covered(request: httpx.Request) -> bool:
-    return request.method == "POST" and request.url.host == HOST and request.url.path in COVERED_PATHS
+    return request.method == "POST" and request.url.host in HOSTS and request.url.path in COVERED_PATHS
 
 
 def _uncovered_upstream_call(request: httpx.Request) -> bool:
@@ -1212,16 +1865,31 @@ def _uncovered_upstream_call(request: httpx.Request) -> bool:
     return request.url.host == HOST and not (request.method == "GET" and request.url.path == "/v1/models")
 
 
-class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
-    """The RedPill rows' async transport: captures each covered exchange and verifies its receipt."""
+_NOT_SENT: Final = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
-    def __init__(self, *args: Any, api_key: str | None = None, enforce: bool | None = None, **kwargs: Any) -> None:
+
+class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
+    """The RedPill rows' async transport: captures each covered exchange and verifies its receipt.
+
+    ``on_demand`` (the Phala rows, only with KUBETEE_PROVIDER_EVIDENCE=on): captures, and leaves the receipt until a
+    client asks for the evidence. ``note``: told of every covered request, sent or not (``Capture.sent``), with the
+    key its receipt is read with (kubetee_aci_evidence).
+    """
+
+    def __init__(self, *args: Any, api_key: str | None = None, enforce: bool | None = None, on_demand: bool = False,
+                 note: Callable[[Capture, str], None] | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._api_key = api_key or ""
+        self._on_demand = on_demand
+        self._note = note
         self._enforce = _MODE == "enforce" if enforce is None else enforce
 
-    def _verify(self, capture: Capture) -> Awaitable[tuple[str, str]]:
-        return verify_capture(capture, self._api_key)
+    async def _verify(self, capture: Capture) -> tuple[str, str]:
+        capture.checked = await verify_capture(capture, self._api_key)
+        return capture.checked
+
+    def _known_refusal(self) -> Awaitable[tuple[str, str] | None]:
+        return ATTESTATIONS.known_refusal()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if _passes_as_probe(self._enforce):  # a health call: no capture, no receipt fetch, no change
@@ -1234,11 +1902,17 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             return await super().handle_async_request(request)
         body = await request.aread()
         if self._enforce:
+            refusal = await self._known_refusal()
+            if refusal is not None:
+                record(_request_fields(body)[0], refusal[0], f"{refusal[1]}; refused before it was sent")
+                self._note_not_sent(request, body)
+                return _refusal(request, _NOT_SENT_BODY)
             try:
                 body = with_aci_verified(body)
-            except (Rejected, ValueError, UnicodeDecodeError):
+            except (Rejected, ValueError, RecursionError):
                 model, _ = _request_fields(body)
                 record(model, "verifier_error", "request body cannot carry provider.aci_verified")
+                self._note_not_sent(request, body)
                 return _refusal(request)
             headers = httpx.Headers(request.headers)
             headers.pop("content-length", None)
@@ -1247,9 +1921,17 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
         # The receipt hashes the body as RedPill returns it: ask for no content coding.
         request.headers["Accept-Encoding"] = "identity"
         model, stream = _request_fields(body)
-        capture = Capture(endpoint=request.url.path, model=model, stream=stream,
+        capture = Capture(endpoint=request.url.path, model=model, stream=stream, host=request.url.host,
                           request_sha256=sha256_hex(body), sent_at=time.time())
-        response = await super().handle_async_request(request)
+        try:
+            response = await super().handle_async_request(request)
+        except BaseException as error:
+            capture.sent = not isinstance(error, _NOT_SENT)
+            if self._note is not None:
+                self._note(capture, self._api_key)  # the request may have reached a server whose key we did not see
+            raise
+        if self._note is not None:
+            self._note(capture, self._api_key)
         capture.status = response.status_code
         capture.receipt_id = response.headers.get("x-receipt-id")
         capture.content_encoding = response.headers.get("content-encoding")
@@ -1258,8 +1940,7 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
         except Exception:  # noqa: BLE001 -- recorded below as an unattested connection
             capture.connection_spki_sha256 = None
         if not self._enforce:
-            response.stream = ObservedStream(response.stream, capture, lambda done: schedule(done, self._api_key),
-                                             _content_length(response))
+            response.stream = ObservedStream(response.stream, capture, self._captured, _content_length(response))
             return response
         if response.status_code >= 400:
             # An error answer carries no content to vouch for; the client gets the error.
@@ -1275,6 +1956,17 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             return response
         return await self._hold(request, response, capture)
 
+    def _note_not_sent(self, request: httpx.Request, body: bytes) -> None:
+        """No server had it: the list of the call's exchanges is whole without it."""
+        if self._note is not None:
+            model, stream = _request_fields(body)
+            self._note(Capture(endpoint=request.url.path, model=model, stream=stream, host=request.url.host,
+                               request_sha256=sha256_hex(body), sent_at=time.time(), sent=False), self._api_key)
+
+    def _captured(self, capture: Capture) -> None:
+        if not self._on_demand:
+            schedule(capture, self._api_key)
+
     async def _hold(self, request: httpx.Request, response: httpx.Response, capture: Capture) -> httpx.Response:
         chunks: list[bytes] = []
         try:
@@ -1286,7 +1978,7 @@ class ReceiptCapturingTransport(httpx.AsyncHTTPTransport):
             await response.aclose()
         outcome, reason = await self._verify(capture)
         record(capture.model, outcome, reason)
-        if outcome != VERIFIED:
+        if outcome not in PASSES:
             return _refusal(request)
         headers = [(name, value) for name, value in response.headers.multi_items()
                    if name.lower() not in ("content-length", "transfer-encoding")]

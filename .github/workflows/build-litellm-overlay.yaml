@@ -22,6 +22,8 @@ on:
       - ".github/scripts/kubetee_release_evidence.py"
       - ".github/scripts/kubetee_rekor_v2.py"
       - ".github/scripts/kubetee-overlay-tests.sh"
+      - ".github/scripts/kubetee-trust-root.sh"
+      - ".github/scripts/kubetee_sigstore_trust_root.py"
       - ".github/workflows/build-litellm-overlay.yaml"
 
   pull_request:
@@ -55,7 +57,7 @@ env:
   # on the east-west CA path only).
   # 1.103.3-kubetee.8 (2026-10-07): route guard also 404s video STATUS/
   # CONTENT polls whose video_id cannot resolve to a router deployment
-  # (raw/unresolvable ids). Hit via Belarel 2026-10-06: 148x 500
+  # (raw/unresolvable ids). Hit by one client 2026-10-06: 148x 500
   # "Cannot connect to api.openai.com:443 [SSLCertVerificationError]" —
   # unresolvable id -> provider defaults to "openai" -> direct
   # litellm.avideo_status dials api.openai.com -> TLS verify fails (TDX pod
@@ -85,17 +87,17 @@ env:
   # (block GET /v1/videos list — global store, no per-key scoping),
   # kubetee_attestation.py (client-facing TDX attestation), sitecustomize.py
   # (east-west client cert loading).
-  # Base source: upstream tag v1.115.0. From 1.112 upstream publishes only
+  # Base source: upstream tag v1.115.1. From 1.112 upstream publishes only
   # ghcr.io/berriai/litellm (litellm-database stopped after 1.110.4).
   # The image below is the published multi-architecture index, not an amd64 child.
-  # 1.115.0 (as every base from 1.112.7) accounts ordinary requests through the spend queues unless the
+  # 1.115.1 (as every base from 1.112.7) accounts ordinary requests through the spend queues unless the
   # deployment sets general_settings.use_spend_logs_ledger: true (1.112.2
   # treated an unset value as true). The gateway values set it explicitly.
-  UPSTREAM_COMMIT: ef506e3adba5ac880e315514593d6fa479cfe146
+  UPSTREAM_COMMIT: e52bd401869cea105660e70d5232ea2a9219e33a
   BASE_REPOSITORY: ghcr.io/berriai/litellm
-  DEFAULT_BASE_TAG: 1.115.0
-  # v1.115.0 multi-architecture index verified with BerriAI's cosign key.
-  DEFAULT_BASE_DIGEST: sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
+  DEFAULT_BASE_TAG: 1.115.1
+  # v1.115.1 multi-architecture index verified with BerriAI's cosign key.
+  DEFAULT_BASE_DIGEST: sha256:77a5829661ef3bcf03ba661ce9e59668ceaab6e1d1dc6dc52b14811209c43110
   # BerriAI/project-releaser run that signed that index.
   UPSTREAM_RELEASER_SHA: 4a1b2bc6d587ccaca0bc4b4217aeae8f66da7811
 
@@ -367,7 +369,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_code_guard.py kubetee_metrics_auth.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_chutes_image.py Dockerfile; do
+          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_chutes_image.py kubetee_client_e2ee.py kubetee_aci_evidence.py kubetee_provider_evidence.py kubetee_stream_evidence.py kubetee_served.py kubetee_request_size.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -376,7 +378,8 @@ jobs:
           # Exhaustive non-empty inventory of the committed measured modules.
           # This is a shell manifest, not part of the base-image Python -c;
           # the following step imports each named module from this directory.
-          expected='kubetee_acme.py
+          expected='kubetee_aci_evidence.py
+          kubetee_acme.py
           kubetee_attestation.py
           kubetee_backend_mrconfigid.py
           kubetee_backend_pin.py
@@ -385,6 +388,7 @@ jobs:
           kubetee_chutes_e2ee.py
           kubetee_chutes_evidence.py
           kubetee_chutes_image.py
+          kubetee_client_e2ee.py
           kubetee_client_tls.py
           kubetee_code_guard.py
           kubetee_ea.py
@@ -392,22 +396,31 @@ jobs:
           kubetee_eastwest.py
           kubetee_ephemeral.py
           kubetee_error_text.py
+          kubetee_evidence_format.py
           kubetee_firecrawl_self_hosted.py
           kubetee_gamma_gateway.py
           kubetee_gamma_hotkey_auth.py
           kubetee_gamma_hotkey_bindings.py
           kubetee_health_latest.py
           kubetee_import_hooks.py
+          kubetee_mcp_decision_guard.py
           kubetee_mcp_provider_costs.py
           kubetee_mcp_trust.py
           kubetee_metrics_auth.py
           kubetee_privacy.py
           kubetee_proof.py
+          kubetee_provider_evidence.py
+          kubetee_redpill_evidence.py
           kubetee_redpill_receipts.py
+          kubetee_redpill_release.py
+          kubetee_request_size.py
           kubetee_route_guard.py
+          kubetee_served.py
           kubetee_skill_download_gate.py
           kubetee_skill_scanner_trust.py
+          kubetee_stream_evidence.py
           kubetee_tdx_quote.py
+          kubetee_token_count.py
           kubetee_videos.py
           redpill_tee.py
           sitecustomize.py'
@@ -435,6 +448,14 @@ jobs:
           grep -q '^kubetee_metrics_auth.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_code_guard.assert_installed(); kubetee_metrics_auth.assert_installed()' kubetee-entrypoint.sh
           grep -q 'compile_sandboxed' kubetee_code_guard.py
+          # The check on MCP tool calls: copied, installed and asserted.
+          grep -q 'COPY.*kubetee_mcp_decision_guard' Dockerfile
+          grep -q '^kubetee_mcp_decision_guard.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_mcp_decision_guard.assert_installed()' kubetee-entrypoint.sh
+          # Token counts are computed on the gateway: copied, installed and asserted.
+          grep -q 'COPY.*kubetee_token_count' Dockerfile
+          grep -q '^kubetee_token_count.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_token_count.assert_installed()' kubetee-entrypoint.sh
           # The opt-in east-west scanner lane is copied, installed and asserted.
           # The Skills Hub download gate is always on: copied, installed, asserted.
           grep -q 'COPY.*kubetee_skill_download_gate' Dockerfile
@@ -455,6 +476,11 @@ jobs:
           grep -qF 'kubetee_backend_pin.assert_from_env()' kubetee-entrypoint.sh
           grep -q '^dcap-qvl==0.7.1 ' backend_pin/requirements.txt
           grep -q 'uv pip install --target /opt/kubetee-backend-pin' Dockerfile
+          # RedPill's signed releases: module and trust root copied, library hash-pinned, signer fixed in code.
+          grep -q 'COPY.*kubetee_redpill_release.py kubetee_sigstore_trusted_root.json' Dockerfile
+          grep -q '^sigstore==4.6.0 ' release_pin/requirements.txt
+          grep -q 'uv pip install --target /opt/kubetee-release-pin' Dockerfile
+          ! grep -q 'environ' kubetee_redpill_release.py || { echo 'the accepted signer is not a setting'; exit 1; }
           # The base's pypdf is replaced by the hash-pinned release (pypdf_pin/requirements.txt says why).
           grep -q '^pypdf==7.4.2 ' pypdf_pin/requirements.txt
           grep -q 'kubetee-check-pypdf.py' Dockerfile
@@ -481,6 +507,19 @@ jobs:
           grep -q 'COPY.*kubetee_error_text' Dockerfile
           grep -q '^_install_error_text()$' sitecustomize.py
           grep -qF 'kubetee_error_text.assert_installed(_app)' kubetee-entrypoint.sh
+          # The check of large request bodies: copied, installed and asserted on the built stack. Its limits are
+          # not settings; it reads one variable, the number of workers that share the memory.
+          grep -q 'COPY.*kubetee_request_size' Dockerfile
+          grep -q '^kubetee_request_size.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_request_size.assert_installed(_app)' kubetee-entrypoint.sh
+          grep -q '^MAX_REQUEST_MB: Final = 512$' kubetee_request_size.py
+          grep -q '^FREE_MB: Final = 1$' kubetee_request_size.py
+          [ "$(grep -c 'environ' kubetee_request_size.py)" = 1 ] && grep -qF 'os.environ.get("NUM_WORKERS", "")' kubetee_request_size.py \
+            || { echo 'the limits on a request are not settings'; exit 1; }
+          # The compact form of the evidence headers: copied (kubetee_attestation imports it), and no value
+          # above aiohttp's 8,190-byte limit.
+          grep -q 'COPY.*kubetee_evidence_format' Dockerfile
+          grep -q '^PART_CHARS: Final = 6000$' kubetee_evidence_format.py
           # Connection settings in a request: copied, installed and asserted on the loaded proxy.
           grep -q 'COPY.*kubetee_chutes_image' Dockerfile
           grep -q '^kubetee_chutes_image.install_on_import()$' sitecustomize.py
@@ -517,8 +556,32 @@ jobs:
           test ! -e kubetee_chutes_measurements.json
           grep -q '^DEFAULT_MIN_VM_VERSION: Final = "[0-9]*\.[0-9]*\.[0-9]*"' kubetee_chutes_evidence.py
           grep -qF 'kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)' redpill_tee.py
-          test "$BASE_TAG" = "1.115.0" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
-          test "$DEFAULT_BASE_DIGEST" = "sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07"
+          # Provider evidence (KUBETEE_PROVIDER_EVIDENCE, off by default): the module is copied and the
+          # entrypoint checks the setting. The client's check script stays out of the image.
+          grep -q 'COPY.*kubetee_provider_evidence.py' Dockerfile
+          grep -q 'COPY.*kubetee_aci_evidence.py' Dockerfile
+          grep -qF 'kubetee_aci_evidence.assert_installed(build_public_upstream_client)' redpill_tee.py
+          grep -q 'COPY.*kubetee_served.py' Dockerfile
+          # The evidence chunk of a stream (same setting): registered after client encryption, asserted innermost.
+          grep -q 'COPY.*kubetee_stream_evidence.py' Dockerfile
+          grep -q '^    from kubetee_stream_evidence import install_on_import' sitecustomize.py
+          grep -qF 'kubetee_stream_evidence.assert_installed(_app)' kubetee-entrypoint.sh
+          grep -qF 'kubetee_provider_evidence.assert_from_env()' kubetee-entrypoint.sh
+          test -s client_checks/check_provider_evidence.py
+          ! grep -q '^COPY.*client_checks' Dockerfile
+          # Client-to-gateway encryption (KUBETEE_CLIENT_E2EE, off by default): the module is copied,
+          # registered only when the setting is present, and the entrypoint makes the pod key before the
+          # proxy is imported and asserts the installation either way. Its wire format is in CLIENT-E2EE.md.
+          grep -q 'COPY.*kubetee_client_e2ee.py' Dockerfile
+          grep -q '^if os.environ.get("KUBETEE_CLIENT_E2EE") is not None:$' sitecustomize.py
+          grep -q '^    from kubetee_client_e2ee import install_on_import' sitecustomize.py
+          grep -q '^  /app/.venv/bin/python -m kubetee_client_e2ee$' kubetee-entrypoint.sh
+          grep -qF 'kubetee_client_e2ee.assert_installed(_app)' kubetee-entrypoint.sh
+          grep -q '^VERSION: Final = "kubetee-e2ee/1"$' kubetee_client_e2ee.py
+          grep -q '^SUITE: Final = "hpke-base-x25519-hkdf-sha256-aes-256-gcm"$' kubetee_client_e2ee.py
+          test -s CLIENT-E2EE.md
+          test "$BASE_TAG" = "1.115.1" || { echo 'BASE_TAG override changes this release candidate'; exit 1; }
+          test "$DEFAULT_BASE_DIGEST" = "sha256:77a5829661ef3bcf03ba661ce9e59668ceaab6e1d1dc6dc52b14811209c43110"
           grep -qxF "ARG BASE_DIGEST=$DEFAULT_BASE_DIGEST" Dockerfile
           grep -qxF "FROM ${BASE_REPOSITORY}@\${BASE_DIGEST}" Dockerfile
           grep -qxF 'exec /app/docker-entrypoint.sh "$@"' kubetee-entrypoint.sh
@@ -632,6 +695,12 @@ jobs:
           import kubetee_code_guard, kubetee_metrics_auth, kubetee_import_hooks
           kubetee_code_guard.assert_installed()
           kubetee_metrics_auth.assert_installed()
+          # sitecustomize (imported above) lets the decision model check MCP tool calls.
+          import kubetee_mcp_decision_guard
+          kubetee_mcp_decision_guard.assert_installed()
+          # sitecustomize (imported above) computes token counts on the gateway.
+          import kubetee_token_count
+          kubetee_token_count.assert_installed()
           # sitecustomize (imported above) patches the video create path.
           import kubetee_videos
           kubetee_videos.assert_installed()
@@ -661,6 +730,20 @@ jobs:
           assert kubetee_ear.tee_pubkey_from_key_pem(b'not a key') is None
           print('overlay modules import OK against base', '${BASE_TAG}')
           "
+
+      - name: Require Sigstore's current trust root in the image
+        # The gateway verifies RedPill's release signatures with a file in the
+        # image. It must be byte for byte the one Sigstore's TUF repository
+        # serves now, fetched and verified here by the pinned library's own TUF
+        # client. A failed fetch or verification fails the build. The digest
+        # goes into the signed provenance.
+        run: |
+          set -euo pipefail
+          DIGEST="$(.github/scripts/kubetee-trust-root.sh compare)"
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$DIGEST" = "$(sha256sum tools/kubetee-litellm-overlay/kubetee_sigstore_trusted_root.json | cut -d' ' -f1)"
+          echo "SIGSTORE_TRUST_ROOT_SHA256=$DIGEST" >> "$GITHUB_ENV"
+          echo "Sigstore trust root sha256:$DIGEST"
 
       - name: Set up Docker Buildx
         # The buildx client only. build-image.sh creates the builder itself, on
@@ -747,7 +830,8 @@ jobs:
               "invocation": {
                   "configSource": {"uri": f"git+{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}@{os.environ['GITHUB_SHA']}"},
                   "entryPoint": ".github/workflows/build-litellm-overlay.yaml",
-                  "parameters": {"baseTag": os.environ["BASE_TAG"], "baseDigest": os.environ["DEFAULT_BASE_DIGEST"], "tag": os.environ["TAG"]},
+                  "parameters": {"baseTag": os.environ["BASE_TAG"], "baseDigest": os.environ["DEFAULT_BASE_DIGEST"], "tag": os.environ["TAG"],
+                                 "sigstoreTrustRootSha256": os.environ["SIGSTORE_TRUST_ROOT_SHA256"]},
               },
           }))
           PY
@@ -870,6 +954,8 @@ jobs:
           retention-days: 90
 
       - name: Verify built image and published registry reference
+        env:
+          GITHUB_TOKEN: ${{ github.token }}  # reads two public GitHub answers above the anonymous rate limit
         run: |
           if [ "$PUBLISH" = "true" ]; then
             docker pull ${REGISTRY}/${IMAGE_NAME}:${TAG}
@@ -877,7 +963,7 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_backend_pin, kubetee_tdx_quote, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_videos, kubetee_privacy, kubetee_error_text, kubetee_client_tls; print('verify: import OK')"
+            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_backend_pin, kubetee_tdx_quote, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_redpill_evidence, kubetee_redpill_release, kubetee_videos, kubetee_privacy, kubetee_error_text, kubetee_client_tls, kubetee_client_e2ee, kubetee_aci_evidence, kubetee_provider_evidence, kubetee_stream_evidence, kubetee_served, kubetee_request_size; assert kubetee_provider_evidence.MODE == 'off'; print('verify: import OK')"
           # The SDK .pth is global at interpreter startup and must follow base
           # site-packages. Adapter import remains packaging proof, not factory wiring.
           docker run --rm --entrypoint /app/.venv/bin/python \
@@ -887,7 +973,7 @@ jobs:
           from importlib.metadata import version
           from pathlib import Path
           assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-gamma-sdk')
-          assert version('bittensor') == '11.3.15'
+          assert version('bittensor') == '11.3.18'
           import bittensor
           import fastapi
           import httpx
@@ -908,7 +994,7 @@ jobs:
           assert Path(kubetee_gamma_gateway.__file__).resolve().is_relative_to(base)
           for module in (fastapi, httpx, pydantic):
               assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
-          print('Gamma SDK 11.3.15, adapter and gateway factory import with base dependency precedence verified')
+          print('Gamma SDK 11.3.18, adapter and gateway factory import with base dependency precedence verified')
           "
           # The quote verification library is the pinned release, in its own target
           # after base site-packages, and the entrypoint's backend pin assertion
@@ -928,6 +1014,13 @@ jobs:
           assert sys.path.index('/app/.venv/lib/python3.13/site-packages') < sys.path.index('/opt/kubetee-backend-pin')
           assert Path(dcap_qvl.__file__).resolve().is_relative_to(Path('/opt/kubetee-backend-pin'))
           assert kubetee_tdx_quote.assert_library() == '0.7.1'
+          # RedPill's key custody check runs on packages the Gamma SDK target carries.
+          import Crypto
+          import eth_keys
+          import kubetee_redpill_evidence
+          kubetee_redpill_evidence.assert_library()
+          for module in (Crypto, eth_keys):
+              assert Path(module.__file__).resolve().is_relative_to(Path('/opt/kubetee-gamma-sdk')), module.__file__
           import shutil
           import certifi
           east_west = Path('/tmp/kubetee-eastwest')
@@ -941,6 +1034,28 @@ jobs:
           shutil.copy(certifi.where(), east_west / 'ca.pem')  # any CA file: the assertion builds a context from it
           print(kubetee_backend_pin.assert_from_env())
           "
+          # RedPill's signed releases: the pinned library from its own target after
+          # base site-packages, and the trust root the step above compared.
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            -e SIGSTORE_TRUST_ROOT_SHA256 \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "
+          import hashlib, os, sys
+          from importlib.metadata import version
+          from pathlib import Path
+          import cryptography, pydantic, sigstore
+          import kubetee_redpill_release as release
+          base, target = '/app/.venv/lib/python3.13/site-packages', Path('/opt/kubetee-release-pin')
+          assert sys.path.index(base) < sys.path.index(str(target))
+          assert Path(sigstore.__file__).resolve().is_relative_to(target) and version('sigstore') == '4.6.0'
+          for module in (cryptography, pydantic):
+              assert Path(module.__file__).resolve().is_relative_to(base), module.__file__
+          assert hashlib.sha256(release.TRUST_ROOT.read_bytes()).hexdigest() == os.environ['SIGSTORE_TRUST_ROOT_SHA256']
+          release.assert_library()
+          print('sigstore 4.6.0 loads the shipped trust root without a network')
+          "
+          # RedPill's public signatures, and the evidence it served with them, against this image without a network.
+          .github/scripts/kubetee-trust-root.sh prove "${REGISTRY}/${IMAGE_NAME}:${TAG}"
           # The image's own entrypoint patch assertions with btauth/1 on, as staging
           # and production run them: the Gamma import hook must not hide another
           # overlay's hook on the proxy module (kubetee.24 crash-looped on that).
@@ -961,12 +1076,23 @@ jobs:
             -e KUBETEE_GAMMA_AUTH_FACTORY=entrypoint_test_factory:build -e LITELLM_LOCAL_MODEL_COST_MAP=True \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'line="$(grep "^/app/.venv/bin/python -c .from litellm.proxy.proxy_server import app" /app/docker/kubetee-entrypoint.sh)"; test -n "$line" && eval "$line" && echo "entrypoint patch assertions pass with btauth/1 on"'
+          # The same assertions with client-to-gateway encryption on as well: the pod key is made first,
+          # as the entrypoint does, and the assertion line then reports the key id. The middleware must
+          # sit inside btauth/1 and the error text middleware. The key file must be on a memory file
+          # system: /dev/shm is one in this container, as the TLS directory is in the pod, and the
+          # same step on the container's disk must stop.
+          docker run --rm --network none --entrypoint /bin/sh \
+            -v "$FACTORY_DIR:/factory:ro" -e PYTHONPATH=/factory \
+            -e KUBETEE_GAMMA_AUTH_FACTORY=entrypoint_test_factory:build -e LITELLM_LOCAL_MODEL_COST_MAP=True \
+            -e KUBETEE_CLIENT_E2EE=on -e KUBETEE_CLIENT_E2EE_KEY_FILE=/dev/shm/client-e2ee.key \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'set -eu; if KUBETEE_CLIENT_E2EE_KEY_FILE=/tmp/client-e2ee.key /app/.venv/bin/python -m kubetee_client_e2ee 2>/dev/null; then echo "a client E2EE key was made on a disk" >&2; exit 1; fi; test ! -e /tmp/client-e2ee.key; /app/.venv/bin/python -m kubetee_client_e2ee; line="$(grep "^/app/.venv/bin/python -c .from litellm.proxy.proxy_server import app" /app/docker/kubetee-entrypoint.sh)"; test -n "$line"; eval "$line" | grep "^kubetee: client E2EE on, key [0-9a-f]\{64\}$"; echo "entrypoint patch assertions pass with btauth/1 and client E2EE on"'
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py', 'kubetee_redpill_receipts.py', 'kubetee_videos.py', 'kubetee_privacy.py', 'kubetee_error_text.py', 'kubetee_client_tls.py'):
+          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_proof.py', 'kubetee_redpill_receipts.py', 'kubetee_redpill_evidence.py', 'kubetee_redpill_release.py', 'kubetee_sigstore_trusted_root.json', 'kubetee_videos.py', 'kubetee_privacy.py', 'kubetee_error_text.py', 'kubetee_client_tls.py', 'kubetee_client_e2ee.py', 'kubetee_aci_evidence.py', 'kubetee_provider_evidence.py', 'kubetee_stream_evidence.py', 'kubetee_served.py', 'kubetee_request_size.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')
@@ -977,12 +1103,22 @@ jobs:
           docker run --rm --network none --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c "import kubetee_chutes_e2ee as e2ee, kubetee_chutes_evidence as evidence; assert e2ee.MODE == 'off'; e2ee.self_test(); assert evidence.minimum_vm_version() >= evidence.WORKLOAD_FROM and not evidence.allow_platform_only(); print('chutes e2ee: off by default, wire self-test OK, platform-only off, minimum VM image', '.'.join(map(str, evidence.minimum_vm_version())))"
+          # Client-to-gateway encryption ships off: the middleware is not on the application, and the
+          # wire format runs on the image's own cryptography. Run without a network.
+          docker run --rm --network none --entrypoint /app/.venv/bin/python \
+            -e LITELLM_LOCAL_MODEL_COST_MAP=True \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c "import kubetee_client_e2ee as e2ee; from litellm.proxy.proxy_server import app; assert not e2ee.enabled(); assert e2ee.assert_installed(app) == 'client E2EE off'; e2ee.self_test(); print('client e2ee: off by default, not installed, wire self-test OK')"
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
             -c 'from importlib.metadata import version; assert version("semver") == "3.1.3"; print("CVE-2026-140095 fixed: semver 3.1.3")'
+          # The checks below name exact versions: a failed one is read against this list.
+          docker run --rm --network none --entrypoint sh \
+            ${REGISTRY}/${IMAGE_NAME}:${TAG} \
+            -c 'apk info -v | grep -E "^(openssl|nodejs|glibc|ld-linux|libcrypt1)" | sort'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'for p in openssl-4.0=4.0.5_git20261222-r0 openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed: OpenSSL 4.0.4 libraries from the base"'
+            -c 'for p in openssl-4.0=4.0.5_git20261222-r0 openssl-4.0-libcrypto=4.0.4-r6 openssl-4.0-libssl=4.0.4-r6; do apk info -e "$p" || exit 1; done; echo "CVE-2026-107494 and CVE-2026-124709 fixed since 4.0.4-r0: OpenSSL 4.0.4-r6 libraries from the base"'
           # From 1.115.0 the base builds the libssl.so.3 and libcrypto.so.3 that Prisma loads from source, so no
           # apk entry names their version and a scanner cannot see it. 3.5.10 is the release with both fixes.
           docker run --rm --network none --entrypoint /app/.venv/bin/python \
@@ -993,7 +1129,7 @@ jobs:
             -c 'apk info -e "nodejs-26=26.15.1-r0" || exit 1; echo "CVE-2026-143941, -143942, -143943 and -143948 fixed: nodejs-26 26.15.1-r0 from the base"'
           docker run --rm --entrypoint sh \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c 'for p in glibc-2.44=2.44-r38 ld-linux-2.44=2.44-r38 libcrypt1-2.44=2.44-r38 glibc-2.44-locale-posix=2.44-r38; do apk info -e "$p" || exit 1; done; echo "CVE-2026-136270 fixed: glibc 2.44-r38 from the overlay step"'
+            -c 'for p in glibc-2.44=2.44-r39 ld-linux-2.44=2.44-r39 libcrypt1-2.44=2.44-r39 glibc-2.44-locale-posix=2.44-r39; do apk info -e "$p" || exit 1; done; echo "CVE-2026-136270 fixed: glibc 2.44-r39 from the base"'
           # The pinned pypdf is the only copy and the one imported, and LiteLLM's token
           # counter prices a blank US Letter page with it (0 text + 1534 rendered).
           docker run --rm --network none --entrypoint /app/.venv/bin/python \

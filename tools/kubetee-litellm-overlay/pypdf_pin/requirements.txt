@@ -1,5 +1,5 @@
 # LiteLLM reads PDFs that callers send inside the gateway process (token counting,
-# RAG ingestion). The 1.115.0 base ships pypdf 7.2.0, which has the fix for
+# RAG ingestion). The 1.115.1 base ships pypdf 7.2.0, which has the fix for
 # CVE-2026-150312; 7.3.1 to 7.4.2 add limits on the memory and work a crafted PDF can
 # cost. This replaces the base's copy, inside the range it declares (>=7.0.0,<8.0).
 # pypdf 7.4.2: https://github.com/py-pdf/pypdf tag 7.4.2 (signed),

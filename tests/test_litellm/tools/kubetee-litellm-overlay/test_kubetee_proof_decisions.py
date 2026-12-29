@@ -205,7 +205,7 @@ def _ed25519():
 
 
 def _install_seams():
-    async def fake_backend(data, litellm_call_info, nonce=None):
+    async def fake_backend(data, litellm_call_info, nonce=None, response=None):
         return {
             "X-KubeTEE-Backend-Evidence-Digest": _BACKEND_DIGEST,
             "X-KubeTEE-Backend-Endpoint": "https://pod.example/v1",
