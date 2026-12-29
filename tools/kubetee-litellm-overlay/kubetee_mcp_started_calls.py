@@ -11,16 +11,19 @@ or not the server is already working on it. With this module:
    (``litellm.cost.tools.mcp.mcp_server_charges_for_tool_calls``), and is cancelled as before if not. There
    is no second log entry and no second way to write one: the task is the only place where the call is logged.
 2. "Sent" is the moment before ``tools/call`` is handed to the MCP session. Connecting, ``initialize`` and
-   ``tools/list`` come before it. A call whose caller has left is never sent after that.
+   ``tools/list`` come before it. A call whose caller has left is never sent after that. A call that was sent
+   and that the server answers with "continue with this state" goes on to its result.
 3. The call keeps its own time limit: the server's ``timeout``, or LiteLLM's default for MCP calls.
-4. Limits, checked before a call is sent, so that a call that was sent always has a place to finish:
-   ``MAX_RUNNING`` priced calls in this process, and ``MAX_LEFT_PER_CALLER`` calls that one key has left
-   running. A call over a limit is refused with a 429 and is not sent.
-5. A call that is left running in an MCP session gives up its connection to the server: the next call of
-   the session opens a new one instead of waiting behind it. The connection closes when the call has ended,
-   also when the session is deleted before that.
-6. At shutdown the process waits up to ``SHUTDOWN_SECONDS`` for the calls that are still running, before
-   LiteLLM writes its last log entries, and then cancels the rest.
+4. Limits, checked before a call is sent, so that a call that was sent always has a place to finish. A key
+   with ``MAX_RUNNING_PER_CALLER`` priced calls running in this process gets a 429 for the next one if it has
+   left some of them, or if the process runs ``MAX_RUNNING`` in total. A key with fewer calls is never
+   refused because of other keys, and a key that waits for its answers only in a full process.
+5. In an MCP session, a connection to the server that still works on an earlier call is not used for the next
+   one: LiteLLM opens a new connection instead of waiting. A connection closes when its call has ended, also
+   when the session is deleted before that.
+6. At shutdown the process waits up to ``SHUTDOWN_SECONDS`` for the calls that were sent, before LiteLLM
+   writes its last log entries, and then cancels the rest. That wait is not taken from the time LiteLLM has
+   for its own shutdown steps.
 
 This covers ``/mcp`` (every protocol version, with and without a session, and SSE) and the MCP tools that
 LiteLLM runs inside a model request. ``/mcp-rest/tools/call`` needs nothing: LiteLLM finishes that request
@@ -43,7 +46,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 MAX_RUNNING: Final = 1000
-MAX_LEFT_PER_CALLER: Final = 20
+MAX_RUNNING_PER_CALLER: Final = 100
 SHUTDOWN_SECONDS: Final = 30.0
 _STOP_SECONDS: Final = 2.0
 
@@ -65,7 +68,7 @@ _AnyAsync = Callable[..., Coroutine[Any, Any, Any]]
 class _Call:
     """What one request does with MCP servers: one tool call, or the tool calls of a model request in turn."""
 
-    __slots__ = ("caller", "left", "priced", "sent", "session", "stopped")
+    __slots__ = ("caller", "left", "priced", "sent", "stopped")
 
     def __init__(self) -> None:
         self.caller = ""
@@ -73,7 +76,6 @@ class _Call:
         self.sent = False  # from the moment a priced call is sent until it is logged
         self.left = False
         self.stopped = False
-        self.session: Any = None  # the connection that LiteLLM shares between the calls of an MCP session
 
     def before_next_tool(self) -> None:
         if self.left:
@@ -81,7 +83,7 @@ class _Call:
         self.sent = False  # LiteLLM has logged the call before this one
 
     def before_sending(self) -> None:
-        if self.left:
+        if self.left and not self.sent:
             raise asyncio.CancelledError("the caller left before the tool call was sent")
         self.sent = True
 
@@ -89,14 +91,13 @@ class _Call:
 # The call of this task. The task of a shared connection keeps the context of the call that opened it, so
 # code that can run there reads the call from the client object instead (``_CALL``).
 _current: Final[ContextVar[_Call | None]] = ContextVar("kubetee_mcp_started_call", default=None)
-_tasks: Final[set[asyncio.Task[Any]]] = set()  # asyncio itself holds tasks weakly
-_running: Final[set[_Call]] = set()
-_left: Final[dict[asyncio.Task[Any], _Call]] = {}
+_tasks: Final[dict[asyncio.Task[Any], _Call]] = {}  # asyncio itself holds tasks weakly
+_running: Final[set[_Call]] = set()  # priced calls, until the server's answer
 _counts: Final[Counter[str]] = Counter()
 
 
 def counts() -> Mapping[str, int]:
-    """Calls that ended after their caller had left, by themselves or at shutdown, and calls over a limit."""
+    """Calls that ended after their caller had left, calls stopped at shutdown, and calls over a limit."""
     return MappingProxyType(dict(_counts))
 
 
@@ -119,10 +120,14 @@ def _count(outcome: str) -> None:
 
 
 def _ended(task: asyncio.Task[Any]) -> None:
-    _tasks.discard(task)
-    call: Final = _left.pop(task, None)
-    if call is not None:
-        _count("stopped" if call.stopped else "finished")
+    call: Final = _tasks.pop(task)
+    error: Final = None if task.cancelled() else task.exception()
+    if call.stopped:
+        _count("stopped")
+    elif call.left and call.sent:
+        _count("finished")
+        if error is not None:
+            _LOGGER.warning("an MCP tool call ended with %s after its caller had left", type(error).__name__)
 
 
 def _leave(call: _Call, task: asyncio.Task[Any]) -> None:
@@ -130,20 +135,18 @@ def _leave(call: _Call, task: asyncio.Task[Any]) -> None:
     call.left = True
     if not call.sent:
         task.cancel()
-        return
-    _left[task] = call
-    if call.session is not None:
-        call.session.retire()
 
 
 async def _wait_for(run: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
     call: Final = _Call()
     token: Final = _current.set(call)
     try:
-        task: Final = asyncio.create_task(run())
+        # Started at once and not in the next turn of the event loop: LiteLLM's steps keep their order, among them
+        # the one that lets the response headers go out before it looks at whether the client is still there.
+        task: Final = asyncio.Task(run(), loop=asyncio.get_running_loop(), eager_start=True)
     finally:
         _current.reset(token)
-    _tasks.add(task)
+    _tasks[task] = call
     task.add_done_callback(_ended)
     try:
         return await asyncio.shield(task)
@@ -162,16 +165,21 @@ def _in_its_own_task(original: _AnyAsync) -> _AnyAsync:
     return in_its_own_task
 
 
-async def finish_left_calls(seconds: float) -> None:
-    """Wait for the calls that are still running without a caller, then cancel the rest."""
+def _sent() -> tuple[asyncio.Task[Any], ...]:
+    """Also the calls whose caller LiteLLM has not seen leave, as in a session whose connection dropped."""
+    return tuple(task for task, call in _tasks.items() if call.sent)
+
+
+async def finish_sent_calls(seconds: float) -> None:
+    """Wait for the calls that were sent and are still running, then cancel the rest."""
     end: Final = time.monotonic() + seconds
-    while _left and (remaining := end - time.monotonic()) > 0:
-        await asyncio.wait(tuple(_left), timeout=remaining)
-    unfinished: Final = tuple(_left)
+    while (running := _sent()) and (remaining := end - time.monotonic()) > 0:
+        await asyncio.wait(running, timeout=remaining)
+    unfinished: Final = _sent()
     if not unfinished:
         return
     for task in unfinished:
-        _left[task].stopped = True
+        _tasks[task].stopped = True
         task.cancel()
     await asyncio.wait(unfinished, timeout=_STOP_SECONDS)
     _LOGGER.warning("shutdown: stopped %d MCP tool calls that were still running", len(unfinished))
@@ -197,13 +205,13 @@ def _caller_of(user_api_key_auth: Any) -> str:
 def _check_limits(caller: str) -> None:
     from fastapi import HTTPException
 
-    if sum(call.caller == caller for call in _left.values()) >= MAX_LEFT_PER_CALLER:
-        reason = "Tool calls that you stopped waiting for are still running. Try again when they have finished."
-    elif len(_running) >= MAX_RUNNING:
-        reason = "Too many tool calls are running. Try again later."
-    else:
+    own: Final = tuple(call for call in _running if call.caller == caller)
+    if len(own) < MAX_RUNNING_PER_CALLER:
+        return
+    if len(_running) < MAX_RUNNING and not any(call.left for call in own):
         return
     _count("refused")
+    reason: Final = "Too many tool calls of this key are still running. Try again when some of them have finished."
     raise HTTPException(status_code=429, detail={"error": reason})
 
 
@@ -286,9 +294,10 @@ def _install_client(module: Any) -> None:
         return
     call_tool: Final = client.call_tool
     send: Final = client._request_with_interaction
-    close: Final = shared.close
     signature: Final = _parameters(call_tool, "persistent_session", "host_progress_callback")
     send_signature: Final = _parameters(send, "request")
+    close: Final = shared.close
+    reusable: Final = shared.reusable.fget
 
     @functools.wraps(call_tool)
     async def call_tool_of_a_call(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -306,12 +315,10 @@ def _install_client(module: Any) -> None:
             return await call_tool(*given.args, **given.kwargs)
         calls: Final[set[_Call]] = vars(session).setdefault(_CALLS, set())
         calls.add(call)
-        call.session = session
         try:
             return await call_tool(*given.args, **given.kwargs)
         finally:
             calls.discard(call)
-            call.session = None
 
     @functools.wraps(send)
     async def send_and_mark(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -335,25 +342,37 @@ def _install_client(module: Any) -> None:
         else:
             close(self)
 
-    for function in (call_tool_of_a_call, send_and_mark, close_after_sent_calls):
+    @functools.wraps(reusable)
+    def reusable_when_free(self: Any) -> bool:
+        # LiteLLM lets one request of a session run at a time, so a call that is still here has lost its caller.
+        return not vars(self).get(_CALLS) and reusable(self)
+
+    for function in (call_tool_of_a_call, send_and_mark, close_after_sent_calls, reusable_when_free):
         setattr(function, _MARKER, True)
     client.call_tool = call_tool_of_a_call
     client._request_with_interaction = send_and_mark
     shared.close = close_after_sent_calls
+    shared.reusable = property(reusable_when_free)
 
 
 def _install_shutdown(proxy_server: Any) -> None:
     drain: Final = proxy_server.bill_detached_stream_drains_on_shutdown
     if getattr(drain, _MARKER, False):
         return
+    clock: Final = proxy_server.GracefulShutdownManager
+    if not hasattr(clock, "_shutdown_started_at"):
+        raise RuntimeError("LiteLLM's shutdown clock has changed")
 
     @functools.wraps(drain)
-    async def after_left_calls(*args: Any, **kwargs: Any) -> Any:
-        await finish_left_calls(SHUTDOWN_SECONDS)
+    async def after_sent_calls(*args: Any, **kwargs: Any) -> Any:
+        begun: Final = time.monotonic()
+        await finish_sent_calls(SHUTDOWN_SECONDS)
+        if clock._shutdown_started_at is not None:
+            clock._shutdown_started_at += time.monotonic() - begun
         return await drain(*args, **kwargs)
 
-    setattr(after_left_calls, _MARKER, True)
-    proxy_server.bill_detached_stream_drains_on_shutdown = after_left_calls
+    setattr(after_sent_calls, _MARKER, True)
+    proxy_server.bill_detached_stream_drains_on_shutdown = after_sent_calls
 
 
 INSTALLERS: Final[Mapping[str, Callable[[Any], None]]] = MappingProxyType(
@@ -387,7 +406,8 @@ def assert_installed() -> None:
         "the call to an MCP server": manager._call_regular_mcp_tool,
         "the MCP client": client.MCPClient.call_tool,
         "the MCP client's request": client.MCPClient._request_with_interaction,
-        "the shared MCP connection": client.PersistentMCPSession.close,
+        "the end of a shared MCP connection": client.PersistentMCPSession.close,
+        "the choice of a shared MCP connection": client.PersistentMCPSession.reusable.fget,
         "the shutdown": importlib.import_module(PROXY_MODULE).bill_detached_stream_drains_on_shutdown,
     }
     missing: Final = [what for what, function in changed.items() if not getattr(function, _MARKER, False)]

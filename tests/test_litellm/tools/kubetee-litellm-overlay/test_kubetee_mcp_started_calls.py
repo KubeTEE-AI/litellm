@@ -9,9 +9,12 @@ What is checked is what the tool server saw and what LiteLLM's own spend writer 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import random
+import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -31,6 +34,7 @@ from mcp_started_calls_support import (  # noqa: E402
     COST,
     STATIC_COST,
     Caller,
+    Client,
     Gateway,
     Supplier,
     ToolModel,
@@ -67,7 +71,7 @@ def gateway(running, supplier):
     yield running
     supplier.answer()
     running.end_sessions()
-    assert wait_until(lambda: not started._tasks and not started._left and not started._running), "a call was kept"
+    assert wait_until(lambda: not started._tasks and not started._running), "a call was kept"
 
 
 def drop(gateway: Gateway, caller: Caller, session: str | None) -> None:
@@ -105,6 +109,8 @@ WAYS = {
     "session, drops and ends the session": ("session", drop_and_end_the_session, False),
     "REST, drops": ("rest", drop, True),
     "chat completion with the tool, drops": ("chat", drop, False),
+    "responses request with the tool, drops": ("responses", drop, False),
+    "messages request with the tool, drops": ("messages", drop, True),
 }
 
 
@@ -156,9 +162,10 @@ def test_a_caller_that_waits_gets_the_answer_and_one_entry(gateway, supplier, wa
     assert started.counts() == {}
 
 
-def test_a_chat_completion_gets_the_tool_result(gateway, supplier):
+@pytest.mark.parametrize("way", ["chat", "responses", "messages"])
+def test_a_model_request_gets_the_tool_result(gateway, supplier, way):
     supplier.hold = False
-    status, _, body = gateway.chat().read()
+    status, _, body = getattr(gateway, way)().read()
     assert status == 200 and b"done" in body
     assert wait_until(lambda: gateway.booked)
     assert gateway.booked == [(gateway.key, COST)]
@@ -200,8 +207,7 @@ def test_a_fixed_price_is_logged_once(gateway, supplier, way):
 @pytest.mark.parametrize("way", ["no session, drops", "session, cancels"])
 def test_a_server_without_a_price_keeps_litellms_behaviour(gateway, supplier, way):
     leave_while_it_runs(gateway, supplier, way, "free")
-    assert not started._left
-    assert wait_until(lambda: not started._tasks)
+    assert not started._tasks
     supplier.answer()
     time.sleep(QUIET)
     assert gateway.booked == [] and started.counts() == {}
@@ -235,6 +241,64 @@ def test_a_failed_call_costs_nothing(gateway, supplier, way, mode):
     assert [cost for _, cost in gateway.booked if cost] == []
 
 
+@pytest.mark.parametrize("leaves", [True, False])
+@pytest.mark.parametrize("mode", ["tool-error", "http-500"])
+def test_a_failed_tool_in_a_model_request_is_logged_as_for_a_caller_that_waits(gateway, supplier, mode, leaves):
+    """LiteLLM's own rule for a fixed price there; whether the caller waits makes no difference."""
+    supplier.mode = mode
+    caller = gateway.chat("fixed")
+    assert wait_until(lambda: supplier.asked == 1)
+    if leaves:
+        caller.leave()
+        time.sleep(QUIET)
+    supplier.answer()
+    assert wait_until(lambda: gateway.booked)
+    time.sleep(QUIET)
+    assert gateway.booked == [(gateway.key, STATIC_COST)]
+
+
+@pytest.mark.parametrize("leaves", [True, False])
+def test_a_call_with_a_second_round_goes_on_to_its_result(gateway, supplier, leaves):
+    """A 2026-07-28 server may answer "continue with this state" first; LiteLLM then sends the call again."""
+    supplier.rounds = 1
+    caller = gateway.without_session("newer")
+    assert wait_until(lambda: supplier.asked == 1)
+    if leaves:
+        caller.leave()
+        time.sleep(QUIET)
+    supplier.answer()
+    assert wait_until(lambda: gateway.booked)
+    time.sleep(QUIET)
+    assert (supplier.asked, gateway.booked) == (2, [(gateway.key, COST)])
+
+
+def test_a_call_is_not_sent_once_its_caller_has_left():
+    """The step before sending, on its own: it can run after the caller left and before the cancellation arrives."""
+    call = started._Call()
+    call.left = True
+    with pytest.raises(asyncio.CancelledError):
+        call.before_sending()
+    assert call.sent is False
+
+
+def test_the_call_starts_before_the_event_loop_turns():
+    """LiteLLM lets the response headers go out during the call's first steps. If the loop turned before them, a client
+    that left at once could be noticed first, and LiteLLM would keep its request open for 30 seconds."""
+    order: list[str] = []
+
+    async def work() -> str:
+        order.append("call")
+        await asyncio.sleep(0)
+        return "answer"
+
+    async def main() -> str:
+        asyncio.get_running_loop().call_soon(order.append, "loop")
+        return await started._wait_for(work)
+
+    assert asyncio.run(main()) == "answer"
+    assert order == ["call", "loop"]
+
+
 def test_the_answer_may_arrive_while_the_caller_leaves(gateway, supplier):
     """The two at the same moment, in both orders and in between."""
     rounds = 25
@@ -261,8 +325,6 @@ class SlowStep(CustomLogger):
         self.go_on = threading.Event()
 
     async def async_post_mcp_tool_call_hook(self, kwargs, response_obj, start_time, end_time):
-        import asyncio
-
         self.entered.set()
         while not self.go_on.is_set():
             await asyncio.sleep(0.01)
@@ -314,10 +376,30 @@ def test_the_next_call_of_a_session_does_not_wait_for_the_cancelled_one(gateway,
     waiting.leave()
 
 
+def test_a_call_after_a_dropped_one_does_not_wait_for_it(gateway, supplier):
+    """The first call's connection drops, the second call is sent, and only then the first one is cancelled."""
+    session = gateway.open_session()
+    dropped = gateway.in_session(session, "quick", id=7)
+    assert wait_until(lambda: supplier.asked == 1)
+    dropped.leave()
+    first = supplier.gate
+    supplier.gate = threading.Event()
+    second = gateway.in_session(session, "quick", id=8)
+    assert wait_until(lambda: supplier.asked == 2)
+    assert gateway.cancel(session, 7) == 202
+    supplier.gate.set()
+    status, _, body = second.read()
+    assert (status, message_of(body)["result"]["isError"]) == (200, False)
+    first.set()
+    assert wait_until(lambda: len(gateway.booked) == 2)
+    time.sleep(QUIET)
+    assert gateway.booked == [(gateway.key, COST)] * 2
+
+
 def test_the_time_limit_of_the_server_holds(gateway, supplier):
     """The tool server never answers: the call ends at the server's own limit of one second."""
     leave_while_it_runs(gateway, supplier, "no session, drops", "quick")
-    assert started._left
+    assert started._tasks
     assert wait_until(lambda: not started._tasks, 3.0)
     supplier.answer()
     time.sleep(QUIET)
@@ -351,45 +433,71 @@ def test_progress_is_reported_until_the_caller_leaves(gateway, supplier, monkeyp
         caller.leave()
 
 
-def test_a_key_with_many_calls_left_running_has_to_wait(gateway, supplier, monkeypatch):
-    monkeypatch.setattr(started, "MAX_LEFT_PER_CALLER", 2)
-    for number in (1, 2):
-        caller = gateway.without_session()
-        assert wait_until(lambda number=number: supplier.asked == number)
-        caller.leave()
-        assert wait_until(lambda number=number: len(started._left) == number)
-    result = message_of(gateway.without_session().read()[2])["result"]
-    assert result["isError"] is True and "still running" in result["content"][0]["text"]
+def hold_calls(gateway: Gateway, supplier: Supplier, number: int, *, leave: bool) -> list[Caller]:
+    callers = []
+    for _ in range(number):
+        asked = supplier.asked
+        callers.append(gateway.without_session())
+        assert wait_until(lambda asked=asked: supplier.asked == asked + 1)
+        if leave:
+            callers[-1].leave()
+    time.sleep(QUIET)
+    return callers
+
+
+def refused(caller: Caller) -> bool:
+    result = message_of(caller.read()[2])["result"]
+    if result["isError"]:
+        assert "Too many tool calls of this key" in result["content"][0]["text"]
+    return result["isError"]
+
+
+def test_a_key_that_left_many_calls_running_has_to_wait(gateway, supplier, monkeypatch):
+    monkeypatch.setattr(started, "MAX_RUNNING_PER_CALLER", 2)
+    hold_calls(gateway, supplier, 2, leave=True)
+    assert refused(gateway.without_session())
     assert supplier.asked == 2
     # Not another key, and not a server without a price.
     others = [gateway.without_session(key=gateway.other_key), gateway.without_session("free")]
     assert wait_until(lambda: supplier.asked == 4)
     supplier.answer()
-    assert [caller.read()[0] for caller in others] == [200, 200]
-    assert wait_until(lambda: not started._left)
-    assert message_of(gateway.without_session().read()[2])["result"]["isError"] is False
+    assert [refused(caller) for caller in others] == [False, False]
+    assert wait_until(lambda: not started._tasks)
+    assert not refused(gateway.without_session())
     assert wait_until(lambda: len([cost for _, cost in gateway.booked if cost]) == 4)
     assert started.counts() == {"finished": 2, "refused": 1}
 
 
-def test_a_process_with_many_priced_calls_refuses_the_next_before_it_is_sent(gateway, supplier, monkeypatch):
-    monkeypatch.setattr(started, "MAX_RUNNING", 1)
-    first = gateway.without_session()
-    assert wait_until(lambda: supplier.asked == 1)
-    result = message_of(gateway.without_session(key=gateway.other_key).read()[2])["result"]
-    assert result["isError"] is True and "Too many tool calls" in result["content"][0]["text"]
-    assert supplier.asked == 1
+def test_a_key_that_waits_for_its_answers_is_not_limited(gateway, supplier, monkeypatch):
+    monkeypatch.setattr(started, "MAX_RUNNING_PER_CALLER", 2)
+    callers = hold_calls(gateway, supplier, 4, leave=False)
     supplier.answer()
-    assert first.read()[0] == 200
-    assert wait_until(lambda: gateway.booked)
+    assert [refused(caller) for caller in callers] == [False] * 4
+    assert started.counts() == {}
+
+
+@pytest.mark.parametrize("leave", [True, False])
+def test_a_full_process_refuses_the_key_that_fills_it_and_no_other(gateway, supplier, monkeypatch, leave):
+    monkeypatch.setattr(started, "MAX_RUNNING", 3)
+    monkeypatch.setattr(started, "MAX_RUNNING_PER_CALLER", 2)
+    callers = hold_calls(gateway, supplier, 2 if leave else 3, leave=leave)
+    assert refused(gateway.without_session())
+    asked = supplier.asked
+    other = [gateway.without_session(key=gateway.other_key) for _ in range(2)]
+    assert wait_until(lambda: supplier.asked == asked + 2)
+    supplier.answer()
+    assert [refused(caller) for caller in other] == [False, False]
+    for caller in [] if leave else callers:
+        assert not refused(caller)
 
 
 def shut_down(gateway: Gateway) -> None:
     gateway.on_loop(lambda: gateway.proxy_server.bill_detached_stream_drains_on_shutdown(1.0))
 
 
-def test_shutdown_waits_for_the_calls_that_are_left(gateway, supplier):
-    leave_while_it_runs(gateway, supplier, "no session, drops")
+@pytest.mark.parametrize("way", ["no session, drops", "session, drops", "session, cancels"])
+def test_shutdown_waits_for_the_calls_that_were_sent(gateway, supplier, way):
+    leave_while_it_runs(gateway, supplier, way)
     threading.Timer(0.5, supplier.answer).start()
     shut_down(gateway)
     assert not started._tasks
@@ -404,6 +512,82 @@ def test_shutdown_does_not_wait_longer_than_its_limit(gateway, supplier, monkeyp
     assert time.monotonic() - begun < 2.5
     assert not started._tasks and started.counts() == {"stopped": 1}
     assert gateway.booked == []
+
+
+def test_the_real_shutdown_logs_the_call_before_the_last_flush(tmp_path):
+    """Granian and the app's own lifespan, as in the image: SIGTERM while a call runs whose session has dropped."""
+    supplier = Supplier()
+    booked = tmp_path / "booked"
+    booked.touch()
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    (tmp_path / "unit_app.py").write_text("from mcp_started_calls_support import app")
+    script = f"""
+        import kubetee_mcp_started_calls as started
+        started.install_on_import()
+        from granian import Granian
+        from granian.constants import Interfaces
+        Granian("unit_app:app", address="127.0.0.1", port={port}, interface=Interfaces.ASGI).serve()
+        """
+    env = {name: value for name, value in os.environ.items() if name != "DATABASE_URL"}
+    env |= {"UNIT_SUPPLIER": supplier.url, "UNIT_BOOKED": str(booked)}
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(tmp_path), str(OVERLAY), str(Path(__file__).parent), env.get("PYTHONPATH", "")]
+    )
+
+    def listens() -> bool:
+        with socket.socket() as probe:
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+
+    with open(tmp_path / "log", "w") as log:
+        command = [sys.executable, "-c", textwrap.dedent(script)]
+        process = subprocess.Popen(command, env=env, stdout=log, stderr=log, cwd=tmp_path)
+    try:
+        assert wait_until(listens, 60), (tmp_path / "log").read_text()[-3000:]
+        client = Client(port)
+        caller = client.in_session(client.open_session())
+        assert wait_until(lambda: supplier.asked == 1, 20), (tmp_path / "log").read_text()[-3000:]
+        caller.leave()
+        time.sleep(QUIET)
+        process.send_signal(signal.SIGTERM)
+        time.sleep(3)
+        assert process.poll() is None and booked.read_text() == ""
+        supplier.answer()
+        process.wait(30)
+    finally:
+        process.kill()
+    entry, flush = [json.loads(line) for line in booked.read_text().splitlines()]
+    assert entry == [Client.key, COST]
+    assert flush[0] == "flush" and flush[1] > 28, "the wait came out of LiteLLM's own time"
+
+
+def test_the_wait_comes_before_litellms_own_step():
+    order: list[str] = []
+
+    async def drain(timeout: float) -> None:
+        order.append("drain")
+
+    class Clock:
+        _shutdown_started_at = None
+
+    module = type("proxy", (), {"GracefulShutdownManager": Clock})()
+    module.bill_detached_stream_drains_on_shutdown = drain
+    started._install_shutdown(module)
+
+    async def main() -> None:
+        async def work() -> None:
+            started._current.get().before_sending()
+            await asyncio.sleep(0.2)
+            order.append("call")
+
+        caller = asyncio.create_task(started._wait_for(work))
+        await asyncio.sleep(0.05)
+        caller.cancel()
+        await module.bill_detached_stream_drains_on_shutdown(1.0)
+
+    asyncio.run(main())
+    assert order == ["call", "drain"]
 
 
 def test_the_metric_counts_how_the_calls_ended(gateway, supplier):
@@ -439,7 +623,7 @@ def test_the_image_installs_it_and_the_entrypoint_checks_it():
         """
     )
     assert result.returncode == 0, result.stderr[-3000:]
-    assert "REFUSED" in result.stdout and "the shared MCP connection" in result.stdout
+    assert "REFUSED" in result.stdout and "the end of a shared MCP connection" in result.stdout
     assert "kubetee_mcp_started_calls.assert_installed()" in (OVERLAY / "kubetee-entrypoint.sh").read_text()
 
 
