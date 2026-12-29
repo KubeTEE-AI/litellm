@@ -136,6 +136,13 @@ import kubetee_token_count  # noqa: E402
 
 kubetee_token_count.install_on_import()
 
+# Always on: an oversized request is refused with a 413 before its body is read
+# or parsed (kubetee_request_size). Inside the error text middleware and outside
+# everything else, whatever is installed after it. kubetee-entrypoint.sh asserts it.
+import kubetee_request_size  # noqa: E402
+
+kubetee_request_size.install_on_import()
+
 # Always on: errors returned to clients on inference routes keep the field and
 # the reason but lose backend internals (paths, tracebacks, engine and provider
 # names, internal rows, fallback narration), and every response loses the

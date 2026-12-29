@@ -102,6 +102,7 @@ def test_the_entrypoint_assertion_lines_are_found():
         "kubetee_route_guard.assert_installed(_app)",
         "kubetee_attestation.assert_installed()",
         "kubetee_client_e2ee.assert_installed(_app)",
+        "kubetee_request_size.assert_installed(_app)",
     ):
         assert call in proxy[0], call
     assert any("kubetee_code_guard.assert_installed()" in code for code in codes), codes

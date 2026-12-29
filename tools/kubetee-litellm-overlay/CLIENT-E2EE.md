@@ -385,7 +385,7 @@ a JSON parser the remaining kilobytes only. A document of megabytes that is
 not the format is refused after one pass over its bytes.
 
 The document is at most 16 MiB (16,777,216 bytes), which carries about 12 MiB
-of JSON. The plain route has no fixed limit of this kind; this one exists
+of JSON. The plain route takes up to 50 MB; this smaller limit exists
 because a document is parsed and opened before the API key is checked, and
 anyone can encrypt to a public key. A request that does not fit (very large
 inline images or files, very long lists of texts to embed) cannot be sent encrypted in this version.

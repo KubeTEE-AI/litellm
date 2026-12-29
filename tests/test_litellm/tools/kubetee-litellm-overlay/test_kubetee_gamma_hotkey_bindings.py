@@ -481,7 +481,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
     # The custom-code refusal, the metrics identity, the MCP call check, the connection-setting refusal, the video fixes, the privacy
-    # invariants, the local token counts and the client error text install themselves on every start; record that sitecustomize asks,
+    # invariants, the local token counts, the request size limit and the client error text install themselves on every start; record that sitecustomize asks,
     # without hooking this process (their own tests cover what they install).
     installs = []
     for name in (
@@ -493,6 +493,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_chutes_image",
         "kubetee_privacy",
         "kubetee_token_count",
+        "kubetee_request_size",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ):
@@ -524,6 +525,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_chutes_image",
         "kubetee_privacy",
         "kubetee_token_count",
+        "kubetee_request_size",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ]
