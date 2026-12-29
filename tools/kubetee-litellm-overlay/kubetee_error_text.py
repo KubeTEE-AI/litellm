@@ -46,12 +46,22 @@ passthrough and the MCP gateway):
   ``kbs.kubetee.ai``); backend serving names (``*.inference.kubetee.ai``),
   cluster names, bare service URLs and private addresses go. The shape stays: a string error stays a
   string, a JSON-RPC error keeps only its members.
+- An outside provider's text about its account with the gateway (prices, the
+  gateway's balance or plan, a header or key setting only the gateway can
+  change) is not cleaned but replaced: "This model is not available right now.
+  Try again later or use another model.", or the text for a configuration error
+  when the status is about the request (400, 404, 413, 415, 422). There only a
+  header or key setting counts, because a client's own tool can have a "price".
+  None of the provider's code, parameter or extra fields is sent; status and
+  type stay. The gateway's own words to a client about its budget are not
+  touched (``provider_terms``).
 - Every error object carries ``request_id``: the response's ``x-litellm-call-id``
   (added when LiteLLM set none). One WARNING line on the ``LiteLLM Proxy``
   logger records the rewrite under that id: status, route, type, code, row id,
-  backend model string, model group, the classes of detail removed and a
-  SHA-256 prefix and length of the original. It carries no error text: provider
-  and engine text can quote the request, and ``kubetee_privacy`` keeps request
+  backend model string, model group, the classes of detail removed, a SHA-256
+  prefix and length of the original, and the provider's own error code when it
+  sent one. It carries no error text: provider and engine text can quote the
+  request, and ``kubetee_privacy`` keeps request
   content off stdout (its alerts name the class, status and call id the same
   way). It clears that module's INFO floor.
 - If cleaning itself fails, the client gets the original status, type and code
@@ -230,6 +240,23 @@ CONFIG_ERROR_MESSAGE: Final = (
     "Quote the request_id when contacting support."
 )
 EMPTY_MESSAGE: Final = "The model backend rejected the request."
+# An outside provider's words about its account with the gateway: its prices, the gateway's
+# balance or plan, a header or key setting that only the gateway can change. A client can do
+# nothing with them, so none of the text is sent (see ``provider_terms``).
+NOT_AVAILABLE_MESSAGE: Final = "This model is not available right now. Try again later or use another model."
+# How LiteLLM marks an upstream's text; the gateway's own refusals carry neither form.
+_UPSTREAM_TEXT: Final = re.compile(r"\w*Exception\s+-\s|\bError code:\s*\d{3}\s*-\s")
+_ACCOUNT_SETTING: Final = re.compile(r"\b(?:api[ _-]?key|account)(?:['’]s|s)?\s+settings?\b", re.I)
+_PRIVATE_HEADER: Final = re.compile(r"(?<![\w./-])x-[a-z0-9]+(?:-[a-z0-9]+)+(?![\w/-]|\.\w)", re.I)
+_HEADER_WORD: Final = re.compile(r"\bheaders?\b", re.I)
+_COMMERCIAL: Final = re.compile(
+    r"(?<![a-z])(?:discount(?:s|ed)?|pric(?:e|es|ed|ing)|balance|credits?|billing|billed|invoices?|payments?"
+    r"|top[ _-]?up)(?![a-z])|\d\s?% off\b",
+    re.I,
+)
+# Refusals about the request itself: their reason can use the same words about the client's own
+# content (a tool with a ``price`` field), so there only a header or key setting counts.
+_REQUEST_STATUSES: Final = frozenset({400, 404, 413, 415, 422})
 FAILED_MESSAGE: Final = "The request failed. Quote the request_id when contacting support."
 # ``provider_specific_fields`` keys a client needs: which guardrail refused and why.
 KEPT_PROVIDER_FIELDS: Final = ("detection_message", "guardrail_name", "guardrail_mode")
@@ -596,6 +623,23 @@ def clean_message(
     return (text or EMPTY_MESSAGE), param
 
 
+def provider_terms(message: str, status: int) -> str | None:
+    """The neutral message for an upstream's text about its account with the gateway, or None to clean it as usual.
+
+    Only text that LiteLLM marks as an upstream's is looked at, so the gateway's own words to a client (its
+    budget, its prepaid balance) are never replaced. Prices are looked for without the client's echoed values.
+    """
+    if not _UPSTREAM_TEXT.search(message[:CLEAN_MAX]):
+        return None
+    text = clean_message(message)[0]
+    about_the_request = status in _REQUEST_STATUSES
+    if not (_ACCOUNT_SETTING.search(text) or (_PRIVATE_HEADER.search(text) and _HEADER_WORD.search(text))):
+        words = f"{_ECHO.sub(' ', text)} {_envelope_code(message) or ''}"
+        if about_the_request or not _COMMERCIAL.search(words):
+            return None
+    return CONFIG_ERROR_MESSAGE if about_the_request else NOT_AVAILABLE_MESSAGE
+
+
 def removed_categories(message: str) -> list[str]:
     """Which internal-detail classes the original text carried (names only, never the text)."""
     checks = (
@@ -643,16 +687,20 @@ class _Context:
         self.logged = False
 
 
-def _log_rewrite(message: str, error: dict[str, Any], ctx: _Context) -> None:
+def _log_rewrite(message: str, error: dict[str, Any], ctx: _Context, *, terms: bool = False) -> None:
     if ctx.logged:
         return
     ctx.logged = True
+    fields = error.get("provider_specific_fields")
+    upstream_code = fields.get("code") if isinstance(fields, dict) else None
+    if not (isinstance(upstream_code, str) and _TOKEN.fullmatch(upstream_code)):
+        upstream_code = _envelope_code(message)
     # No error text: provider and engine text can quote the request, and
     # stdout is readable by the host (kubetee_privacy). The line names what
     # was removed and fingerprints the original for correlation.
     _LOG.warning(
         "kubetee_error_text request_id=%s status=%s path=%s type=%s code=%s model_id=%s "
-        "backend_model=%s model_group=%s removed=%s original_sha256=%s original_chars=%d",
+        "backend_model=%s model_group=%s removed=%s original_sha256=%s original_chars=%d upstream_code=%s",
         ctx.request_id,
         ctx.status,
         _log_token(ctx.path),
@@ -661,9 +709,10 @@ def _log_rewrite(message: str, error: dict[str, Any], ctx: _Context) -> None:
         _log_token(ctx.model_id),
         _log_token(ctx.backend_model),
         _log_token(ctx.model_group),
-        ",".join(removed_categories(message)) or "-",
+        ",".join([*removed_categories(message), *(["provider_terms"] if terms else [])]) or "-",
         hashlib.sha256(message.encode("utf-8", "replace")).hexdigest()[:16],
         len(message),
+        _log_token(upstream_code),
     )
 
 
@@ -727,8 +776,33 @@ def _kept_provider_fields(fields: object, ctx: _Context) -> dict[str, str] | Non
     return kept or None
 
 
+def _error_status(error: dict[str, Any], ctx: _Context) -> int:
+    """The error's own status: an error inside a started stream carries it in ``code``, under HTTP 200."""
+    code = str(error.get("code") or "")
+    return int(code) if ctx.status < 400 and re.fullmatch(r"[45]\d\d", code) else ctx.status
+
+
+def _neutral_error_object(error: dict[str, Any], neutral: str, ctx: _Context, *, add_request_id: bool) -> None:
+    """Replace an upstream's words about its terms: no text, field, code or parameter of it is left."""
+    _log_rewrite(str(error["message"]), error, ctx, terms=True)
+    status = _error_status(error, ctx)
+    error["message"] = neutral
+    error.pop("provider_specific_fields", None)
+    if not _status_echo(error.get("code"), status) and _COMMERCIAL.search(str(error["code"])):
+        error["code"] = str(status)
+    if error.get("param") is not None:
+        error["param"] = None
+    for name in [name for name in error if _COMMERCIAL.search(name)]:
+        del error[name]
+    if add_request_id:
+        error["request_id"] = ctx.request_id
+
+
 def _clean_error_object(error: dict[str, Any], ctx: _Context, *, add_request_id: bool = True) -> bool:
     message = error.get("message")
+    if isinstance(message, str) and (neutral := provider_terms(message, _error_status(error, ctx))) is not None:
+        _neutral_error_object(error, neutral, ctx, add_request_id=add_request_id)
+        return True
     changed = False
     kept = _kept_provider_fields(error.get("provider_specific_fields"), ctx)
     if isinstance(message, str):
@@ -767,7 +841,9 @@ def _clean_error_object(error: dict[str, Any], ctx: _Context, *, add_request_id:
 
 
 def _clean_text(value: str, ctx: _Context) -> str:
-    return clean_message(value, backend_model=ctx.backend_model, model_group=ctx.model_group)[0]
+    return provider_terms(value, ctx.status) or clean_message(
+        value, backend_model=ctx.backend_model, model_group=ctx.model_group
+    )[0]
 
 
 def _clean_jsonrpc(payload: dict[str, Any], ctx: _Context) -> bool:
