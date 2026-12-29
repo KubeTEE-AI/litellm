@@ -2296,6 +2296,19 @@ async def test_web_page_can_read_its_signed_balance_and_new_key():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "path"), [("GET", "/key/list"), ("POST", "/key/block")])
+async def test_web_page_can_list_and_block_the_visitors_keys(method, path):
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    response = await signed_call(fixture, app, method, path, b"" if method == "GET" else b"{}", extra_headers=WEB_ORIGIN)
+    unsigned = await call(app, method, path, headers={**WEB_ORIGIN, "X-Bittensor-Hotkey": "x"})
+
+    assert (response.status_code, unsigned.status_code) == (200, 401)
+    for reply in (response, unsigned):
+        assert cors_headers(reply) == {"access-control-allow-origin": "https://kubetee.ai"}
+
+
+@pytest.mark.asyncio
 async def test_web_page_can_read_why_it_was_refused():
     fixture = SignedGatewayFixture()
     app = native_application(fixture)
@@ -2348,11 +2361,11 @@ async def test_no_other_origin_gets_cors(origin):
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("GET", "/key/list"),
         ("POST", "/key/update"),
-        ("POST", "/key/block"),
         ("POST", "/key/unblock"),
         ("POST", "/key/delete"),
+        ("POST", "/key/list"),
+        ("GET", "/key/block"),
         ("POST", "/team/new"),
         ("POST", "/headers"),
     ],
@@ -2441,8 +2454,14 @@ _WEB_PAGE_PROBE = textwrap.dedent(
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="https://gateway.test") as browser:
             balance, generate = "/gamma/balance?hotkey=" + page.ss58_address, "/key/generate"
+            routes = {
+                "balance": ("GET", balance),
+                "generate": ("POST", generate),
+                "list": ("GET", "/key/list"),
+                "block": ("POST", "/key/block"),
+            }
             asked = {"Access-Control-Request-Headers": ",".join("x-bittensor-" + name for name in SIGNATURE)}
-            for name, method, path in (("balance", "GET", balance), ("generate", "POST", generate)):
+            for name, (method, path) in routes.items():
                 preflight = {**ORIGIN, **asked, "Access-Control-Request-Method": method}
                 report["preflight_" + name] = told(await browser.options(path, headers=preflight))
             report["balance"] = told(await browser.get(balance, headers=signed("GET", balance)))
@@ -2450,6 +2469,11 @@ _WEB_PAGE_PROBE = textwrap.dedent(
             json_type = {"content-type": "application/json"}
             report["generate"] = told(
                 await browser.post(generate, content=body, headers={**signed("POST", generate, body), **json_type})
+            )
+            report["list"] = told(await browser.get("/key/list", headers=signed("GET", "/key/list")))
+            token = json.dumps({"key": "0" * 64}).encode()
+            report["block"] = told(
+                await browser.post("/key/block", content=token, headers={**signed("POST", "/key/block", token), **json_type})
             )
             wrong = {**signed("POST", generate, body), **json_type}
             report["changed_body"] = told(await browser.post(generate, content=body + b" ", headers=wrong))
@@ -2528,12 +2552,12 @@ def test_real_proxy_layers_around_the_web_page_calls(web_page_report):
     assert layers.index("RequestSizeMiddleware") < layers.index("GammaHotkeyMiddleware") < layers.index("CORSMiddleware")
 
 
-def test_real_proxy_answers_both_preflights_of_the_web_page(web_page_report):
+def test_real_proxy_answers_every_preflight_of_the_web_page(web_page_report):
     balance = web_page_report["preflight_balance"]
     assert (balance["status"], balance["body"]) == (204, "")
-    generate = web_page_report["preflight_generate"]
-    assert generate["status"] == 200
-    for preflight, method in ((balance, "GET"), (generate, "POST")):
+    for name, method in (("balance", "GET"), ("generate", "POST"), ("list", "GET"), ("block", "POST")):
+        preflight = web_page_report["preflight_" + name]
+        assert preflight["status"] in (200, 204), name
         cors = dict(preflight["cors"])
         assert len(cors) == len(preflight["cors"]), "a header sent twice makes a browser refuse the reply"
         assert cors["access-control-allow-origin"] in ("*", "https://kubetee.ai")
@@ -2542,12 +2566,14 @@ def test_real_proxy_answers_both_preflights_of_the_web_page(web_page_report):
             assert f"x-bittensor-{name}" in cors["access-control-allow-headers"]
 
 
-def test_real_proxy_lets_the_web_page_read_both_signed_replies(web_page_report):
+def test_real_proxy_lets_the_web_page_read_every_signed_reply(web_page_report):
     balance, generate = web_page_report["balance"], web_page_report["generate"]
     assert (balance["status"], balance["cors"]) == (200, ONLY_THE_PAGE), balance
     assert json.loads(balance["body"])["credited_usd"] == "0", balance
     assert (generate["status"], generate["cors"]) == (200, ONLY_THE_PAGE), generate
     assert json.loads(generate["body"]) == {"key": "sk-made-for-the-page"}
+    for name in ("list", "block"):
+        assert (web_page_report[name]["status"], web_page_report[name]["cors"]) == (200, ONLY_THE_PAGE), name
     refused = web_page_report["changed_body"]
     assert (refused["status"], refused["cors"]) == (401, ONLY_THE_PAGE), refused
 
@@ -2555,7 +2581,7 @@ def test_real_proxy_lets_the_web_page_read_both_signed_replies(web_page_report):
 def test_real_proxy_verifies_a_signed_body_over_the_free_size_too(web_page_report):
     large = web_page_report["large"]
     assert (large["status"], large["cors"]) == (200, ONLY_THE_PAGE), large
-    assert [path for path, _ in web_page_report["forwarded"]] == ["/v1/key-admin/generate"] * 2
+    assert [path.rpartition("/")[2] for path, _ in web_page_report["forwarded"]] == ["generate", "list", "block", "generate"]
 
 
 # Discovery documents ----------------------------------------------------------------------------

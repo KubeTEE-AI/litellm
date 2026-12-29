@@ -26,7 +26,8 @@ The gateway also serves ``GET /gamma/balance`` (read from the caller's own
 native ``/team/info``), ``GET /gamma/services.json``, ``GET
 /gamma/openapi.json`` and ``GET /gamma/pricing.json``. A browser page on
 https://kubetee.ai, and on no other origin, may read the replies to a signed
-``GET /gamma/balance`` and ``POST /key/generate``. There is no account lookup, balance pre-check or body cap
+``GET /gamma/balance``, ``POST /key/generate``, ``GET /key/list`` and ``POST
+/key/block``. There is no account lookup, balance pre-check or body cap
 here: LiteLLM's own limits apply.
 """
 
@@ -117,9 +118,11 @@ PUBLIC_HUBS: Mapping[str, str] = {
 _PRICING_TTL_SECONDS = 60.0
 _CORS_HEADERS = {"access-control-allow-origin": "*"}
 # kubetee.ai/start signs btauth/1 in the visitor's browser. That page, and no other origin, may read the
-# replies of the two signed routes it calls. A constant: no setting can widen it without a new image.
+# replies of the signed routes it calls. A constant: no setting can widen it without a new image.
 _WEB_ORIGIN = b"https://kubetee.ai"
-_WEB_ROUTES = frozenset({("GET", _BALANCE_PATH), ("POST", "/key/generate")})
+_WEB_ROUTES = frozenset(
+    {("GET", _BALANCE_PATH), ("POST", "/key/generate"), ("GET", "/key/list"), ("POST", "/key/block")}
+)
 _WEB_ORIGIN_HEADERS = ((b"access-control-allow-origin", _WEB_ORIGIN), (b"vary", b"Origin"))
 _MAPPED_STATUSES = frozenset({401, 402})
 # Scope key under which a btauth/1 request carries ``_native_response_send`` (kubetee_client_e2ee.BTAUTH_MAPPER).
