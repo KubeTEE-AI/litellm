@@ -914,15 +914,46 @@ def test_a_form_is_taken_apart_as_starlette_does_it():
         assert _parts(_multipart(*blocks)) == (*body, file, 0), form
 
 
-def test_a_form_that_cannot_be_read_counts_what_came_before_the_fault():
-    """Starlette stops at the same byte, with the same parser, and the route gets no form."""
+def test_a_form_that_cannot_be_read_counts_as_a_json_body():
+    """Starlette stops at the same byte, with the same parser, and the route gets no form. A reader that does not look
+    at the type may still read the body as JSON."""
     good = _form((b'; name="metadata"', b"[1,2]"))
-    assert _parts(_multipart(b"no form [,,,"))[:3] == (0, 0, 0)
-    assert _parts(_multipart(good + b"--edge", b"[[["))[:3] == (0, 1, 1)
-    assert _parts(_multipart(good, content_type="multipart/form-data"))[:3] == (0, 0, 0)
+    assert _parts(_multipart(b"no form [,,,", b"[,"))[:3] == (0, 2, 4)
+    assert _parts(_multipart(good + b"--edge", b"[[["))[:3] == (0, 1, 1)  # after its end nothing is read
+    assert _parts(_multipart(good, content_type="multipart/form-data"))[:3] == (0, 1, 1)
     for body, content_type in ((b"no form [,,,", FORM), (good, "multipart/form-data")):
         with pytest.raises(Exception, match="(?i)boundary"):
             asyncio.run(_read_as_a_form(body, content_type))
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        '{"a":"\u0122"}\n'.encode("utf-16-be"),  # one record in UTF-16, the next in UTF-8
+        '{"a":"\u0122"}\n'.encode("utf-16-le"),
+        b"\0\n",
+        b'"\n',  # a quote that nothing closes
+        b'{"a":"b\n',
+        b'"\r',
+        b'"\r\n',
+        b'\\"\n"\n',
+        b"",
+    ],
+)
+def test_a_record_of_a_file_counts_whatever_the_ones_before_it_were(first):
+    """A batch file is read line by line, each line in its own encoding and from the outside of a string."""
+    dense = b"[" * 50 + b"{" * 50 + b"," * 50
+    form = _form((b'; name="file"; filename="a.jsonl"', first + dense + b"\n" + dense))
+    for size in (len(form), 64, 7, 1):
+        counted = _parts(_multipart(*(form[at : at + size] for at in range(0, len(form), size))))
+        assert 300 <= counted[3] <= 700 and counted[:3] == (0, 0, 0), (size, counted)
+
+
+def test_text_in_the_records_of_a_file_is_not_counted():
+    record = b'{"a":"b, c: [d] {e} \\" [","b":[1,2]}\n'
+    form = _form((b'; name="file"; filename="a.jsonl"', record * 20))
+    for size in (len(form), 64, 7, 1):
+        assert _parts(_multipart(*(form[at : at + size] for at in range(0, len(form), size))))[3] == 4 * 20, size
 
 
 def test_an_ordinary_file_in_a_form_costs_what_its_size_does():
@@ -940,6 +971,14 @@ def test_the_json_part_has_the_name_litellm_gives_it():
     from litellm.proxy.decisions_endpoints.endpoints import FORM_JSON_PART
 
     assert rs._JSON_PART == FORM_JSON_PART
+
+
+def test_json_under_a_form_label_that_starlette_does_not_take_is_counted():
+    body = b"[" * 100
+    headers = [(b"content-type", b"Multipart/Form-Data; boundary=edge"), _length(len(body)), _key("a")]
+    app = Reader()
+    sent, _ = asyncio.run(_call(_counting(app, total=900), _scope(headers=headers), _body(body)))
+    assert _status(sent) == 413 and app.body == b""
 
 
 @pytest.mark.parametrize("about", [b'; name="pages"', b'; name="request"; filename="r.json"'])
@@ -970,6 +1009,9 @@ def test_a_form_counts_the_marks_of_the_json_in_its_fields():
         (b"application/x-protobuf", rs.JsonContent),  # LiteLLM reads JSON under this type too
         (b"Multipart/Form-Data", rs.MultipartContent),
         (b"multipart/mixed", rs.JsonContent),
+        # Starlette makes no form of these, and LiteLLM then reads JSON.
+        (b"Multipart/Form-Data; boundary=x", rs.JsonContent),
+        (b"application/X-www-form-urlencoded; charset=utf-8", rs.JsonContent),
     ],
 )
 def test_what_a_body_is_read_as(content_type, kind):
@@ -1473,7 +1515,7 @@ def test_a_signed_compressed_body_reserves_within_its_own_limit():
 # --- what a body holds decides what is reserved ----------------------------------------------
 
 # Two bytes of memory for a byte of text, one when all of it is plain; ten for an object, an array and a comma.
-RATES = rs.Rates(2, 1, packed_byte=4, body=rs.Parts(10, 10, 10), arguments=rs.Parts(1, 1, 1), text=rs.Parts(0, 0, 0))
+RATES = rs.Rates(2, 1, packed_byte=4, body=rs.Parts(10, 10, 10), arguments=rs.Parts(1, 1, 1), text=NOTHING, file=rs.Parts(1, 1, 1))
 TOO_MANY = "holds more separate values"
 
 
@@ -1629,12 +1671,12 @@ def test_a_compressed_body_is_counted_when_it_is_unpacked(small):
     assert (_status(refused), TOO_MANY in _error(refused)["message"]) == (413, True)
 
 
-def test_a_body_of_another_format_holds_its_size():
+def test_a_form_with_a_file_holds_its_size():
     app = Watching()
-    form = [(b"content-type", b"multipart/form-data; boundary=x")]
-    guard = _counting(app)
-    asyncio.run(_call(guard, _scope(headers=[*form, _key("a"), _length(50)]), _body(b"[" * 50)))
-    assert app.held == [100]
+    form = _form((b'; name="image"; filename="a.png"', b"pixels, and more" * 9))
+    headers = [(b"content-type", FORM.encode()), _key("a"), _length(len(form))]
+    asyncio.run(_call(_counting(app), _scope(headers=headers), _body(form)))
+    assert app.held == [2 * len(form)]
 
 
 def test_a_small_body_is_passed_as_it_is_and_not_counted(monkeypatch):

@@ -130,7 +130,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -463,7 +463,7 @@ class Rates:
     body: Parts = Parts(object=3200, array=800, item=1150)
     arguments: Parts = Parts(object=450, array=220, item=100)  # of a tool call: a string that holds JSON
     text: Parts = Parts(object=230, array=120, item=48)  # another string that holds JSON
-    file: Parts = Parts(object=700, array=380, item=80)  # of a file in a form: a batch is read record by record
+    file: Parts = Parts(object=700, array=400, item=80)  # of a file in a form: a batch is read record by record
 
 
 RATES: Final = Rates()
@@ -685,13 +685,37 @@ class FormContent:
         self._marks += sum(map(text.count, self._MARKS))
 
 
+class RecordsContent:
+    """The JSON in a file of a form. LiteLLM reads a batch file line by line, and each line for itself: in its own
+    encoding, and from the outside of a string."""
+
+    def __init__(self, rates: Rates) -> None:
+        self._rates: Final = rates
+        self._parts: Final = _Tally()
+        self._text: Final = _JsonText(self._parts)
+        self._clean = True  # so far every line ended outside of a string, and none was in UTF-16 or 32
+
+    @property
+    def values(self) -> int:
+        return self._parts.cost(self._rates.file)
+
+    def add(self, block: bytes) -> None:
+        if self._clean:
+            text, inside = self._text.add(block)
+            in_strings: Final = b"".join(text.split(b'"')[not inside :: 2])
+            self._clean = not (b"\0" in block or b"\n" in in_strings or b"\r" in in_strings)
+        if not self._clean:  # what is a string is not known from here on: every mark counts
+            self._parts.add(block)
+
+
 # The part of a form that is the JSON body of its route (LiteLLM's ``FORM_JSON_PART``), sent as a file or not.
 _JSON_PART: Final = "request"
 
 
 class MultipartContent:
     """What a form with files costs. LiteLLM reads text fields as JSON (``metadata``, on some routes all of them), and
-    files record by record. The form is taken apart as Starlette does it, by the same parser."""
+    files record by record. The form is taken apart as Starlette does it, by the same parser. A body that is no form to
+    it counts as JSON."""
 
     def __init__(self, content_type: str, rates: Rates = RATES) -> None:
         from python_multipart.multipart import MultipartParser, parse_options_header
@@ -701,18 +725,19 @@ class MultipartContent:
         self._charset: Final = options.get(b"charset", b"utf-8").decode("latin-1")
         self._readable: Final = _writes_ascii_as_ascii(self._charset)
         self._rates: Final = rates
-        self._file_rates: Final = replace(rates, body=rates.file, arguments=rates.file, text=rates.file)
         self._size = 0
         self._fields = 0  # what the values in the parts that have ended take
         self._files = 0
-        self._part: JsonContent | None = None
+        self._part: JsonContent | RecordsContent | None = None
         self._is_file = False
         self._hidden = False  # a text field whose bytes do not show what is in it
         self._waiting = bytearray()
         self._header: tuple[bytearray, bytearray] = (bytearray(), bytearray())
         self._disposition = b""
         self._parser: MultipartParser | None = None
-        if b"boundary" in options:  # Starlette refuses the form without one
+        if b"boundary" not in options:
+            self._part = JsonContent(rates)
+        else:
             self._parser = MultipartParser(
                 options[b"boundary"],
                 {
@@ -738,12 +763,15 @@ class MultipartContent:
 
     def add(self, block: bytes) -> None:
         self._size += len(block)
+        if self._parser is not None:
+            try:
+                self._parser.write(block)
+            except ValueError:  # python-multipart's own errors: Starlette stops here too
+                self._parser = None
+                self._end()
+                self._part, self._is_file, self._hidden = JsonContent(self._rates), False, False
         if self._parser is None:
-            return
-        try:
-            self._parser.write(block)
-        except ValueError:  # python-multipart's own errors: the form ends here for Starlette too
-            self._parser = None
+            self._waiting.extend(block)
         self._count()
 
     def _begin(self) -> None:
@@ -758,7 +786,7 @@ class MultipartContent:
     def _begin_content(self) -> None:
         _, options = self._options(self._disposition)
         self._is_file = b"filename" in options and _decoded(options.get(b"name", b""), self._charset) != _JSON_PART
-        self._part = JsonContent(self._file_rates if self._is_file else self._rates)
+        self._part = RecordsContent(self._rates) if self._is_file else JsonContent(self._rates)
         self._hidden = b"filename" not in options and not self._readable
 
     def _count(self) -> None:
@@ -797,16 +825,16 @@ def _writes_ascii_as_ascii(charset: str) -> bool:
 
 
 def content_of(scope: Mapping[str, Any], rates: Rates = RATES) -> Content:
-    """The count for a body by what LiteLLM reads it as: JSON under every type but those of a form, also under a binary
-    one."""
+    """The count for a body by what it is read as: JSON under every type but those of which Starlette makes a form, which
+    it takes in small letters only when a parameter follows."""
+    from python_multipart.multipart import parse_options_header
     from starlette.datastructures import Headers
 
-    from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type, is_multipart_content_type
-
     content_type: Final = Headers(scope=dict(scope)).get("content-type", "")
-    if is_multipart_content_type(content_type):
+    media_type, _ = parse_options_header(content_type)
+    if media_type == b"multipart/form-data":
         return MultipartContent(content_type, rates)
-    if is_form_content_type(content_type):
+    if media_type == b"application/x-www-form-urlencoded":
         return FormContent(rates)
     # An encrypted body is plain ASCII whatever text is in it.
     return JsonContent(rates, plain=not content_type.lower().startswith(_ENCRYPTED_TYPE))
