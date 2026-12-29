@@ -1479,6 +1479,12 @@ def test_refused_large_documents_are_not_held_after_their_refusal(name):
         with _Traced() as traced:
             for _ in range(8):
                 answers.update(await asyncio.gather(*[_in_pieces(pod.app, document) for _ in range(5)]))
+                # The answer can be out before the worker thread has let go of the document it opened.
+                # A document held by a cycle never goes: the collector is off.
+                for _ in range(100):
+                    if traced.held() < len(document):
+                        break
+                    await asyncio.sleep(0.01)
                 most = max(most, traced.held())
             await asyncio.sleep(0.01)
             held = traced.held()
