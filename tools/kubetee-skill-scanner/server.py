@@ -2,7 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = [
 #   "fastapi==0.162.0", "uvicorn==0.54.0", "python-multipart==0.0.33",
-#   "skillspector @ git+https://github.com/NVIDIA/skillspector.git@9af01233e8f77a83c230829787e243e56d5c24e7",
+#   "skillspector @ git+https://github.com/NVIDIA/skillspector.git@507556b02a3025923859f9e6bc3b539d46ef8c4e",
 # ]
 # [tool.uv]
 # exclude-newer = "2026-12-07T00:00:00Z"
