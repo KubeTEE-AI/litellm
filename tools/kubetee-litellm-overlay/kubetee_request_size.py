@@ -685,12 +685,14 @@ class JsonContent:
 class FormContent:
     """What a url-encoded form costs: LiteLLM reads the text of some of its fields as JSON."""
 
-    _MARKS: Final = (b"{", b"[", b",", b"%7b", b"%5b", b"%2c")
+    _MARKS: Final = (b"{", b"[", b",")
+    _ENCODED: Final = (b"%7b", b"%5b", b"%2c")
 
     def __init__(self, rates: Rates = RATES) -> None:
         self._rates: Final = rates
         self._size = 0
         self._marks = 0
+        self._last = b""  # an encoded mark may arrive in two pieces
 
     @property
     def cost(self) -> int:
@@ -701,8 +703,9 @@ class FormContent:
 
     def add(self, block: bytes) -> None:
         self._size += len(block)
-        text: Final = block.lower()
-        self._marks += sum(map(text.count, self._MARKS))
+        text: Final = self._last + block.lower()
+        self._last = text[-2:]
+        self._marks += sum(map(block.count, self._MARKS)) + sum(map(text.count, self._ENCODED))
 
 
 class RecordsContent(JsonContent):

@@ -949,6 +949,44 @@ def test_a_record_of_a_file_counts_whatever_the_ones_before_it_were(first):
         assert 300 <= counted[3] <= 700 and counted[:3] == (0, 0, 0), (size, counted)
 
 
+def test_the_records_of_a_file_count_what_a_reader_makes_of_them():
+    """Each line in an encoding of its own, in random pieces, against the values of the parsed lines."""
+    chance = random.Random(11)
+
+    def value(depth):
+        kind = chance.randrange(8 if depth else 4)
+        if kind < 4:
+            return ["x", "[ a, {b", 1, "\u0122"][kind]
+        if kind == 4:
+            return json.dumps(value(depth - 1), ensure_ascii=bool(chance.randrange(2)))
+        if kind == 5:
+            return {f"k{n}": value(depth - 1) for n in range(chance.randrange(4))}
+        return [value(depth - 1) for _ in range(chance.randrange(4))]
+
+    def marks(data, in_a_string=False):
+        """The objects, arrays and further entries of a value, and of what its strings hold."""
+        if isinstance(data, str) and not in_a_string and data[:1] in ("{", "["):
+            try:
+                return marks(json.loads(data), True)
+            except ValueError:
+                return 0
+        if not isinstance(data, dict | list):
+            return 0
+        parts = list(data.values()) if isinstance(data, dict) else data
+        return 1 + max(len(parts) - 1, 0) + sum(marks(part, in_a_string) for part in parts)
+
+    for _ in range(300):
+        rows = [{"arguments": value(4), "b": value(3)} for _ in range(chance.randrange(1, 6))]
+        file = b"\n".join(
+            json.dumps(row, ensure_ascii=bool(chance.randrange(2))).encode(chance.choice(["utf-8", "utf-8", "utf-16-be"]))
+            for row in rows
+        )
+        form = _form((b'; name="file"; filename="a.jsonl"', file))
+        size = chance.choice([1, 2, 5, 64, len(form)])
+        counted = _parts(_multipart(*(form[at : at + size] for at in range(0, len(form), size))))
+        assert counted[3] >= min(sum(map(marks, rows)), 999) or counted[4], (size, file)
+
+
 def test_text_in_the_records_of_a_file_is_not_counted():
     record = b'{"a":"b, c: [d] {e} \\" [","b":[1,2]}\n'
     form = _form((b'; name="file"; filename="a.jsonl"', record * 20))
@@ -1039,6 +1077,13 @@ def test_a_form_counts_the_marks_of_the_json_in_its_fields():
     body = b"model=m&metadata=%5B%5b1,2%2c3%5D%5D&a=%7B%7d&b=[:"
     assert _parts(_counted(rs.FormContent, body)) == (6, 0, 0, 0, 0)
     assert _counted(rs.FormContent, body, rates=rs.RATES).cost > len(body) * rs.RATES.byte
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 4, 7, 64])
+def test_the_marks_of_an_encoded_form_count_in_whatever_pieces_they_arrive(size):
+    body = b"metadata=" + b"%7b%5B%2c{%7B[,a%%7" * 50
+    pieces = [body[at : at + size] for at in range(0, len(body), size)]
+    assert _parts(_counted(rs.FormContent, *pieces)) == (7 * 50, 0, 0, 0, 0)
 
 
 @pytest.mark.parametrize(
