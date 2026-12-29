@@ -13,7 +13,8 @@ or not the server is already working on it. With this module:
 2. "Sent" is the moment before ``tools/call`` is handed to the MCP session. Connecting, ``initialize`` and
    ``tools/list`` come before it. A call whose caller has left is never sent after that. A call that was sent
    and that the server answers with "continue with this state" goes on to its result.
-3. The call keeps its own time limit: the server's ``timeout``, or LiteLLM's default for MCP calls.
+3. The call keeps its own time limit: the server's ``timeout``, or LiteLLM's default for MCP calls. Until it ends,
+   the memory that a large model request has reserved for its body stays reserved (``kubetee_request_size``).
 4. Limits, checked before a call is sent, so that a call that was sent always has a place to finish. A key
    that has left ``MAX_RUNNING_PER_CALLER`` priced calls running in this process gets a 429 for the next one.
    In a process that runs ``MAX_RUNNING`` in total, so does a key with ``MAX_RUNNING_PER_CALLER`` running,
@@ -45,6 +46,8 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import Any, Final
+
+import kubetee_request_size
 
 MAX_RUNNING: Final = 1000
 MAX_RUNNING_PER_CALLER: Final = 100
@@ -150,6 +153,7 @@ async def _wait_for(run: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
         _current.reset(token)
     _tasks[task] = call
     task.add_done_callback(_ended)
+    kubetee_request_size.hold_until(task)
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:

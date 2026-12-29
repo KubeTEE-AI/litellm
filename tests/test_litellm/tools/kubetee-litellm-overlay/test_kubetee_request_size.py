@@ -550,6 +550,50 @@ async def test_what_goes_on_after_its_request_does_not_keep_the_body():
     await left["task"]
 
 
+@pytest.mark.parametrize("caller", [_key("a"), SIGNED])
+async def test_the_memory_of_a_body_stays_reserved_while_a_call_works_with_it(caller):
+    """LiteLLM keeps the body of a model request in the tool calls it runs, and one that was sent goes on when the
+    caller leaves. What it holds is not handed out again before it ends."""
+    first, second = asyncio.Event(), asyncio.Event()
+    tasks = []
+
+    async def app(scope, receive, send):
+        for finish in (first, second):
+            tasks.append(asyncio.create_task(finish.wait()))
+            rs.hold_until(tasks[-1])
+        await Reader()(scope, receive, send)
+
+    guard = _guard(app)
+    sent, _ = await _call(guard, _scope(headers=[_length(60), caller]), _body(bytes(60)))
+    assert _status(sent) == 200
+    for finish, task in zip((first, second), tasks, strict=True):
+        assert guard.budget.held + guard.signed_memory.held >= 60
+        finish.set()
+        await task
+        await _settle()
+    assert guard.budget.held == guard.signed_memory.held == 0
+
+
+async def test_a_call_that_ends_before_its_request_changes_nothing():
+    async def app(scope, receive, send):
+        done = asyncio.create_task(asyncio.sleep(0))
+        rs.hold_until(done)
+        await done
+        rs.hold_until(done)
+        await Reader()(scope, receive, send)
+        assert guard.budget.held == 60
+
+    guard = _guard(app)
+    await _call(guard, _scope(headers=[_length(60), _key("a")]), _body(bytes(60)))
+    assert guard.budget.held == 0
+
+
+async def test_a_call_outside_of_a_large_request_holds_nothing():
+    task = asyncio.create_task(asyncio.sleep(0))
+    rs.hold_until(task)
+    await task
+
+
 async def _dripping(headers, times, *, piece, every, pieces=1000):
     """The status for a body that arrives in small pieces at a steady pace."""
     guard = _guard(Reader(), times=times)

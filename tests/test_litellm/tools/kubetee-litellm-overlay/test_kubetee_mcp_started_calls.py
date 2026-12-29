@@ -30,6 +30,7 @@ OVERLAY = ROOT / "tools" / "kubetee-litellm-overlay"
 sys.path[:0] = [str(OVERLAY), str(Path(__file__).resolve().parent)]
 
 import kubetee_mcp_started_calls as started  # noqa: E402
+import kubetee_request_size as request_size  # noqa: E402
 from mcp_started_calls_support import (  # noqa: E402
     COST,
     STATIC_COST,
@@ -284,6 +285,50 @@ def test_a_call_is_not_sent_once_its_caller_has_left():
     with pytest.raises(asyncio.CancelledError):
         call.before_sending()
     assert call.sent is False
+
+
+async def test_the_memory_of_a_large_request_stays_reserved_until_its_calls_have_ended():
+    """The call still holds the body of the model request it belongs to, so that memory is not free yet."""
+    sent, answer = asyncio.Event(), asyncio.Event()
+
+    async def call() -> None:
+        started._current.get().sent = True
+        sent.set()
+        await answer.wait()
+
+    async def model_request(scope, receive, send) -> None:
+        await receive()
+        await started._wait_for(call)
+
+    async def key(scope) -> str:
+        return "a key"
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": bytes(2_000_000), "more_body": False}
+
+    async def send(message: dict) -> None:
+        pytest.fail("nobody is there any more")
+
+    guard = request_size.RequestSizeMiddleware(
+        model_request,
+        keys=key,
+        budget=request_size.MemoryBudget(1024**3, wait_s=0),
+        signed_memory=request_size.SignedMemory(1024**2),
+        limits=request_size.Limits(free=1024**2, request=1024**3, signed=1024**2, step=1024**2),
+    )
+    scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions", "query_string": b"",
+             "headers": [(b"content-length", b"2000000")]}  # fmt: skip
+    request = asyncio.create_task(guard(scope, receive, send))
+    await sent.wait()
+    held = guard.budget.held
+    request.cancel()
+    await asyncio.wait([request])
+    assert request.cancelled() and guard.budget.held == held > 0
+    (left,) = started._tasks
+    answer.set()
+    await asyncio.wait([left])
+    await asyncio.sleep(0)
+    assert guard.budget.held == 0
 
 
 def test_the_call_starts_before_the_event_loop_turns():

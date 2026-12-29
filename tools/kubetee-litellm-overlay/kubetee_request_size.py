@@ -1145,6 +1145,14 @@ async def room_for(body: bytes) -> Refusal | None:
     return None if request is None else await request.replace(body)
 
 
+def hold_until(work: asyncio.Task[Any]) -> None:
+    """For work that may go on after the request of this context, such as an MCP tool call that was sent: it can still
+    have the body, so what the request has reserved is not given out again before ``work`` has ended."""
+    request: Final = _current.get()
+    if request is not None:
+        request.hold_until(work)
+
+
 # --- the middleware --------------------------------------------------------------------
 
 
@@ -1169,6 +1177,8 @@ class _Request:
         self._counted = False
         self._head = b""
         self._tail = b""
+        self._over = False
+        self._working: Final[set[asyncio.Task[Any]]] = set()
         self.refusal: Refusal | None = None
         self.started = False
 
@@ -1257,10 +1267,23 @@ class _Request:
 
     def release(self) -> None:
         self._receive, self._send = _client_gone, _sent_nowhere
-        # The parsed body is in the scope, and a task with this request's context may go on after it (an MCP tool call
-        # that was sent): it must not keep what is no longer counted.
+        # The parsed body is in the scope, and a task with this request's context may go on after it: it must not keep
+        # what is no longer counted.
         self._scope = {}
-        if self._share is not None:
+        self._over = True
+        self._give_back()
+
+    def hold_until(self, work: asyncio.Task[Any]) -> None:
+        if not work.done():
+            self._working.add(work)
+            work.add_done_callback(self._worked)
+
+    def _worked(self, work: asyncio.Task[Any]) -> None:
+        self._working.discard(work)
+        self._give_back()
+
+    def _give_back(self) -> None:
+        if self._over and not self._working and self._share is not None:
             self._memory.release(self._share)
             self._share = None
 
