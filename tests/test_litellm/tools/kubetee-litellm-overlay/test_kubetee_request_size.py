@@ -10,9 +10,11 @@ the real proxy app with every overlay hook, under uvicorn on a loopback port.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import os
+import random
 import subprocess
 import sys
 import textwrap
@@ -40,6 +42,8 @@ GB = 1024 * MB
 
 # Bytes, so that a body over a limit is a few bytes long.
 SMALL = rs.Limits(free=10, request=1000, signed=100, step=20)
+# A byte of memory for a byte of a body, whatever it holds.
+FLAT = rs.Rates(1, 1, packed_byte=0, body=rs.Parts(0, 0, 0), arguments=rs.Parts(0, 0, 0), text=rs.Parts(0, 0, 0))
 
 MISSING = "Authentication Error, No api key passed in."
 
@@ -127,7 +131,7 @@ def _signed(scope):
     return SIGNED in scope["headers"]
 
 
-def _guard(app, *, total=100_000, wait_s=0.0, signed_total=200, limits=SMALL, keys=None, times=rs.TIMES):
+def _guard(app, *, total=100_000, wait_s=0.0, signed_total=200, limits=SMALL, keys=None, times=rs.TIMES, rates=FLAT):
     return rs.RequestSizeMiddleware(
         app,
         keys=keys or Keys(),
@@ -136,6 +140,7 @@ def _guard(app, *, total=100_000, wait_s=0.0, signed_total=200, limits=SMALL, ke
         signed_memory=rs.SignedMemory(signed_total),
         limits=limits,
         times=times,
+        rates=rates,
     )
 
 
@@ -626,22 +631,210 @@ def test_what_counts_as_signed(layer, receiver, signed):
     assert rs.signed_by(app)(_scope(headers=headers)) is signed
 
 
+# --- what a body holds -------------------------------------------------------------------
+
+# A cost in which every kind of part has digits of its own.
+DIGITS = rs.Rates(
+    byte=0,
+    plain_byte=0,
+    body=rs.Parts(object=1, array=10**3, item=10**6),
+    arguments=rs.Parts(10**9, 10**9, 10**9),
+    text=rs.Parts(10**12, 10**12, 10**12),
+)
+
+
+def _parts(content):
+    """(objects, arrays, commas, marks in the arguments of a tool call, marks in another text that is JSON)"""
+    return tuple(content.cost // 10**power % 1000 for power in (0, 3, 6, 9, 12))
+
+
+def _counted(kind, *blocks, rates=DIGITS):
+    content = kind(rates)
+    for block in blocks:
+        content.add(block)
+    return content
+
+
+@pytest.mark.parametrize(
+    ("body", "parts"),
+    [
+        (b"", (0, 0, 0, 0, 0)),
+        (b'{"a":[1,2,{}],"b":[]}', (2, 2, 3, 0, 0)),
+        (b'{"a":"b, c: [d] {e}"}', (1, 0, 0, 0, 0)),  # inside a string they are text
+        (rb'{"a":"say \"[,\" now","b":[]}', (1, 1, 1, 0, 0)),
+        (rb'{"a":"c:\\","b":[1,2]}', (1, 1, 2, 0, 0)),  # the string ends after an escaped backslash
+        (rb'{"a":"\\\",[","b":[]}', (1, 1, 1, 0, 0)),
+        ('{"a":"\u00e9\u2014\U0001f600,","b":[]}'.encode(), (1, 1, 1, 0, 0)),
+    ],
+)
+def test_the_parts_of_a_json_body_are_counted_outside_its_strings(body, parts):
+    assert _parts(_counted(rs.JsonContent, body)) == parts
+
+
+@pytest.mark.parametrize(
+    ("body", "parts"),
+    [
+        (rb'{"arguments":"{\"a\":[1,2]}"}', (1, 0, 0, 3, 0)),
+        (rb'{"arguments" : "{\"a\":\"[1,2] {\\\" ,\"}"}', (1, 0, 0, 1, 0)),  # a file in a tool call is a text
+        (rb'{"arguments":"{\u0022a\u0022:\u005B1\u002c2]}"}', (1, 0, 0, 3, 0)),
+        (rb'{"arguments":"{\"a\\u0022:[\":[[1]]}"}', (1, 0, 0, 3, 0)),
+        (rb'{"content" : " \n\t[1,2]"}', (1, 0, 0, 0, 2)),
+        (rb'{"content":"\u0020\u005b1,2]"}', (1, 0, 0, 0, 2)),
+        (rb'["[1,2]","{}"]', (0, 1, 1, 0, 3)),
+        (rb'{"content":"see [1,2]"}', (1, 0, 0, 0, 0)),
+        (rb'{"content":"caf\u00e9 [1,2]"}', (1, 0, 0, 0, 0)),
+        # Under any other name it may become a part of the request, and counts as one.
+        (rb'{"metadata":"{\"a\":[1,2]}"}', (2, 1, 1, 0, 0)),
+        (rb'{"met\u0061data":"[[1,2]]"}', (1, 2, 1, 0, 0)),
+        (rb'{"content":"a","metadata":"\u005b\u005b]]"}', (1, 2, 1, 0, 0)),
+        (rb'{"metadata":"a text, not JSON: [1]"}', (1, 0, 0, 0, 0)),
+        (b'{"metadata":"' + b" " * 5000 + b'[1,2]"}', (1, 1, 1, 0, 0)),
+    ],
+)
+def test_a_string_that_holds_json_counts(body, parts):
+    assert _parts(_counted(rs.JsonContent, body)) == parts
+
+
+def test_a_file_of_json_in_a_message_costs_no_more_than_any_other_text():
+    row = '{\\"id\\": 12, \\"name\\": \\"%s\\", \\"tags\\": [\\"a\\", \\"b\\"], \\"score\\": 0.5}, '
+    for name in ("some name", "caf\u00e9 \u2014 \U0001f600"):
+        body = f'{{"messages":[{{"role":"user","content":"[{row % name * 2000}0]"}}]}}'.encode()
+        assert _counted(rs.JsonContent, body, rates=rs.RATES).cost <= len(body) * rs.RATES.byte + 10_000
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        rb'{"a\\":"say \"[,\" \\\\","content" : "[1,2,\"x\\\"y\"]", "b":{"metadata":"  {\"a\":[1,{}]}"},"c":["[1]","x[1]"]}',
+        '{"content":"\u00e9[1,\U0001f600]","text":" {\u2014,}","metadata":"\\n[\u00e9,1]"}'.encode(),
+    ],
+)
+def test_the_count_does_not_depend_on_how_the_body_is_cut(body):
+    whole = _parts(_counted(rs.JsonContent, body))
+    assert _parts(_counted(rs.JsonContent, *(body[at : at + 1] for at in range(len(body))))) == whole
+    for cut in range(1, len(body)):
+        assert _parts(_counted(rs.JsonContent, body[:cut], body[cut:])) == whole, body[:cut]
+
+
+_NAMES = ("content", "arguments", "metadata", "x", 'quo"te', "back\\", "x[1,{")
+_TEXTS = ("", "a", "x, y: [1] {2}", 'say "[1,2]"', "c:\\", '\\"', "\u00e9\u2014\U0001f600,", "\n\t,", "not [", "\\u005b")
+
+
+def _random_json(rng, depth, tally, texts=True):
+    """A random value, whose parts are added to ``tally``: (objects, arrays, commas)."""
+    kind = rng.choice(("object", "array", "text", "text", "number") if depth else ("text", "number"))
+    if kind == "number":
+        return rng.choice((0, -1.5, None, True))
+    if kind == "text":
+        return rng.choice(_TEXTS)
+    size = rng.randrange(4)
+    if kind == "array":
+        tally["body"][1] += 1
+        tally["body"][2] += max(0, size - 1)
+        return [_random_json(rng, depth - 1, tally, texts) for _ in range(size)]
+    names = rng.sample(_NAMES, size)
+    tally["body"][0] += 1
+    tally["body"][2] += max(0, size - 1)
+    return {name: _random_member(rng, depth, tally, name, texts) for name in names}
+
+
+def _random_member(rng, depth, tally, name, texts):
+    if not texts or rng.random() < 0.6:
+        return _random_json(rng, depth - 1, tally, texts)
+    own = {"body": [0, 0, 0]}
+    held = {"y": _random_json(rng, 2, own, False)} if rng.random() < 0.5 else [_random_json(rng, 2, own, False)]
+    own["body"][0 if isinstance(held, dict) else 1] += 1
+    kind = {"content": "text", "arguments": "arguments"}.get(name, "body")
+    for index, number in enumerate(own["body"]):
+        tally[kind][index] += number
+    return rng.choice(("", " ", "\n\t \r\n")) + json.dumps(held, ensure_ascii=rng.random() < 0.5)
+
+
+def test_the_count_is_that_of_the_parsed_body():
+    """Random bodies with JSON in their strings, written and cut in different ways."""
+    rng = random.Random(4)
+    for _ in range(400):
+        tally = {"body": [1, 0, 1], "arguments": [0, 0, 0], "text": [0, 0, 0]}
+        value = {"a": _random_json(rng, 4, tally), "b": _random_json(rng, 4, tally)}
+        spaces = rng.choice(((",", ":"), (", ", " : "), (" ,\n", ":\t")))
+        body = json.dumps(value, ensure_ascii=rng.random() < 0.5, separators=spaces).encode()
+        cuts = sorted(rng.randrange(len(body) + 1) for _ in range(rng.randrange(6)))
+        blocks = [body[start:end] for start, end in zip([0, *cuts], [*cuts, len(body)], strict=True)]
+        assert _parts(_counted(rs.JsonContent, *blocks)) == (
+            *tally["body"], sum(tally["arguments"]), sum(tally["text"])
+        ), blocks  # fmt: skip
+
+
+def test_a_body_in_utf_16_or_32_has_its_marks_counted_wherever_they_are():
+    """LiteLLM reads these too. A quote cannot be told from half of another character there."""
+    body = '{"a":"\u0122,\\"[","b":[1,2]}'
+    for name in ("utf-16-le", "utf-16-be", "utf-16", "utf-32", "utf-32-be"):
+        encoded = body.encode(name)
+        for cut in range(0, len(encoded), 5):
+            counted = _parts(_counted(rs.JsonContent, encoded[:cut], encoded[cut:]))
+            assert all(least <= found <= 2 * least for least, found in zip((1, 2, 3), counted, strict=False)), counted
+
+
+def test_json_before_a_zero_byte_counts():
+    """A JSON reader stops at the zero byte, and has made objects of what is in front of it."""
+    assert _parts(_counted(rs.JsonContent, b'[{},{},{"a":"' + b"\0" * 9)) == (3, 1, 2, 0, 0)
+
+
+def test_a_file_that_is_no_json_costs_what_a_text_costs():
+    file = random.Random(5).randbytes(4 * MB)
+    counted = _counted(rs.JsonContent, *(file[at : at + 65536] for at in range(0, len(file), 65536)), rates=rs.RATES)
+    assert counted.cost < len(file) * (rs.RATES.byte + 1)
+
+
+@pytest.mark.parametrize(
+    ("text", "plain"),
+    [("hello", True), ("line\\nline \\\\u", True), ("\u00e9", False), ("\u2014", False), ("\\u2014", False)],
+)
+def test_only_a_text_of_plain_ascii_has_the_lower_rate(text, plain):
+    """One other character, and Python keeps the whole text in two or four bytes for each."""
+    body = f'{{"a":"{text}"}}'.encode()
+    rates = rs.Rates(byte=22, plain_byte=10, body=rs.Parts(0, 0, 0))
+    assert _counted(rs.JsonContent, body, rates=rates).cost == len(body) * (10 if plain else 22)
+
+
+def test_a_form_counts_the_marks_of_the_json_in_its_fields():
+    body = b"model=m&metadata=%5B%5b1,2%2c3%5D%5D&a=%7B%7d&b=[:"
+    assert _parts(_counted(rs.FormContent, body)) == (6, 0, 0, 0, 0)
+    assert _counted(rs.FormContent, body, rates=rs.RATES).cost > len(body) * rs.RATES.byte
+
+
+@pytest.mark.parametrize(
+    ("content_type", "kind"),
+    [
+        (b"application/json", rs.JsonContent),
+        (b"text/plain", rs.JsonContent),  # LiteLLM reads every other type as JSON
+        (None, rs.JsonContent),
+        (b"application/x-www-form-urlencoded", rs.FormContent),
+        (b"multipart/form-data; boundary=x", type(None)),
+        (b"application/x-protobuf", rs.JsonContent),  # LiteLLM reads JSON under this type too
+        (b"Multipart/Form-Data", type(None)),
+        (b"multipart/mixed", rs.JsonContent),
+    ],
+)
+def test_what_a_body_is_read_as(content_type, kind):
+    headers = [] if content_type is None else [(b"content-type", content_type)]
+    assert type(rs.content_of(_scope(headers=headers))) is kind
+
+
 # --- the memory budget -------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("limit", "workers", "expected"),
     [
-        (28 * GB, 1, GB),
-        (50 * GB, 1, 2 * GB),
-        (50 * GB, 2, GB),
-        (50 * GB, 64, 32 * MB),
-        (12 * GB, 1, 279 * MB),
-        (8 * GB, 1, 93 * MB),
+        (64 * GB, 1, 58 * GB),
+        (32 * GB, 1, 26 * GB),
+        (32 * GB, 2, 13 * GB),
+        (32 * GB, 3, 8874 * MB),
         (6 * GB, 1, 0),
         (GB, 1, 0),
-        (None, 1, GB),
-        (None, 4, 256 * MB),
+        (None, 1, 22 * GB),
+        (None, 4, 5632 * MB),
     ],
 )
 def test_the_size_of_the_budget(limit, workers, expected):
@@ -652,22 +845,20 @@ def test_the_size_of_the_budget(limit, workers, expected):
 @pytest.mark.parametrize(
     ("budget", "keyed", "signed", "limits"),
     [
-        (2 * GB, 1792, 256, (512, 64)),
-        (GB, 768, 256, (512, 64)),
-        (700 * MB, 512, 188, (512, 64)),  # the signed requests have what one request with a key leaves
-        (585 * MB, 512, 73, (512, 64)),  # the smallest that has room for the whole limit
-        (584 * MB, 511, 73, (511, 64)),
-        (512 * MB, 448, 64, (448, 64)),
-        (279 * MB, 245, 34, (245, 34)),
-        (93 * MB, 82, 11, (82, 11)),
-        (0, 1, 1, (1, 1)),  # as much as passes without asking
+        (58 * GB, 53760, 5632, (512, 64)),
+        (26 * GB, 20992, 5632, (512, 64)),
+        (15 * GB, 11264, 4096, (512, 64)),  # the signed requests have what one request with a key leaves
+        (12873 * MB, 11264, 1609, (512, 64)),  # the smallest that has room for the whole limit
+        (12872 * MB, 11263, 1609, (511, 64)),
+        (6 * GB, 5376, 768, (244, 34)),
+        (0, 22, 22, (1, 1)),  # as much as passes without asking
     ],
 )
 def test_the_budget_is_shared_out_within_its_size(budget, keyed, signed, limits):
     memory = rs.shared_out(budget)
     assert (memory.keyed, memory.signed) == (keyed * MB, signed * MB)
     assert memory.limits == rs.Limits(request=limits[0] * MB, signed=limits[1] * MB)
-    assert memory.keyed + memory.signed <= max(budget, 2 * MB)
+    assert memory.keyed + memory.signed <= max(budget, 44 * MB)
 
 
 @pytest.mark.parametrize(("value", "expected"), [(None, 1), ("1", 1), ("4", 4), ("0", 1), ("-3", 1), ("many", 1)])
@@ -1027,6 +1218,20 @@ async def test_a_request_waits_no_longer_in_steps_than_at_once():
     assert asyncio.get_running_loop().time() - began < 0.3
 
 
+async def test_a_body_that_holds_memory_need_not_be_alone_to_grow_over_the_half():
+    """The others may be waiting to grow themselves: nobody would go on before the time is up."""
+    budget = rs.MemoryBudget(100, wait_s=5)
+    first, second = budget.share("a"), budget.share("b")
+    assert await budget.grow(first, 20) and await budget.grow(second, 20)
+    async with asyncio.timeout(1):
+        assert await budget.grow(first, 70)
+        waiting = asyncio.create_task(budget.grow(second, 60))
+        await _settle()
+        assert not waiting.done()
+        budget.release(first)
+        assert await waiting
+
+
 def test_a_key_that_holds_nothing_leaves_nothing_behind():
     guard = _guard(Reader())
     for number in range(50):
@@ -1107,6 +1312,341 @@ def test_a_compressed_body_without_a_length_is_reserved_the_same():
 def test_a_signed_compressed_body_reserves_within_its_own_limit():
     packed = b"\x1f\x8b" + bytes(4 * MB) + (400 * MB).to_bytes(4, "little")
     assert _held_by_a_compressed_body(packed, headers=[GZIP, SIGNED], key=()) == [64 * MB]
+
+
+# --- what a body holds decides what is reserved ----------------------------------------------
+
+# Two bytes of memory for a byte of text, one when all of it is plain; ten for an object, an array and a comma.
+RATES = rs.Rates(2, 1, packed_byte=4, body=rs.Parts(10, 10, 10), arguments=rs.Parts(1, 1, 1), text=rs.Parts(0, 0, 0))
+TOO_MANY = "holds more separate values"
+
+
+class Watching(Reader):
+    """An application that notes what is reserved after each piece it was given, and at its end."""
+
+    def __init__(self):
+        super().__init__()
+        self.guard = None
+        self.held = []
+
+    async def __call__(self, scope, receive, send):
+        async def watched():
+            message = await receive()
+            self.held.append(self.guard.budget.held + self.guard.signed_memory.held)
+            return message
+
+        await super().__call__(scope, watched, send)
+
+
+def _counting(app, *, unpacks=False, **options):
+    """The two layers of this module as they are placed, with LiteLLM's decompression between them or without."""
+    from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
+
+    counting = rs.RequestContentMiddleware(app)
+    guard = _guard(RequestBodyDecompressionMiddleware(counting) if unpacks else counting, **{"rates": RATES, **options})
+    if isinstance(app, Watching):
+        app.guard = guard
+    return guard
+
+
+def _send(app, *chunks, headers=(_key("a"),), declared=True, **options):
+    guard = _counting(app, **options)
+    length = [_length(sum(map(len, chunks)))] if declared else []
+    sent, left = asyncio.run(_call(guard, _scope(headers=[JSON, *length, *headers]), _body(*chunks)))
+    assert guard.budget.held == guard.signed_memory.held == 0
+    return sent, left
+
+
+def test_a_text_holds_no_more_than_its_size_and_less_when_it_is_plain():
+    plain, other = Watching(), Watching()
+    assert _status(_send(plain, b'"' + b"a" * 40, b"b" * 58 + b'"')[0]) == 200
+    assert _status(_send(other, b'"' + b"a" * 40, "\u00e9".encode() * 29 + b'"')[0]) == 200
+    assert (plain.held, other.held) == ([200, 100], [200, 200])
+
+
+@pytest.mark.parametrize("cut", [1, 7, 30, 1000])
+def test_a_body_with_many_values_holds_what_they_take(cut):
+    body = b"[" + b",".join([b'{"a":1}'] * 9) + b"]" + b" " * 20
+    app = Watching()
+    assert _status(_send(app, *(body[at : at + cut] for at in range(0, len(body), cut)))[0]) == 200
+    assert app.body == body
+    assert app.held[-1] == len(body) + 10 * (1 + 9 + 8)
+    assert app.held == sorted(app.held[:-1]) + app.held[-1:]
+
+
+def test_the_last_piece_is_passed_on_when_all_of_the_body_was_counted():
+    """What was counted so far is reserved with what the rest may be: any text."""
+    app = Watching()
+    _send(app, b"[[[", b"[[[" + b" " * 94)
+    assert app.held[0] == 200
+    assert app.held[1] == 100 + 60
+
+
+def test_a_body_without_a_length_is_counted_from_its_first_byte():
+    app = Watching()
+    _send(app, b"[[[[", b"[" * 26, b" " * 10, declared=False)
+    assert app.held == [0, 2 * 40, 40 + 30 * 10]
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_body_that_takes_more_than_there_is_room_for_is_refused_as_busy(declared):
+    async def run():
+        guard = _counting(app := Reader(), total=700, wait_s=0.0)
+        other = guard.budget.share("other")
+        assert await guard.budget.grow(other, 400)
+        length = [_length(52)] if declared else []
+        messages = _body(b"[" * 26, b" " * 26)
+        sent, _ = await _call(guard, _scope(headers=[JSON, _key("a"), *length]), messages)
+        assert guard.budget.held == 400
+        return app, sent
+
+    app, sent = asyncio.run(run())
+    status, headers, _ = _answer(sent)
+    assert (status, _error(sent)["code"], headers[b"retry-after"]) == (503, "gateway_busy", b"5")
+    assert app.body == b"[" * 26  # the piece that ends the body does not reach the application
+
+
+async def test_a_body_that_takes_more_waits_for_room():
+    guard = _counting(app := Reader(), total=700, wait_s=30)
+    other = guard.budget.share("other")
+    assert await guard.budget.grow(other, 400)
+    scope = _scope(headers=[JSON, _key("a"), _length(52)])
+    waiting = asyncio.create_task(_call(guard, scope, _body(b"[" * 26 + b" " * 26)))
+    await asyncio.sleep(0.05)
+    assert app.received == [] and not waiting.done()
+    guard.budget.release(other)
+    sent, _ = await asyncio.wait_for(waiting, 5)
+    assert _status(sent) == 200
+
+
+@pytest.fixture
+def small_blocks(monkeypatch):
+    monkeypatch.setattr(rs, "_BLOCK_BYTES", 8)
+
+
+def test_a_body_that_never_fits_is_refused_at_once_with_the_reason(small_blocks):
+    app, messages = Reader(), _body(b"[" * 40, b"[" * 40, b" " * 20)
+    guard = _counting(app, total=700, wait_s=30)
+    sent, left = asyncio.run(_call(guard, _scope(headers=[JSON, _key("a"), _length(100)]), messages))
+    assert (_status(sent), _error(sent)["code"], _error(sent)["type"]) == (
+        413, "request_too_large", "invalid_request_error"
+    )  # fmt: skip
+    assert TOO_MANY in _error(sent)["message"]
+    assert left == messages[2:]
+    assert rs.refusal_counts()[("too_many_values", "to_64_mb")] >= 1
+
+
+@pytest.mark.parametrize(("limit", "status"), [(10, 413), (60, 413), (150, 200)])
+def test_one_request_takes_half_at_most_or_what_a_text_of_the_whole_limit_takes(limit, status):
+    body, limits = b"[" * 25, rs.Limits(free=5, request=max(limit, 30), signed=100, step=20)
+    guard = _counting(Reader(), total=500, limits=limits)  # the body takes 25 + 250
+    sent, _ = asyncio.run(_call(guard, _scope(headers=[JSON, _key("a"), _length(25)]), _body(body)))
+    assert _status(sent) == status
+
+
+@pytest.mark.parametrize(("total", "status", "code"), [(160, 200, None), (150, 503, "gateway_busy"), (120, 413, None)])
+def test_a_signed_body_is_counted_in_its_own_part(total, status, code):
+    async def run():
+        guard = _counting(Reader(), signed_total=total)
+        other = guard.signed_memory.share("other")
+        assert await guard.signed_memory.grow(other, 10)
+        sent, _ = await _call(guard, _scope(headers=[JSON, SIGNED]), _body(b"[" * 12, b" " * 12))
+        assert guard.signed_memory.held == 10
+        return sent
+
+    sent = asyncio.run(run())
+    assert _status(sent) == status
+    if code:
+        assert _error(sent)["code"] == code
+
+
+@pytest.mark.parametrize("small", [True, False])
+def test_a_compressed_body_is_counted_when_it_is_unpacked(small):
+    body = json.dumps([[number] for number in range(50 if small else 40_000)], separators=(",", ":")).encode()
+    app, limits = Watching(), rs.Limits(free=10, request=MB, signed=100, step=20)
+    options = {"unpacks": True, "limits": limits, "total": 10**9, "headers": (_key("a"), GZIP)}
+    packed = gzip.compress(body)
+    assert _status(_send(app, packed, **options)[0]) == 200
+    assert app.body == body
+    assert app.held[-1] == len(body) + 10 * (body.count(b"[") + body.count(b",")) + 4 * len(packed)  # kept beside it
+    refused, _ = _send(Reader(), packed, **{**options, "total": len(body) * 2})
+    assert (_status(refused), TOO_MANY in _error(refused)["message"]) == (413, True)
+
+
+def test_a_body_of_another_format_holds_its_size():
+    app = Watching()
+    form = [(b"content-type", b"multipart/form-data; boundary=x")]
+    guard = _counting(app)
+    asyncio.run(_call(guard, _scope(headers=[*form, _key("a"), _length(50)]), _body(b"[" * 50)))
+    assert app.held == [100]
+
+
+def test_a_small_body_is_passed_as_it_is_and_not_counted(monkeypatch):
+    monkeypatch.setattr(rs.JsonContent, "add", lambda *_: pytest.fail("counted"))
+    app, messages = Reader(), _body(b"[[", b"[[[]")
+    given = list(messages)
+    asyncio.run(_call(_counting(app, total=0), _scope(headers=[JSON]), messages))
+    assert all(a is b for a, b in zip(app.received, given, strict=True))
+
+
+def test_other_connections_pass_the_counting_layer():
+    calls = []
+
+    async def app(*args):
+        calls.append(args)
+
+    receive, send = object(), object()
+    for scope in ({"type": "websocket"}, _scope()):
+        asyncio.run(rs.RequestContentMiddleware(app)(scope, receive, send))
+        assert calls.pop() == (scope, receive, send)
+
+
+async def test_the_event_loop_goes_on_while_a_large_piece_is_counted():
+    body = b"[" + b"1," * (4 * MB) + b"1]"
+    limits = rs.Limits(free=10, request=64 * MB, signed=100, step=20)
+    guard = _counting(Reader(), total=10**12, limits=limits)
+    turns = 0
+
+    async def others():
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    beside = asyncio.create_task(others())
+    assert _status((await _call(guard, _scope(headers=[JSON, _key("a"), _length(len(body))]), _body(body)))[0]) == 200
+    beside.cancel()
+    assert turns >= len(body) // (128 * 1024)
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_reading_on_after_a_refused_count_is_refused_too(small_blocks, answers):
+    async def app(scope, receive, send):
+        for _ in range(3):
+            with pytest.raises(HTTPException) as refused:
+                await receive()
+            assert refused.value.status_code == 413
+        if answers:
+            await send({"type": "http.response.start", "status": 400, "headers": []})
+            await send({"type": "http.response.body", "body": b"mine", "more_body": False})
+        else:
+            raise refused.value
+
+    guard = _counting(app, total=300)
+    sent, _ = asyncio.run(_call(guard, _scope(headers=[JSON, _key("a"), _length(50)]), _body(b"[" * 50, b"", b"")))
+    assert (_status(sent), TOO_MANY in _error(sent)["message"]) == (413, True)
+
+
+# --- a layer that makes another body of the one it was sent -----------------------------------
+
+
+def _replacing(body, told):
+    """Client encryption, as far as this module sees it: what it opened is counted before anything reads it."""
+
+    async def app(scope, receive, send):
+        await Reader()(scope, receive, _unsent)
+        told.append((await rs.room_for(body), app.guard.budget.held))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def _unsent(_message):
+        return None
+
+    return app
+
+
+def _replaced(body, *, total, sent=b"a" * 60, other=0):
+    told = []
+
+    async def run():
+        app = _replacing(body, told)
+        app.guard = guard = _counting(app, total=total)
+        assert await guard.budget.grow(guard.budget.share("other"), other)
+        encrypted = (b"content-type", b"application/kubetee-e2ee+json")
+        answer, _ = await _call(guard, _scope(headers=[encrypted, _key("a"), _length(len(sent))]), _body(sent))
+        assert _status(answer) == 200  # the answer is that layer's
+        assert guard.budget.held == other
+
+    asyncio.run(run())
+    return told[0]
+
+
+def test_a_body_that_was_opened_is_counted_in_place_of_the_encrypted_one():
+    assert _replaced(b"a" * 40, total=1000) == (None, 40)
+    assert _replaced(b"[" * 40, total=1000) == (None, 440)
+    refusal, _ = _replaced(b"[" * 40, total=600, other=300)
+    assert (refusal.status, refusal.code) == (503, "gateway_busy")
+    refusal, _ = _replaced(b"[" * 40, total=400)
+    assert (refusal.status, refusal.code, TOO_MANY in refusal.message) == (413, "request_too_large", True)
+
+
+def test_an_encrypted_body_holds_what_any_text_may_take_until_it_is_opened():
+    """It is plain itself, and says nothing about the text in it."""
+    app = Watching()
+    encrypted = (b"content-type", b"application/kubetee-e2ee+json")
+    guard = _counting(app)
+    asyncio.run(_call(guard, _scope(headers=[encrypted, _key("a"), _length(50)]), _body(b"a" * 50)))
+    assert app.held == [100]
+
+
+async def test_without_a_reservation_there_is_nothing_to_count():
+    assert await rs.room_for(b"[" * 100) is None  # a request that did not pass this module
+    told = []
+    app = _replacing(b"[" * 100, told)
+    app.guard = _counting(app, total=0)
+    await _call(app.guard, _scope(headers=[JSON]), _body(b"small"))
+    assert told == [(None, 0)]
+
+
+async def test_work_that_outlives_its_request_holds_nothing_of_it():
+    """A task keeps the context it was started in, and with it what this module knows of the request."""
+    gone, told, left = asyncio.Event(), [], []
+
+    async def later():
+        await gone.wait()
+        told.append((await rs.room_for(b"[" * 100), guard.budget.held))
+
+    async def app(scope, receive, send):
+        await Reader()(scope, receive, send)
+        left.append(asyncio.create_task(later()))
+
+    guard = _counting(app)
+    await _call(guard, _scope(headers=[JSON, _key("a"), _length(50)]), _body(b"[" * 50))
+    gone.set()
+    await asyncio.wait_for(left[0], 5)
+    assert told == [(None, 0)]
+
+
+# --- what an ended request leaves behind ------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["keyed", "signed"])
+async def test_what_ended_requests_leave_is_collected_before_its_room_is_given_out(kind):
+    """The strings of a request may be in reference cycles, which only a collection ends."""
+    collected = []
+    collect = lambda: collected.append(memory.held)  # noqa: E731
+    memory = rs.MemoryBudget(100, wait_s=0, collect=collect) if kind == "keyed" else rs.SignedMemory(100, collect)
+    for _ in range(2):
+        share = memory.share("a")
+        assert await memory.grow(share, 40)
+        memory.release(share)
+    assert not collected  # 80 bytes may still be taken, and 20 are free
+    assert await memory.grow(first := memory.share("a"), 20)
+    assert not collected
+    assert await memory.grow(memory.share("b"), 10)
+    assert collected == [30]  # what this request was given counts
+    memory.release(first)
+    assert await memory.grow(memory.share("c"), 50)
+    assert collected == [30]
+
+
+async def test_a_body_that_shrinks_when_it_has_arrived_leaves_nothing():
+    budget = rs.MemoryBudget(100, wait_s=0, collect=lambda: pytest.fail("collected"))
+    for _ in range(10):
+        share = budget.share("a")
+        assert await budget.grow(share, 50)
+        budget.shrink(share, 1)
+        budget.release(share)
 
 
 # --- what the application makes of a refused read -------------------------------------------
@@ -1231,7 +1771,7 @@ _REFUSED = {
     "no key": {"headers": [_length(11)]},
     "too large": {"headers": [_length(1001)]},
     "store down": {"headers": [_length(11)], "keys": Keys(rs.KEY_CHECK_UNAVAILABLE)},
-    "busy": {"headers": [_length(11), _key("a")], "total": 0},
+    "busy": {"headers": [_length(11), SIGNED], "signed_total": 10},
     "too slow": {"headers": [_length(11), _key("a")], "times": rs.Times(0.0, 0.0, 0.0)},
 }
 
@@ -1544,6 +2084,7 @@ def _decompression(app):
     return next(layer for layer in rs.built_layers(app) if type(layer).__name__ == "RequestBodyDecompressionMiddleware")
 
 
+_UNPACKING = "RequestBodyDecompressionMiddleware"
 _INSTALLS = {
     "size": rs.install,
     "text": kubetee_error_text.install,
@@ -1592,7 +2133,7 @@ def test_litellms_limits_on_unpacked_bodies_are_set_to_this_modules(monkeypatch)
     for _ in range(2):  # the server and the start check each build a stack
         layer = _decompression(app)
         assert layer.max_decompressed_body_size_mb == rs.MAX_REQUEST_MB
-        assert layer.max_decoded_bodies_in_flight_mb == 2048  # the whole budget: only this module says "busy"
+        assert layer.max_decoded_bodies_in_flight_mb == 4505  # all that may fit the budget: only this module says "busy"
 
 
 def test_with_little_memory_the_limit_of_a_request_is_what_the_memory_allows(monkeypatch):
@@ -1600,14 +2141,14 @@ def test_with_little_memory_the_limit_of_a_request_is_what_the_memory_allows(mon
     app = _app()
     rs.install(app)
     layer = _decompression(app)
-    assert (layer.max_decompressed_body_size_mb, layer.max_decoded_bodies_in_flight_mb) == (245, 279)
+    assert (layer.max_decompressed_body_size_mb, layer.max_decoded_bodies_in_flight_mb) == (244, 614)
     guard = _guard_of(app)
     guard.keys = Keys()
     guard.app = Reader()
-    for size, status in ((245 * MB, 200), (245 * MB + 1, 413)):
+    for size, status in ((244 * MB, 200), (244 * MB + 1, 413)):
         sent, _ = asyncio.run(_call(guard, _scope(headers=[_key("a"), _length(size)]), _body(b"x")))
         assert _status(sent) == status
-    assert "The limit for this request is 245 MB." in _error(sent)["message"]
+    assert "The limit for this request is 244 MB." in _error(sent)["message"]
 
 
 def test_the_operators_own_limit_on_unpacked_bodies_stays():
@@ -1650,16 +2191,21 @@ def test_the_number_of_workers_is_read_when_the_server_builds_the_stack(monkeypa
     rs.install(app)
     monkeypatch.setenv("NUM_WORKERS", "2")
     guard = _guard_of(app)
-    assert guard.budget.total + guard.signed_memory.total == GB
+    assert guard.budget.total + guard.signed_memory.total == 22 * GB
 
 
 @pytest.mark.parametrize(
     ("limit", "expected"),
     [
         (
-            50 * GB,
-            "request bodies: 1792 MB at a time and 512 MB each with a key, 256 MB and 64 MB signed without one "
-            "(memory limit of the container: 51200 MB)",
+            64 * GB,
+            "request bodies: 2443 MB at a time and 512 MB each with a key, 256 MB and 64 MB signed without one "
+            "(memory limit of the container: 65536 MB)",
+        ),
+        (
+            32 * GB,
+            "request bodies: 954 MB at a time and 512 MB each with a key, 256 MB and 64 MB signed without one "
+            "(memory limit of the container: 32768 MB)",
         ),
         (
             None,
@@ -1668,7 +2214,7 @@ def test_the_number_of_workers_is_read_when_the_server_builds_the_stack(monkeypa
         ),
         (
             12 * GB,
-            "request bodies: 245 MB at a time and 245 MB each with a key, 34 MB and 34 MB signed without one "
+            "request bodies: 244 MB at a time and 244 MB each with a key, 34 MB and 34 MB signed without one "
             "(memory limit of the container: 12288 MB). The memory does not allow the full 512 MB for one request",
         ),
     ],
@@ -1707,6 +2253,39 @@ def test_the_start_check_refuses_two_of_them():
     build = app.build_middleware_stack
     app.build_middleware_stack = lambda: _guard(build())
     with pytest.raises(RuntimeError, match="not installed"):
+        rs.assert_installed(app)
+
+
+def test_a_body_is_counted_right_inside_litellms_decompression():
+    app = _app()
+    for name in ("size", "back", "front", "size"):
+        _INSTALLS[name](app)
+    for _ in range(2):
+        order = _order(app)
+        assert order[order.index("RequestBodyDecompressionMiddleware") + 1] == "RequestContentMiddleware"
+        assert order.count("RequestContentMiddleware") == 1
+
+
+@pytest.mark.parametrize("change", ["missing", "further in", "twice"])
+def test_the_start_check_refuses_an_application_that_does_not_count_its_bodies(change):
+    app = _app()
+    rs.install(app)
+    build = app.build_middleware_stack
+
+    def changed():
+        stack = build()
+        unpacking = next(layer for layer in rs._layers(stack) if type(layer).__name__ == _UNPACKING)
+        counting = unpacking.app
+        if change == "missing":
+            unpacking.app = counting.app
+        elif change == "further in":
+            unpacking.app = Other(counting)
+        else:
+            counting.app = rs.RequestContentMiddleware(counting.app)
+        return stack
+
+    app.build_middleware_stack = changed
+    with pytest.raises(RuntimeError, match="count"):
         rs.assert_installed(app)
 
 
@@ -1986,6 +2565,8 @@ def test_real_proxy_order(report):
         "ClientE2EEMiddleware",
     ):
         assert name in inside, layers
+    assert layers[layers.index("RequestBodyDecompressionMiddleware") + 1] == "RequestContentMiddleware"
+    assert layers.index("GammaHotkeyMiddleware") < layers.index("RequestContentMiddleware")
 
 
 @pytest.mark.parametrize(

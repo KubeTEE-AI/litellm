@@ -120,6 +120,7 @@ from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import kubetee_error_text
+import kubetee_request_size
 
 VERSION: Final = "kubetee-e2ee/1"
 SUITE: Final = "hpke-base-x25519-hkdf-sha256-aes-256-gcm"
@@ -261,7 +262,11 @@ REFUSALS: Final[Mapping[str, tuple[int, str]]] = {
         "Encrypted requests are accepted on POST /v1/chat/completions, /v1/responses, /v1/messages, /v1/embeddings, "
         "/v1/decisions, /v1/systemone and /v1/images/generations only.",
     ),
-    CODE_TOO_LARGE: (413, "The encrypted request is larger than this gateway accepts."),
+    CODE_TOO_LARGE: (
+        413,
+        "The encrypted request is larger than this gateway accepts, or holds more separate values "
+        "(messages, objects, list entries) than it has memory for in one request.",
+    ),
     CODE_STALE: (400, "The request time is outside the accepted window; see server_time."),
     CODE_KEY_UNKNOWN: (
         409,
@@ -272,7 +277,7 @@ REFUSALS: Final[Mapping[str, tuple[int, str]]] = {
     CODE_REPLAY: (400, "This encrypted request was already received."),
     CODE_BUSY: (
         503,
-        "This gateway instance is opening as many large encrypted requests as it holds at a time. "
+        "This gateway instance is handling as many large encrypted requests as it holds at a time. "
         "Send the request again.",
     ),
 }
@@ -1039,6 +1044,11 @@ class ClientE2EEMiddleware:
             chunks, size = await self._read(headers, receive)
             key = self.key()
             opened = await self._open(chunks, size, key, method, path)
+            # What the content takes in memory shows only now. This comes before the request is
+            # recorded, so that one without room can be sent again, and before anything parses it.
+            no_room = await kubetee_request_size.room_for(opened.plaintext)
+            if no_room is not None:
+                raise E2EEError(CODE_BUSY if no_room.status == 503 else CODE_TOO_LARGE)
             # The clock is read again here, after the opening, and this one reading decides both
             # what follows: whether the request is still inside its window, and what the record
             # holds. ``open_request`` already refused a request that was outside the window when

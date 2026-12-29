@@ -41,10 +41,12 @@ from fastapi.responses import JSONResponse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import client_e2ee_support as s  # noqa: E402
+import kubetee_request_size as request_size  # noqa: E402
 
 gateway = s.gateway
 OVERLAY = s.OVERLAY
 NOW = 1_766_620_800.0
+# What must not be readable anywhere is looked for with its space: a random key id or ciphertext may hold the digits.
 MESSAGES = [{"role": "user", "content": "the secret plan is 4711"}]
 CHAT = {"model": "m1", "messages": MESSAGES}
 
@@ -449,7 +451,7 @@ def test_what_leaves_the_gateway_holds_no_plaintext_and_is_padded():
         document, content_key = world.seal(payload, 0)
         raw = run(s.call_asgi(pod.app, headers=s.e2ee_headers(**{"x-kubetee-proof": "1"}), body=document))
         wire = raw.body + b"".join(k + v for k, v in raw.headers)
-        for secret in (b"4711", b"secret plan", b"echo", b"request-bound", content_key, content_key.hex().encode()):
+        for secret in (b" 4711", b"secret plan", b"echo: ", b"request-bound", content_key, content_key.hex().encode()):
             assert secret not in wire and secret not in document
         if payload.get("stream"):
             events = [json.loads(block[6:]) for block in raw.body.split(b"\n\n") if block]
@@ -683,7 +685,7 @@ def test_an_altered_request_is_refused_and_never_reaches_the_application(name):
     response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=_altered(document, ALTERATIONS[name])))
     assert response.status == 400 and refusal_code(response) == gateway.CODE_DECRYPT
     assert world.pods[0].seen == []
-    assert b"4711" not in response.body
+    assert b" 4711" not in response.body
 
 
 def test_a_request_for_another_path_or_method_does_not_decrypt():
@@ -742,6 +744,62 @@ def test_a_replay_whose_window_ends_while_it_is_opened_is_refused(monkeypatch):
     world.clock.now = NOW + gateway.MAX_SKEW_S
     assert refusal_code(run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=fresh))) == gateway.CODE_STALE
     assert len(pod.seen) == 1
+
+
+def _behind_the_request_size(pod: s.Pod, total: int) -> Any:
+    """The pod with what counts a request outside its encryption, as on the gateway: bytes of memory in all."""
+
+    async def key(_scope):
+        return "a key"
+
+    return request_size.RequestSizeMiddleware(
+        request_size.RequestContentMiddleware(pod.app),
+        budget=request_size.MemoryBudget(total, wait_s=0.0),
+        signed_memory=request_size.SignedMemory(0),
+        limits=request_size.Limits(free=100, request=10**6, signed=100, step=100),
+        keys=key,
+        signed=lambda _scope: False,
+        rates=request_size.Rates(byte=2, plain_byte=1, body=request_size.Parts(100, 100, 100)),
+    )
+
+
+def _call_behind(app: Any, document: bytes) -> s.RawResponse:
+    headers = {**s.e2ee_headers(), "content-length": str(len(document))}
+    return run(s.call_asgi(app, headers=headers, body=document))
+
+
+def test_what_an_encrypted_request_holds_is_counted_when_it_is_opened():
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    messages = [{"role": "user", "content": "the secret plan is 4711"}] * 40
+    document, content_key = world.seal({**CHAT, "messages": messages}, 0)
+    app = _behind_the_request_size(pod, 10_000)
+    refused = _call_behind(app, document)
+    assert refused.status == 413 and refusal_code(refused) == gateway.CODE_TOO_LARGE
+    assert pod.seen == [] and app.budget.held == 0
+    # It was refused before it was recorded: the same document is answered where there is room for it.
+    answered = _call_behind(_behind_the_request_size(pod, 40_000), document)
+    assert s.open_json_response(answered.body, content_key)[0]["status"] == 200
+    assert len(pod.seen) == 1
+
+
+def test_an_opened_request_without_room_may_be_sent_again():
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    document, content_key = world.seal({**CHAT, "messages": MESSAGES * 40}, 0)
+    app = _behind_the_request_size(pod, 40_000)
+    other = app.budget.share("another key")
+    assert run(app.budget.grow(other, 30_000))
+    refused = _call_behind(app, document)
+    assert refusal_code(refused) == gateway.CODE_BUSY and refused.header("retry-after") == "1"
+    app.budget.release(other)
+    answered = _call_behind(app, document)
+    assert s.open_json_response(answered.body, content_key)[0]["status"] == 200
+    assert len(pod.seen) == 1 and app.budget.held == 0
+
+
+def test_the_document_type_is_the_one_the_request_size_knows():
+    assert gateway.CONTENT_TYPE == request_size._ENCRYPTED_TYPE
 
 
 def test_a_document_is_accepted_once_whatever_its_outcome():
@@ -2013,7 +2071,7 @@ def test_an_opened_request_does_not_show_its_content_or_its_keys():
     opened = gateway.open_request(document, world.pods[0].key, method="POST", path=s.PATH, now=NOW)
     for shown in (repr(opened), str(opened), f"{opened}", f"{opened!r}", "%s" % (opened,)):
         assert shown == f"OpenedRequest(expires={opened.expires})"
-        for secret in ("4711", "secret", content_key.hex(), repr(content_key), opened.request_id.hex(), repr(opened.request_id)):
+        for secret in (" 4711", "secret", content_key.hex(), repr(content_key), opened.request_id.hex(), repr(opened.request_id)):
             assert secret not in shown
     assert opened.plaintext == json.dumps(CHAT).encode() and opened.content_key == content_key
 
@@ -2099,7 +2157,7 @@ def test_a_responses_request_that_does_not_plainly_say_store_false_is_refused(bo
     assert raw.header("x-kubetee-e2ee") == s.VERSION and raw.header("x-kubetee-e2ee-error") is None
     # The error form of the route, with fixed text, and only the client can read it.
     assert json.loads(answer) == {"error": gateway.STORE_ERROR} and b"store" not in raw.body
-    assert world.pods[0].seen == [] and gateway.CODE_STORE in caplog.text and "4711" not in caplog.text
+    assert world.pods[0].seen == [] and gateway.CODE_STORE in caplog.text and " 4711" not in caplog.text
 
 
 def test_a_responses_request_that_is_not_kept_reaches_the_application_as_it_was_written():
@@ -2417,7 +2475,7 @@ def test_logs_hold_no_plaintext_no_key_and_no_nonce(caplog):
     private = world.pods[0].key.private.private_bytes(
         serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
     )
-    for secret in ("4711", "secret plan", content_key.hex(), s.b64u(content_key), nonce, private.hex(), s.b64u(private)):
+    for secret in (" 4711", "secret plan", content_key.hex(), s.b64u(content_key), nonce, private.hex(), s.b64u(private)):
         assert secret not in text
 
 
