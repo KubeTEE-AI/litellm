@@ -73,18 +73,30 @@ error text is cleaned before it is encrypted. The outer error text middleware
 passes this module's answers as they are: this module marks them, per request,
 on an object that middleware put on the scope.
 
-A request document is at most 16 MiB and is opened before authentication (the
-API key travels beside it, and anyone can encrypt to a public key). What a
-document can cost is bounded before any of it is parsed: its size, the number
-of its strings and the size of everything in it but the ciphertext, each found
-in one pass over the bytes. The JSON parser reads at most 16 KiB, never the
-ciphertext, and the ciphertext is decoded in pieces. From 256 KiB a document
-is opened in a worker thread, one at a time, and a few more may wait; past
-that the layer answers ``503 kubetee_e2ee_busy``. The thread does not run
-beside the event loop (one interpreter lock): it gives the loop the lock
-between its steps, and no step is longer than a few milliseconds. A document
-that is refused is released before its refusal is answered: a refusal travels
-as its code, never as an exception whose traceback holds the document.
+A request document may be as large as any other request (``kubetee_request_size``):
+512 MB with a usable key, 64 MB signed with a hotkey and without one, 1 MB
+without either. That layer, outside this one, asks for the key and for memory
+before it reads more than 1 MB, so a larger document that gets here has both,
+and the start check refuses an application where that layer is not outside. The
+memory of the opening counts in its reservation: 22 bytes for each byte of the
+document, of which the opening takes at most 2.8. Once it is open the
+reservation is that of a plain request with the same content (``room_for``),
+before LiteLLM parses it. The content is three quarters of the document.
+
+A document of up to 1 MB is opened before authentication (the API key travels
+beside it, and anyone can encrypt to a public key). What a document can cost
+is bounded before any of it is parsed: its size, the number of its strings and
+the size of everything in it but the ciphertext, each found in one pass over
+the bytes. The JSON parser reads at most 16 KiB, never the ciphertext, and the
+ciphertext is decoded in pieces. From 256 KiB a document is opened in a worker
+thread, one at a time. Those of up to 1 MB that are in the thread or wait for
+it are 16 MiB together at most; past that the layer answers ``503
+kubetee_e2ee_busy``. Larger ones wait on the memory reserved for them. The
+thread does not run beside the event loop (one interpreter lock): it gives the
+loop the lock between its steps, and no step is longer than a few milliseconds,
+but for the one copy that takes the padding off (some 20 for the largest). A
+document that is refused is released before its refusal is answered: a refusal
+travels as its code, never as an exception whose traceback holds the document.
 
 Nothing here logs a request, a response, a key or a nonce; a refusal logs its
 code only, and a worker thread that could not be started the class of the error.
@@ -112,6 +124,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+import anyio
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -186,10 +199,10 @@ SEALED_COPIES: Final = frozenset({b"x-litellm-model-group", b"x-litellm-model-id
 # Framing of the plaintext answer: replaced by the framing of the encrypted one.
 _FRAMING_HEADERS: Final = frozenset({b"content-length", b"content-encoding", b"transfer-encoding", b"connection"})
 
-# The largest request document. A request is kilobytes of text, or a few megabytes with images in
-# it; 16 MiB of document carries about 12 MiB of JSON. The limit is checked before anything is
-# parsed: a document is opened before authentication, and anyone can encrypt to a public key.
-MAX_ENVELOPE: Final = 16 * 1024 * 1024
+# The largest request document: that of any request with a usable key. Its content is three quarters of
+# it. The general size layer, outside this one, holds a request to its limit first (a smaller one without
+# a key) and has reserved memory for it; this is the bound of this layer's own reading.
+MAX_ENVELOPE: Final = kubetee_request_size.MAX_REQUEST_MB * kubetee_request_size.MB
 # Everything in a document but the characters of its ciphertext: the largest valid one without
 # white space is about 3 KiB (sixteen recipients). This is what the JSON parser is given.
 MAX_OUTSIDE: Final = 16 * 1024
@@ -201,12 +214,16 @@ MAX_OUTSIDE: Final = 16 * 1024
 # whatever else occupies the default executor.
 OFF_LOOP_FROM: Final = 256 * 1024
 # One large document is opened at a time: a second thread would only take the lock from the first
-# and from the event loop. This many more may wait with their bodies in memory; the next one is
-# refused (``kubetee_e2ee_busy``), so at most nine documents of 16 MiB are being opened or wait
-# for it. The count is of those only: a body that is still arriving is not in it, and a document
-# that was refused is released before its refusal is answered (see ``_accept``).
+# and from the event loop.
 OFF_LOOP_OPENERS: Final = 1
-OFF_LOOP_WAITING: Final = 8
+# A document of up to this size may have been read without a key check, and no memory is reserved for it.
+UNRESERVED_UP_TO: Final = kubetee_request_size.FREE_MB * kubetee_request_size.MB
+# What those in the worker thread and those that wait for it may be together, in bytes; the next one is
+# refused (``kubetee_e2ee_busy``). At some 3 ms for each MiB they are opened in about 50 ms, which is what
+# callers with neither a key nor a signature can put before another document. The count is of those only:
+# a body that is still arriving is not in it, a document that was refused is released before its refusal is
+# answered (see ``_accept``), and a larger document is bounded by the memory reserved for it.
+UNRESERVED_TOTAL: Final = 16 * 1024 * 1024
 # A server hands over a body as it arrives, and a sender decides how: one byte at a time is one
 # message of one byte each. Pieces smaller than this are put together as they are read, so that
 # a body is never held as millions of small objects, nor joined out of them in one long step.
@@ -511,11 +528,20 @@ def pad(content: bytes, block: int = PAD_BLOCK) -> bytes:
 
 
 def unpad(padded: bytes) -> bytes:
-    """The content before the last ``0x80``; every byte after it must be zero. One copy, of the content."""
-    end: Final = padded.rfind(b"\x80")
-    if end < 0 or padded.count(b"\x00", end + 1) != len(padded) - end - 1:
-        raise E2EEError(CODE_DECRYPT)
-    return padded[:end]
+    """The content before the last ``0x80``; every byte after it must be zero.
+
+    The sender chooses how much it pads, so the zero bytes are read a piece at a
+    time: one search over all of them would hold the interpreter lock as long as
+    it takes. The copy of the content is one step.
+    """
+    for end in range(len(padded), 0, -SEARCH_PIECE):
+        start = max(0, end - SEARCH_PIECE)
+        rest = padded[start:end].rstrip(b"\x00")
+        if rest:
+            if not rest.endswith(b"\x80"):
+                break
+            return padded[: start + len(rest) - 1]
+    raise E2EEError(CODE_DECRYPT)
 
 
 def wrap_info(kid: str) -> bytes:
@@ -749,9 +775,9 @@ def _open_in_thread(chunks: list[bytes], key: PodKey, *, method: str, path: str,
 
     An exception carries its traceback, and the traceback the frames of the
     opening with the document in them. Handed to the event loop it would keep a
-    refused document of 16 MiB in memory for as long as anything holds the
-    exception, and held by the frame that waits for it, until the garbage
-    collector next runs. The code holds nothing.
+    refused document in memory for as long as anything holds the exception, and
+    held by the frame that waits for it, until the garbage collector next runs.
+    The code holds nothing.
     """
     try:
         return open_request(chunks, key, method=method, path=path, now=now)
@@ -968,8 +994,8 @@ class ClientE2EEMiddleware:
         # around that mapping, in the order a plain request meets them.
         self.inner: Final = wrap_inner(mapped) if wrap_inner is not None else mapped
         self._openers: Final = asyncio.Semaphore(OFF_LOOP_OPENERS)
-        # Large documents this layer holds: waiting for the worker thread, or in it.
-        self._large = 0
+        # The bytes of the documents nobody reserved memory for that are in the worker thread or wait for it.
+        self._unreserved = 0
         self.key: Final = key
         self.attest: Final = attest
         self.clock: Final = clock
@@ -1065,20 +1091,30 @@ class ClientE2EEMiddleware:
         except E2EEError as refusal:
             return refusal.code
 
-    def _room_for_large(self) -> bool:
-        return self._large < OFF_LOOP_OPENERS + OFF_LOOP_WAITING
+    def _count(self, size: int) -> int:
+        """What a document of ``size`` bytes adds to the line, or the refusal when that is too much.
+
+        Nothing below the size that goes to the worker thread, and nothing above the
+        size from which its memory is reserved outside this layer.
+        """
+        counted: Final = size if OFF_LOOP_FROM <= size <= UNRESERVED_UP_TO else 0
+        if self._unreserved + counted > UNRESERVED_TOTAL:
+            raise E2EEError(CODE_BUSY)
+        return counted
 
     async def _open(self, chunks: list[bytes], size: int, key: PodKey, method: str, path: str) -> OpenedRequest:
         if size < OFF_LOOP_FROM:
             return open_request(chunks, key, method=method, path=path, now=self.clock())
-        if not self._room_for_large():
+        try:
+            counted: Final = self._count(size)
+        except E2EEError:
             chunks.clear()
-            raise E2EEError(CODE_BUSY)
-        self._large += 1
+            raise
+        self._unreserved += counted
         try:
             await self._openers.acquire()
         except BaseException:
-            self._large -= 1
+            self._unreserved -= counted
             raise
         try:
             work = asyncio.get_running_loop().run_in_executor(
@@ -1090,7 +1126,7 @@ class ClientE2EEMiddleware:
             # they are given back here. The executor may still hold the call and run it later, for
             # nobody: it then finds an empty list.
             chunks.clear()
-            self._large -= 1
+            self._unreserved -= counted
             self._openers.release()
             if not isinstance(failure, Exception):
                 raise
@@ -1098,9 +1134,16 @@ class ClientE2EEMiddleware:
             raise E2EEError(CODE_BUSY) from None
         # A thread cannot be stopped. If this request is cancelled while its document is in the
         # thread, the document stays counted and the thread stays taken until the work is done.
-        work.add_done_callback(self._opened)
+        work.add_done_callback(functools.partial(self._opened, counted))
         try:
             opened = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # The memory reserved for a large document is given back when its request ends, so the
+            # request ends when the thread has let go of it. The shield is for a scope of anyio, which
+            # cancels until the task has ended; a second cancellation of the task itself does not wait.
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({work})
+            raise
         finally:
             # The future keeps what the thread raised, if it raised. Held by this frame it would
             # make a cycle with the traceback, which only the garbage collector ends.
@@ -1109,8 +1152,8 @@ class ClientE2EEMiddleware:
             raise E2EEError(opened)
         return opened
 
-    def _opened(self, work: asyncio.Future[OpenedRequest | str]) -> None:
-        self._large -= 1
+    def _opened(self, counted: int, work: asyncio.Future[OpenedRequest | str]) -> None:
+        self._unreserved -= counted
         self._openers.release()
         if not work.cancelled():
             work.exception()  # read here, so that a refusal nobody waits for any more is not logged
@@ -1120,9 +1163,8 @@ class ClientE2EEMiddleware:
         if declared is not None and declared.isdigit():
             if int(declared) > self.max_envelope:
                 raise E2EEError(CODE_TOO_LARGE)
-            if int(declared) >= OFF_LOOP_FROM and not self._room_for_large():
-                # Refused before its megabytes are read; it is checked again when they are here.
-                raise E2EEError(CODE_BUSY)
+            # One that finds no room is refused before it is read; it is checked again when it is here.
+            self._count(int(declared))
         # Of two pieces that follow each other in ``chunks``, one is of ``READ_PIECE`` or more:
         # there are at most twice as many pieces as the body has ``READ_PIECE``, and one.
         chunks: Final[list[bytes]] = []
@@ -1370,6 +1412,8 @@ def assert_installed(app: Any | None = None) -> str:
     outside: Final = {cls.__name__ for cls in classes[:position]}
     if "ErrorTextMiddleware" not in outside:
         raise RuntimeError("the client E2EE middleware must sit inside the error text middleware")
+    if kubetee_request_size.RequestSizeMiddleware.__name__ not in outside:
+        raise RuntimeError("the client E2EE middleware must sit inside the request size middleware")
     if any(cls.__name__ == "GammaHotkeyMiddleware" for cls in classes[position + 1 :]):
         raise RuntimeError("the client E2EE middleware must sit inside btauth/1")
     import kubetee_attestation

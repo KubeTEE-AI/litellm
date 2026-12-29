@@ -78,7 +78,9 @@ seconds (``SIGNED_STEP_READ_S``).
 LiteLLM's limits on an unpacked body are set here when the application is built,
 to the same figures (512 MB, and 64 MB for a signed request without a key) and to
 the budget of the process. LiteLLM's own smaller limits (11 MB on the Skills Hub
-uploads) and that of client encryption (16 MiB) apply after this one, further in.
+uploads) apply after this one, further in. A request the client encrypted
+(``kubetee_client_e2ee``) has the limits of a plain one, on the size of its document.
+Opening it takes at most 2.8 of the 22 bytes reserved for each of its size.
 
 Refusals, in the error shape of the route (Anthropic's on ``/v1/messages`` and
 ``/anthropic/*``, OpenAI's elsewhere), with fixed texts:

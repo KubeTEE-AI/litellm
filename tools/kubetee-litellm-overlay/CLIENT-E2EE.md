@@ -150,11 +150,10 @@ Reading, deleting and cancelling a response (`GET`, `DELETE`,
 **Image edits and other uploads** (`/v1/images/edits`, audio transcription,
 files). These routes take `multipart/form-data`: several parts, some of them
 binary, each with a name, a file name and a type. This format carries one JSON
-body, in a document of at most 16 MiB that is opened before the API key is
-checked. A later version would need an encrypted form of a multipart body (at
-the least the inner content type, bound into the ciphertext), and a way to take
-large files that does not hold and open them whole for callers without a key:
-a sequence of request records, as answers have, or a check of the key first.
+body, in a document that is held and opened whole. A later version would need an
+encrypted form of a multipart body (at the least the inner content type, bound
+into the ciphertext), and for large files a sequence of request records, as
+answers have.
 
 **Video** (`/v1/videos`). A video is made by one request, asked about with
 several `GET` requests and downloaded, as a large file, with another. A `GET`
@@ -378,21 +377,41 @@ document as they are. A writer that escapes `/` by default (PHP's
 written otherwise is refused (`kubetee_e2ee_malformed`), whatever a JSON
 parser would make of it.
 
-The reason: a document is read before the API key is checked, so the gateway
-bounds what reading one can cost before it parses anything. It finds the
-strings of the document by their quotes, takes the ciphertext out, and gives
-a JSON parser the remaining kilobytes only. A document of megabytes that is
-not the format is refused after one pass over its bytes.
+The reason: a document of up to 1 MB is read before the API key is checked, so
+the gateway bounds what reading one can cost before it parses anything. It
+finds the strings of the document by their quotes, takes the ciphertext out,
+and gives a JSON parser the remaining kilobytes only. A document of megabytes
+that is not the format is refused after one pass over its bytes.
 
-The document is at most 16 MiB (16,777,216 bytes), which carries about 12 MiB
-of JSON. The plain route takes up to 512 MB with a usable API key; this
-smaller limit exists because a document is parsed and opened before the rest
-of the gateway checks the request, and anyone can encrypt to a public key. A
-document over 1 MB, or one with a `Content-Encoding`, is read only after the
+**The document may be as large as any other request to the gateway** (1 MB is
+1,048,576 bytes here). It is a third larger than the JSON in it, and the size of
+the document is what counts:
+
+| The request has | Largest document | JSON in it, about |
+|---|---|---|
+| a usable API key | 512 MB | 384 MB |
+| the headers of a btauth/1 signature, and no API key | 64 MB | 48 MB |
+| neither | 1 MB | 0.75 MB |
+
+A gateway with little memory may take less; its refusal names the limit. A model
+provider can have a smaller limit of its own, on the JSON.
+
+A document over 1 MB, or one with a `Content-Encoding`, is read only after the
 API key in the headers was found usable, or when the request carries the
-headers of a btauth/1 signature; otherwise the answer is a plain 401. A
-request that does not fit (very large
-inline images or files, very long lists of texts to embed) cannot be sent encrypted in this version.
+headers of a btauth/1 signature, and when the gateway has memory for it. That
+check is in front of the encryption layer, the same for plain and encrypted
+requests, and so are its refusals. They are plain answers without
+`X-KubeTEE-E2EE-Error`: 401 (no usable key), 408 `request_timeout` (the document
+did not arrive within 60 seconds, 12 for a signed request without a key), 413
+`request_too_large`, and 503 with `Retry-After` (`gateway_busy`,
+`key_check_unavailable`). The document was not opened, so it is not remembered
+and can be sent again. For the client they are like any answer that is not
+encrypted: a failed call.
+
+A client that sends large documents should hold the keys of all instances first
+(see Several instances, and instances that are replaced): the 409 of an
+instance that holds none of the keys comes after the whole document was read,
+and the next attempt uploads it again.
 
 Send the document as it is, without `Content-Encoding`. What happens with one:
 the gateway's HTTP layer, in front of this layer, undoes the encodings it
@@ -630,12 +649,12 @@ whatever their size.
 | 400 | `kubetee_e2ee_malformed` | the body is not a document as specified, the URL has a query string, or the request has a `Content-Encoding` that the gateway's HTTP layer did not undo |
 | 400 | `kubetee_e2ee_unsupported_version` | `v` is another version, in a document that is otherwise written as this one (a document with a second fault may be answered `kubetee_e2ee_malformed`) |
 | 415 | `kubetee_e2ee_unsupported_route` | the content type on another route or method |
-| 413 | `kubetee_e2ee_too_large` | the document is over 16 MiB, or what is in it holds more separate values (messages, objects, list entries) than the instance has memory for in one request |
+| 413 | `kubetee_e2ee_too_large` | what is in the document holds more separate values (messages, objects, list entries) than the instance has memory for in one request, or the document is over 512 MB. The check in front of this layer refuses one of that size first, with a plain 413 (see Request) |
 | 400 | `kubetee_e2ee_stale` | `ts` is more than 300 s from the gateway's time; the answer has `server_time` (see Replay before using it) |
 | 409 | `kubetee_e2ee_key_unknown` | the instance holds none of the keys named; the answer has `attestation` or `attestation_error` |
 | 400 | `kubetee_e2ee_decrypt_failed` | the wrapped key or the ciphertext does not open (wrong key, altered document, wrong route or time) |
 | 400 | `kubetee_e2ee_replay` | the same request document was already received by this instance |
-| 503 | `kubetee_e2ee_busy` | the document is 256 KiB or more and the instance already holds as many of those as it takes at a time (see Limits), or the instance could not start the thread that opens it, or it has no memory free for what the opened document holds; the answer has `Retry-After: 1`. The document was not handled and is not remembered: the client sends the same document again, or a new one |
+| 503 | `kubetee_e2ee_busy` | the document is from 256 KiB to 1 MB and the instance already holds as much of those as it takes at a time (see Limits), or the instance could not start the thread that opens it, or it has no memory free for what the opened document holds; the answer has `Retry-After: 1`. The document was not handled and is not remembered: the client sends the same document again, or a new one |
 
 ## Replay
 
@@ -696,43 +715,56 @@ The limits, stated plainly:
   noticing. It can set request headers, and through the settings of the API
   key it adds it can decide which model a model name leads to; the client sees
   the model group that answered in the meta record (see What stays in clear).
-- A document is parsed and decrypted before the API key is checked, because
-  the key travels beside it and the 409 answer must work without one. What
-  that can cost is bounded before anything is parsed: by the size limit, by
-  the number of strings a document can have, and by the 16 KiB limit on
-  everything but the ciphertext (see Request). A document that is not the
+- A document of up to 1 MB is parsed and decrypted before the API key is
+  checked, because the key travels beside it and the 409 answer must work
+  without one. For a larger one the gateway has checked before it was read that
+  the key exists, is not blocked and has not expired, or that the headers of a
+  signature are there; the full check of the key comes after the opening too.
+  What the opening can cost is bounded before anything is parsed: by the size
+  limit, by the number of strings a document can have, and by the 16 KiB limit
+  on everything but the ciphertext (see Request). A document that is not the
   format is refused after one pass over its bytes, without a JSON parser
   reading it. A document that is the format and carries a wrapped key for
   the instance costs what decoding and decrypting its ciphertext costs, with
-  or without a valid API key: some tens of milliseconds of one processor at
-  16 MiB. The gateway then parses the JSON that was in it, also before the key
+  or without a valid API key: about 3 milliseconds of one processor for each
+  MiB. The gateway then parses the JSON that was in it, also before the key
   is checked, exactly as it parses a plain request. The rule on `store` for
   `/v1/responses` (see Routes) reads the result of that parse and adds none of
   its own. JSON made to be slow is what costs most here: 11 MiB of empty
   objects or lists with a wrong key took 0.2 to 0.5 seconds to refuse in a
   test, plain or encrypted.
 - A document of 256 KiB or more is opened in a worker thread, one at a time
-  per gateway process, and eight more wait with their bodies in memory (nine
-  documents of at most 16 MiB each). The next one is answered
-  `503 kubetee_e2ee_busy`; when its `Content-Length` says its size, before it
-  is read. The thread does not run beside the rest of the process: it shares
-  one interpreter with the code that serves every other request, and gives it
-  way between steps of a few milliseconds at most. While a large document is
+  per gateway process; the others wait with their bodies in memory. What may
+  wait is bounded in bytes. Documents of up to 1 MB, which may come without a
+  key, are 16 MiB together at most, the one in the thread included. The next one
+  is answered `503 kubetee_e2ee_busy`; when its `Content-Length` says its size,
+  before it is read. A larger document waits on the memory that was reserved
+  for it before it was read, 22 bytes for each byte of the document, of which
+  the opening takes at most 2.8. Once it is open, what is in it decides how much
+  stays reserved until the request is answered, by the rules for a plain request.
+  When that is more and there is no room for it, the document is refused.
+- The thread does not run beside the rest of the process: it shares one
+  interpreter with the code that serves every other request, and gives it way
+  between steps of a few milliseconds at most (one step, the copy that takes the
+  padding off, is about 20 milliseconds at 512 MB). While a large document is
   opened, other requests on that process are therefore delayed by some
-  milliseconds at a time, as behind any thread that computes. A document
-  under 256 KiB, which is every request without large inline files or long
-  lists of texts, is opened in place in well under a millisecond.
+  milliseconds at a time, as behind any thread that computes, and other
+  documents of 256 KiB or more wait for it: 128 MB take about 0.4 seconds to
+  open, 512 MB about 1.5. LiteLLM then parses the JSON in one step, as for a
+  plain request. A document under 256 KiB, which is every request without large
+  inline files or long lists of texts, is opened in place in well under a
+  millisecond.
 - An answer is encrypted on the event loop. At 16 MiB that is about 3
   milliseconds in one step for the cipher; the encoding, which costs more, is
   done in pieces of 768 KiB of about a millisecond each, with a turn for other
   requests between them. An answer that is not a stream is held whole in
   memory while it is encrypted and sent.
-- The limit of nine is on documents that are being opened or wait for it.
-  Bodies that are still arriving are not counted, here as for a plain request:
-  each is at most 16 MiB, and is held in pieces of 64 KiB or more however
-  small the pieces it arrives in. A document that is refused is released
-  before its refusal is answered, so a 409 that waits for the instance's
-  attestation holds no document.
+- The limit of 16 MiB is on documents that are being opened or wait for it.
+  Bodies of up to 1 MB that are still arriving are not counted, here as for a
+  plain request; larger ones have their memory reserved. A body is held in
+  pieces of 64 KiB or more however small the pieces it arrives in. A document
+  that is refused is released before its refusal is answered, so a 409 that
+  waits for the instance's attestation holds no document.
 - X25519 is not post-quantum: someone who records traffic today and later has a
   large quantum computer could open it. The format leaves room for it: an
   instance can list a second key with another `suite`, and a client wraps to
