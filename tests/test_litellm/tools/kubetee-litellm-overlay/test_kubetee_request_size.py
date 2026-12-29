@@ -43,7 +43,8 @@ GB = 1024 * MB
 # Bytes, so that a body over a limit is a few bytes long.
 SMALL = rs.Limits(free=10, request=1000, signed=100, step=20)
 # A byte of memory for a byte of a body, whatever it holds.
-FLAT = rs.Rates(1, 1, packed_byte=0, body=rs.Parts(0, 0, 0), arguments=rs.Parts(0, 0, 0), text=rs.Parts(0, 0, 0))
+NOTHING = rs.Parts(0, 0, 0)
+FLAT = rs.Rates(1, 1, packed_byte=0, body=NOTHING, arguments=NOTHING, text=NOTHING, file=NOTHING)
 
 MISSING = "Authentication Error, No api key passed in."
 
@@ -640,6 +641,7 @@ DIGITS = rs.Rates(
     body=rs.Parts(object=1, array=10**3, item=10**6),
     arguments=rs.Parts(10**9, 10**9, 10**9),
     text=rs.Parts(10**12, 10**12, 10**12),
+    file=rs.Parts(10**9, 10**9, 10**9),
 )
 
 
@@ -797,6 +799,160 @@ def test_only_a_text_of_plain_ascii_has_the_lower_rate(text, plain):
     assert _counted(rs.JsonContent, body, rates=rates).cost == len(body) * (10 if plain else 22)
 
 
+@pytest.mark.parametrize("name", [b"metadata", b"content", b"arguments"])
+@pytest.mark.parametrize("gap", [0, 1, 60, 64, 65, 500])
+@pytest.mark.parametrize("before_colon", [True, False])
+def test_a_name_out_of_sight_is_not_taken_for_a_text(name, gap, before_colon):
+    """White space may stand between a name, its colon and its string. Without the name the string may be ``metadata``."""
+    space = b" " * gap
+    body = b'{"x":1,"' + name + b'"' + (space + b":" if before_colon else b":" + space) + b'"[1,2]"}'
+    body_marks = (1, 0, 1)
+    for size in (len(body), 7, 1):
+        counted = _parts(_counted(rs.JsonContent, *(body[at : at + size] for at in range(0, len(body), size))))
+        as_body = counted == (1, 1, 2, 0, 0)
+        as_named = counted == (*body_marks, *{b"arguments": (2, 0), b"content": (0, 2)}.get(name, (None, None)))
+        assert as_body or (as_named and gap <= 64), (size, counted)
+        if gap <= 1:
+            assert as_named or name == b"metadata", (size, counted)
+
+
+def test_a_string_in_a_list_is_a_text_when_the_list_is_in_sight():
+    assert _parts(_counted(rs.JsonContent, b'{"x":["a", "[1,2]"]}')) == (1, 1, 1, 0, 2)
+    assert _parts(_counted(rs.JsonContent, b'{"x":["a",' + b" " * 100 + b'"[1,2]"]}')) == (1, 2, 2, 0, 0)
+
+
+FORM = "multipart/form-data; boundary=edge"
+
+
+def _form(*parts, boundary=b"edge"):
+    """``parts`` are (what the header says after ``form-data``, the content)."""
+    return b"".join(
+        b"--" + boundary + b"\r\nContent-Disposition: form-data" + about + b"\r\n\r\n" + content + b"\r\n"
+        for about, content in parts
+    ) + b"--" + boundary + b"--\r\n"  # fmt: skip
+
+
+def _multipart(*blocks, content_type=FORM, rates=None):
+    return _counted(lambda chosen: rs.MultipartContent(content_type, chosen), *blocks, rates=rates or DIGITS)
+
+
+@pytest.mark.parametrize(
+    ("about", "content", "parts"),
+    [
+        (b'; name="metadata"', b'{"a":[1,2]}', (1, 1, 1, 0, 0)),
+        (b'; name="pages"', b"[1,2,3]", (0, 1, 2, 0, 0)),  # some routes read every field as JSON
+        (b'; name="metadata"', b'{"a":"[1,2]"}', (1, 1, 1, 0, 0)),
+        (b'; name="prompt"', b"a cat", (0, 0, 0, 0, 0)),
+        (b'; name="file"; filename="a.jsonl"', b'{"a":[1,2]}\n{}', (0, 0, 0, 4, 0)),  # read record by record
+        (b'; name="request"; filename="a.json"', b'{"a":[1,2]}', (1, 1, 1, 0, 0)),  # the body of its route
+        (b'; name=request; filename="a.json"', b'{"a":[1,2]}', (1, 1, 1, 0, 0)),
+        (b'; filename="a.json"; NAME="request"', b'{"a":[1,2]}', (1, 1, 1, 0, 0)),
+        (b'; name="file"; name="request"; filename="a.json"', b'{"a":[1,2]}', (1, 1, 1, 0, 0)),  # the last one counts
+        (b'; name="note"; x="; filename=a"', b"[1,2]", (0, 1, 1, 0, 0)),  # no file: the word is in another value
+    ],
+)
+def test_the_json_in_a_form_with_files_is_counted_by_what_reads_it(about, content, parts):
+    body = _form((b'; name="model"', b"m"), (about, content), (b'; name="image"; filename="a.png"', b"\x89PNG"))
+    for size in (len(body), 11, 1):
+        assert _parts(_multipart(*(body[at : at + size] for at in range(0, len(body), size)))) == parts, size
+
+
+def test_a_header_of_a_part_that_is_sent_twice_counts_as_the_form_reader_takes_it():
+    twice = b'; name="file"; filename="a"\r\ncontent-disposition: form-data; name="metadata"'
+    assert _parts(_multipart(_form((twice, b"[1,2]")))) == (0, 1, 1, 0, 0)
+
+
+@pytest.mark.parametrize("charset", ["utf-7", "utf-16-le", "cp037", "hex"])
+def test_text_in_a_charset_that_hides_a_brace_costs_the_most_for_every_byte(charset):
+    """A form says how its text fields are written, and in some charsets a brace is another byte than ``{``."""
+    form = _form((b'; name="metadata"', b"+AFs-1+ACw-2+AF0-"), (b'; name="image"; filename="a.png"', b"pixels"))
+    assert _parts(_multipart(form, content_type=f"{FORM}; charset={charset}"))[0] == 17
+
+
+@pytest.mark.parametrize("charset", ["utf-8", "UTF8", "us-ascii", "latin-1", "iso-8859-1", "no-such-charset"])
+def test_text_in_a_common_or_unknown_charset_is_counted_as_it_stands(charset):
+    """Starlette reads one it does not know as Latin-1."""
+    form = _form((b'; name="metadata"', b"[1,2]"))
+    assert _parts(_multipart(form, content_type=f"{FORM}; charset={charset}")) == (0, 1, 1, 0, 0)
+
+
+def test_the_name_of_the_json_part_is_read_in_the_charset_of_the_form():
+    name = "request".encode("utf-16-le")
+    form = _form((b'; name="' + name + b'"; filename="a"', b"[1,2]"))
+    assert _parts(_multipart(form, content_type=f"{FORM}; charset=utf-16-le")) == (0, 1, 1, 0, 0)
+
+
+async def _read_as_a_form(body, content_type):
+    from starlette.datastructures import Headers
+    from starlette.formparsers import MultiPartParser
+
+    async def stream():
+        for at in range(0, len(body), 13):
+            yield body[at : at + 13]
+
+    return (await MultiPartParser(Headers({"content-type": content_type}), stream()).parse()).multi_items()
+
+
+def test_a_form_is_taken_apart_as_starlette_does_it():
+    """Random parts, and random cuts. What Starlette gives the route as text is what counts as a body."""
+    chance = random.Random(11)
+    abouts = [b'; name="a"', b'; name="request"; filename="r"', b'; name="f"; filename="x.json"', b"; name=b;filename=",
+              b'; name="c"; file="x"', b'; name="d\\"; filename=\\""', b'; name="e"; filename*=utf-8\'\'x', b';name="g" ; filename ="x"']  # fmt: skip
+    contents = [b"", b"[1,2]", b'{"a":[{},{}]}', b"\r\n--edg", b"[\r\n,\r\n--edge]", b'["--edge",[]]', b"\r\r\r[]"]
+    for _ in range(300):
+        form = _form(*((chance.choice(abouts), chance.choice(contents)) for _ in range(chance.randrange(1, 5))))
+        cuts = sorted(chance.randrange(len(form)) for _ in range(chance.randrange(6)))
+        blocks = [form[start:end] for start, end in zip([0, *cuts], [*cuts, len(form)], strict=True)]
+        body, file = [0, 0, 0], 0
+        for name, value in asyncio.run(_read_as_a_form(form, FORM)):
+            content = value.encode() if isinstance(value, str) else value.file.read()
+            marks = _parts(_counted(rs.JsonContent, content))
+            if isinstance(value, str) or name == "request":
+                body = [total + part for total, part in zip(body, marks[:3], strict=True)]
+            else:
+                file += sum(marks[:3])
+        assert _parts(_multipart(*blocks)) == (*body, file, 0), form
+
+
+def test_a_form_that_cannot_be_read_counts_what_came_before_the_fault():
+    """Starlette stops at the same byte, with the same parser, and the route gets no form."""
+    good = _form((b'; name="metadata"', b"[1,2]"))
+    assert _parts(_multipart(b"no form [,,,"))[:3] == (0, 0, 0)
+    assert _parts(_multipart(good + b"--edge", b"[[["))[:3] == (0, 1, 1)
+    assert _parts(_multipart(good, content_type="multipart/form-data"))[:3] == (0, 0, 0)
+    for body, content_type in ((b"no form [,,,", FORM), (good, "multipart/form-data")):
+        with pytest.raises(Exception, match="(?i)boundary"):
+            asyncio.run(_read_as_a_form(body, content_type))
+
+
+def test_an_ordinary_file_in_a_form_costs_what_its_size_does():
+    chance = random.Random(3)
+    line = json.dumps({"custom_id": "a1", "method": "POST", "url": CHAT, "body": {"model": "m", "messages": [
+        {"role": "system", "content": "You answer in one short sentence, and you say so when you do not know."},
+        {"role": "user", "content": "What is the capital of the country with the longest coast line, and why there?"}]}})  # fmt: skip
+    for file in (chance.randbytes(3 * MB), (line + "\n").encode() * (3 * MB // len(line)), b"a,b,1,2\n" * (MB // 3)):
+        form = _form((b'; name="purpose"', b"batch"), (b'; name="file"; filename="x"', file))
+        counted = _multipart(*(form[at : at + 65536] for at in range(0, len(form), 65536)), rates=rs.RATES)
+        assert counted.cost == counted.cost_at(len(form)) == len(form) * rs.RATES.byte
+
+
+def test_the_json_part_has_the_name_litellm_gives_it():
+    from litellm.proxy.decisions_endpoints.endpoints import FORM_JSON_PART
+
+    assert rs._JSON_PART == FORM_JSON_PART
+
+
+@pytest.mark.parametrize("about", [b'; name="pages"', b'; name="request"; filename="r.json"'])
+def test_a_form_with_more_json_than_there_is_memory_for_is_refused(about):
+    form = _form((about, b"[" * 100))
+    headers = [(b"content-type", FORM.encode()), _length(len(form)), _key("a")]
+    app = Reader()
+    sent, _ = asyncio.run(_call(_counting(app, total=900), _scope(headers=headers), _body(form)))
+    assert _status(sent) == 413 and app.body == b""
+    sent, _ = asyncio.run(_call(_counting(app, total=3000), _scope(headers=headers), _body(form)))
+    assert _status(sent) == 200 and app.body == form
+
+
 def test_a_form_counts_the_marks_of_the_json_in_its_fields():
     body = b"model=m&metadata=%5B%5b1,2%2c3%5D%5D&a=%7B%7d&b=[:"
     assert _parts(_counted(rs.FormContent, body)) == (6, 0, 0, 0, 0)
@@ -810,9 +966,9 @@ def test_a_form_counts_the_marks_of_the_json_in_its_fields():
         (b"text/plain", rs.JsonContent),  # LiteLLM reads every other type as JSON
         (None, rs.JsonContent),
         (b"application/x-www-form-urlencoded", rs.FormContent),
-        (b"multipart/form-data; boundary=x", type(None)),
+        (b"multipart/form-data; boundary=x", rs.MultipartContent),
         (b"application/x-protobuf", rs.JsonContent),  # LiteLLM reads JSON under this type too
-        (b"Multipart/Form-Data", type(None)),
+        (b"Multipart/Form-Data", rs.MultipartContent),
         (b"multipart/mixed", rs.JsonContent),
     ],
 )

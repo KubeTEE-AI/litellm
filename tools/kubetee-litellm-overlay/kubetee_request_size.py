@@ -34,8 +34,8 @@ a streamed answer included. The budget is the memory limit of the container less
   one. They are counted as the body arrives, also in a string that holds JSON
   itself, and the reservation grows when they need more than was reserved. A body
   that needs more than half of the part it is held in, and more than a text of the
-  whole limit, is too large whatever its size. A form with files reserves by its
-  size alone.
+  whole limit, is too large whatever its size. In a form the text fields count the
+  same way, and what is in a file at a lower rate.
 
 They are counted right inside LiteLLM's decompression, before anything reads the
 body as JSON (``RequestContentMiddleware``): in what a compressed body unpacks to,
@@ -117,6 +117,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import codecs
 import functools
 import gc
 import itertools
@@ -129,11 +130,11 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 PROXY_MODULE: Final = "litellm.proxy.proxy_server"
 MB: Final = 1024 * 1024
@@ -462,6 +463,7 @@ class Rates:
     body: Parts = Parts(object=3200, array=800, item=1150)
     arguments: Parts = Parts(object=450, array=220, item=100)  # of a tool call: a string that holds JSON
     text: Parts = Parts(object=230, array=120, item=48)  # another string that holds JSON
+    file: Parts = Parts(object=700, array=380, item=80)  # of a file in a form: a batch is read record by record
 
 
 RATES: Final = Rates()
@@ -504,6 +506,8 @@ class _Tally:
         self.items += text.count(b",")
 
     def cost(self, rates: Parts) -> int:
+        if not (self.objects or self.arrays):
+            return 0  # commas alone are a table or a sentence
         return self.objects * rates.object + self.arrays * rates.array + self.items * rates.item
 
 
@@ -543,6 +547,19 @@ def _ascii(escape: re.Match[bytes]) -> bytes:
     return bytes.fromhex(escape[1].decode("ascii"))
 
 
+class Content(Protocol):
+    """What a body costs, counted from the bytes of it that have arrived."""
+
+    @property
+    def cost(self) -> int:
+        """Of a body that has arrived."""
+
+    def cost_at(self, size: int) -> int:
+        """The least a body of ``size`` bytes may be given that began like this: the rest may be any text."""
+
+    def add(self, block: bytes) -> None: ...
+
+
 class JsonContent:
     """What a JSON body costs, counted from its text in the order it arrives."""
 
@@ -567,6 +584,11 @@ class JsonContent:
     def cost_at(self, size: int) -> int:
         """The least a body of ``size`` bytes may be given that began like this: the rest may be any text."""
         return self._cost(size, self._rates.byte)
+
+    @property
+    def values(self) -> int:
+        """Of its objects, arrays and items alone."""
+        return self._cost(0, 0)
 
     def _cost(self, size: int, byte: int) -> int:
         rates: Final = self._rates
@@ -620,10 +642,13 @@ class JsonContent:
                 self._string = string
 
     def _tally_after(self, before: bytes) -> _Tally:
-        """Where a string that holds JSON is counted, by the name of its member. Without one it is a text."""
+        """Where a string that holds JSON is counted, by the name of its member. One in a list has none and is a text.
+        ``before`` is cut: when it does not show what the string is, it counts as a part of the body."""
         name = before.rstrip()
-        if not name.endswith(b":"):
+        if name.endswith((b"[", b",", b"{")):
             return self._texts
+        if not name.endswith(b":"):
+            return self._parts
         name = name[:-1].rstrip()
         name = name[name.rfind(b'"', 0, -1) + 1 : -1]
         if name == _ARGUMENTS:
@@ -660,16 +685,127 @@ class FormContent:
         self._marks += sum(map(text.count, self._MARKS))
 
 
-def content_of(scope: Mapping[str, Any], rates: Rates = RATES) -> JsonContent | FormContent | None:
+# The part of a form that is the JSON body of its route (LiteLLM's ``FORM_JSON_PART``), sent as a file or not.
+_JSON_PART: Final = "request"
+
+
+class MultipartContent:
+    """What a form with files costs. LiteLLM reads text fields as JSON (``metadata``, on some routes all of them), and
+    files record by record. The form is taken apart as Starlette does it, by the same parser."""
+
+    def __init__(self, content_type: str, rates: Rates = RATES) -> None:
+        from python_multipart.multipart import MultipartParser, parse_options_header
+
+        self._options: Final = parse_options_header
+        _, options = parse_options_header(content_type)
+        self._charset: Final = options.get(b"charset", b"utf-8").decode("latin-1")
+        self._readable: Final = _writes_ascii_as_ascii(self._charset)
+        self._rates: Final = rates
+        self._file_rates: Final = replace(rates, body=rates.file, arguments=rates.file, text=rates.file)
+        self._size = 0
+        self._fields = 0  # what the values in the parts that have ended take
+        self._files = 0
+        self._part: JsonContent | None = None
+        self._is_file = False
+        self._hidden = False  # a text field whose bytes do not show what is in it
+        self._waiting = bytearray()
+        self._header: tuple[bytearray, bytearray] = (bytearray(), bytearray())
+        self._disposition = b""
+        self._parser: MultipartParser | None = None
+        if b"boundary" in options:  # Starlette refuses the form without one
+            self._parser = MultipartParser(
+                options[b"boundary"],
+                {
+                    "on_part_begin": self._begin,
+                    "on_header_field": lambda data, start, end: self._header[0].extend(data[start:end]),
+                    "on_header_value": lambda data, start, end: self._header[1].extend(data[start:end]),
+                    "on_header_end": self._end_header,
+                    "on_headers_finished": self._begin_content,
+                    "on_part_data": lambda data, start, end: self._waiting.extend(data[start:end]),
+                    "on_part_end": self._end,
+                },
+            )
+
+    @property
+    def cost(self) -> int:
+        return self.cost_at(self._size)
+
+    def cost_at(self, size: int) -> int:
+        fields, files = self._fields, self._files
+        if self._part is not None:
+            fields, files = (fields, files + self._part.values) if self._is_file else (fields + self._part.values, files)
+        return max(size * self._rates.byte, size * self._rates.plain_byte + files) + fields
+
+    def add(self, block: bytes) -> None:
+        self._size += len(block)
+        if self._parser is None:
+            return
+        try:
+            self._parser.write(block)
+        except ValueError:  # python-multipart's own errors: the form ends here for Starlette too
+            self._parser = None
+        self._count()
+
+    def _begin(self) -> None:
+        self._disposition = b""
+
+    def _end_header(self) -> None:
+        name, value = self._header
+        if name.lower() == b"content-disposition":
+            self._disposition = bytes(value)
+        self._header = (bytearray(), bytearray())
+
+    def _begin_content(self) -> None:
+        _, options = self._options(self._disposition)
+        self._is_file = b"filename" in options and _decoded(options.get(b"name", b""), self._charset) != _JSON_PART
+        self._part = JsonContent(self._file_rates if self._is_file else self._rates)
+        self._hidden = b"filename" not in options and not self._readable
+
+    def _count(self) -> None:
+        if self._part is not None and self._waiting:
+            if self._hidden:
+                self._fields += len(self._waiting) * self._rates.body.object
+            else:
+                self._part.add(bytes(self._waiting))
+        self._waiting.clear()
+
+    def _end(self) -> None:
+        self._count()
+        if self._part is not None:
+            if self._is_file:
+                self._files += self._part.values
+            else:
+                self._fields += self._part.values
+        self._part = None
+
+
+def _decoded(text: bytes, charset: str) -> str:
+    """As Starlette decodes the names and the text fields of a form."""
+    try:
+        return text.decode(charset)
+    except (UnicodeDecodeError, LookupError):
+        return text.decode("latin-1")
+
+
+def _writes_ascii_as_ascii(charset: str) -> bool:
+    """Whether the marks of JSON are the same bytes in this charset. Only for the common ones; an unknown one is read as
+    Latin-1."""
+    try:
+        return codecs.lookup(charset).name in ("utf-8", "ascii", "iso8859-1")
+    except LookupError:
+        return True
+
+
+def content_of(scope: Mapping[str, Any], rates: Rates = RATES) -> Content:
     """The count for a body by what LiteLLM reads it as: JSON under every type but those of a form, also under a binary
-    one. None for a form with files."""
+    one."""
     from starlette.datastructures import Headers
 
     from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type, is_multipart_content_type
 
     content_type: Final = Headers(scope=dict(scope)).get("content-type", "")
     if is_multipart_content_type(content_type):
-        return None
+        return MultipartContent(content_type, rates)
     if is_form_content_type(content_type):
         return FormContent(rates)
     # An encrypted body is plain ASCII whatever text is in it.
@@ -977,7 +1113,7 @@ class _Request:
         self._step_time_left = math.inf
         self._size = 0
         self._ended = False
-        self._content: JsonContent | FormContent | None = None
+        self._content: Content | None = None
         self._counted = False
         self._head = b""
         self._tail = b""
@@ -1010,8 +1146,6 @@ class _Request:
         """``receive`` for what reads the body as it is without its compression. The last piece is passed on when there
         is room for all the body holds; the ones before it are bytes that nothing has read yet."""
         content: Final = content_of(scope, self._guard.rates)
-        if content is None:
-            return receive
         waiting: Final = bytearray()
 
         async def counted() -> dict[str, Any]:
@@ -1129,7 +1263,7 @@ class _Request:
         return _SIGNED_BUSY if self._is_signed else _BUSY
 
     async def _count(
-        self, share: Share, content: JsonContent | FormContent, *pieces: bytes, ended: bool
+        self, share: Share, content: Content, *pieces: bytes, ended: bool
     ) -> Refusal | None:
         """Count more of what the body holds, and make sure of the memory for it."""
         self._content, self._counted = content, False
