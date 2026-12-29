@@ -67,6 +67,13 @@ import kubetee_mcp_decision_guard  # noqa: E402
 
 kubetee_mcp_decision_guard.install_on_import()
 
+# Always on: an MCP tool call that was sent to a server with a price runs to its
+# end and its log entry, also when its caller drops the request or cancels it
+# (kubetee_mcp_started_calls). kubetee-entrypoint.sh asserts it.
+import kubetee_mcp_started_calls  # noqa: E402
+
+kubetee_mcp_started_calls.install_on_import()
+
 # Always on: a request that carries a connection setting (ssl_verify, a client
 # object, the other TLS setting names) is refused with a 400 at the start of
 # authentication, before a deployment is chosen or a connection is opened; so

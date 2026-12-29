@@ -184,6 +184,9 @@ spec() {
         # The real guardrail, MCP server manager and router; the decision model is a loopback server.
         test_kubetee_mcp_decision_guard.py)
           NET=off ;;
+        # The real proxy app under uvicorn on loopback; the tool server and the model are loopback servers.
+        test_kubetee_mcp_started_calls.py)
+          NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;
