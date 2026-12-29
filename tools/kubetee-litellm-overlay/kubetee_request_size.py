@@ -758,7 +758,8 @@ class MultipartContent:
         self._parser: MultipartParser | None = None
         if b"boundary" not in options:
             self._part = JsonContent(rates)
-        else:
+            return
+        try:
             self._parser = MultipartParser(
                 options[b"boundary"],
                 {
@@ -771,6 +772,8 @@ class MultipartContent:
                     "on_part_end": self._end,
                 },
             )
+        except ValueError:  # a boundary the parser does not take: Starlette gives the route no form either
+            self._part = JsonContent(rates)
 
     @property
     def cost(self) -> int:
@@ -1150,7 +1153,7 @@ class _Request:
 
     def __init__(self, guard: RequestSizeMiddleware, scope: dict[str, Any], receive: Any, send: Any) -> None:
         self._guard: Final = guard
-        self._scope: Final = scope
+        self._scope = scope
         self._receive = receive
         self._send = send
         self._declared: Final = _declared_length(scope)
@@ -1254,6 +1257,9 @@ class _Request:
 
     def release(self) -> None:
         self._receive, self._send = _client_gone, _sent_nowhere
+        # The parsed body is in the scope, and a task with this request's context may go on after it (an MCP tool call
+        # that was sent): it must not keep what is no longer counted.
+        self._scope = {}
         if self._share is not None:
             self._memory.release(self._share)
             self._share = None

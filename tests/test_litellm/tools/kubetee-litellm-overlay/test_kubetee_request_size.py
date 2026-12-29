@@ -10,6 +10,7 @@ the real proxy app with every overlay hook, under uvicorn on a loopback port.
 from __future__ import annotations
 
 import asyncio
+import gc
 import gzip
 import json
 import logging
@@ -524,6 +525,31 @@ async def test_a_body_that_does_not_arrive_in_time_is_given_up(headers):
     assert guard.budget.held == guard.signed_memory.held == 0
 
 
+async def test_what_goes_on_after_its_request_does_not_keep_the_body():
+    """A tool call that was sent runs to its end after its caller has left, in a task with the request's context. The
+    memory of the body has been given back by then, so the body must be gone too."""
+
+    class Parsed:
+        """Stands for what LiteLLM keeps of a parsed body in the scope."""
+
+    finish = asyncio.Event()
+    left = {}
+
+    async def app(scope, receive, send):
+        await Reader()(scope, receive, send)
+        scope["parsed_body"] = Parsed()
+        left["body"] = weakref.ref(scope["parsed_body"])
+        left["task"] = asyncio.create_task(finish.wait())
+
+    guard = _guard(app)
+    sent, _ = await _call(guard, _scope(headers=[_length(60), _key("a")]), _body(bytes(60)))
+    assert _status(sent) == 200 and guard.budget.held == 0
+    gc.collect()
+    assert not left["task"].done() and left["body"]() is None
+    finish.set()
+    await left["task"]
+
+
 async def _dripping(headers, times, *, piece, every, pieces=1000):
     """The status for a body that arrives in small pieces at a steady pace."""
     guard = _guard(Reader(), times=times)
@@ -921,7 +947,9 @@ def test_a_form_that_cannot_be_read_counts_as_a_json_body():
     assert _parts(_multipart(b"no form [,,,", b"[,"))[:3] == (0, 2, 4)
     assert _parts(_multipart(good + b"--edge", b"[[["))[:3] == (0, 1, 1)  # after its end nothing is read
     assert _parts(_multipart(good, content_type="multipart/form-data"))[:3] == (0, 1, 1)
-    for body, content_type in ((b"no form [,,,", FORM), (good, "multipart/form-data")):
+    long_boundary = "multipart/form-data; boundary=" + "e" * 257  # one more than the parser takes
+    assert _parts(_multipart(good, content_type=long_boundary))[:3] == (0, 1, 1)
+    for body, content_type in ((b"no form [,,,", FORM), (good, "multipart/form-data"), (good, long_boundary)):
         with pytest.raises(Exception, match="(?i)boundary"):
             asyncio.run(_read_as_a_form(body, content_type))
 
