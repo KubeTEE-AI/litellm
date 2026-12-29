@@ -107,6 +107,18 @@ _after_import("litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints"
 _after_import("litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints", _remove_relay_routes)
 _after_import("litellm.proxy._lazy_features", _hide_relay_descriptions)
 
+
+# Always on: the public price list holds LiteLLM's catalog alone, without the entries the
+# router registers for the gateway's own rows (kubetee_route_guard).
+# kubetee-entrypoint.sh asserts it.
+def _serve_only_the_catalog(module):
+    import kubetee_route_guard
+
+    kubetee_route_guard.serve_only_the_catalog(module)
+
+
+_after_import("litellm.proxy.public_endpoints.public_endpoints", _serve_only_the_catalog)
+
 # Always on: repeated input_references uploads reach the vLLM-Omni backend as file parts, and
 # the video download keeps the headers the gateway set (kubetee_videos).
 # kubetee-entrypoint.sh asserts it.

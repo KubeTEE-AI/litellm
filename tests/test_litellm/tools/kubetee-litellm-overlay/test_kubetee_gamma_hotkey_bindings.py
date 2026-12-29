@@ -499,7 +499,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         stub = ModuleType(name)
         stub.install_on_import = lambda name=name: installs.append(name)
         monkeypatch.setitem(sys.modules, name, stub)
-    # The relays on a caller's own subscription are the one patch sitecustomize registers itself.
+    # The relays on a caller's own subscription and the public price list are the patches sitecustomize registers itself.
     hooked = []
     hooks = ModuleType("kubetee_import_hooks")
     hooks.after_import = lambda module_name, callback: hooked.append(module_name)
@@ -514,6 +514,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints",
         "litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
         "litellm.proxy._lazy_features",
+        "litellm.proxy.public_endpoints.public_endpoints",
     ]
     assert installs == [
         "kubetee_code_guard",
