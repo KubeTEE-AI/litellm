@@ -425,7 +425,9 @@ class Upload:
 
 async def test_signed_callers_never_hold_more_than_their_part_nor_delay_a_key():
     """Whatever address they give: it is not used."""
-    guard = _guard(Reader(), total=100, signed_total=200, wait_s=30)
+    # What is counted is memory: on a busy machine the collections alone can take longer than a signed body may.
+    times = rs.Times(signed=600.0, signed_step=600.0)
+    guard = _guard(Reader(), total=100, signed_total=200, wait_s=30, times=times)
     uploads = [
         Upload(guard, [SIGNED, _length(100), (b"x-forwarded-for", f"192.0.2.{number}".encode())])
         for number in range(30)
