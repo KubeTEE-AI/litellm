@@ -126,17 +126,26 @@ def _signed(scope):
     return SIGNED in scope["headers"]
 
 
-def _guard(app, *, total=100_000, wait_s=0.0, signed_total=200, limits=SMALL, keys=None):
-    budget = rs.MemoryBudget(total, signed_total=signed_total, wait_s=wait_s)
-    return rs.RequestSizeMiddleware(app, keys=keys or Keys(), signed=_signed, budget=budget, limits=limits)
+def _guard(app, *, total=100_000, wait_s=0.0, signed_total=200, limits=SMALL, keys=None, body_s=60.0):
+    return rs.RequestSizeMiddleware(
+        app,
+        keys=keys or Keys(),
+        signed=_signed,
+        budget=rs.MemoryBudget(total, wait_s=wait_s),
+        signed_budget=rs.MemoryBudget(signed_total, wait_s=0.0),
+        limits=limits,
+        body_s=body_s,
+    )
 
 
 async def _call(guard, scope, messages=()):
-    """The messages sent, and the messages the server still held when the call ended."""
+    """The messages sent, and the messages the server still held when the call ended. None never arrives."""
     left = list(messages)
     sent = []
 
     async def receive():
+        if left and left[0] is None:
+            await asyncio.Event().wait()
         if not left:
             raise AssertionError("the request was read past its end")
         return left.pop(0)
@@ -151,7 +160,8 @@ async def _call(guard, scope, messages=()):
 def _run(app, scope, messages=(), **options):
     guard = _guard(app, **options)
     result = asyncio.run(_call(guard, scope, messages))
-    assert guard.budget.held == 0, "a request that has ended still holds memory"
+    assert guard.budget.held == guard.signed_budget.held == 0, "a request that has ended still holds memory"
+    assert not guard.uploads, "a request that has ended still counts as an upload"
     return result
 
 
@@ -182,7 +192,7 @@ def test_the_limits():
     assert rs.MB == MB
     assert rs.MAX_REQUEST_MB == 512
     assert rs.LIMITS == rs.Limits(free=1 * MB, request=512 * MB, signed=64 * MB, step=4 * MB)
-    assert (rs.SIGNED_TOTAL_MB, rs.WAIT_S) == (256, 20.0)
+    assert (rs.SIGNED_TOTAL_MB, rs.SIGNED_UPLOADS, rs.WAIT_S, rs.BODY_READ_S) == (256, 4, 20.0, 60.0)
 
 
 # --- proof before the body ------------------------------------------------------------
@@ -370,7 +380,7 @@ def test_the_size_of_a_signed_request(headers, size, status):
 
 
 def test_the_limit_of_a_signed_request_is_named():
-    sent, _ = _run(Reader(), _scope(headers=[SIGNED, _length(65 * MB)]), limits=rs.LIMITS, total=GB)
+    sent, _ = _run(Reader(), _scope(headers=[SIGNED, _length(65 * MB)]), limits=rs.LIMITS, signed_total=256 * MB)
     assert _status(sent) == 413 and "64 MB" in _error(sent)["message"]
 
 
@@ -379,45 +389,237 @@ def test_a_signature_does_not_help_when_the_key_store_is_down():
     assert _status(sent) == 503
 
 
+def _from(address, *headers):
+    """The headers of a signed request as they arrive from the nearest proxy, which adds the address last."""
+    return [SIGNED, (b"x-forwarded-for", b"203.0.113.99, " + address.encode()), *headers]
+
+
+async def test_signed_requests_take_nothing_from_the_requests_with_a_key():
+    app = Holding()
+    guard = _guard(app, total=100, signed_total=200)
+    tasks = [
+        asyncio.create_task(_call(guard, _scope(headers=_from(f"192.0.2.{number}", _length(100))), _body(bytes(100))))
+        for number in (1, 2)
+    ]
+    await _settle()
+    assert (guard.budget.held, guard.signed_budget.held) == (0, 200)
+    keyed = asyncio.create_task(_call(guard, _scope(headers=[_length(100), _key("a")]), _body(bytes(100))))
+    await _settle()
+    assert (guard.budget.held, guard.signed_budget.held) == (100, 200)  # the whole budget, and at once
+    app.finish.set()
+    assert [_status((await task)[0]) for task in (*tasks, keyed)] == [200, 200, 200]
+    assert guard.budget.held == guard.signed_budget.held == 0
+
+
+async def test_a_signed_request_takes_room_as_its_body_arrives():
+    """The declared length is only what an unproven caller says."""
+    held = []
+
+    async def app(scope, receive, send):
+        held.append(guard.signed_budget.held)
+        for _ in range(4):
+            await receive()
+            held.append(guard.signed_budget.held)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    guard = _guard(app)
+    pieces = _body(b"a" * 15, b"b" * 10, b"c" * 30, b"d")
+    assert _status((await _call(guard, _scope(headers=[SIGNED, _length(100)]), pieces))[0]) == 200
+    assert held == [20, 20, 40, 60, 56]
+
+
 async def test_all_signed_requests_together_have_a_total():
     app = Holding()
-    guard = _guard(app, signed_total=200, wait_s=30)
-    first = asyncio.create_task(_call(guard, _scope(headers=[SIGNED, _length(100)]), _body(bytes(100))))
-    second = asyncio.create_task(_call(guard, _scope(headers=[SIGNED, _length(90)]), _body(bytes(90))))
+    guard = _guard(app, signed_total=200)
+    tasks = [
+        asyncio.create_task(_call(guard, _scope(headers=_from(f"192.0.2.{number}", _length(100))), _body(bytes(100))))
+        for number in (1, 2)
+    ]
     await _settle()
-    await asyncio.wait_for(app.reading.wait(), 5)
     messages = _body(b"never read")
-    sent, left = await asyncio.wait_for(_call(guard, _scope(headers=[SIGNED, _length(11)]), messages), 5)
+    scope = _scope(headers=_from("192.0.2.3", _length(11)))
+    sent, left = await asyncio.wait_for(_call(guard, scope, messages), 5)
     status, headers, _ = _answer(sent)
     assert status == 503 and int(headers[b"retry-after"]) > 0 and left == messages  # at once, not after a wait
     app.finish.set()
-    for task in (first, second):
-        assert _status((await task)[0]) == 200
-    assert _status((await _call(guard, _scope(headers=[SIGNED, _length(100)]), _body(b"x")))[0]) == 200
-
-
-async def test_a_signed_request_that_gave_up_no_longer_counts():
-    guard = _guard(Reader(), total=110, signed_total=200, wait_s=0.01)
-    other = guard.budget.share("a")
-    assert await guard.budget.grow(other, 50)
-    for _ in range(3):  # each asks for more than half of the total
-        sent, _ = await _call(guard, _scope(headers=[SIGNED, _length(100)]), _body(bytes(100)))
-        assert _status(sent) == 503
-    guard.budget.release(other)
-    assert _status((await _call(guard, _scope(headers=[SIGNED, _length(100)]), _body(bytes(100))))[0]) == 200
-
-
-async def test_the_total_of_signed_requests_counts_those_that_wait():
-    app = Holding()
-    guard = _guard(app, total=110, signed_total=200, wait_s=30)
-    tasks = [
-        asyncio.create_task(_call(guard, _scope(headers=[SIGNED, _length(100)]), _body(bytes(100)))) for _ in range(2)
-    ]
-    await asyncio.wait_for(app.reading.wait(), 5)
-    sent, _ = await asyncio.wait_for(_call(guard, _scope(headers=[SIGNED, _length(11)]), _body(b"x")), 5)
-    assert _status(sent) == 503
-    app.finish.set()
     assert [_status((await task)[0]) for task in tasks] == [200, 200]
+    assert _status((await _call(guard, scope, _body(bytes(11))))[0]) == 200
+
+
+async def test_one_address_has_at_most_half_of_the_signed_total():
+    app = Holding()
+    guard = _guard(app, signed_total=200)
+    first = asyncio.create_task(_call(guard, _scope(headers=_from("192.0.2.1", _length(100))), _body(bytes(100))))
+    await _settle()
+    again, other = (_scope(headers=_from(address, _length(11))) for address in ("192.0.2.1", "192.0.2.2"))
+    assert _status((await _call(guard, again, _body(bytes(11))))[0]) == 503
+    second = asyncio.create_task(_call(guard, other, _body(bytes(11))))
+    await _settle()
+    app.finish.set()
+    assert [_status((await task)[0]) for task in (first, second)] == [200, 200]
+
+
+async def test_one_address_sends_a_few_signed_bodies_at_once():
+    arrived = {name: asyncio.Event() for name in range(6)}
+    finish = asyncio.Event()
+    running = []
+
+    async def app(scope, receive, send):
+        running.append(scope["name"])
+        await receive()
+        await finish.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    guard = _guard(app, signed_total=100_000)
+
+    async def one(name, address):
+        sent = []
+
+        async def receive():
+            await arrived[name].wait()
+            return _body(bytes(11))[0]
+
+        async def send(message):
+            sent.append(message)
+
+        await guard(_scope(headers=_from(address, _length(11)), name=name), receive, send)
+        return _answer(sent)
+
+    tasks = [asyncio.create_task(one(name, "192.0.2.1")) for name in range(rs.SIGNED_UPLOADS)]
+    await _settle()
+    status, headers, body = await one(4, "192.0.2.1")
+    assert status == 503 and int(headers[b"retry-after"]) > 0 and headers[b"connection"] == b"close"
+    assert json.loads(body)["error"]["code"] == "gateway_busy"
+    tasks.append(asyncio.create_task(one(5, "192.0.2.2")))  # another address is not affected
+    await _settle()
+    assert running == [0, 1, 2, 3, 5]
+    arrived[0].set()  # its body is here, and is about to be verified: no longer an upload
+    await _settle()
+    tasks.append(asyncio.create_task(one(4, "192.0.2.1")))
+    await _settle()
+    assert running == [0, 1, 2, 3, 5, 4]
+    for event in arrived.values():
+        event.set()
+    finish.set()
+    assert [(await task)[0] for task in tasks] == [200] * 6
+    assert not guard.uploads
+
+
+async def test_a_signed_body_that_arrives_at_once_is_no_upload_any_more():
+    app = Holding()
+    guard = _guard(app)
+    task = asyncio.create_task(_call(guard, _scope(headers=[SIGNED]), _body(bytes(11))))
+    await _settle()
+    assert app.reading.is_set() and guard.signed_budget.held == 11 and not guard.uploads
+    app.finish.set()
+    assert _status((await task)[0]) == 200
+
+
+@pytest.mark.parametrize(
+    ("headers", "peer", "expected"),
+    [
+        ([], ("192.0.2.1", 4000), "192.0.2.1"),
+        ([], None, ""),
+        ([(b"x-forwarded-for", b"192.0.2.7")], ("10.0.0.1", 1), "192.0.2.7"),
+        ([(b"x-forwarded-for", b"203.0.113.9, 192.0.2.7")], ("10.0.0.1", 1), "192.0.2.7"),  # the first is the caller's
+        ([(b"x-forwarded-for", b"203.0.113.9"), (b"x-forwarded-for", b"192.0.2.7")], None, "192.0.2.7"),
+        ([(b"x-forwarded-for", b"nonsense")], ("10.0.0.1", 1), "10.0.0.1"),
+        ([(b"x-forwarded-for", b"")], ("10.0.0.1", 1), "10.0.0.1"),
+        ([], ("::ffff:192.0.2.7", 1), "192.0.2.7"),
+        ([], ("2001:db8:1:2:3:4:5:6", 1), "2001:db8:1:2::/64"),  # one caller has all addresses of such a network
+        ([(b"x-forwarded-for", b"2001:db8:1:2::9")], None, "2001:db8:1:2::/64"),
+        ([], ("testclient", 1), ""),
+    ],
+)
+def test_the_address_of_a_client(headers, peer, expected):
+    assert rs.client_address(_scope(headers=headers, client=peer)) == expected
+
+
+# --- the time for a body -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("headers", [[_length(50), _key("a")], [_length(50), SIGNED], [_key("a")]])
+async def test_a_body_that_does_not_arrive_in_time_is_given_up(headers):
+    guard = _guard(Reader(), body_s=0.05)
+    pieces = _body(b"a" * 11, b"b")
+    sent = []
+
+    async def receive():
+        if len(pieces) == 1:
+            await asyncio.Event().wait()
+        return pieces.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    await asyncio.wait_for(guard(_scope(headers=headers), receive, send), 5)
+    status, answered, _ = _answer(sent)
+    assert (status, _error(sent)["code"]) == (408, "request_timeout")
+    assert answered[b"connection"] == b"close"
+    assert guard.budget.held == guard.signed_budget.held == 0 and not guard.uploads
+
+
+async def test_the_time_for_a_body_is_not_renewed_by_every_piece():
+    guard = _guard(Reader(), body_s=0.1)
+    sent = []
+
+    async def receive():
+        await asyncio.sleep(0.03)
+        return {"type": "http.request", "body": b"a", "more_body": True}
+
+    async def send(message):
+        sent.append(message)
+
+    await asyncio.wait_for(guard(_scope(headers=[_length(900), _key("a")]), receive, send), 5)
+    assert _status(sent) == 408
+
+
+async def test_only_the_wait_for_the_client_counts():
+    """Not the wait for room, not the application's work between two reads, and nothing after the end of the body."""
+
+    async def app(scope, receive, send):
+        await receive()
+        await asyncio.sleep(0.1)
+        await receive()
+        assert (await receive())["type"] == "http.disconnect"
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    guard = _guard(app, total=100, wait_s=30, body_s=0.05)
+    blocker = guard.budget.share("other")
+    assert await guard.budget.grow(blocker, 100)
+    messages = [*_body(b"a" * 11, b"b"), {"type": "http.disconnect"}]
+    sent = []
+
+    async def receive():
+        if len(messages) == 1:
+            await asyncio.sleep(0.1)  # listening for the client to go away
+        return messages.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    task = asyncio.create_task(guard(_scope(headers=[_length(12), _key("a")]), receive, send))
+    await asyncio.sleep(0.1)
+    guard.budget.release(blocker)
+    await asyncio.wait_for(task, 5)
+    assert _status(sent) == 200
+
+
+async def test_a_small_request_has_no_deadline_here():
+    async def slow():
+        await asyncio.sleep(0.05)
+        return _body(b"abc")[0]
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await _guard(Reader(), body_s=0.01)(_scope(headers=[_length(3)]), slow, send)
+    assert _status(sent) == 200
 
 
 class GammaHotkeyMiddleware:
@@ -459,15 +661,39 @@ def test_what_counts_as_signed(layer, receiver, signed):
         (28 * GB, 1, GB),
         (50 * GB, 1, 2 * GB),
         (50 * GB, 2, GB),
-        (50 * GB, 64, 512 * MB),
-        (8 * GB, 1, 512 * MB),
-        (GB, 1, 512 * MB),
+        (50 * GB, 64, 32 * MB),
+        (12 * GB, 1, 279 * MB),
+        (8 * GB, 1, 93 * MB),
+        (6 * GB, 1, 0),
+        (GB, 1, 0),
         (None, 1, GB),
-        (None, 4, 512 * MB),
+        (None, 4, 256 * MB),
     ],
 )
 def test_the_size_of_the_budget(limit, workers, expected):
+    """In whole MB, and never more than the memory allows."""
     assert rs.budget_bytes(limit, workers) == expected
+
+
+@pytest.mark.parametrize(
+    ("budget", "keyed", "signed", "limits"),
+    [
+        (2 * GB, 1792, 256, (512, 64)),
+        (GB, 768, 256, (512, 64)),
+        (700 * MB, 512, 188, (512, 64)),  # the signed requests have what one request with a key leaves
+        (585 * MB, 512, 73, (512, 64)),  # the smallest that has room for the whole limit
+        (584 * MB, 511, 73, (511, 64)),
+        (512 * MB, 448, 64, (448, 64)),
+        (279 * MB, 245, 34, (245, 34)),
+        (93 * MB, 82, 11, (82, 11)),
+        (0, 1, 1, (1, 1)),  # as much as passes without asking
+    ],
+)
+def test_the_budget_is_shared_out_within_its_size(budget, keyed, signed, limits):
+    memory = rs.shared_out(budget)
+    assert (memory.keyed, memory.signed) == (keyed * MB, signed * MB)
+    assert memory.limits == rs.Limits(request=limits[0] * MB, signed=limits[1] * MB)
+    assert memory.keyed + memory.signed <= max(budget, 2 * MB)
 
 
 @pytest.mark.parametrize(("value", "expected"), [(None, 1), ("1", 1), ("4", 4), ("0", 1), ("-3", 1), ("many", 1)])
@@ -621,6 +847,74 @@ async def test_a_request_over_the_half_waits_even_when_there_is_room_for_it():
     assert crowd.running == ["small", "large"]
 
 
+async def test_a_key_with_a_large_request_does_not_hold_up_the_others():
+    crowd = Crowd(total=100, wait_s=30)
+    await crowd.start("a1", 60, key="a")
+    await crowd.start("a2", 60, key="a")
+    await crowd.start("b", 30)
+    assert crowd.running == ["a1", "b"]  # only the first request of key a keeps the second one out
+
+
+async def test_a_key_gets_its_next_large_turn_after_the_keys_that_wait():
+    crowd = Crowd(total=100, wait_s=30)
+    await crowd.start("a1", 60, key="a")
+    await crowd.start("a2", 60, key="a")
+    await crowd.start("a3", 11, key="a")
+    await crowd.start("b", 60)
+    await crowd.start("c", 50)
+    assert crowd.running == ["a1"]
+    await crowd.end("a1")
+    assert crowd.running == ["a1", "b"]
+    await crowd.start("d", 45)
+    await crowd.end("b")
+    assert crowd.running == ["a1", "b", "c"]
+    await crowd.end("c")
+    assert crowd.running == ["a1", "b", "c", "a2"]  # and before those that came after its first turn
+    await crowd.end("a2")
+    assert crowd.running == ["a1", "b", "c", "a2", "d", "a3"]
+
+
+async def test_a_key_keeps_its_place_after_a_request_within_its_half():
+    crowd = Crowd(total=100, wait_s=30)
+    await crowd.start("x", 50)
+    await crowd.start("a1", 45, key="a")
+    await crowd.start("a2", 50, key="a")
+    await crowd.start("b", 50)
+    assert crowd.running == ["x", "a1"]
+    await crowd.end("a1")
+    assert crowd.running == ["x", "a1", "a2"]
+
+
+async def test_a_body_that_holds_memory_keeps_its_place_when_a_large_one_of_its_key_gives_up():
+    """The others may be waiting for the memory it holds."""
+    budget = rs.MemoryBudget(100, wait_s=30)
+    x, y, growing, large, b = (budget.share(name) for name in ("x", "y", "a", "a", "b"))
+    for share, size in ((x, 50), (y, 30), (growing, 20)):
+        assert await budget.grow(share, size)
+    waiting = [asyncio.create_task(budget.grow(share, size)) for share, size in ((growing, 40), (large, 60), (b, 30))]
+    await _settle()
+    waiting[1].cancel()
+    await _settle()
+    budget.release(y)
+    await _settle()
+    assert (growing.size, b.size) == (40, 0)
+    budget.release(x)
+    assert await waiting[0] and await waiting[2]
+
+
+async def test_a_large_request_that_gives_up_lets_the_other_keys_go_first():
+    crowd = Crowd(total=100, wait_s=30)
+    await crowd.start("b", 30)
+    await crowd.start("a1", 60, key="a")
+    await crowd.start("a2", 60, key="a")
+    await crowd.start("c", 11)
+    assert crowd.running == ["b"]
+    crowd.tasks["a1"].cancel()
+    await asyncio.gather(crowd.tasks["a1"], return_exceptions=True)
+    await _settle()
+    assert crowd.running == ["b", "c"]
+
+
 async def test_a_request_over_the_half_runs_when_nothing_else_does():
     crowd = Crowd(total=100, wait_s=30)
     await crowd.start("a", 100)
@@ -636,10 +930,14 @@ async def test_a_request_over_the_half_runs_when_nothing_else_does():
     assert crowd.running == ["a", "small", "whole", "later"]
 
 
-def test_a_single_request_of_the_whole_limit_fits_the_smallest_budget():
-    smallest = rs.budget_bytes(GB, 8)
+async def test_a_single_request_of_the_whole_limit_is_always_possible():
+    """In the smallest budget that has room for it, also for a key that has just had one."""
+    crowd = Crowd(total=512 * MB, wait_s=30, limits=rs.LIMITS)
+    crowd.guard.budget.release(crowd.guard.budget.share("a"))
     scope = _scope(headers=[_key("a"), _length(rs.LIMITS.request)])
-    assert _status(_run(Reader(), scope, _body(b"x"), limits=rs.LIMITS, total=smallest)[0]) == 200
+    crowd.guard.app = Reader()
+    for _ in range(2):
+        assert _status((await _call(crowd.guard, scope, _body(b"x")))[0]) == 200
 
 
 @pytest.mark.parametrize("ending", ["exception", "disconnect", "cancel", "cancel while waiting"])
@@ -746,7 +1044,7 @@ async def test_a_growing_body_that_finds_no_room_gets_the_503():
 
 
 async def test_a_request_waits_no_longer_in_steps_than_at_once():
-    budget = rs.MemoryBudget(100, signed_total=0, wait_s=0.1)
+    budget = rs.MemoryBudget(100, wait_s=0.1)
     blocker, share = budget.share("a"), budget.share("b")
     assert await budget.grow(blocker, 50) and await budget.grow(share, 50)
     began = asyncio.get_running_loop().time()
@@ -772,7 +1070,7 @@ def _held_by_a_compressed_body(*pieces, headers=(GZIP,), key=("a",), limits=None
     async def app(scope, receive, send):
         for _ in pieces:
             await receive()
-            held.append(guard.budget.held)
+            held.append(guard.budget.held + guard.signed_budget.held)
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
@@ -915,12 +1213,13 @@ _REFUSED = {
     "too large": {"headers": [_length(1001)]},
     "store down": {"headers": [_length(11)], "keys": Keys(rs.KEY_CHECK_UNAVAILABLE)},
     "busy": {"headers": [_length(11), _key("a")], "total": 0},
+    "too slow": {"headers": [_length(11), _key("a")], "body_s": 0.0},
 }
 
 
 def _refused(case, path=CHAT, **extra):
     options = dict(_REFUSED[case])
-    sent, _ = _run(Reader(), _scope(path, options.pop("headers"), **extra), **options)
+    sent, _ = _run(Reader(), _scope(path, options.pop("headers"), **extra), [None], **options)
     return _answer(sent)
 
 
@@ -931,6 +1230,7 @@ def _refused(case, path=CHAT, **extra):
         ("too large", 413, "invalid_request_error", "request_too_large", "request_too_large"),
         ("store down", 503, "overloaded_error", "key_check_unavailable", "overloaded_error"),
         ("busy", 503, "overloaded_error", "gateway_busy", "overloaded_error"),
+        ("too slow", 408, "invalid_request_error", "request_timeout", "timeout_error"),
     ],
 )
 def test_the_answer_has_the_error_shape_of_the_route(case, status, openai, code, anthropic):
@@ -965,8 +1265,7 @@ def test_the_error_text_middleware_keeps_the_answer(case, path):
     scope = _scope(path, options.pop("headers"))
     guard = _guard(Reader(), **options)
     outside = kubetee_error_text.ErrorTextMiddleware(guard)
-    outside.budget = guard.budget
-    sent, _ = asyncio.run(_call(outside, scope))
+    sent, _ = asyncio.run(_call(outside, scope, [None]))
     status, headers, body = _answer(sent)
     expected = _refused(case, path)
     error = json.loads(body)["error"]
@@ -1218,6 +1517,10 @@ def _order(app):
     return [type(layer).__name__ for layer in rs.built_layers(app)]
 
 
+def _guard_of(app):
+    return next(layer for layer in rs.built_layers(app) if isinstance(layer, rs.RequestSizeMiddleware))
+
+
 def _decompression(app):
     return next(layer for layer in rs.built_layers(app) if type(layer).__name__ == "RequestBodyDecompressionMiddleware")
 
@@ -1265,12 +1568,34 @@ def test_install_is_idempotent_and_refused_after_the_start():
 
 def test_litellms_limits_on_unpacked_bodies_are_set_to_this_modules(monkeypatch):
     monkeypatch.setattr(rs, "memory_limit", lambda: 50 * GB)
-    app = _app(get_max_request_size_mb=lambda: 300)
+    app = _app()
     rs.install(app)
     for _ in range(2):  # the server and the start check each build a stack
         layer = _decompression(app)
         assert layer.max_decompressed_body_size_mb == rs.MAX_REQUEST_MB
         assert layer.max_decoded_bodies_in_flight_mb == 2048  # the whole budget: only this module says "busy"
+
+
+def test_with_little_memory_the_limit_of_a_request_is_what_the_memory_allows(monkeypatch):
+    monkeypatch.setattr(rs, "memory_limit", lambda: 12 * GB)
+    app = _app()
+    rs.install(app)
+    layer = _decompression(app)
+    assert (layer.max_decompressed_body_size_mb, layer.max_decoded_bodies_in_flight_mb) == (245, 279)
+    guard = _guard_of(app)
+    guard.keys = Keys()
+    guard.app = Reader()
+    for size, status in ((245 * MB, 200), (245 * MB + 1, 413)):
+        sent, _ = asyncio.run(_call(guard, _scope(headers=[_key("a"), _length(size)]), _body(b"x")))
+        assert _status(sent) == status
+    assert "The limit for this request is 245 MB." in _error(sent)["message"]
+
+
+def test_the_operators_own_limit_on_unpacked_bodies_stays():
+    app = _app(get_max_request_size_mb=lambda: 300)
+    rs.install(app)
+    for _ in range(2):
+        layer = _decompression(app)
         assert layer.get_max_request_size_mb() == 300  # the operator's own limit stays
 
 
@@ -1305,17 +1630,35 @@ def test_the_number_of_workers_is_read_when_the_server_builds_the_stack(monkeypa
     app = _app()
     rs.install(app)
     monkeypatch.setenv("NUM_WORKERS", "2")
-    guard = next(layer for layer in rs.built_layers(app) if isinstance(layer, rs.RequestSizeMiddleware))
-    assert guard.budget.total == GB
+    guard = _guard_of(app)
+    assert guard.budget.total + guard.signed_budget.total == GB
 
 
-def test_the_start_check_names_the_budget(monkeypatch):
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [
+        (
+            50 * GB,
+            "request bodies: 1792 MB at a time and 512 MB each with a key, 256 MB and 64 MB signed without one "
+            "(memory limit of the container: 51200 MB)",
+        ),
+        (
+            None,
+            "request bodies: 768 MB at a time and 512 MB each with a key, 256 MB and 64 MB signed without one "
+            "(memory limit of the container: not known)",
+        ),
+        (
+            12 * GB,
+            "request bodies: 245 MB at a time and 245 MB each with a key, 34 MB and 34 MB signed without one "
+            "(memory limit of the container: 12288 MB). The memory does not allow the full 512 MB for one request",
+        ),
+    ],
+)
+def test_the_start_check_says_what_requests_may_have(monkeypatch, limit, expected):
     app = _app()
     rs.install(app)
-    monkeypatch.setattr(rs, "memory_limit", lambda: 50 * GB)
-    assert rs.assert_installed(app) == "request bodies: 2048 MB at a time (memory limit of the container: 51200 MB)"
-    monkeypatch.setattr(rs, "memory_limit", lambda: None)
-    assert rs.assert_installed(app) == "request bodies: 1024 MB at a time (memory limit of the container: not known)"
+    monkeypatch.setattr(rs, "memory_limit", lambda: limit)
+    assert rs.assert_installed(app) == expected
 
 
 def test_the_start_check_refuses_an_application_without_it():
@@ -1334,7 +1677,7 @@ def test_the_start_check_refuses_a_layer_outside_it():
 
 def test_the_start_check_refuses_a_stack_in_which_it_is_further_in():
     app = _app()
-    app.user_middleware.append(Middleware(rs.RequestSizeMiddleware))
+    app.user_middleware.append(Middleware(_guard))
     with pytest.raises(RuntimeError, match="Other"):
         rs.assert_installed(app)
 
@@ -1343,7 +1686,7 @@ def test_the_start_check_refuses_two_of_them():
     app = _app()
     rs.install(app)
     build = app.build_middleware_stack
-    app.build_middleware_stack = lambda: rs.RequestSizeMiddleware(build())
+    app.build_middleware_stack = lambda: _guard(build())
     with pytest.raises(RuntimeError, match="not installed"):
         rs.assert_installed(app)
 

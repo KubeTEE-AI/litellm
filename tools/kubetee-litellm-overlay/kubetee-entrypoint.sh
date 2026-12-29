@@ -82,7 +82,7 @@ fi
 # KUBETEE_PROVIDER_EVIDENCE=on, and the check of large request bodies
 # (kubetee_request_size): inside the error text middleware, outside every layer
 # that reads a body, with LiteLLM's limit on a decompressed body the same as its
-# own. It prints the memory one process gives to request bodies.
+# own. It prints how large a request may be and what all of them may hold.
 /app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_chutes_image; kubetee_chutes_image.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app); import kubetee_token_count; kubetee_token_count.assert_installed(); import kubetee_route_guard; kubetee_route_guard.assert_installed(_app); import kubetee_attestation; kubetee_attestation.assert_installed(); import kubetee_client_e2ee; print("kubetee:", kubetee_client_e2ee.assert_installed(_app)); import kubetee_stream_evidence; print("kubetee:", kubetee_stream_evidence.assert_installed(_app)); import kubetee_request_size; print("kubetee:", kubetee_request_size.assert_installed(_app))'
 # An unreadable KUBETEE_REDPILL_RECEIPTS (off|observe|enforce, default observe),
 # or the removed KUBETEE_REDPILL_RECEIPTS_ENFORCE, stops the start here.
