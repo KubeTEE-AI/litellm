@@ -1,46 +1,62 @@
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
 # Copyright (c) 2026 KubeTEE AI LTD
-"""Refuse an oversized request early, with a 413 that names the limit.
+"""A large request body is read for a caller with a usable key, up to 512 MB, and when there is memory for it.
 
-LiteLLM reads and parses a request body before the route runs. This middleware
-bounds the body first, on every HTTP route:
+The unit is LiteLLM's: 1 MB is 1024 * 1024 bytes. The rules, on every HTTP route:
 
-- A ``Content-Length`` over the limit is refused without reading the body.
-- Every body is also counted as it arrives, whatever length it declares (none,
-  several, or one that is not a number). The piece that passes the limit does
-  not reach the application, and nothing after it is read.
+- **Up to 1 MB** (``FREE_MB``) and not compressed: passed as it is, with no key
+  lookup. LiteLLM checks the key, as always.
+- **Anything larger, and every body with a ``Content-Encoding``:** the key is
+  checked from the headers first. The size is the ``Content-Length``, and the
+  count of what arrives when there is no usable one: the piece that passes 1 MB
+  waits for the check and does not reach the application without it.
+- **With a usable key:** up to 512 MB (``MAX_REQUEST_MB``), the largest request a
+  provider documents. A provider with a smaller limit answers for itself.
+- **Signed with a hotkey (btauth/1) and without a key:** up to 64 MB
+  (``SIGNED_MB``), and 256 MB (``SIGNED_TOTAL_MB``) for all of them together in one
+  process. The signature covers the body, so it is verified after reading. Only
+  a complete set of headers that names this gateway as the receiver counts.
 
-The limit is ``MAX_REQUEST_MB``, 50 MB (LiteLLM's unit: 1024 * 1024 bytes). It
-is LiteLLM's own default for a decompressed body, so a request has one limit
-whether it is sent compressed or not. ``UPLOAD_MAX_MB`` has the routes with a
-larger one, for ``multipart/form-data`` only: a form's files are kept as they
-were sent, any other body is parsed whole.
+The key check is LiteLLM's: its precedence of headers (``get_api_key``), its
+cache and its key table (``get_key_object``). It proves that the key exists, is
+not blocked and has not expired. Budgets, models and routes stay LiteLLM's to
+check further in. Virtual keys and the master key count; a token of another kind
+(JWT, an MCP sign-in session) opens requests of up to 1 MB only.
 
-- ``POST /v1/videos``: 64 MB, MiniMax's maximum for a MiniMax-H3 request. One of
-  its reference videos may be 50 MB, which with the rest of the form is over the
-  general limit.
+Memory. A body reserves its size from a budget of the process before it is read,
+and gives it back when the request ends, a streamed answer included. The budget
+is the memory limit of the container less 6 GiB, divided by 22 (a JSON body of
+many small messages takes about 22 times its size while it is handled) and by the
+number of worker processes; 512 MB at least. When it is taken, a request waits up
+to 20 seconds without its body being read, in the order of arrival. One key holds
+at most half of the budget; a request larger than that half runs when nothing
+else does. A body without a length reserves in steps of 4 MB. A compressed one
+reserves its own size, and before its last piece is passed on the size LiteLLM may
+unpack it to: the smallest of the limit, 200 times what was received and the size
+the data declares (LiteLLM holds the data to it).
 
-Audio transcription (OpenAI: 25 MB a file) and image edits fit the general
-limit. ``/v1/files`` has it too: OpenAI takes Batch API input files of up to
-200 MB, but the route is not in the API this gateway publishes. LiteLLM's own
-smaller limits (11 MB on the Skills Hub uploads) and that of client encryption
-(16 MiB) apply after this one, further in.
+LiteLLM's limits on an unpacked body are set here when the application is built,
+to the same 512 MB (64 MB for a signed request without a key) and to the budget of
+the process. LiteLLM's own smaller limits (11 MB on the Skills Hub uploads) and
+that of client encryption (16 MiB) apply after this one, further in.
 
-A compressed body is counted here as it is sent. LiteLLM's decompression
-middleware, further in, bounds what it unpacks: 50 MB and 200 times the size
-received, by default and without a setting. It unpacks ``gzip`` and ``zstd``,
-one encoding only; nothing else in the proxy unpacks a request body. The start
-check reads that limit from the built application and refuses one above
-``MAX_REQUEST_MB``, so an unpacked body cannot be larger than a plain one.
+Refusals, in the error shape of the route (Anthropic's on ``/v1/messages`` and
+``/anthropic/*``, OpenAI's elsewhere), with fixed texts:
 
-The answer has the error shape of the route, as LiteLLM's own errors have:
-Anthropic's on ``/v1/messages`` and ``/anthropic/*``, OpenAI's elsewhere. Its
-text is fixed, and nothing of the request is logged.
+- 401: no usable key, in the words LiteLLM uses, without any part of the key.
+- 413 ``request_too_large``: over the limit, which the text names.
+- 503 with ``Retry-After``: ``gateway_busy``, no memory within the 20 seconds or
+  the total of signed requests reached; ``key_check_unavailable``, the key table
+  did not answer.
 
-A read past the limit raises a 413 ``HTTPException`` in the application, which
-LiteLLM's body readers let through. Whatever the application answers to it is
-replaced by the 413 above. If its answer had already begun, the exception ends
-the request and the server closes the connection.
+When the body was not read to its end the answer closes the connection. A read
+that is refused raises a 413 ``HTTPException`` in the application, the one error
+LiteLLM's body readers let through; whatever the application answers to it is
+replaced by the refusal. If its answer had already begun, the exception ends the
+request and the server closes the connection.
+
+Refusals are counted (``kubetee_request_body_refusals_total``) and logged, at most
+once a minute for each reason and size class. Nothing of a request or a key is.
 
 Order: right inside the client error text middleware, which must be the
 outermost one (it reads no body; it adds the request id to the answer), and
@@ -56,132 +72,678 @@ place.
 
 from __future__ import annotations
 
+import asyncio
+import bisect
 import functools
+import itertools
 import json
-from collections.abc import Iterable, Mapping
+import logging
+import os
+import time
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
 PROXY_MODULE: Final = "litellm.proxy.proxy_server"
 MB: Final = 1024 * 1024
-MAX_REQUEST_MB: Final = 50
-UPLOAD_MAX_MB: Final[Mapping[tuple[str, str], int]] = MappingProxyType(
-    {
-        ("POST", "/v1/videos"): 64,
-        ("POST", "/videos"): 64,
-    }
-)
-ERROR_CODE: Final = "request_too_large"
+GB: Final = 1024 * MB
+FREE_MB: Final = 1
+MAX_REQUEST_MB: Final = 512
+SIGNED_MB: Final = 64
+SIGNED_TOTAL_MB: Final = 256
+STEP_MB: Final = 4
+WAIT_S: Final = 20.0
+RETRY_AFTER_S: Final = 5
+
+# The budget of a process: see the module text. Without a readable limit the container may have any size.
+MEMORY_KEPT_BYTES: Final = 6 * GB
+MEMORY_PER_BODY_BYTE: Final = 22
+MIN_BUDGET_BYTES: Final = MAX_REQUEST_MB * MB
+UNKNOWN_MEMORY_BUDGET_BYTES: Final = 1 * GB
 
 _STATE_FLAG: Final = "kubetee_request_size_installed"
 _ERROR_TEXT_MIDDLEWARE: Final = "ErrorTextMiddleware"
 _DECOMPRESSION_MIDDLEWARE: Final = "RequestBodyDecompressionMiddleware"
+_SIGNATURE_MIDDLEWARE: Final = "GammaHotkeyMiddleware"
 # The layers that may sit outside this one: Starlette's own and the error text one. Neither reads a body.
 _OUTSIDE: Final = ("ServerErrorMiddleware", _ERROR_TEXT_MIDDLEWARE)
 # A declared length with more digits than this is over any limit; int() refuses very long ones.
 _MAX_DIGITS: Final = 18
+# Enough of both ends of a compressed body for the size it declares: a zstd header, a gzip trailer.
+_SAMPLE_BYTES: Final = 64
+_LOG_EVERY_S: Final = 60.0
+_METRIC: Final = "kubetee_request_body_refusals"
+_log: Final = logging.getLogger("kubetee.request_size")
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """In bytes: a body that needs no proof, one with a usable key, a signed one without a key, a step of growth."""
+
+    free: int = FREE_MB * MB
+    request: int = MAX_REQUEST_MB * MB
+    signed: int = SIGNED_MB * MB
+    step: int = STEP_MB * MB
+
+
+LIMITS: Final = Limits()
+
+
+# --- the refusals -------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    status: int
+    reason: str
+    message: str
+    type: str
+    code: str
+    param: str | None = None
+
+
+_ANTHROPIC_TYPES: Final[Mapping[int, Any]] = MappingProxyType(
+    {401: "authentication_error", 413: "request_too_large", 503: "overloaded_error"}
+)
+KEY_CHECK_UNAVAILABLE: Final = Refusal(
+    status=503,
+    reason="key_check_unavailable",
+    message="The API key cannot be checked right now, which a large or compressed request needs. Try again shortly.",
+    type="overloaded_error",
+    code="key_check_unavailable",
+)
+_BUSY: Final = Refusal(
+    status=503,
+    reason="busy",
+    message="The gateway is handling too many large requests right now. Try again shortly.",
+    type="overloaded_error",
+    code="gateway_busy",
+)
+
+
+def unauthorized(
+    message: str, *, reason: str = "unusable_key", type: str = "auth_error", param: str | None = None
+) -> Refusal:
+    return Refusal(status=401, reason=reason, message=message, type=type, code="401", param=param)
+
+
+def _too_large(limit: int) -> Refusal:
+    return Refusal(
+        status=413,
+        reason="too_large",
+        message=f"Request body is too large. The limit for this request is {limit // MB} MB.",
+        type="invalid_request_error",
+        code="request_too_large",
+    )
+
+
+# LiteLLM's own texts for a small request with the same key, but for the third, which shows part of the key.
+_NO_KEY: Final = unauthorized("Authentication Error, No api key passed in.", reason="no_key")
+_MALFORMED_KEY: Final = unauthorized(
+    "Authentication Error, Malformed API Key passed in. Ensure Key has `Bearer ` prefix."
+)
+_NOT_A_KEY: Final = unauthorized("LiteLLM Virtual Key expected. A key starts with 'sk-'.")
+_BLOCKED_KEY: Final = unauthorized(
+    "Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin."
+)
+
+_counts: Final[Counter[tuple[str, str]]] = Counter()
+_logged_at: Final[dict[tuple[str, str], float]] = {}
+
+
+def size_class(size: int, encoded: bool) -> str:
+    if encoded:
+        return "compressed"
+    if size > MAX_REQUEST_MB * MB:
+        return "over_512_mb"
+    return "to_64_mb" if size <= SIGNED_MB * MB else "to_512_mb"
+
+
+@functools.lru_cache(maxsize=1)
+def _prometheus() -> Any:
+    try:
+        from prometheus_client import REGISTRY
+        from prometheus_client import Counter as PrometheusCounter
+
+        found: Final = getattr(REGISTRY, "_names_to_collectors", {}).get(f"{_METRIC}_total")
+        return found or PrometheusCounter(
+            _METRIC, "Requests refused for their body, by reason and size class.", ["reason", "size"]
+        )
+    except Exception:  # noqa: BLE001 -- no metrics library in this process: the in-memory counter stays
+        return None
+
+
+def _record(reason: str, size: str) -> None:
+    """Count one refusal and log it now and then: a fixed reason and a size class, nothing else."""
+    key: Final = (reason, size)
+    _counts[key] += 1
+    counter: Final = _prometheus()
+    if counter is not None:
+        try:
+            counter.labels(reason=reason, size=size).inc()
+        except Exception:  # noqa: BLE001 -- a metrics failure never reaches a request
+            pass
+    now: Final = time.monotonic()
+    if now - _logged_at.get(key, -_LOG_EVERY_S) >= _LOG_EVERY_S:
+        _logged_at[key] = now
+        _log.warning("kubetee request size: refused reason=%s size=%s count=%d", reason, size, _counts[key])
+
+
+def refusal_counts() -> Mapping[tuple[str, str], int]:
+    """(reason, size class) -> refusals since the process started."""
+    return dict(_counts)
+
+
+# --- who is calling -----------------------------------------------------------------
+
+MASTER_KEY_HOLDER: Final = "master key"
+_SIGNED_HOLDER: Final = "signed requests"
+
+# The name a usable key holds its memory under, or the refusal.
+KeyCheck = Callable[[Mapping[str, Any]], Awaitable["str | Refusal"]]
+SignedCheck = Callable[[Mapping[str, Any]], bool]
+
+
+async def _presented_key(request: Any) -> str | None:
+    """The key of a request as LiteLLM reads it from the headers; None without one."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import user_api_key_auth as auth
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    settings: Final = proxy_server.general_settings_view()
+    endpoints: Final[Any] = settings.get("pass_through_endpoints")
+    route: Final = get_request_route(request)
+    found, _ = auth.get_api_key(
+        custom_litellm_key_header=await auth.custom_litellm_key_header(request),
+        api_key=await auth.api_key_header(request),
+        azure_api_key_header=await auth.azure_api_key_header(request),
+        anthropic_api_key_header=await auth.anthropic_api_key_header(request),
+        google_ai_studio_api_key_header=await auth.google_ai_studio_api_key_header(request),
+        azure_apim_header=await auth.azure_apim_header(request),
+        pass_through_endpoints=endpoints,
+        route=route,
+        request=request,
+    )
+    configured: Final = auth._configured_request_auth_header(request, settings)
+    key: Final = found if configured is None else auth.get_api_key_from_custom_header(request, configured)
+    return auth.pass_through_key(request, route, endpoints, key or "") or key
+
+
+def _expiry(expires: datetime | str) -> datetime:
+    """As LiteLLM reads it: without a zone it is UTC. One that cannot be read has passed."""
+    try:
+        at: Final = expires if isinstance(expires, datetime) else datetime.fromisoformat(expires)
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return at if at.utcoffset() is not None else at.replace(tzinfo=timezone.utc)
+
+
+async def litellm_key(scope: Mapping[str, Any]) -> str | Refusal:
+    """LiteLLM's check of the key in the headers, up to the point where it needs the body."""
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException, hash_token
+    from litellm.proxy.auth.auth_checks import get_key_object
+    from litellm.proxy.auth.user_api_key_auth import _is_master_key
+
+    try:
+        key: Final = await _presented_key(Request(dict(scope)))
+    except Exception:  # noqa: BLE001 -- a header that LiteLLM's readers cannot decode holds no key
+        return _MALFORMED_KEY
+    if key is None:
+        return _NO_KEY
+    if not key:
+        return _MALFORMED_KEY
+    if _is_master_key(key):
+        return MASTER_KEY_HOLDER
+    if not key.startswith("sk-"):
+        return _NOT_A_KEY
+    token: Final = hash_token(key)
+    try:
+        row: Final = await get_key_object(
+            hashed_token=token,
+            prisma_client=proxy_server.prisma_client,
+            user_api_key_cache=proxy_server.user_api_key_cache,
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+        )
+    except ProxyException as error:
+        if str(error.code) != "401":
+            return KEY_CHECK_UNAVAILABLE
+        return unauthorized(error.message, type=error.type, param=error.param)
+    except Exception:  # noqa: BLE001 -- no answer from the key table says nothing about the key
+        return KEY_CHECK_UNAVAILABLE
+    if row.blocked is True:
+        return _BLOCKED_KEY
+    now: Final = datetime.now(timezone.utc)
+    if row.expires is not None and _expiry(row.expires) < now:
+        return unauthorized(
+            f"Authentication Error - Expired Key. Key Expiry time {row.expires} and current time {now}",
+            type="expired_key",
+        )
+    return token
+
+
+def _layers(app: Any) -> list[Any]:
+    layers: Final[list[Any]] = []
+    layer = app
+    while layer is not None and all(layer is not seen for seen in layers):
+        layers.append(layer)
+        layer = getattr(layer, "app", None)
+    return layers
+
+
+def signed_by(app: Any) -> SignedCheck:
+    """Whether a request has the complete headers of a btauth/1 signature for this gateway: the layer that
+    verifies it, further in, says what that is. Without that layer nothing does."""
+    layer: Final = next((found for found in _layers(app) if type(found).__name__ == _SIGNATURE_MIDDLEWARE), None)
+
+    def signed(scope: Mapping[str, Any]) -> bool:
+        if layer is None:
+            return False
+        headers: Final = scope.get("headers") or []
+        receiver: Final = dict(headers).get(b"x-bittensor-receiver")
+        return receiver == layer.receiver_hotkey.encode("ascii") and layer._valid_bt_header_shape(headers)
+
+    return signed
+
+
+# --- the memory of a process ----------------------------------------------------------
+
+
+def memory_limit(root: Path = Path("/sys/fs/cgroup"), own: Path = Path("/proc/self/cgroup")) -> int | None:
+    """The smallest cgroup v2 ``memory.max`` over this process, in bytes. None when there is none."""
+
+    def text(path: Path) -> str:
+        try:
+            return path.read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            return ""
+
+    line: Final = next((line for line in text(own).splitlines() if line.startswith("0::")), "")
+    parts: Final = [part for part in line.removeprefix("0::").split("/") if part not in ("", ".", "..")]
+    values: Final = [text(root.joinpath(*parts[:depth], "memory.max")) for depth in range(len(parts) + 1)]
+    return min((int(value) for value in values if value.isdigit()), default=None)
+
+
+def worker_count() -> int:
+    """The worker processes of this container: LiteLLM's command line sets ``NUM_WORKERS`` before it starts them."""
+    value: Final = os.environ.get("NUM_WORKERS", "")
+    return max(1, int(value)) if value.isdecimal() else 1
+
+
+def budget_bytes(limit: int | None, workers: int) -> int:
+    """What the bodies of one process may hold together."""
+    total: Final = UNKNOWN_MEMORY_BUDGET_BYTES if limit is None else (limit - MEMORY_KEPT_BYTES) // MEMORY_PER_BODY_BYTE
+    return max(MIN_BUDGET_BYTES, total // workers)
+
+
+@dataclass(eq=False, slots=True)
+class Share:
+    """What one request holds of the budget. ``turn`` is its place in the order of arrival."""
+
+    holder: str
+    turn: int
+    patience: float
+    size: int = 0
+    asked: int = 0
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class _Waiting:
+    share: Share
+    size: int
+    served: asyncio.Future[None]
+
+
+class MemoryBudget:
+    """Bytes for request bodies, given out in the order the requests came."""
+
+    def __init__(self, total: int, *, signed_total: int = SIGNED_TOTAL_MB * MB, wait_s: float = WAIT_S) -> None:
+        self.total: Final = total
+        self.held = 0
+        self.holders: Final[Counter[str]] = Counter()
+        self._signed_total: Final = signed_total
+        self._signed_asked = 0
+        self._wait_s: Final = wait_s
+        self._line: Final[list[_Waiting]] = []
+        self._turns: Final = itertools.count()
+
+    def share(self, holder: str) -> Share:
+        return Share(holder=holder, turn=next(self._turns), patience=self._wait_s)
+
+    async def grow(self, share: Share, size: int) -> bool:
+        """Raise ``share`` to ``size`` bytes, waiting for room. False when there was none in time."""
+        if size <= share.size:
+            return True
+        if not self._ask(share, size):
+            return False
+        place: Final = _Waiting(share, size, asyncio.get_running_loop().create_future())
+        bisect.insort(self._line, place, key=lambda waiting: waiting.share.turn)
+        try:
+            self._serve()
+            if not place.served.done():
+                await self._wait(place)
+        finally:
+            if not place.served.done():
+                self._line.remove(place)
+                self._ask(share, share.size)
+                self._serve()
+        return place.served.done()
+
+    def shrink(self, share: Share, size: int) -> None:
+        if size < share.size:
+            self._hold(share, size)
+            self._ask(share, size)
+            self._serve()
+
+    def release(self, share: Share) -> None:
+        self.shrink(share, 0)
+
+    async def _wait(self, place: _Waiting) -> None:
+        """Up to what is left of the 20 seconds: a body that grows does not get them again for every step."""
+        began: Final = time.monotonic()
+        try:
+            await asyncio.wait((place.served,), timeout=max(0.0, place.share.patience))
+        finally:
+            place.share.patience -= time.monotonic() - began
+
+    def _ask(self, share: Share, size: int) -> bool:
+        """Count what the signed requests want together, waiting ones included."""
+        if share.holder != _SIGNED_HOLDER:
+            return True
+        asked: Final = self._signed_asked - share.asked + size
+        if size > share.asked and asked > self._signed_total:
+            return False
+        self._signed_asked = asked
+        share.asked = size
+        return True
+
+    def _hold(self, share: Share, size: int) -> None:
+        self.held += size - share.size
+        self.holders[share.holder] += size - share.size
+        if not self.holders[share.holder]:
+            del self.holders[share.holder]
+        share.size = size
+
+    def _serve(self) -> None:
+        """Serve the line from its front, up to the first request that has to wait for room.
+
+        One that only its own key's other requests keep out does not hold up the other keys."""
+        half: Final = self.total // 2
+        passed: Final[set[str]] = set()
+        for place in tuple(self._line):
+            share = place.share
+            more = place.size - share.size
+            if share.holder in passed:
+                continue
+            if place.size > half:
+                if self.held > share.size:
+                    return
+            elif self.holders[share.holder] + more > half:
+                passed.add(share.holder)
+                continue
+            if self.held + more > self.total:
+                return
+            self._line.remove(place)
+            self._hold(share, place.size)
+            place.served.set_result(None)
+
+
+# --- the size of a body ----------------------------------------------------------------
 
 
 def _values(scope: Mapping[str, Any], name: bytes) -> list[bytes]:
-    return [bytes(value) for key, value in scope.get("headers") or () if bytes(key).lower() == name]
+    """The values of a header, one for each of its lines and of the commas in them."""
+    lines: Final = [bytes(value) for key, value in scope.get("headers") or () if bytes(key).lower() == name]
+    return [value.strip() for line in lines for value in line.split(b",")]
 
 
-def limit_mb(scope: Mapping[str, Any]) -> int:
-    """The limit of this request: an upload route's own for a form, ``MAX_REQUEST_MB`` for everything else."""
-    from starlette._utils import get_route_path
-
-    types: Final = _values(scope, b"content-type")
-    if len(types) != 1 or types[0].split(b";", 1)[0].strip().lower() != b"multipart/form-data":
-        return MAX_REQUEST_MB
-    return UPLOAD_MAX_MB.get((str(scope.get("method")), get_route_path(scope)), MAX_REQUEST_MB)
+def _declared_length(scope: Mapping[str, Any]) -> int:
+    """The largest number among the ``Content-Length`` values; 0 without one, and the body is counted."""
+    numbers: Final = [value.lstrip(b"0") or b"0" for value in _values(scope, b"content-length") if value.isdigit()]
+    return max((10**_MAX_DIGITS if len(number) > _MAX_DIGITS else int(number) for number in numbers), default=0)
 
 
-def _declares_more(values: Iterable[bytes], limit: int) -> bool:
-    """True when a ``Content-Length`` value is a number over ``limit``. Any other form is left to the count."""
-    for value in b",".join(values).split(b","):
-        digits = value.strip()
-        if digits.isdigit():
-            digits = digits.lstrip(b"0")
-            if len(digits) > _MAX_DIGITS or int(digits or b"0") > limit:
-                return True
-    return False
+def _is_encoded(scope: Mapping[str, Any]) -> bool:
+    return any(value.lower() not in (b"", b"identity") for value in _values(scope, b"content-encoding"))
 
 
-def _message(limit: int) -> str:
-    return f"Request body is too large. The limit for this request is {limit} MB."
+def _unpacked_size(scope: Mapping[str, Any], sample: bytes, size: int, limit: int) -> int:
+    """The most bytes that LiteLLM makes of a compressed body of ``size``; its own size when it does not unpack it."""
+    from litellm.constants import MAX_REQUEST_BODY_DECOMPRESSION_RATIO
+    from litellm.proxy.middleware.request_body_decompression_middleware import AVAILABLE_CODECS, CODING_ALIASES
+
+    # Decoded before it is stripped, as LiteLLM does: more characters count as white space then.
+    names: Final = [value.decode("latin-1").strip().lower() for value in _values(scope, b"content-encoding")]
+    codec: Final = AVAILABLE_CODECS.get(CODING_ALIASES.get(names[0], names[0])) if len(names) == 1 else None
+    if codec is None:
+        return size
+    most: Final = min(limit, size * MAX_REQUEST_BODY_DECOMPRESSION_RATIO)
+    declared: Final = codec.declared_size(sample)
+    return max(size, most if declared is None else min(most, declared))
 
 
-async def _refuse(scope: Any, send: Any, limit: int) -> None:
-    from litellm.proxy.common_utils.anthropic_error_payload import route_error_content
+# The limit on what the body of this request may unpack to, in MB, when it is smaller than the general one.
+_unpacked_mb: Final[ContextVar[int | None]] = ContextVar("kubetee_request_size_unpacked_mb", default=None)
 
-    message: Final = _message(limit)
-    openai: Final = {"error": {"message": message, "type": "invalid_request_error", "param": None, "code": ERROR_CODE}}
-    body: Final = json.dumps(route_error_content(scope, "request_too_large", message, openai)).encode("utf-8")
-    headers: Final = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode("ascii"))]
-    await send({"type": "http.response.start", "status": 413, "headers": headers})
-    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+@dataclass(frozen=True, slots=True)
+class UnpackedLimit:
+    """The operator's limit, which LiteLLM asks for when it unpacks a body, or that of a signed request if smaller."""
+
+    operator: Callable[[], int | float | None]
+
+    def __call__(self) -> int | float | None:
+        configured: Final = self.operator()
+        own: Final = _unpacked_mb.get()
+        if own is None or (configured is not None and 0 < configured < own):
+            return configured
+        return own
+
+
+# --- the middleware --------------------------------------------------------------------
+
+
+class _Request:
+    """One request: what its caller may send, what it holds, and how much of its body has arrived."""
+
+    def __init__(self, guard: RequestSizeMiddleware, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        self._guard: Final = guard
+        self._scope: Final = scope
+        self._receive: Final = receive
+        self._send: Final = send
+        self._declared: Final = _declared_length(scope)
+        self._encoded: Final = _is_encoded(scope)
+        self._share: Share | None = None
+        self._limit = guard.limits.request
+        self._size = 0
+        self._ended = False
+        self._head = b""
+        self._tail = b""
+        self.refusal: Refusal | None = None
+        self.started = False
+
+    async def before_reading(self) -> Refusal | None:
+        limits: Final = self._guard.limits
+        if self._declared > limits.request:
+            return _too_large(limits.request)
+        if self._declared <= limits.free and not self._encoded:
+            return None
+        return await self._admit(self._declared)
+
+    @property
+    def unpacked_mb(self) -> int | None:
+        return None if self._limit == self._guard.limits.request else self._limit // MB
+
+    async def receive(self) -> dict[str, Any]:
+        if self.refusal is None:
+            message: Final = await self._receive()
+            if message.get("type") != "http.request":
+                return message
+            self.refusal = await self._take(message)
+            if self.refusal is None:
+                return message
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=413, detail=self.refusal.message)
+
+    async def send(self, message: dict[str, Any]) -> None:
+        if self.refusal is not None and not self.started:
+            return  # the application's own answer to the refused read: the refusal replaces it
+        self.started = True
+        await self._send(message)
+
+    async def refuse(self, refusal: Refusal) -> None:
+        from litellm.proxy.common_utils.anthropic_error_payload import route_error_content
+
+        _record(refusal.reason, size_class(max(self._declared, self._size), self._encoded))
+        openai: Final = {
+            "error": {
+                "message": refusal.message,
+                "type": refusal.type,
+                "param": refusal.param,
+                "code": refusal.code,
+            }
+        }
+        content: Final = route_error_content(self._scope, _ANTHROPIC_TYPES[refusal.status], refusal.message, openai)
+        body: Final = json.dumps(content).encode("utf-8")
+        headers: Final = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode("ascii"))]
+        if refusal.status == 503:
+            headers.append((b"retry-after", str(RETRY_AFTER_S).encode("ascii")))
+        if not self._ended and str(self._scope.get("http_version", "1.1")).startswith("1"):
+            headers.append((b"connection", b"close"))
+        await self._send({"type": "http.response.start", "status": refusal.status, "headers": headers})
+        await self._send({"type": "http.response.body", "body": body, "more_body": False})
+
+    def release(self) -> None:
+        if self._share is not None:
+            self._guard.budget.release(self._share)
+
+    async def _admit(self, size: int) -> Refusal | None:
+        """Check who is calling, and reserve ``size`` bytes for them."""
+        holder: Final = await self._guard.holder(self._scope)
+        if isinstance(holder, Refusal):
+            return holder
+        if holder == _SIGNED_HOLDER:
+            self._limit = self._guard.limits.signed
+        self._share = self._guard.budget.share(holder)
+        return await self._reserve(self._share, size)
+
+    async def _reserve(self, share: Share, size: int) -> Refusal | None:
+        if size > self._limit:
+            return _too_large(self._limit)
+        return None if await self._guard.budget.grow(share, size) else _BUSY
+
+    async def _take(self, message: Mapping[str, Any]) -> Refusal | None:
+        """Count a piece that has arrived, and make sure of the memory for it before the application gets it."""
+        piece: Final = message.get("body", b"") or b""
+        self._size += len(piece)
+        self._ended = not message.get("more_body", False)
+        if self._encoded:
+            self._head += piece[: _SAMPLE_BYTES - len(self._head)]
+            self._tail = (self._tail + piece[-_SAMPLE_BYTES:])[-_SAMPLE_BYTES:]
+        if self._size > self._limit:
+            return _too_large(self._limit)
+        if self._share is None:
+            return None if self._size <= self._guard.limits.free else await self._admit(self._needed())
+        refusal: Final = await self._reserve(self._share, self._needed())
+        if self._ended:
+            self._guard.budget.shrink(self._share, self._needed())
+        return refusal
+
+    def _needed(self) -> int:
+        if not self._ended:
+            step: Final = self._guard.limits.step
+            steps: Final = min(self._limit, -(-self._size // step) * step)
+            return self._declared if self._size <= self._declared else steps
+        if not self._encoded:
+            return self._size
+        sample: Final = self._head if self._size <= _SAMPLE_BYTES else self._head + self._tail
+        return _unpacked_size(self._scope, sample, self._size, self._limit)
 
 
 class RequestSizeMiddleware:
-    """Refuse a request whose body is over its limit; pass every other one as it is."""
+    """Ask a large or compressed request for a key and for room before its body is read; pass every other as it is."""
 
-    def __init__(self, app: Any) -> None:
+    def __init__(
+        self,
+        app: Any,
+        keys: KeyCheck = litellm_key,
+        signed: SignedCheck | None = None,
+        budget: MemoryBudget | None = None,
+        limits: Limits = LIMITS,
+    ) -> None:
         self.app = app
+        self.limits: Final = limits
+        self.budget: Final = budget or MemoryBudget(budget_bytes(memory_limit(), worker_count()))
+        self._keys: Final = keys
+        self._signed: Final = signed or signed_by(app)
+
+    async def holder(self, scope: Mapping[str, Any]) -> str | Refusal:
+        found: Final = await self._keys(scope)
+        if isinstance(found, Refusal) and found.status == 401 and self._signed(scope):
+            return _SIGNED_HOLDER
+        return found
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        limit: Final = limit_mb(scope)
-        limit_bytes: Final = limit * MB
-        if _declares_more(_values(scope, b"content-length"), limit_bytes):
-            await _refuse(scope, send, limit)
-            return
-        size = 0
-        over = False
-        started = False
-
-        async def counted_receive() -> dict[str, Any]:
-            nonlocal size, over
-            if not over:
-                message = await receive()
-                if message.get("type") != "http.request":
-                    return message
-                size += len(message.get("body", b"") or b"")
-                if size <= limit_bytes:
-                    return message
-                over = True
-            from fastapi import HTTPException
-
-            raise HTTPException(status_code=413, detail=_message(limit))
-
-        async def watched_send(message: dict[str, Any]) -> None:
-            nonlocal started
-            if over and not started:
-                return  # the application's own answer to the refused read: the 413 below replaces it
-            started = True
-            await send(message)
-
+        request: Final = _Request(self, scope, receive, send)
         try:
-            await self.app(scope, counted_receive, watched_send)
+            request.refusal = await request.before_reading()
+            if request.refusal is None:
+                await self._pass_on(scope, request)
+            # Outside any ``except`` block: an exception, and with it what was read of the body, is released first.
+            if request.refusal is not None and not request.started:
+                await request.refuse(request.refusal)
+        finally:
+            request.release()
+
+    async def _pass_on(self, scope: dict[str, Any], request: _Request) -> None:
+        unpacked: Final = _unpacked_mb.set(request.unpacked_mb)
+        try:
+            await self.app(scope, request.receive, request.send)
         except Exception:
-            if started or not over:
+            if request.started or request.refusal is None:
                 raise
-        # Outside the ``except`` block: the exception, and with it what was read of the body, is released first.
-        if over and not started:
-            await _refuse(scope, send, limit)
+        finally:
+            _unpacked_mb.reset(unpacked)
 
 
 # --- installation -------------------------------------------------------------------
 
 
 def _place(app: Any) -> None:
-    """First of the user middlewares, or second when the error text one is already first (it moves itself there)."""
+    """First of the user middlewares, or second when the error text one is already first (it moves itself there).
+
+    LiteLLM's decompression gets this module's limits. Its own refusal of too many bodies at a time must not come
+    before the line of the budget, so it may unpack as much at a time as the budget holds."""
     from starlette.middleware import Middleware
 
-    others: Final = [middleware for middleware in app.user_middleware if middleware.cls is not RequestSizeMiddleware]
+    total: Final = budget_bytes(memory_limit(), worker_count())
+
+    def limited(middleware: Any) -> Any:
+        if getattr(middleware.cls, "__name__", "") != _DECOMPRESSION_MIDDLEWARE:
+            return middleware
+        given: Final = middleware.kwargs.get("get_max_request_size_mb", lambda: None)
+        settings: Final = {
+            **middleware.kwargs,
+            "get_max_request_size_mb": given if isinstance(given, UnpackedLimit) else UnpackedLimit(given),
+            "max_decompressed_body_size_mb": MAX_REQUEST_MB,
+            "max_decoded_bodies_in_flight_mb": total / MB,
+        }
+        return Middleware(middleware.cls, *middleware.args, **settings)
+
+    others: Final = [limited(entry) for entry in app.user_middleware if entry.cls is not RequestSizeMiddleware]
     first: Final = bool(others) and getattr(others[0].cls, "__name__", "") == _ERROR_TEXT_MIDDLEWARE
-    others.insert(1 if first else 0, Middleware(RequestSizeMiddleware))
+    others.insert(1 if first else 0, Middleware(RequestSizeMiddleware, budget=MemoryBudget(total)))
     app.user_middleware[:] = others
 
 
@@ -206,16 +768,12 @@ def install(app: Any) -> None:
 
 def built_layers(app: Any) -> list[Any]:
     """The layers a request passes, outermost first, from a stack built as the server builds it."""
-    layers: Final[list[Any]] = []
-    layer = app.build_middleware_stack()
-    while layer is not None and all(layer is not seen for seen in layers):
-        layers.append(layer)
-        layer = getattr(layer, "app", None)
-    return layers
+    return _layers(app.build_middleware_stack())
 
 
-def assert_installed(app: Any) -> None:
-    """Fail unless the built application refuses an oversized body before any other layer can read it.
+def assert_installed(app: Any) -> str:
+    """Fail unless the built application asks for a key and for room before any other layer can read a large body.
+    Gives the budget back as a line for the start log.
 
     Builds a stack of its own to look at: call it in the process that runs the start checks, not in a serving one.
     """
@@ -227,16 +785,24 @@ def assert_installed(app: Any) -> None:
     outside: Final = [name for name in names[:position] if name not in _OUTSIDE]
     if outside:
         raise RuntimeError(f"the request size middleware must sit outside {', '.join(outside)}")
-    unpacked: Final = [
-        getattr(layer, "max_decompressed_body_size_mb", None)
+    unpacking: Final = [
+        layer
         for layer, name in zip(layers[position:], names[position:], strict=True)
         if name == _DECOMPRESSION_MIDDLEWARE
     ]
-    if len(unpacked) != 1 or not isinstance(unpacked[0], (int, float)) or not unpacked[0] <= MAX_REQUEST_MB:
+    limits: Final = [getattr(layer, "max_decompressed_body_size_mb", None) for layer in unpacking]
+    if limits != [MAX_REQUEST_MB]:
         raise RuntimeError(
-            f"LiteLLM must limit a decompressed request body to at most {MAX_REQUEST_MB} MB "
-            f"(MAX_DECOMPRESSED_REQUEST_BODY_SIZE_MB); this application has {unpacked}"
+            f"LiteLLM must limit a decompressed request body to {MAX_REQUEST_MB} MB, the limit of a plain one; "
+            f"this application has {limits}"
         )
+    if not isinstance(getattr(unpacking[0], "get_max_request_size_mb", None), UnpackedLimit):
+        raise RuntimeError("LiteLLM's decompression does not ask for the limit of a signed request")
+    limit: Final = memory_limit()
+    memory: Final = "not known" if limit is None else f"{limit // MB} MB"
+    return (
+        f"request bodies: {layers[position].budget.total // MB} MB at a time (memory limit of the container: {memory})"
+    )
 
 
 def install_on_import() -> None:

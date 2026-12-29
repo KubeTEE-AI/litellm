@@ -255,8 +255,9 @@ COPY --chmod=0644 kubetee_evidence_format.py /app/.venv/lib/python3.13/site-pack
 #   setting, no package added.
 COPY --chmod=0644 kubetee_token_count.py /app/.venv/lib/python3.13/site-packages/
 
-# kubetee_request_size.py: always on; an oversized request is refused with a 413 before its body is read or
-#   parsed. The limits are constants of the module. The entrypoint asserts it. No setting, no package added.
+# kubetee_request_size.py: always on; a request body over 1 MB, or a compressed one, is read only for a caller with
+#   a usable key, up to 512 MB, and when there is memory for it. The limits are constants of the module; the memory
+#   is worked out from the container's limit. The entrypoint asserts it. No setting, no package added.
 COPY --chmod=0644 kubetee_request_size.py /app/.venv/lib/python3.13/site-packages/
 
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody

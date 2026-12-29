@@ -136,9 +136,10 @@ import kubetee_token_count  # noqa: E402
 
 kubetee_token_count.install_on_import()
 
-# Always on: an oversized request is refused with a 413 before its body is read
-# or parsed (kubetee_request_size). Inside the error text middleware and outside
-# everything else, whatever is installed after it. kubetee-entrypoint.sh asserts it.
+# Always on: a large or compressed request body is read only for a caller with a
+# usable key and when there is memory for it (kubetee_request_size). Inside the
+# error text middleware and outside everything else, whatever is installed after
+# it. kubetee-entrypoint.sh asserts it.
 import kubetee_request_size  # noqa: E402
 
 kubetee_request_size.install_on_import()

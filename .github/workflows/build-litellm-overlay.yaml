@@ -507,12 +507,15 @@ jobs:
           grep -q 'COPY.*kubetee_error_text' Dockerfile
           grep -q '^_install_error_text()$' sitecustomize.py
           grep -qF 'kubetee_error_text.assert_installed(_app)' kubetee-entrypoint.sh
-          # The limit on the size of a request: copied, installed and asserted on the built stack, not a setting.
+          # The check of large request bodies: copied, installed and asserted on the built stack. Its limits are
+          # not settings; it reads one variable, the number of workers that share the memory.
           grep -q 'COPY.*kubetee_request_size' Dockerfile
           grep -q '^kubetee_request_size.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_request_size.assert_installed(_app)' kubetee-entrypoint.sh
-          grep -q '^MAX_REQUEST_MB: Final = 50$' kubetee_request_size.py
-          ! grep -q 'environ' kubetee_request_size.py || { echo 'the request size limit is not a setting'; exit 1; }
+          grep -q '^MAX_REQUEST_MB: Final = 512$' kubetee_request_size.py
+          grep -q '^FREE_MB: Final = 1$' kubetee_request_size.py
+          [ "$(grep -c 'environ' kubetee_request_size.py)" = 1 ] && grep -qF 'os.environ.get("NUM_WORKERS", "")' kubetee_request_size.py \
+            || { echo 'the limits on a request are not settings'; exit 1; }
           # The compact form of the evidence headers: copied (kubetee_attestation imports it), and no value
           # above aiohttp's 8,190-byte limit.
           grep -q 'COPY.*kubetee_evidence_format' Dockerfile
