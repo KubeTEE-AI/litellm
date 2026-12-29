@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import weakref
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -126,15 +127,15 @@ def _signed(scope):
     return SIGNED in scope["headers"]
 
 
-def _guard(app, *, total=100_000, wait_s=0.0, signed_total=200, limits=SMALL, keys=None, body_s=60.0):
+def _guard(app, *, total=100_000, wait_s=0.0, signed_total=200, limits=SMALL, keys=None, times=rs.TIMES):
     return rs.RequestSizeMiddleware(
         app,
         keys=keys or Keys(),
         signed=_signed,
         budget=rs.MemoryBudget(total, wait_s=wait_s),
-        signed_budget=rs.MemoryBudget(signed_total, wait_s=0.0),
+        signed_memory=rs.SignedMemory(signed_total),
         limits=limits,
-        body_s=body_s,
+        times=times,
     )
 
 
@@ -160,8 +161,7 @@ async def _call(guard, scope, messages=()):
 def _run(app, scope, messages=(), **options):
     guard = _guard(app, **options)
     result = asyncio.run(_call(guard, scope, messages))
-    assert guard.budget.held == guard.signed_budget.held == 0, "a request that has ended still holds memory"
-    assert not guard.uploads, "a request that has ended still counts as an upload"
+    assert guard.budget.held == guard.signed_memory.held == 0, "a request that has ended still holds memory"
     return result
 
 
@@ -192,7 +192,14 @@ def test_the_limits():
     assert rs.MB == MB
     assert rs.MAX_REQUEST_MB == 512
     assert rs.LIMITS == rs.Limits(free=1 * MB, request=512 * MB, signed=64 * MB, step=4 * MB)
-    assert (rs.SIGNED_TOTAL_MB, rs.SIGNED_UPLOADS, rs.WAIT_S, rs.BODY_READ_S) == (256, 4, 20.0, 60.0)
+    assert (rs.SIGNED_TOTAL_MB, rs.WAIT_S) == (256, 20.0)
+    assert rs.TIMES == rs.Times(body=60.0, signed=12.0, signed_step=5.0)
+
+
+def test_a_signed_body_has_the_time_its_signature_is_valid():
+    """The signature is verified after the body was read: a body that takes longer is refused then."""
+    http_auth = pytest.importorskip("bittensor").http_auth
+    assert rs.TIMES.signed == http_auth.DEFAULT_MAX_AGE + http_auth.DEFAULT_ALLOWED_SKEW
 
 
 # --- proof before the body ------------------------------------------------------------
@@ -389,191 +396,158 @@ def test_a_signature_does_not_help_when_the_key_store_is_down():
     assert _status(sent) == 503
 
 
-def _from(address, *headers):
-    """The headers of a signed request as they arrive from the nearest proxy, which adds the address last."""
-    return [SIGNED, (b"x-forwarded-for", b"203.0.113.99, " + address.encode()), *headers]
+class Upload:
+    """A request whose body arrives piece by piece, when the test sends it."""
+
+    def __init__(self, guard, headers):
+        self.pieces = asyncio.Queue()
+        self.sent = []
+        self.task = asyncio.create_task(guard(_scope(headers=headers), self.pieces.get, self._send))
+
+    async def _send(self, message):
+        self.sent.append(message)
+
+    async def piece(self, body, more=True):
+        self.pieces.put_nowait({"type": "http.request", "body": body, "more_body": more})
+        await _settle()
+
+    async def status(self):
+        await asyncio.wait_for(self.task, 5)
+        return _status(self.sent)
 
 
-async def test_signed_requests_take_nothing_from_the_requests_with_a_key():
-    app = Holding()
-    guard = _guard(app, total=100, signed_total=200)
-    tasks = [
-        asyncio.create_task(_call(guard, _scope(headers=_from(f"192.0.2.{number}", _length(100))), _body(bytes(100))))
-        for number in (1, 2)
+async def test_signed_callers_never_hold_more_than_their_part_nor_delay_a_key():
+    """Whatever address they give: it is not used."""
+    guard = _guard(Reader(), total=100, signed_total=200, wait_s=30)
+    uploads = [
+        Upload(guard, [SIGNED, _length(100), (b"x-forwarded-for", f"192.0.2.{number}".encode())])
+        for number in range(30)
     ]
+    for _ in range(3):
+        for upload in uploads:
+            await upload.piece(b"a" * 9)
+            assert guard.signed_memory.held <= 200 and guard.budget.held == 0
+    assert guard.signed_memory.held > 180
+    keyed = Upload(guard, [_length(100), _key("a")])
     await _settle()
-    assert (guard.budget.held, guard.signed_budget.held) == (0, 200)
-    keyed = asyncio.create_task(_call(guard, _scope(headers=[_length(100), _key("a")]), _body(bytes(100))))
-    await _settle()
-    assert (guard.budget.held, guard.signed_budget.held) == (100, 200)  # the whole budget, and at once
-    app.finish.set()
-    assert [_status((await task)[0]) for task in (*tasks, keyed)] == [200, 200, 200]
-    assert guard.budget.held == guard.signed_budget.held == 0
+    assert guard.budget.held == 100  # the whole budget, and at once
+    await keyed.piece(bytes(100), more=False)
+    assert await keyed.status() == 200
+    small = Upload(guard, [_length(10)])
+    await small.piece(bytes(10), more=False)
+    assert await small.status() == 200
+    for upload in uploads:
+        upload.task.cancel()
+    await asyncio.gather(*(upload.task for upload in uploads), return_exceptions=True)
+    assert guard.signed_memory.held == 0
 
 
-async def test_a_signed_request_takes_room_as_its_body_arrives():
+async def test_signed_headers_alone_hold_nothing():
+    guard = _guard(Reader(), signed_total=100)
+    waiting = [Upload(guard, [SIGNED, _length(100)]) for _ in range(50)]
+    await _settle()
+    assert guard.signed_memory.held == 0
+    upload = Upload(guard, [SIGNED, _length(100)])
+    await upload.piece(bytes(100), more=False)
+    assert await upload.status() == 200
+    for other in waiting:
+        other.task.cancel()
+    await asyncio.gather(*(other.task for other in waiting), return_exceptions=True)
+
+
+async def test_a_signed_request_holds_what_has_arrived():
     """The declared length is only what an unproven caller says."""
-    held = []
-
-    async def app(scope, receive, send):
-        held.append(guard.signed_budget.held)
-        for _ in range(4):
-            await receive()
-            held.append(guard.signed_budget.held)
-        await send({"type": "http.response.start", "status": 200, "headers": []})
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
-
-    guard = _guard(app)
-    pieces = _body(b"a" * 15, b"b" * 10, b"c" * 30, b"d")
-    assert _status((await _call(guard, _scope(headers=[SIGNED, _length(100)]), pieces))[0]) == 200
-    assert held == [20, 20, 40, 60, 56]
-
-
-async def test_all_signed_requests_together_have_a_total():
     app = Holding()
-    guard = _guard(app, signed_total=200)
-    tasks = [
-        asyncio.create_task(_call(guard, _scope(headers=_from(f"192.0.2.{number}", _length(100))), _body(bytes(100))))
-        for number in (1, 2)
-    ]
-    await _settle()
-    messages = _body(b"never read")
-    scope = _scope(headers=_from("192.0.2.3", _length(11)))
-    sent, left = await asyncio.wait_for(_call(guard, scope, messages), 5)
+    guard = _guard(app)
+    upload = Upload(guard, [SIGNED, _length(100)])
+    held = [guard.signed_memory.held]
+    for body in (b"a" * 15, b"", b"b" * 30):
+        await upload.piece(body)
+        held.append(guard.signed_memory.held)
+    await upload.piece(b"c", more=False)
+    assert (*held, guard.signed_memory.held) == (0, 15, 15, 45, 46)
+    app.finish.set()
+    assert await upload.status() == 200
+    assert guard.signed_memory.held == 0
+
+
+async def test_what_a_signed_request_gives_back_is_counted_once():
+    memory = rs.SignedMemory(100)
+    first, second = memory.share("a"), memory.share("a")
+    assert await memory.grow(first, 60) and await memory.grow(second, 40)
+    assert not await memory.grow(second, 41)
+    memory.shrink(first, 50)
+    assert (memory.held, first.size) == (90, 50)
+    memory.release(first)
+    memory.release(first)
+    assert memory.held == second.size == 40
+
+
+@pytest.mark.parametrize("declared", [_length(41), (b"content-length", b"unknown")])
+async def test_all_signed_requests_together_have_a_total(declared):
+    app = Holding()
+    guard = _guard(app, signed_total=140, wait_s=30)
+    first = Upload(guard, [SIGNED, _length(100)])
+    await first.piece(bytes(100), more=False)
+    messages = _body(bytes(41))
+    sent, left = await asyncio.wait_for(_call(guard, _scope(headers=[SIGNED, declared]), messages), 5)
     status, headers, _ = _answer(sent)
-    assert status == 503 and int(headers[b"retry-after"]) > 0 and left == messages  # at once, not after a wait
+    assert status == 503 and int(headers[b"retry-after"]) > 0  # at once, not after a wait
+    assert _error(sent)["code"] == "gateway_busy" and "API key" in _error(sent)["message"]
+    assert left == (messages if declared == _length(41) else [])  # one that cannot fit is not read at all
+    second = Upload(guard, [SIGNED, _length(40)])
+    await second.piece(bytes(40), more=False)
     app.finish.set()
-    assert [_status((await task)[0]) for task in tasks] == [200, 200]
-    assert _status((await _call(guard, scope, _body(bytes(11))))[0]) == 200
-
-
-async def test_one_address_has_at_most_half_of_the_signed_total():
-    app = Holding()
-    guard = _guard(app, signed_total=200)
-    first = asyncio.create_task(_call(guard, _scope(headers=_from("192.0.2.1", _length(100))), _body(bytes(100))))
-    await _settle()
-    again, other = (_scope(headers=_from(address, _length(11))) for address in ("192.0.2.1", "192.0.2.2"))
-    assert _status((await _call(guard, again, _body(bytes(11))))[0]) == 503
-    second = asyncio.create_task(_call(guard, other, _body(bytes(11))))
-    await _settle()
-    app.finish.set()
-    assert [_status((await task)[0]) for task in (first, second)] == [200, 200]
-
-
-async def test_one_address_sends_a_few_signed_bodies_at_once():
-    arrived = {name: asyncio.Event() for name in range(6)}
-    finish = asyncio.Event()
-    running = []
-
-    async def app(scope, receive, send):
-        running.append(scope["name"])
-        await receive()
-        await finish.wait()
-        await send({"type": "http.response.start", "status": 200, "headers": []})
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
-
-    guard = _guard(app, signed_total=100_000)
-
-    async def one(name, address):
-        sent = []
-
-        async def receive():
-            await arrived[name].wait()
-            return _body(bytes(11))[0]
-
-        async def send(message):
-            sent.append(message)
-
-        await guard(_scope(headers=_from(address, _length(11)), name=name), receive, send)
-        return _answer(sent)
-
-    tasks = [asyncio.create_task(one(name, "192.0.2.1")) for name in range(rs.SIGNED_UPLOADS)]
-    await _settle()
-    status, headers, body = await one(4, "192.0.2.1")
-    assert status == 503 and int(headers[b"retry-after"]) > 0 and headers[b"connection"] == b"close"
-    assert json.loads(body)["error"]["code"] == "gateway_busy"
-    tasks.append(asyncio.create_task(one(5, "192.0.2.2")))  # another address is not affected
-    await _settle()
-    assert running == [0, 1, 2, 3, 5]
-    arrived[0].set()  # its body is here, and is about to be verified: no longer an upload
-    await _settle()
-    tasks.append(asyncio.create_task(one(4, "192.0.2.1")))
-    await _settle()
-    assert running == [0, 1, 2, 3, 5, 4]
-    for event in arrived.values():
-        event.set()
-    finish.set()
-    assert [(await task)[0] for task in tasks] == [200] * 6
-    assert not guard.uploads
-
-
-async def test_a_signed_body_that_arrives_at_once_is_no_upload_any_more():
-    app = Holding()
-    guard = _guard(app)
-    task = asyncio.create_task(_call(guard, _scope(headers=[SIGNED]), _body(bytes(11))))
-    await _settle()
-    assert app.reading.is_set() and guard.signed_budget.held == 11 and not guard.uploads
-    app.finish.set()
-    assert _status((await task)[0]) == 200
-
-
-@pytest.mark.parametrize(
-    ("headers", "peer", "expected"),
-    [
-        ([], ("192.0.2.1", 4000), "192.0.2.1"),
-        ([], None, ""),
-        ([(b"x-forwarded-for", b"192.0.2.7")], ("10.0.0.1", 1), "192.0.2.7"),
-        ([(b"x-forwarded-for", b"203.0.113.9, 192.0.2.7")], ("10.0.0.1", 1), "192.0.2.7"),  # the first is the caller's
-        ([(b"x-forwarded-for", b"203.0.113.9"), (b"x-forwarded-for", b"192.0.2.7")], None, "192.0.2.7"),
-        ([(b"x-forwarded-for", b"nonsense")], ("10.0.0.1", 1), "10.0.0.1"),
-        ([(b"x-forwarded-for", b"")], ("10.0.0.1", 1), "10.0.0.1"),
-        ([], ("::ffff:192.0.2.7", 1), "192.0.2.7"),
-        ([], ("2001:db8:1:2:3:4:5:6", 1), "2001:db8:1:2::/64"),  # one caller has all addresses of such a network
-        ([(b"x-forwarded-for", b"2001:db8:1:2::9")], None, "2001:db8:1:2::/64"),
-        ([], ("testclient", 1), ""),
-    ],
-)
-def test_the_address_of_a_client(headers, peer, expected):
-    assert rs.client_address(_scope(headers=headers, client=peer)) == expected
+    assert (await first.status(), await second.status()) == (200, 200)
 
 
 # --- the time for a body -----------------------------------------------------------------
 
+BRIEF = rs.Times(body=0.05, signed=0.05, signed_step=0.05)
+
 
 @pytest.mark.parametrize("headers", [[_length(50), _key("a")], [_length(50), SIGNED], [_key("a")]])
 async def test_a_body_that_does_not_arrive_in_time_is_given_up(headers):
-    guard = _guard(Reader(), body_s=0.05)
-    pieces = _body(b"a" * 11, b"b")
-    sent = []
+    guard = _guard(Reader(), times=BRIEF)
+    upload = Upload(guard, headers)
+    await upload.piece(b"a" * 11)
+    assert guard.budget.held + guard.signed_memory.held > 0
+    assert await upload.status() == 408
+    assert _error(upload.sent)["code"] == "request_timeout"
+    assert _answer(upload.sent)[1][b"connection"] == b"close"
+    assert guard.budget.held == guard.signed_memory.held == 0
 
-    async def receive():
-        if len(pieces) == 1:
-            await asyncio.Event().wait()
-        return pieces.pop(0)
 
-    async def send(message):
-        sent.append(message)
-
-    await asyncio.wait_for(guard(_scope(headers=headers), receive, send), 5)
-    status, answered, _ = _answer(sent)
-    assert (status, _error(sent)["code"]) == (408, "request_timeout")
-    assert answered[b"connection"] == b"close"
-    assert guard.budget.held == guard.signed_budget.held == 0 and not guard.uploads
+async def _dripping(headers, times, *, piece, every, pieces=1000):
+    """The status for a body that arrives in small pieces at a steady pace."""
+    guard = _guard(Reader(), times=times)
+    upload = Upload(guard, headers)
+    for number in range(pieces):
+        await upload.piece(b"a" * piece, more=number < pieces - 1)
+        if upload.task.done():
+            break
+        await asyncio.sleep(every)
+    status = await upload.status()
+    assert guard.budget.held == guard.signed_memory.held == 0
+    return status
 
 
 async def test_the_time_for_a_body_is_not_renewed_by_every_piece():
-    guard = _guard(Reader(), body_s=0.1)
-    sent = []
+    times = rs.Times(body=0.1, signed=60, signed_step=60)
+    assert await _dripping([_length(900), _key("a")], times, piece=1, every=0.02) == 408
 
-    async def receive():
-        await asyncio.sleep(0.03)
-        return {"type": "http.request", "body": b"a", "more_body": True}
 
-    async def send(message):
-        sent.append(message)
+async def test_every_step_of_a_signed_body_has_a_time_of_its_own():
+    """20 bytes are a step here. A body of a caller with a key has the time for the whole body only."""
+    times = rs.Times(body=60, signed=60, signed_step=0.15)
+    assert await _dripping([_length(100), SIGNED], times, piece=1, every=0.02) == 408
+    assert await _dripping([_length(100), SIGNED], times, piece=10, every=0.03, pieces=10) == 200
+    assert await _dripping([_length(100), _key("a")], times, piece=1, every=0.01, pieces=30) == 200
 
-    await asyncio.wait_for(guard(_scope(headers=[_length(900), _key("a")]), receive, send), 5)
-    assert _status(sent) == 408
+
+async def test_a_signed_body_has_a_shorter_time_in_all():
+    times = rs.Times(body=60, signed=0.1, signed_step=60)
+    assert await _dripping([_length(100), SIGNED], times, piece=1, every=0.02) == 408
 
 
 async def test_only_the_wait_for_the_client_counts():
@@ -587,7 +561,7 @@ async def test_only_the_wait_for_the_client_counts():
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    guard = _guard(app, total=100, wait_s=30, body_s=0.05)
+    guard = _guard(app, total=100, wait_s=30, times=BRIEF)
     blocker = guard.budget.share("other")
     assert await guard.budget.grow(blocker, 100)
     messages = [*_body(b"a" * 11, b"b"), {"type": "http.disconnect"}]
@@ -618,7 +592,7 @@ async def test_a_small_request_has_no_deadline_here():
     async def send(message):
         sent.append(message)
 
-    await _guard(Reader(), body_s=0.01)(_scope(headers=[_length(3)]), slow, send)
+    await _guard(Reader(), times=rs.Times(0.01, 0.01, 0.01))(_scope(headers=[_length(3)]), slow, send)
     assert _status(sent) == 200
 
 
@@ -1070,7 +1044,7 @@ def _held_by_a_compressed_body(*pieces, headers=(GZIP,), key=("a",), limits=None
     async def app(scope, receive, send):
         for _ in pieces:
             await receive()
-            held.append(guard.budget.held + guard.signed_budget.held)
+            held.append(guard.budget.held + guard.signed_memory.held)
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
@@ -1161,6 +1135,51 @@ def test_an_application_that_answers_the_refused_read_itself_is_replaced(answers
     assert len(seen) == 3 and all(isinstance(error, HTTPException) and error.status_code == 413 for error in seen)
 
 
+class Server:
+    """The receiving end of a request. A server may end the connection only when nothing refers to it any more."""
+
+    async def __call__(self):
+        return _body(b"a" * 11, b"b")[0]
+
+
+async def test_an_error_that_is_kept_does_not_keep_the_connection():
+    kept = []
+
+    async def app(scope, receive, send):
+        try:
+            await receive()
+        except HTTPException as error:
+            kept.append(error)  # its traceback refers to the frames it passed
+
+    async def send(message):
+        kept.append(message)
+
+    server = Server()
+    seen = weakref.ref(server)
+    call = _guard(app)(_scope(), server, send)
+    del server
+    await call
+    del call
+    assert isinstance(kept[0], HTTPException) and kept[1]["status"] == 401
+    assert seen() is None
+
+
+async def test_reading_after_the_end_of_a_request_finds_the_client_gone():
+    later = []
+
+    async def app(scope, receive, send):
+        later.extend((receive, send))
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    sent, _ = await _call(_guard(app), _scope(headers=[_length(11), _key("a")]), _body(bytes(11)))
+    before = len(sent)
+    assert await later[0]() == {"type": "http.disconnect"}
+    await later[1]({"type": "http.response.body", "body": b"late", "more_body": False})
+    assert len(sent) == before
+
+
 def test_an_answer_that_has_begun_is_not_followed_by_a_second_one():
     async def app(scope, receive, send):
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -1213,7 +1232,7 @@ _REFUSED = {
     "too large": {"headers": [_length(1001)]},
     "store down": {"headers": [_length(11)], "keys": Keys(rs.KEY_CHECK_UNAVAILABLE)},
     "busy": {"headers": [_length(11), _key("a")], "total": 0},
-    "too slow": {"headers": [_length(11), _key("a")], "body_s": 0.0},
+    "too slow": {"headers": [_length(11), _key("a")], "times": rs.Times(0.0, 0.0, 0.0)},
 }
 
 
@@ -1631,7 +1650,7 @@ def test_the_number_of_workers_is_read_when_the_server_builds_the_stack(monkeypa
     rs.install(app)
     monkeypatch.setenv("NUM_WORKERS", "2")
     guard = _guard_of(app)
-    assert guard.budget.total + guard.signed_budget.total == GB
+    assert guard.budget.total + guard.signed_memory.total == GB
 
 
 @pytest.mark.parametrize(

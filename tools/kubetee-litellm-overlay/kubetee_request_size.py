@@ -36,24 +36,33 @@ says so. It has two parts that never borrow from each other:
   other requests go behind those of the keys that wait; a key's own requests are
   never the reason for another key to wait. A body without a length reserves in
   steps of 4 MB.
-- **Signed requests without a key:** at most 256 MB (``SIGNED_TOTAL_MB``). Nothing
-  is proven before the body is read, so the declared length reserves nothing: room
-  is taken in steps as the body arrives, and a request that finds none is refused
-  at once. One client address holds at most half and sends at most 4 such bodies
-  at a time (``SIGNED_UPLOADS``). The hotkey a request names is not used for this:
-  anyone can name any hotkey before the signature is verified.
+- **Signed requests without a key:** at most 256 MB (``SIGNED_TOTAL_MB``) together,
+  first come, first served. btauth/1 signs a hash of the body, and no header
+  carries that hash, so nothing is proven before the body was read. Until then a
+  request holds only what has arrived, not what it declares; its headers alone
+  hold nothing. One that finds no room is refused at once.
+
+The limit of this: somebody without a key can fill that second part, and other
+signed requests over 1 MB are then refused. Requests with a key, and all requests
+of up to 1 MB, are not affected. The part is not shared out by caller: the hotkey
+a request names is not verified yet, and no client address is used, because
+behind a TLS pass-through proxy none can be trusted.
 
 A compressed body reserves its own size, and before its last piece is passed on
 the size LiteLLM may unpack it to: the smallest of the limit, 200 times what was
 received and the size the data declares (LiteLLM holds the data to it).
 
-Time. The body of every request that holds memory has to arrive within 60 seconds
-(``BODY_READ_S``) of waiting for the client; the wait for room does not count.
+Time. A body that holds memory has to arrive within 60 seconds (``BODY_READ_S``) of
+waiting for the client; the wait for room does not count. A signed one without a
+key has 12 seconds (``SIGNED_READ_S``), as long as btauth/1 accepts its signature:
+that is checked after the body was read, so one that takes longer is refused in
+any case. Every 4 MB of it, and what is left at its end, must arrive within 5
+seconds (``SIGNED_STEP_READ_S``).
 
 LiteLLM's limits on an unpacked body are set here when the application is built,
 to the same figures (512 MB, and 64 MB for a signed request without a key) and to
-the budget of the process. LiteLLM's own smaller limits (11 MB on the Skills Hub uploads) and
-that of client encryption (16 MiB) apply after this one, further in.
+the budget of the process. LiteLLM's own smaller limits (11 MB on the Skills Hub
+uploads) and that of client encryption (16 MiB) apply after this one, further in.
 
 Refusals, in the error shape of the route (Anthropic's on ``/v1/messages`` and
 ``/anthropic/*``, OpenAI's elsewhere), with fixed texts:
@@ -69,7 +78,9 @@ When the body was not read to its end the answer closes the connection. A read
 that is refused raises a 413 ``HTTPException`` in the application, the one error
 LiteLLM's body readers let through; whatever the application answers to it is
 replaced by the refusal. If its answer had already begun, the exception ends the
-request and the server closes the connection.
+request and the server closes the connection. At the end of a request the server's
+callables are let go: a server may keep the connection open for as long as an
+exception still refers to them.
 
 Refusals are counted (``kubetee_request_body_refusals_total``) and logged, at most
 once a minute for each reason and size class. Nothing of a request or a key is.
@@ -91,10 +102,10 @@ from __future__ import annotations
 import asyncio
 import bisect
 import functools
-import ipaddress
 import itertools
 import json
 import logging
+import math
 import os
 import time
 from collections import Counter
@@ -113,10 +124,11 @@ FREE_MB: Final = 1
 MAX_REQUEST_MB: Final = 512
 SIGNED_MB: Final = 64
 SIGNED_TOTAL_MB: Final = 256
-SIGNED_UPLOADS: Final = 4
 STEP_MB: Final = 4
 WAIT_S: Final = 20.0
 BODY_READ_S: Final = 60.0
+SIGNED_READ_S: Final = 12.0
+SIGNED_STEP_READ_S: Final = 5.0
 RETRY_AFTER_S: Final = 5
 
 # The budget of a process: see the module text. Without a readable limit the container may have any size.
@@ -150,6 +162,18 @@ class Limits:
 
 
 LIMITS: Final = Limits()
+
+
+@dataclass(frozen=True, slots=True)
+class Times:
+    """Seconds of waiting for the client: a body with a key, a signed one without, and each step of a signed one."""
+
+    body: float = BODY_READ_S
+    signed: float = SIGNED_READ_S
+    signed_step: float = SIGNED_STEP_READ_S
+
+
+TIMES: Final = Times()
 
 
 # --- the refusals -------------------------------------------------------------------
@@ -192,7 +216,7 @@ _SIGNED_BUSY: Final = Refusal(
 _TOO_SLOW: Final = Refusal(
     status=408,
     reason="too_slow",
-    message=f"The request body did not arrive within {BODY_READ_S:.0f} seconds.",
+    message="The request body did not arrive in time.",
     type="invalid_request_error",
     code="request_timeout",
 )
@@ -274,6 +298,7 @@ def refusal_counts() -> Mapping[tuple[str, str], int]:
 # --- who is calling -----------------------------------------------------------------
 
 MASTER_KEY_HOLDER: Final = "master key"
+_SIGNED_HOLDER: Final = "signed requests"
 
 # The name a usable key holds its memory under, or the refusal.
 KeyCheck = Callable[[Mapping[str, Any]], Awaitable["str | Refusal"]]
@@ -382,28 +407,6 @@ def signed_by(app: Any) -> SignedCheck:
         return receiver == layer.receiver_hotkey.encode("ascii") and layer._valid_bt_header_shape(headers)
 
     return signed
-
-
-def client_address(scope: Mapping[str, Any]) -> str:
-    """The address a request comes from, to share out what unproven callers may have; "" when it is not known.
-
-    The last entry of ``X-Forwarded-For`` is the one the nearest proxy has added. Without a proxy a caller can write
-    it: then only the total of all signed requests limits that caller. It decides nothing else, so it needs no setting.
-    """
-    forwarded: Final = [value.decode("latin-1") for value in _values(scope, b"x-forwarded-for")[-1:]]
-    peer: Final = [str(host) for host in (scope.get("client") or ())[:1]]
-    for text in (*forwarded, *peer):
-        try:
-            address = ipaddress.ip_address(text)
-        except ValueError:
-            continue
-        if isinstance(address, ipaddress.IPv4Address):
-            return str(address)
-        if address.ipv4_mapped is not None:
-            return str(address.ipv4_mapped)
-        # A network of this size usually belongs to one client.
-        return str(ipaddress.ip_network((address, 64), strict=False))
-    return ""
 
 
 # --- the memory of a process ----------------------------------------------------------
@@ -568,6 +571,36 @@ class MemoryBudget:
             place.served.set_result(None)
 
 
+class SignedMemory:
+    """Bytes for signed requests without a key: first come, first served, and no waiting. Used like the budget."""
+
+    def __init__(self, total: int) -> None:
+        self.total: Final = total
+        self.held = 0
+
+    def share(self, holder: str) -> Share:
+        return Share(holder=holder, turn=0, patience=0.0)
+
+    def has_room(self, size: int) -> bool:
+        return self.held + size <= self.total
+
+    async def grow(self, share: Share, size: int) -> bool:
+        more: Final = max(0, size - share.size)
+        if not self.has_room(more):
+            return False
+        self.held += more
+        share.size += more
+        return True
+
+    def shrink(self, share: Share, size: int) -> None:
+        less: Final = max(0, share.size - size)
+        self.held -= less
+        share.size -= less
+
+    def release(self, share: Share) -> None:
+        self.shrink(share, 0)
+
+
 # --- the size of a body ----------------------------------------------------------------
 
 
@@ -629,15 +662,15 @@ class _Request:
     def __init__(self, guard: RequestSizeMiddleware, scope: dict[str, Any], receive: Any, send: Any) -> None:
         self._guard: Final = guard
         self._scope: Final = scope
-        self._receive: Final = receive
-        self._send: Final = send
+        self._receive = receive
+        self._send = send
         self._declared: Final = _declared_length(scope)
         self._encoded: Final = _is_encoded(scope)
-        self._budget: MemoryBudget = guard.budget
+        self._memory: MemoryBudget | SignedMemory = guard.budget
         self._share: Share | None = None
         self._limit = guard.limits.request
-        self._body_s = guard.body_s
-        self._signed_from: str | None = None
+        self._time_left = guard.times.body
+        self._step_time_left = math.inf
         self._size = 0
         self._ended = False
         self._head = b""
@@ -698,9 +731,9 @@ class _Request:
         await self._send({"type": "http.response.body", "body": body, "more_body": False})
 
     def release(self) -> None:
-        self._arrived()
+        self._receive, self._send = _client_gone, _sent_nowhere
         if self._share is not None:
-            self._budget.release(self._share)
+            self._memory.release(self._share)
 
     async def _next(self) -> dict[str, Any] | None:
         """The next message from the server; None when the body has taken too long. Without a reservation, and after
@@ -709,52 +742,52 @@ class _Request:
             return await self._receive()
         began: Final = time.monotonic()
         try:
-            async with asyncio.timeout(max(0.0, self._body_s)):
+            async with asyncio.timeout(max(0.0, min(self._time_left, self._step_time_left))):
                 return await self._receive()
         except TimeoutError:
             return None
         finally:
-            self._body_s -= time.monotonic() - began
+            waited: Final = time.monotonic() - began
+            self._time_left -= waited
+            self._step_time_left -= waited
 
     async def _admit(self) -> Refusal | None:
         """Check who is calling, and reserve room for the body."""
         key: Final = await self._guard.keys(self._scope)
         if not isinstance(key, Refusal):
-            self._share = self._budget.share(key)
+            self._share = self._memory.share(key)
             return await self._reserve(self._share)
         if key.status != 401 or not self._guard.signed(self._scope):
             return key
         self._limit = self._guard.limits.signed
         if self._declared > self._limit:
             return _too_large(self._limit)
-        address: Final = client_address(self._scope)
-        if self._guard.uploads[address] >= SIGNED_UPLOADS:
+        if not self._guard.signed_memory.has_room(self._declared):
             return _SIGNED_BUSY
-        self._guard.uploads[address] += 1
-        self._signed_from = address
-        self._budget = self._guard.signed_budget
-        self._share = self._budget.share(address)
+        self._memory = self._guard.signed_memory
+        self._time_left = self._guard.times.signed
+        self._step_time_left = self._guard.times.signed_step
+        self._share = self._memory.share(_SIGNED_HOLDER)
         return await self._reserve(self._share)
 
-    def _arrived(self) -> None:
-        """The body is here, and is about to be verified: a signed request no longer counts as an upload."""
-        address, self._signed_from = self._signed_from, None
-        if address is not None:
-            self._guard.uploads[address] -= 1
-            if not self._guard.uploads[address]:
-                del self._guard.uploads[address]
+    @property
+    def _is_signed(self) -> bool:
+        return self._memory is self._guard.signed_memory
 
     async def _reserve(self, share: Share) -> Refusal | None:
         size: Final = self._needed()
         if size > self._limit:
             return _too_large(self._limit)
-        if await self._budget.grow(share, size):
+        if await self._memory.grow(share, size):
             return None
-        return _BUSY if self._budget is self._guard.budget else _SIGNED_BUSY
+        return _SIGNED_BUSY if self._is_signed else _BUSY
 
     async def _take(self, message: Mapping[str, Any]) -> Refusal | None:
         """Count a piece that has arrived, and make sure of the memory for it before the application gets it."""
         piece: Final = message.get("body", b"") or b""
+        step: Final = self._guard.limits.step
+        if self._is_signed and (self._size + len(piece)) // step > self._size // step:
+            self._step_time_left = self._guard.times.signed_step
         self._size += len(piece)
         self._ended = not message.get("more_body", False)
         if self._encoded:
@@ -765,23 +798,32 @@ class _Request:
         if self._share is None and self._size <= self._guard.limits.free:
             return None
         refusal: Final = await (self._admit() if self._share is None else self._reserve(self._share))
-        if self._ended:
-            self._arrived()
-            if self._share is not None:
-                self._budget.shrink(self._share, self._needed())
+        if self._ended and self._share is not None:
+            self._memory.shrink(self._share, self._needed())
         return refusal
 
     def _needed(self) -> int:
-        """The declared size, for a caller with a key; else the steps that hold what has arrived; in the end its size."""
+        """The declared size, or without one the steps that hold what has arrived; for a signed request what has arrived;
+        in the end its size, or the one it unpacks to."""
         if not self._ended:
-            if self._size <= self._declared and self._budget is self._guard.budget:
+            if self._is_signed:
+                return self._size
+            if self._size <= self._declared:
                 return self._declared
             step: Final = self._guard.limits.step
-            return min(self._limit, -(-max(1, self._size) // step) * step)
+            return min(self._limit, -(-self._size // step) * step)
         if not self._encoded:
             return self._size
         sample: Final = self._head if self._size <= _SAMPLE_BYTES else self._head + self._tail
         return _unpacked_size(self._scope, sample, self._size, self._limit)
+
+
+async def _client_gone() -> dict[str, Any]:
+    return {"type": "http.disconnect"}
+
+
+async def _sent_nowhere(_message: dict[str, Any]) -> None:
+    return None
 
 
 class RequestSizeMiddleware:
@@ -792,21 +834,19 @@ class RequestSizeMiddleware:
         app: Any,
         *,
         budget: MemoryBudget,
-        signed_budget: MemoryBudget,
+        signed_memory: SignedMemory,
         limits: Limits,
         keys: KeyCheck = litellm_key,
         signed: SignedCheck | None = None,
-        body_s: float = BODY_READ_S,
+        times: Times = TIMES,
     ) -> None:
         self.app = app
         self.budget: Final = budget
-        self.signed_budget: Final = signed_budget
+        self.signed_memory: Final = signed_memory
         self.limits: Final = limits
         self.keys = keys
         self.signed: Final = signed or signed_by(app)
-        self.body_s: Final = body_s
-        # Client address -> signed bodies on their way from there.
-        self.uploads: Final[Counter[str]] = Counter()
+        self.times: Final = times
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -863,7 +903,7 @@ def _place(app: Any) -> None:
     own: Final = Middleware(
         RequestSizeMiddleware,
         budget=MemoryBudget(memory.keyed),
-        signed_budget=MemoryBudget(memory.signed, wait_s=0.0),
+        signed_memory=SignedMemory(memory.signed),
         limits=memory.limits,
     )
     others.insert(1 if first else 0, own)
@@ -928,7 +968,7 @@ def assert_installed(app: Any) -> str:
     lowered: Final = f". The memory does not allow the full {MAX_REQUEST_MB} MB for one request"
     return (
         f"request bodies: {own.budget.total // MB} MB at a time and {most} MB each with a key, "
-        f"{own.signed_budget.total // MB} MB and {own.limits.signed // MB} MB signed without one "
+        f"{own.signed_memory.total // MB} MB and {own.limits.signed // MB} MB signed without one "
         f"(memory limit of the container: {memory})" + (lowered if most < MAX_REQUEST_MB else "")
     )
 
