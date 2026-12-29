@@ -1337,6 +1337,9 @@ class _Request:
             return _too_large(self._limit)
         # Before its end a body is only bytes: one that may still turn out to fit is read on.
         if await self._memory.grow(share, min(self._needed(), self._most)):
+            if self._over:  # a task of its own reads on after the request: nothing else would give this back
+                self._share = share
+                self._give_back()
             return None
         return _SIGNED_BUSY if self._is_signed else _BUSY
 

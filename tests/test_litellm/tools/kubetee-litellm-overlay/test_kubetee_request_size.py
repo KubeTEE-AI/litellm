@@ -576,16 +576,66 @@ async def test_the_memory_of_a_body_stays_reserved_while_a_call_works_with_it(ca
 
 async def test_a_call_that_ends_before_its_request_changes_nothing():
     async def app(scope, receive, send):
+        await Reader()(scope, receive, send)
         done = asyncio.create_task(asyncio.sleep(0))
         rs.hold_until(done)
         await done
         rs.hold_until(done)
-        await Reader()(scope, receive, send)
+        await _settle()
         assert guard.budget.held == 60
 
     guard = _guard(app)
     await _call(guard, _scope(headers=[_length(60), _key("a")]), _body(bytes(60)))
     assert guard.budget.held == 0
+
+
+async def test_a_key_check_that_outlives_its_request_reserves_nothing():
+    checked = asyncio.Event()
+    reads = []
+
+    async def keys(scope):
+        await checked.wait()
+        return "a"
+
+    async def app(scope, receive, send):
+        reads.append(asyncio.create_task(receive()))
+        await _settle()
+
+    guard = _guard(app, keys=keys)
+    await _call(guard, _scope(), _body(bytes(60)))
+    assert not reads[0].done()
+    checked.set()
+    await asyncio.wait(reads)
+    assert guard.budget.held == 0 and not +guard.budget.holders
+
+
+@pytest.mark.parametrize("call_ends", ["there is none", "before there is room", "after there is room"])
+async def test_a_read_that_waits_longer_than_its_request_lasts_keeps_nothing(call_ends):
+    finish = asyncio.Event()
+    reads, calls = [], []
+
+    async def app(scope, receive, send):
+        if call_ends != "there is none":
+            calls.append(asyncio.create_task(finish.wait()))
+            rs.hold_until(calls[0])
+        reads.append(asyncio.create_task(receive()))
+        await _settle()
+
+    guard = _guard(app, wait_s=5.0)
+    other = guard.budget.share("b")
+    assert await guard.budget.grow(other, guard.budget.total)
+    await _call(guard, _scope(headers=[_key("a")]), _body(bytes(60)))
+    assert not reads[0].done()
+    if call_ends == "before there is room":
+        finish.set()
+        await _settle()
+    guard.budget.release(other)
+    await asyncio.wait(reads)
+    if call_ends == "after there is room":
+        assert guard.budget.held == 60
+        finish.set()
+        await _settle()
+    assert guard.budget.held == 0 and not +guard.budget.holders
 
 
 async def test_a_call_outside_of_a_large_request_holds_nothing():
