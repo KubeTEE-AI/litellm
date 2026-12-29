@@ -130,7 +130,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
@@ -463,7 +463,7 @@ class Rates:
     body: Parts = Parts(object=3200, array=800, item=1150)
     arguments: Parts = Parts(object=450, array=220, item=100)  # of a tool call: a string that holds JSON
     text: Parts = Parts(object=230, array=120, item=48)  # another string that holds JSON
-    file: Parts = Parts(object=700, array=400, item=80)  # of a file in a form: a batch is read record by record
+    file: Parts = Parts(object=1000, array=400, item=80)  # of a file in a form: a batch is read record by record
 
 
 RATES: Final = Rates()
@@ -560,6 +560,22 @@ class Content(Protocol):
     def add(self, block: bytes) -> None: ...
 
 
+class _EscapedMarks:
+    """Counts the marks a string may hold as an escape (``\\u007b``), where it is not known what is a string."""
+
+    def __init__(self, parts: _Tally) -> None:
+        self._parts: Final = parts
+        self._last = b""
+
+    def add(self, block: bytes) -> None:
+        text: Final = self._last + block.replace(b"\0", b"").lower()
+        self._last = text[1 - len(rb"\u007b") :]
+        if rb"\u00" in text:
+            self._parts.objects += text.count(rb"\u007b")
+            self._parts.arrays += text.count(rb"\u005b")
+            self._parts.items += text.count(rb"\u002c")
+
+
 class JsonContent:
     """What a JSON body costs, counted from its text in the order it arrives."""
 
@@ -570,6 +586,7 @@ class JsonContent:
         self._wide = False  # there was a zero byte: JSON in UTF-16 or 32, or no JSON
         self._last = b""
         self._parts: Final = _Tally()
+        self._wide_escapes: Final = _EscapedMarks(self._parts)
         self._arguments: Final = _Tally()
         self._texts: Final = _Tally()
         self._body: Final = _JsonText(self._parts)
@@ -613,8 +630,10 @@ class JsonContent:
             self._parts.objects += text.count(left + b"{" + right)
             self._parts.arrays += text.count(left + b"[" + right)
             self._parts.items += text.count(left + b"," + right)
+        self._wide_escapes.add(block)
 
-    def _add_text(self, block: bytes) -> None:
+    def _add_text(self, block: bytes) -> tuple[bytes, bool]:
+        """Count a block of text. What ``_JsonText.add`` gives of it."""
         text, inside = self._body.add(block)
         self._plain = self._plain and block.isascii() and b"\\u" not in text
         if self._string is not None:
@@ -624,6 +643,7 @@ class JsonContent:
                 self._string = None
         self._read_strings(text, inside)
         self._before = (self._before + text[-_BEFORE_BYTES:])[-_BEFORE_BYTES:]
+        return text, inside
 
     def _read_strings(self, text: bytes, inside: bool) -> None:
         """Count the strings that begin in ``text`` and hold JSON. The last one may go on in the next block."""
@@ -685,27 +705,23 @@ class FormContent:
         self._marks += sum(map(text.count, self._MARKS))
 
 
-class RecordsContent:
+class RecordsContent(JsonContent):
     """The JSON in a file of a form. LiteLLM reads a batch file line by line, and each line for itself: in its own
     encoding, and from the outside of a string."""
 
     def __init__(self, rates: Rates) -> None:
-        self._rates: Final = rates
-        self._parts: Final = _Tally()
-        self._text: Final = _JsonText(self._parts)
+        super().__init__(replace(rates, body=rates.file, arguments=rates.file, text=rates.file))
+        self._escaped: Final = _EscapedMarks(self._parts)
         self._clean = True  # so far every line ended outside of a string, and none was in UTF-16 or 32
-
-    @property
-    def values(self) -> int:
-        return self._parts.cost(self._rates.file)
 
     def add(self, block: bytes) -> None:
         if self._clean:
-            text, inside = self._text.add(block)
+            text, inside = self._add_text(block)
             in_strings: Final = b"".join(text.split(b'"')[not inside :: 2])
             self._clean = not (b"\0" in block or b"\n" in in_strings or b"\r" in in_strings)
         if not self._clean:  # what is a string is not known from here on: every mark counts
             self._parts.add(block)
+            self._escaped.add(block)
 
 
 # The part of a form that is the JSON body of its route (LiteLLM's ``FORM_JSON_PART``), sent as a file or not.
@@ -728,7 +744,7 @@ class MultipartContent:
         self._size = 0
         self._fields = 0  # what the values in the parts that have ended take
         self._files = 0
-        self._part: JsonContent | RecordsContent | None = None
+        self._part: JsonContent | None = None
         self._is_file = False
         self._hidden = False  # a text field whose bytes do not show what is in it
         self._waiting = bytearray()

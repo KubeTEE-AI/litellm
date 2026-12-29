@@ -956,12 +956,55 @@ def test_text_in_the_records_of_a_file_is_not_counted():
         assert _parts(_multipart(*(form[at : at + size] for at in range(0, len(form), size))))[3] == 4 * 20, size
 
 
-def test_an_ordinary_file_in_a_form_costs_what_its_size_does():
-    chance = random.Random(3)
+@pytest.mark.parametrize(
+    ("record", "marks"),
+    [
+        (b'{"arguments":"[1,[2,3]]"}\n', 1 + 4),
+        (b'{"arguments":"{\\"a\\":[1,2]}"}\n', 1 + 3),
+        (b'{"content":" [1,2]","b":["{}","x, [y]"]}\n', 1 + 2 + 3 + 1),
+        (rb'{"a":"\u005b\u007B\u002c"}' + b"\n", 1 + 3),
+    ],
+)
+def test_a_string_that_holds_json_counts_in_the_records_of_a_file(record, marks):
+    """LiteLLM turns a batch into the format of some providers, and reads the arguments of a tool call for it."""
+    form = _form((b'; name="file"; filename="a.jsonl"', record * 9))
+    for size in (len(form), 64, 7, 1):
+        assert _parts(_multipart(*(form[at : at + size] for at in range(0, len(form), size))))[3] == marks * 9, size
+
+
+@pytest.mark.parametrize("first", [b'"\n', b"\0\n"])
+def test_an_escaped_mark_counts_in_a_file_whose_strings_are_not_known(first):
+    form = _form((b'; name="file"; filename="a.jsonl"', first + rb'"\u007b\u007B\u005b\u002c"' * 20))
+    for size in (len(form), 64, 7, 1):
+        marks = _parts(_multipart(*(form[at : at + size] for at in range(0, len(form), size))))[3]
+        assert 80 <= marks <= 160, size  # the block that shows it may count twice
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-be"])
+def test_an_escaped_mark_counts_in_a_body_of_wide_characters(encoding):
+    body = (r'{"metadata":"' + r"\u007b\u007B\u005b\u002c" * 20 + '"}').encode(encoding)
+    for size in (len(body), 64, 7, 1):
+        counted = _parts(_counted(rs.JsonContent, *(body[at : at + size] for at in range(0, len(body), size))))
+        assert counted[0] in (41, 42) and counted[1:3] == (20, 20), size
+
+
+def _batch(question):
     line = json.dumps({"custom_id": "a1", "method": "POST", "url": CHAT, "body": {"model": "m", "messages": [
         {"role": "system", "content": "You answer in one short sentence, and you say so when you do not know."},
-        {"role": "user", "content": "What is the capital of the country with the longest coast line, and why there?"}]}})  # fmt: skip
-    for file in (chance.randbytes(3 * MB), (line + "\n").encode() * (3 * MB // len(line)), b"a,b,1,2\n" * (MB // 3)):
+        {"role": "user", "content": question}]}})  # fmt: skip
+    return (line + "\n").encode() * (3 * MB // len(line))
+
+
+def test_a_file_of_short_records_costs_more_than_its_size():
+    """For some providers LiteLLM holds the records of a whole file at a time, read and converted."""
+    form = _form((b'; name="file"; filename="x"', _batch("Why?")))
+    assert 25 * len(form) < _multipart(form, rates=rs.RATES).cost < 40 * len(form)
+
+
+def test_an_ordinary_file_in_a_form_costs_what_its_size_does():
+    chance = random.Random(3)
+    question = "What is the capital of the country with the longest coast line, and why there? " * 3
+    for file in (chance.randbytes(3 * MB), _batch(question), b"a,b,1,2\n" * (MB // 3)):
         form = _form((b'; name="purpose"', b"batch"), (b'; name="file"; filename="x"', file))
         counted = _multipart(*(form[at : at + 65536] for at in range(0, len(form), 65536)), rates=rs.RATES)
         assert counted.cost == counted.cost_at(len(form)) == len(form) * rs.RATES.byte
