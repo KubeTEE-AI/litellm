@@ -208,6 +208,9 @@ spec() {
         # Imports the real proxy with the sitecustomize hook (error text middleware).
         test_kubetee_error_text.py)
           NET=off ;;
+        # Real proxy app under uvicorn on loopback, with every overlay hook.
+        test_kubetee_request_size.py)
+          NET=off ;;
         # Real proxy app and router against a local backend, with the overlay's sitecustomize hooks.
         test_kubetee_client_tls.py|test_kubetee_client_tls_scan.py)
           NET=off ;;
