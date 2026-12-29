@@ -385,9 +385,13 @@ a JSON parser the remaining kilobytes only. A document of megabytes that is
 not the format is refused after one pass over its bytes.
 
 The document is at most 16 MiB (16,777,216 bytes), which carries about 12 MiB
-of JSON. The plain route has no fixed limit of this kind; this one exists
-because a document is parsed and opened before the API key is checked, and
-anyone can encrypt to a public key. A request that does not fit (very large
+of JSON. The plain route takes up to 512 MB with a usable API key; this
+smaller limit exists because a document is parsed and opened before the rest
+of the gateway checks the request, and anyone can encrypt to a public key. A
+document over 1 MB, or one with a `Content-Encoding`, is read only after the
+API key in the headers was found usable, or when the request carries the
+headers of a btauth/1 signature; otherwise the answer is a plain 401. A
+request that does not fit (very large
 inline images or files, very long lists of texts to embed) cannot be sent encrypted in this version.
 
 Send the document as it is, without `Content-Encoding`. What happens with one:

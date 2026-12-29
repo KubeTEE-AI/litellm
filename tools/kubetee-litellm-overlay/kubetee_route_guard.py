@@ -27,7 +27,7 @@
 #
 # kubetee.8 (2026-10-07): also 404s video STATUS/CONTENT polls whose
 # video_id cannot resolve to a router deployment. Hit 2026-10-06 20:10-20:20
-# UTC (Belarel): 148x 500 "OpenAIException - Cannot connect to host
+# UTC (one client): 148x 500 "OpenAIException - Cannot connect to host
 # api.openai.com:443 ssl:True [SSLCertVerificationError ...]" — the client
 # polled GET /v1/videos/{id} with raw/unresolvable IDs; the proxy's
 # video_status endpoint defaults custom_llm_provider to "openai" when the
@@ -56,6 +56,11 @@
 # hide_relay_descriptions keeps the relays out of /openapi.json, where LiteLLM
 # lists the features it has not loaded. assert_installed checks the real app.
 # Codex CLI users reach our models through POST /v1/responses.
+#
+# The public price list (2026-12-28, LiteLLM 1.115.1): GET
+# /public/litellm_model_cost_map always answers with LiteLLM's own catalog, as
+# LiteLLM does for catalog_only=true. LiteLLM has no setting for that.
+# serve_only_the_catalog changes the route; assert_installed asks the app.
 #
 # How: CustomLogger.async_pre_call_hook fires inside
 # base_process_llm_request BEFORE provider routing, with a call_type unique
@@ -86,11 +91,14 @@
 # with a 400. A row without a mode could be anything, so its group is left to
 # the router.
 
+import asyncio
 import functools
 import importlib
+import inspect
 import threading
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, status
 from litellm.integrations.custom_logger import CustomLogger
 
@@ -114,6 +122,10 @@ RELAY_MODULES = (
     "litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
 )
 _RELAY_PATHS = ("/antigravity", "/backend-api/codex", "/cursor-cli")
+_COST_MAP_PATH = "/public/litellm_model_cost_map"
+_COST_MAP_CHECK_ROW = "kubetee-start-check-row"
+_COST_MAP_CHECK_ENTRY = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "db_model": True}
+_COST_MAP_TRIES = 5
 
 
 def remove_relay_routes(module: Any) -> None:
@@ -138,11 +150,70 @@ def _relay_paths(paths: Any) -> list:
     return sorted({path for path in paths if any(relay in path for relay in _RELAY_PATHS)})
 
 
+def _cost_map_routes(routes: Any) -> list:
+    return [route for route in routes if getattr(route, "path", None) == _COST_MAP_PATH]
+
+
+def serve_only_the_catalog(module: Any) -> None:
+    """Make the public price list answer with LiteLLM's catalog alone, whatever ``catalog_only`` says.
+
+    Changes the route on the module's router: LiteLLM includes it in the app after this has run.
+    """
+    routes = _cost_map_routes(module.router.routes)
+    if len(routes) != 1:
+        raise RuntimeError(
+            f"kubetee_route_guard: {module.__name__} does not mount {_COST_MAP_PATH} once; read its new place"
+        )
+    upstream = routes[0].endpoint
+    if "catalog_only" not in inspect.signature(upstream).parameters:
+        raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} no longer takes catalog_only; read its new form")
+
+    @functools.wraps(upstream)
+    async def catalog(catalog_only: bool = False) -> Any:
+        return await upstream(catalog_only=True)
+
+    routes[0].endpoint = catalog
+
+
+async def _shows_the_check_row(app: Any, paths: list) -> bool:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://start-check") as client:
+        for path in paths:
+            for query in ("", "?catalog_only=false", "?catalog_only=true"):
+                answer = await client.get(path + query)
+                if answer.status_code != 200:
+                    raise RuntimeError(f"kubetee_route_guard: {path}{query} answers {answer.status_code}")
+                if _COST_MAP_CHECK_ROW in answer.text:
+                    return True
+    return False
+
+
+def _assert_only_the_catalog(app: Any) -> None:
+    """Ask the app itself for the price list, on every path it has, while the live map holds a row of this check."""
+    import litellm
+
+    paths = sorted({path for path in (getattr(r, "path", "") for r in app.routes) if path.endswith(_COST_MAP_PATH)})
+    if _COST_MAP_PATH not in paths:
+        raise RuntimeError(f"kubetee_route_guard: the app does not serve {_COST_MAP_PATH}; read its new place")
+    for _ in range(_COST_MAP_TRIES):
+        litellm.model_cost[_COST_MAP_CHECK_ROW] = dict(_COST_MAP_CHECK_ENTRY)
+        try:
+            shown = asyncio.run(_shows_the_check_row(app, paths))
+        finally:
+            # LiteLLM refreshes the map in a thread at start. A new map does not hold the row: the answers prove nothing.
+            still_there = litellm.model_cost.pop(_COST_MAP_CHECK_ROW, None) is not None
+        if shown:
+            raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} shows the gateway's own rows")
+        if still_there:
+            return
+    raise RuntimeError("kubetee_route_guard: LiteLLM's cost map was replaced during every check")
+
+
 def assert_installed(app: Any) -> None:
     """Fail unless the app, with every lazily mounted route on it, serves and describes no subscription relay.
 
-    Mounts the lazy routes on ``app`` (as kubetee_client_tls.assert_route_list does): call it in the process that
-    runs the start checks, not in a serving one.
+    Fails too when the public price list holds more than LiteLLM's catalog. Mounts the lazy routes on ``app`` (as
+    kubetee_client_tls.assert_route_list does) and calls the price list: call it in the process that runs the start
+    checks, not in a serving one.
     """
     features = importlib.import_module(LAZY_FEATURES_MODULE)
     moved = [name for name in RELAY_MODULES if all(feature.module_path != name for feature in features.LAZY_FEATURES)]
@@ -155,6 +226,7 @@ def assert_installed(app: Any) -> None:
     described = _relay_paths(features.inject_lazy_stubs({}, frozenset()).get("paths", {}))
     if described:
         raise RuntimeError(f"kubetee_route_guard: the API description lists {described}")
+    _assert_only_the_catalog(app)
 
 
 _RULES_LOCK = threading.Lock()
