@@ -3,7 +3,10 @@
 import asyncio
 import json
 import logging
+import os
+import subprocess
 import sys
+import textwrap
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
@@ -12,6 +15,7 @@ import bittensor as bt
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.testclient import TestClient
 
@@ -2263,6 +2267,321 @@ async def test_balance_only_answers_get():
     response = await call(native_application(fixture), "POST", "/gamma/balance?hotkey=x")
 
     assert response.status_code == 405
+
+
+# The onboarding page on kubetee.ai signs in the visitor's browser -----------------------------------
+
+WEB_ORIGIN = {"Origin": "https://kubetee.ai"}
+
+
+def cors_headers(response):
+    return {name: value for name, value in response.headers.items() if name.startswith("access-control-")}
+
+
+@pytest.mark.asyncio
+async def test_web_page_can_read_its_signed_balance_and_new_key():
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    balance = await signed_call(
+        fixture, app, "GET", balance_target(fixture.caller.ss58_address), extra_headers=WEB_ORIGIN
+    )
+    fixture.now_ns += 1
+    key = await signed_call(fixture, app, "POST", "/key/generate", b'{"key_alias":"web"}', extra_headers=WEB_ORIGIN)
+
+    for response in (balance, key):
+        assert response.status_code == 200, response.text
+        assert cors_headers(response) == {"access-control-allow-origin": "https://kubetee.ai"}
+        assert response.headers["vary"] == "Origin"
+    assert "origin" not in fixture.forwarded[0].headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("method", "path"), [("GET", "/key/list"), ("POST", "/key/block")])
+async def test_web_page_can_list_and_block_the_visitors_keys(method, path):
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    response = await signed_call(fixture, app, method, path, b"" if method == "GET" else b"{}", extra_headers=WEB_ORIGIN)
+    unsigned = await call(app, method, path, headers={**WEB_ORIGIN, "X-Bittensor-Hotkey": "x"})
+
+    assert (response.status_code, unsigned.status_code) == (200, 401)
+    for reply in (response, unsigned):
+        assert cors_headers(reply) == {"access-control-allow-origin": "https://kubetee.ai"}
+
+
+@pytest.mark.asyncio
+async def test_web_page_can_read_why_it_was_refused():
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    target = balance_target(fixture.caller.ss58_address)
+    unsigned = await call(app, "GET", target, headers=WEB_ORIGIN)
+    badly_signed = await call(
+        app,
+        "POST",
+        "/key/generate",
+        content=b"{}",
+        headers={**fixture.headers("POST", "/key/generate", b"{}"), "X-Bittensor-Signature": "00", **WEB_ORIGIN},
+    )
+    fixture.reconciler_response = httpx.Response(429, json={"error": {"code": "limit_reached"}})
+    limited = await signed_call(fixture, app, "POST", "/key/generate", b"{}", extra_headers=WEB_ORIGIN)
+
+    assert [unsigned.status_code, badly_signed.status_code, limited.status_code] == [401, 401, 429]
+    for response in (unsigned, badly_signed, limited):
+        assert response.headers.get_list("access-control-allow-origin") == ["https://kubetee.ai"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "origin",
+    [
+        None,
+        "null",
+        "http://kubetee.ai",
+        "https://kubetee.ai:8443",
+        "https://kubetee.ai.evil.test",
+        "https://www.kubetee.ai",
+        "https://llm.kubetee.ai",
+        "https://KUBETEE.ai",
+    ],
+)
+async def test_no_other_origin_gets_cors(origin):
+    fixture = SignedGatewayFixture()
+    app = native_application(fixture)
+    target = balance_target(fixture.caller.ss58_address)
+    extra = {"Origin": origin} if origin else {}
+    balance = await signed_call(fixture, app, "GET", target, extra_headers=extra)
+    fixture.now_ns += 1
+    key = await signed_call(fixture, app, "POST", "/key/generate", b"{}", extra_headers=extra)
+    preflight = await call(app, "OPTIONS", target, headers=extra)
+
+    assert [balance.status_code, key.status_code, preflight.status_code] == [200, 200, 405]
+    assert [cors_headers(response) for response in (balance, key, preflight)] == [{}, {}, {}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/key/update"),
+        ("POST", "/key/unblock"),
+        ("POST", "/key/delete"),
+        ("POST", "/key/list"),
+        ("GET", "/key/block"),
+        ("POST", "/team/new"),
+        ("POST", "/headers"),
+    ],
+)
+async def test_web_page_reads_no_other_signed_route(method, path):
+    fixture = SignedGatewayFixture()
+    response = await signed_call(fixture, native_application(fixture), method, path, b"", extra_headers=WEB_ORIGIN)
+
+    assert cors_headers(response) == {}
+
+
+@pytest.mark.asyncio
+async def test_balance_preflight_allows_the_signature_headers_and_nothing_else():
+    fixture = SignedGatewayFixture()
+    preflight = await call(
+        native_application(fixture),
+        "OPTIONS",
+        "/gamma/balance?hotkey=x",
+        headers={
+            **WEB_ORIGIN,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization,x-bittensor-hotkey",
+        },
+    )
+
+    assert preflight.status_code == 204
+    assert preflight.content == b""
+    assert cors_headers(preflight) == {
+        "access-control-allow-origin": "https://kubetee.ai",
+        "access-control-allow-methods": "GET",
+        "access-control-allow-headers": (
+            "x-bittensor-hotkey, x-bittensor-nonce, x-bittensor-receiver, x-bittensor-signature, x-bittensor-version"
+        ),
+    }
+    assert fixture.verifications == []
+
+
+@pytest.mark.asyncio
+async def test_unsigned_key_generate_keeps_only_litellms_own_cors_header():
+    """LiteLLM answers it with its own CORS layer; a second header would make browsers refuse the reply."""
+    native = FastAPI()
+
+    @native.post("/key/generate")
+    async def generate():
+        return JSONResponse({"native": True})
+
+    native.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+    app = GammaHotkeyMiddleware(native, **middleware_options(SignedGatewayFixture()))
+    response = await call(app, "POST", "/key/generate", content=b"{}", headers=WEB_ORIGIN)
+
+    assert response.json() == {"native": True}
+    assert response.headers.get_list("access-control-allow-origin") == ["*"]
+
+
+_WEB_PAGE_PROBE = textwrap.dedent(
+    r"""
+    import asyncio, json, time
+    import bittensor as bt
+    import httpx
+    import litellm.proxy.proxy_server as proxy_server
+    import kubetee_client_e2ee, kubetee_error_text, kubetee_gamma_hotkey_bindings, kubetee_request_size
+    import web_page_factory as factory
+
+    app = proxy_server.app
+    for module in (kubetee_request_size, kubetee_error_text, kubetee_gamma_hotkey_bindings):
+        module.assert_installed(app)
+    proxy_server.master_key = "sk-unit-web-page"
+    proxy_server.general_settings["master_key"] = "sk-unit-web-page"
+
+    ORIGIN = {"Origin": "https://kubetee.ai"}
+    SIGNATURE = ("hotkey", "nonce", "receiver", "signature", "version")
+    page = bt.sp_core.Keypair.create_from_uri("//Web-page-only-test-account")
+    report = {"layers": [type(layer).__name__ for layer in kubetee_request_size.built_layers(app)]}
+
+    def signed(method, path, body=b""):
+        headers = bt.http_auth.sign(
+            page, method=method, path=path, body=body, receiver_ss58=factory.RECEIVER, nonce_ns=time.time_ns()
+        )
+        return {**headers, **ORIGIN}
+
+    def told(response):
+        cors = [(name, value) for name, value in response.headers.multi_items() if name.startswith("access-control-")]
+        return {"status": response.status_code, "cors": cors, "body": response.text}
+
+    async def main():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://gateway.test") as browser:
+            balance, generate = "/gamma/balance?hotkey=" + page.ss58_address, "/key/generate"
+            routes = {
+                "balance": ("GET", balance),
+                "generate": ("POST", generate),
+                "list": ("GET", "/key/list"),
+                "block": ("POST", "/key/block"),
+            }
+            asked = {"Access-Control-Request-Headers": ",".join("x-bittensor-" + name for name in SIGNATURE)}
+            for name, (method, path) in routes.items():
+                preflight = {**ORIGIN, **asked, "Access-Control-Request-Method": method}
+                report["preflight_" + name] = told(await browser.options(path, headers=preflight))
+            report["balance"] = told(await browser.get(balance, headers=signed("GET", balance)))
+            body = b'{"key_alias":"web"}'
+            json_type = {"content-type": "application/json"}
+            report["generate"] = told(
+                await browser.post(generate, content=body, headers={**signed("POST", generate, body), **json_type})
+            )
+            report["list"] = told(await browser.get("/key/list", headers=signed("GET", "/key/list")))
+            token = json.dumps({"key": "0" * 64}).encode()
+            report["block"] = told(
+                await browser.post("/key/block", content=token, headers={**signed("POST", "/key/block", token), **json_type})
+            )
+            wrong = {**signed("POST", generate, body), **json_type}
+            report["changed_body"] = told(await browser.post(generate, content=body + b" ", headers=wrong))
+            # Over 1 MB: the layer that looks at the size asks who is calling before it reads the body.
+            large = b'{"key_alias":"' + b"a" * (2 * 1024 * 1024) + b'"}'
+            report["large"] = told(
+                await browser.post(generate, content=large, headers={**signed("POST", generate, large), **json_type})
+            )
+
+    asyncio.run(main())
+    report["forwarded"] = factory.forwarded
+    print("WEBPAGE " + json.dumps(report))
+    """
+)
+
+_WEB_PAGE_FACTORY = textwrap.dedent(
+    """
+    import asyncio
+    import bittensor as bt
+    import httpx
+
+    RECEIVER = bt.sp_core.Keypair.create_from_uri("//Web-page-only-test-receiver").ss58_address
+    nonces = bt.http_auth.InMemoryNonceStore()
+    forwarded = []
+
+    async def verify(method, target, headers, body):
+        caller = await asyncio.to_thread(
+            bt.http_auth.verify, headers, body, method=method, path=target, self_hotkey_ss58=RECEIVER,
+            expected_crypto_type=bt.sp_core.CRYPTO_SR25519, nonce_store=nonces,
+        )
+        return caller.hotkey_ss58
+
+    def reconciler(request):
+        forwarded.append([request.url.path, len(request.content)])
+        return httpx.Response(200, json={"key": "sk-made-for-the-page"})
+
+    def build():
+        return {
+            "verify_identity": verify,
+            "key_for_hotkey": lambda hotkey: "sk-unit-never-funded",
+            "receiver_hotkey": RECEIVER,
+            "netuid": 90,
+            "reconciler_url": "https://reconciler.test",
+            "reconciler_client": lambda: httpx.AsyncClient(transport=httpx.MockTransport(reconciler)),
+            "public_base_url": "https://gateway.test",
+        }
+    """
+)
+
+
+@pytest.fixture(scope="module")
+def web_page_report(tmp_path_factory):
+    """The page's calls against the real proxy application with every overlay layer in its place."""
+    folder = tmp_path_factory.mktemp("web-page")
+    (folder / "web_page_factory.py").write_text(_WEB_PAGE_FACTORY)
+    env = {name: value for name, value in os.environ.items() if not name.startswith("KUBETEE_")}
+    overlay = str(ROOT / "tools" / "kubetee-litellm-overlay")
+    env["PYTHONPATH"] = os.pathsep.join([str(folder), overlay, env.get("PYTHONPATH", "")])
+    env["KUBETEE_GAMMA_AUTH_FACTORY"] = "web_page_factory:build"
+    env["KUBETEE_CLIENT_E2EE"] = "on"
+    env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    command = [sys.executable, "-c", _WEB_PAGE_PROBE]
+    result = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True, timeout=300, check=False)
+    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    line = next(line for line in result.stdout.splitlines() if line.startswith("WEBPAGE "))
+    return json.loads(line.removeprefix("WEBPAGE "))
+
+
+ONLY_THE_PAGE = [["access-control-allow-origin", "https://kubetee.ai"]]
+
+
+def test_real_proxy_layers_around_the_web_page_calls(web_page_report):
+    layers = web_page_report["layers"]
+    assert layers[:3] == ["ServerErrorMiddleware", "ErrorTextMiddleware", "RequestSizeMiddleware"]
+    assert layers.index("RequestSizeMiddleware") < layers.index("GammaHotkeyMiddleware") < layers.index("CORSMiddleware")
+
+
+def test_real_proxy_answers_every_preflight_of_the_web_page(web_page_report):
+    balance = web_page_report["preflight_balance"]
+    assert (balance["status"], balance["body"]) == (204, "")
+    for name, method in (("balance", "GET"), ("generate", "POST"), ("list", "GET"), ("block", "POST")):
+        preflight = web_page_report["preflight_" + name]
+        assert preflight["status"] in (200, 204), name
+        cors = dict(preflight["cors"])
+        assert len(cors) == len(preflight["cors"]), "a header sent twice makes a browser refuse the reply"
+        assert cors["access-control-allow-origin"] in ("*", "https://kubetee.ai")
+        assert method in cors["access-control-allow-methods"]
+        for name in ("hotkey", "nonce", "receiver", "signature", "version"):
+            assert f"x-bittensor-{name}" in cors["access-control-allow-headers"]
+
+
+def test_real_proxy_lets_the_web_page_read_every_signed_reply(web_page_report):
+    balance, generate = web_page_report["balance"], web_page_report["generate"]
+    assert (balance["status"], balance["cors"]) == (200, ONLY_THE_PAGE), balance
+    assert json.loads(balance["body"])["credited_usd"] == "0", balance
+    assert (generate["status"], generate["cors"]) == (200, ONLY_THE_PAGE), generate
+    assert json.loads(generate["body"]) == {"key": "sk-made-for-the-page"}
+    for name in ("list", "block"):
+        assert (web_page_report[name]["status"], web_page_report[name]["cors"]) == (200, ONLY_THE_PAGE), name
+    refused = web_page_report["changed_body"]
+    assert (refused["status"], refused["cors"]) == (401, ONLY_THE_PAGE), refused
+
+
+def test_real_proxy_verifies_a_signed_body_over_the_free_size_too(web_page_report):
+    large = web_page_report["large"]
+    assert (large["status"], large["cors"]) == (200, ONLY_THE_PAGE), large
+    assert [path.rpartition("/")[2] for path, _ in web_page_report["forwarded"]] == ["generate", "list", "block", "generate"]
 
 
 # Discovery documents ----------------------------------------------------------------------------
