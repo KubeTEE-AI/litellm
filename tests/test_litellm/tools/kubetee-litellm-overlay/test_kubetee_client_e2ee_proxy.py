@@ -621,13 +621,20 @@ async def test_what_a_content_encoding_does_to_an_encrypted_request_on_the_real_
 
 
 @on_module_loop
-async def test_the_size_limit_applies_to_the_decoded_document(proxy):
+async def test_a_document_of_many_megabytes_is_answered_plain_or_compressed(proxy):
+    """An encrypted request with a key may be as large as a plain one: 24 MiB of content, over 32 MiB of document."""
     import gzip
 
-    large = gzip.compress(b'{"v":"' + b"A" * (gateway.MAX_ENVELOPE + 1) + b'"}')
-    assert len(large) < gateway.MAX_ENVELOPE // 100
-    refused = await _send(large, {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE, "Content-Encoding": "gzip"})
-    assert refused.status_code == 413 and "x-kubetee-e2ee" not in refused.headers
+    pod = gateway.pod_key()
+    public = {pod.kid: pod.spki[len(s.SPKI_PREFIX) :]}
+    headers = {**_auth(MASTER_KEY), "Content-Type": s.CONTENT_TYPE}
+    chat = json.dumps(_chat(TEXT + " " + "x" * (24 * 1024 * 1024), PLAIN)).encode()
+    for encoding in ({}, {"Content-Encoding": "gzip"}):
+        before = len(_chat_calls())
+        document, content_key = s.seal_request(chat, public, ts=str(int(time.time())))
+        assert len(document) > 32 * 1024 * 1024
+        answer = await _send(gzip.compress(document, 1) if encoding else document, {**headers, **encoding})
+        assert s.open_http_response(answer, content_key).status == 200 and len(_chat_calls()) == before + 1
 
 
 # --- a miss, with the gateway's real attestation code -------------------------------------------------------------------

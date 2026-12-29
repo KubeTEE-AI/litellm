@@ -2743,10 +2743,23 @@ _PROBE = textwrap.dedent(
     twice = gzip.compress(small_gzip)
     report["packed_twice"] = exchange(
         CHAT, [JSON, GOOD, ("content-encoding", "gzip, gzip"), length(len(twice))], [twice])
-    # LiteLLM's own, smaller limit of a route, and that of client encryption.
+    # LiteLLM's own, smaller limit of a route.
     report["skill_upload"] = exchange("/skill-hub/skills/upload", [FORM, GOOD, length(12 * MB)], wait_first=True)
-    report["encrypted_17"] = exchange(
-        CHAT, [("content-type", "application/kubetee-e2ee+json"), GOOD, length(17 * MB)], wait_first=True)
+
+    # A request the client encrypted: the same limits, and it is opened further in.
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    ENCRYPTED = ("content-type", "application/kubetee-e2ee+json")
+    pod = kubetee_client_e2ee.PodKey.from_private(X25519PrivateKey.generate())
+    kubetee_client_e2ee._POD_KEY = pod
+    content_key = os.urandom(32)
+    sealed = kubetee_client_e2ee.seal_request(
+        text, {pod.kid: pod.private.public_key()}, method="POST", path=CHAT, ts=str(int(time.time())), content_key=content_key)
+    answer = exchange(CHAT, [ENCRYPTED, GOOD, length(len(sealed))], [sealed])
+    member = lambda name: kubetee_client_e2ee.b64url_decode(answer["body"][name])
+    inside = kubetee_client_e2ee.open_record(content_key, member("salt"), 1, True, member("data"))
+    report["encrypted_key"] = {"bytes": len(sealed), "status": answer["status"], "inside": inside.decode("utf-8", "replace")}
+    report["encrypted_over"] = exchange(CHAT, [ENCRYPTED, GOOD, length(512 * MB + 1)], wait_first=True)
+    report["encrypted_chunked"] = exchange(CHAT, [ENCRYPTED, CHUNKED], chunked(60 * MB))
 
     # Signed with a hotkey and without a key.
     import kubetee_gamma_hotkey_auth as auth
@@ -2764,6 +2777,7 @@ _PROBE = textwrap.dedent(
     report["signed_wrong"] = exchange(CHAT, [JSON, *signed("0x00"), length(len(medium))], [medium])
     report["signed_over"] = exchange(CHAT, [JSON, *signed(), length(65 * MB)], wait_first=True)
     report["signed_chunked"] = exchange(CHAT, [JSON, CHUNKED, *signed()], chunked(70 * MB))
+    report["encrypted_signed_over"] = exchange(CHAT, [ENCRYPTED, *signed(), length(65 * MB)], wait_first=True)
     report["signed_elsewhere"] = exchange(CHAT, [JSON, *signed(receiver="5another"), HUGE], wait_first=True)
     report["signed_no_version"] = exchange(CHAT, [JSON, *signed()[1:], HUGE], wait_first=True)
     # About 70 times smaller on the wire: the size decides, not LiteLLM's limit on the ratio.
@@ -2936,8 +2950,19 @@ def test_real_proxy_signed_requests(report):
 def test_real_proxy_keeps_the_smaller_limits(report):
     assert report["skill_upload"]["status"] == "413"
     assert "11 MB" in json.dumps(report["skill_upload"]["body"])
-    assert report["encrypted_17"]["status"] == "413"
-    assert report["encrypted_17"]["body"]["error"]["code"] == "kubetee_e2ee_too_large"
+
+
+def test_real_proxy_encrypted_requests_have_the_limits_of_plain_ones(report):
+    """With a key a large document is opened and LiteLLM answers it. Without one it is refused on the headers
+    (``encrypted`` above) or as soon as more than 1 MB has arrived, and a signature alone opens up to 64 MB."""
+    opened = report["encrypted_key"]
+    assert opened["bytes"] > 90 * MB and opened["status"] == "400" and "Invalid model name" in opened["inside"], opened
+    assert report["encrypted_over"]["status"] == "413" and report["encrypted_over"]["sent"] == 0
+    assert "The limit for this request is 512 MB." in report["encrypted_over"]["body"]["error"]["message"]
+    assert report["encrypted_chunked"]["status"] == "401"
+    assert report["encrypted_chunked"]["body"]["error"]["message"] == MISSING
+    assert report["encrypted_signed_over"]["status"] == "413" and report["encrypted_signed_over"]["sent"] == 0
+    assert "The limit for this request is 64 MB." in report["encrypted_signed_over"]["body"]["error"]["message"]
 
 
 def test_real_proxy_answers_normal_requests(report):
