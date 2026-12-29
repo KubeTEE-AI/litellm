@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Native CoCo v0.23 fixture shared with the gm-miner SNP verifier.
 
 The fixture is stock attestation-service/tests/e2e/evidence.json, not a
@@ -20,6 +22,7 @@ import pytest
 
 pytest.importorskip("cryptography.hazmat.primitives.serialization")
 OVERLAY = Path(__file__).resolve().parents[4] / "tools" / "kubetee-litellm-overlay"
+sys.path.insert(0, str(OVERLAY))  # kubetee_evidence_format needs no stand-in
 FIXTURE = Path(__file__).with_name("fixtures") / "kubetee" / "snp-evidence.json"
 ROUTES = {}
 
@@ -28,7 +31,9 @@ pytestmark = pytest.mark.kubetee_isolated_protocol_fixture
 
 
 def load():
-    for name in ("kubetee_backend_mrconfigid", "kubetee_binding", "kubetee_ea", "kubetee_ear", "kubetee_proof", "kubetee_ephemeral"):
+    for name in ("kubetee_backend_mrconfigid", "kubetee_binding", "kubetee_ea", "kubetee_ear", "kubetee_proof", "kubetee_ephemeral",
+                 "kubetee_provider_evidence", "kubetee_stream_evidence", "kubetee_redpill_receipts", "kubetee_aci_evidence",
+                 "kubetee_served"):
         spec = importlib.util.spec_from_file_location(name, OVERLAY / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
@@ -53,6 +58,12 @@ def load():
     logger = SimpleNamespace(CustomLogger=type("CustomLogger", (), {}))
     sys.modules["litellm.integrations"] = logger
     sys.modules["litellm.integrations.custom_logger"] = logger
+    # The module refuses to load without the stream recovery class it guards.
+    attempt = type("StreamAttempt", (), {name: lambda self, *args: None for name in ("fallback", "fallback_sync", "retry")})
+    invoke = SimpleNamespace(streaming=SimpleNamespace(StreamAttempt=attempt))
+    sys.modules["litellm.router_rust"] = SimpleNamespace(invoke=invoke)
+    sys.modules["litellm.router_rust.invoke"] = invoke
+    sys.modules["litellm.router_rust.invoke.streaming"] = invoke.streaming
     class _StubHTTPException(Exception):
         # A faithful fastapi.HTTPException stand-in: it must accept the
         # (status_code=..., detail=..., headers=...) call shape (the 429 raise

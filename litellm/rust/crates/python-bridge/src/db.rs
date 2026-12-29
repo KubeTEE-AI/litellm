@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
-use litellm_db::{Call, ClientIdentity, Endpoint, Observer, Outcome, Pools, QueryEvent};
+use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
 use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
 };
@@ -72,9 +72,9 @@ impl Observer for PythonEvents {
     }
 }
 
-/// The native pool's endpoint for the url Prisma connects with.
+/// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
-pub(crate) struct DatabaseEndpoint(Endpoint);
+pub(crate) struct DatabaseEndpoint(ConnectOptions);
 
 #[pymethods]
 impl DatabaseEndpoint {
@@ -120,16 +120,16 @@ impl DatabaseEndpoint {
 }
 
 #[pyclass(frozen)]
-pub(crate) struct NativeDatabase {
-    writer_endpoint: Endpoint,
-    reader_endpoint: Option<Endpoint>,
+pub(crate) struct RustDatabase {
+    writer_endpoint: ConnectOptions,
+    reader_endpoint: Option<ConnectOptions>,
     pools: Pools,
     events: Arc<dyn Observer>,
 }
 
 pyo3::create_exception!(
-    _native,
-    NativeDatabaseFailure,
+    _rust,
+    RustDatabaseFailure,
     pyo3::exceptions::PyException,
     "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable, requeue_safe and tls_rejected are the error's is_unavailable, is_requeue_safe and is_tls_rejection."
 );
@@ -147,7 +147,7 @@ fn failure_message(error: &litellm_db::Error) -> String {
 
 pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     let kind: &'static str = error.kind().into();
-    let failure = NativeDatabaseFailure::new_err(failure_message(&error));
+    let failure = RustDatabaseFailure::new_err(failure_message(&error));
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;
@@ -161,7 +161,7 @@ pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
     }
 }
 
-impl NativeDatabase {
+impl RustDatabase {
     /// What a Rust repository needs to run its queries on these pools. Statements are named only when both
     /// sides name them, since a read can land on either.
     pub(crate) fn repository_database(&self) -> PyResult<litellm_repositories::Database> {
@@ -169,7 +169,7 @@ impl NativeDatabase {
             && self
                 .reader_endpoint
                 .as_ref()
-                .is_none_or(Endpoint::names_statements);
+                .is_none_or(ConnectOptions::names_statements);
         Ok(litellm_repositories::Database::new(
             self.pools.clone(),
             Arc::clone(&self.events),
@@ -180,7 +180,7 @@ impl NativeDatabase {
 }
 
 #[pymethods]
-impl NativeDatabase {
+impl RustDatabase {
     #[staticmethod]
     #[pyo3(signature = (events, writer, reader=None))]
     fn connect<'py>(
@@ -193,7 +193,7 @@ impl NativeDatabase {
         let reader = reader.map(|reader| reader.0.clone());
         crate::execution::run_async_value(py, async move {
             let pools = Pools::new(&writer, reader.as_ref()).map_err(map_error)?;
-            Ok(NativeDatabase {
+            Ok(RustDatabase {
                 writer_endpoint: writer,
                 reader_endpoint: reader,
                 pools,
@@ -203,22 +203,18 @@ impl NativeDatabase {
     }
 
     fn set_writer_password(&self, password: String) {
-        self.pools.writer().set_connect_options(
-            self.writer_endpoint
-                .with_password(SecretValue::new(password))
-                .connect_options(),
-        );
+        let endpoint = self
+            .writer_endpoint
+            .with_password(SecretValue::new(password));
+        self.pools.writer().set_connect_options((&endpoint).into());
     }
 
     fn set_reader_password(&self, password: String) -> PyResult<()> {
         let (Some(endpoint), Some(pool)) = (&self.reader_endpoint, self.pools.reader_pool()) else {
             return Err(PyValueError::new_err("no read replica is configured"));
         };
-        pool.set_connect_options(
-            endpoint
-                .with_password(SecretValue::new(password))
-                .connect_options(),
-        );
+        let endpoint = endpoint.with_password(SecretValue::new(password));
+        pool.set_connect_options((&endpoint).into());
         Ok(())
     }
 

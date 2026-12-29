@@ -1040,6 +1040,8 @@ _EXPECTED_CUSTOMER = {
         "blocked_tools": [],
         "search_tools": [],
         "mcp_tool_search_enabled": None,
+        "mcp_tool_search_ranking": None,
+        "mcp_tool_search_embedding_model": None,
         "skills": None,
         "apps": None,
     },
@@ -1238,6 +1240,42 @@ def test_customer_new_forwards_models_to_db(mock_prisma_client, mock_user_api_ke
 
     assert response.status_code == 200, response.text
     assert mock_prisma_client.db.litellm_endusertable.create.call_args.kwargs["data"]["models"] == ["allowed-model"]
+
+
+def test_customer_new_without_a_license_refuses_model_budget(
+    mock_prisma_client: MagicMock, mock_user_api_key_auth: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    mock_prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=_row({"budget_id": "b1"}))
+
+    response = client.post(
+        "/customer/new",
+        json={"user_id": "c1", "model_max_budget": {"model-spruce": {"budget_limit": 5, "time_period": "1d"}}},
+        headers={"Authorization": "Bearer k"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "enterprise license" in response.text
+    mock_prisma_client.db.litellm_budgettable.create.assert_not_awaited()
+    mock_prisma_client.db.litellm_endusertable.create.assert_not_awaited()
+
+
+def test_customer_new_with_a_license_accepts_model_budget(
+    mock_prisma_client: MagicMock, mock_user_api_key_auth: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    mock_prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=_row({"budget_id": "b1"}))
+
+    response = client.post(
+        "/customer/new",
+        json={"user_id": "c1", "model_max_budget": {"model-spruce": {"budget_limit": 5, "time_period": "1d"}}},
+        headers={"Authorization": "Bearer k"},
+    )
+
+    assert response.status_code == 200, response.text
+    mock_prisma_client.db.litellm_budgettable.create.assert_awaited_once()
 
 
 @pytest.mark.parametrize("bad_duration", ["0s", "-5m"])
@@ -1527,14 +1565,15 @@ async def test_new_customer_writes_model_max_budget_as_one_json_string() -> None
 
 
 @pytest.mark.asyncio
-async def test_new_customer_writes_per_model_rate_limits_as_json_strings() -> None:
+@pytest.mark.parametrize("limit_field", ("model_tpm_limit", "model_rpm_limit"))
+async def test_new_customer_writes_per_model_limits_as_one_json_string(limit_field: str) -> None:
+    """Model names like gpt-4o-mini aren't GraphQL names, so a per-model limit map goes in as JSON text."""
     import json
 
     from litellm.proxy._types import NewCustomerRequest
     from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
 
     with (
-        patch("litellm.proxy.proxy_server.premium_user", True),
         patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
         patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
     ):
@@ -1542,19 +1581,13 @@ async def test_new_customer_writes_per_model_rate_limits_as_json_strings() -> No
         prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
         with pytest.raises(ProxyException, match="stop after the budget row"):
             await new_end_user(
-                NewCustomerRequest(
-                    user_id="c1",
-                    model_tpm_limit={"openai/gpt-4o-mini": 1000},
-                    model_rpm_limit={"openai/gpt-4o-mini": 20},
-                ),
+                NewCustomerRequest.model_validate({"user_id": "c1", limit_field: {"gpt-4o-mini": 7}}),
                 UserAPIKeyAuth(user_id="admin"),
             )
 
     written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
-    assert isinstance(written["model_tpm_limit"], str)
-    assert json.loads(written["model_tpm_limit"]) == {"openai/gpt-4o-mini": 1000}
-    assert isinstance(written["model_rpm_limit"], str)
-    assert json.loads(written["model_rpm_limit"]) == {"openai/gpt-4o-mini": 20}
+    assert isinstance(written[limit_field], str)
+    assert json.loads(written[limit_field]) == {"gpt-4o-mini": 7}
 
 
 @pytest.mark.asyncio

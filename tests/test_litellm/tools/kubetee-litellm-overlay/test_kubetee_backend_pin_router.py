@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The backend pin on the real request path: upstream's ``Router`` and HTTP clients, only the network replaced.
 
 Each case sends a request through ``Router`` (the Rust router core, LiteLLM's own handlers and HTTP clients,
@@ -101,8 +103,8 @@ def gateway(monkeypatch, tmp_path):
     pin.set_mode("report")
 
     # sitecustomize, as the image runs it, with the other overlays' import hooks left out.
-    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_videos", "kubetee_privacy",
-                 "kubetee_skill_download_gate", "kubetee_error_text"):
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_mcp_decision_guard", "kubetee_videos",
+                 "kubetee_privacy", "kubetee_token_count", "kubetee_skill_download_gate", "kubetee_error_text"):
         stub = ModuleType(name)
         stub.install_on_import = lambda: None
         monkeypatch.setitem(sys.modules, name, stub)
@@ -302,15 +304,26 @@ async def test_off_leaves_the_request_path_untouched(gateway):
 # --------------------------------------------------------------------------------------------------- enforce
 
 
+async def _served_by_b_with_a_drawn(router: Router, at_least: int) -> int:
+    """Call until the router has also drawn row A, and return the number of calls; B answers every one.
+
+    The router draws at random between equal rows, so a fixed number of calls can miss row A
+    (8 calls: 1 run in 256), and a test that then looks for A's refusal fails by chance."""
+    for calls in range(1, 81):
+        assert await chat(router) == support.REPLY + "b"
+        if calls >= at_least and counts("request", HOST_A):
+            return calls
+    raise AssertionError("80 calls and the router never drew row A")
+
+
 async def test_enforce_takes_the_other_row_when_one_backend_is_not_verified(gateway):
     gateway.verdicts[HOST_A] = pin.Rejected("report_data_mismatch", "unit")
     pin.set_mode("enforce")
     router = gateway.router(row(KIMI, "kimi-a", gateway.a), row(KIMI, "kimi-b", gateway.b))
 
-    for _ in range(12):
-        assert await chat(router) == support.REPLY + "b"
+    calls = await _served_by_b_with_a_drawn(router, at_least=12)
 
-    assert gateway.a.posts == 0 and gateway.b.posts == 12
+    assert gateway.a.posts == 0 and gateway.b.posts == calls
     assert counts("connection", HOST_A) == {}, "no connection is opened to a backend that is not verified"
     assert set(counts("request", HOST_A)) == {"report_data_mismatch"}
 
@@ -363,8 +376,7 @@ async def test_enforce_does_not_use_a_row_that_sets_its_own_ssl_verify(gateway):
     own_trust["litellm_params"]["ssl_verify"] = False
     router = gateway.router(own_trust, row(KIMI, "kimi-b", gateway.b, "hosted_vllm/served-model"))
 
-    for _ in range(8):
-        assert await chat(router) == support.REPLY + "b"
+    await _served_by_b_with_a_drawn(router, at_least=8)
 
     assert gateway.a.posts == 0 and counts("connection", HOST_A) == {}
     assert set(counts("request", HOST_A)) == {"ssl_verify_override"}

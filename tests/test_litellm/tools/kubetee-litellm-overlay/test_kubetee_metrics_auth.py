@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The gateway's /metrics opens only for its guest-minted Kubernetes metrics identity."""
 
 from __future__ import annotations

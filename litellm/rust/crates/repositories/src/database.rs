@@ -77,7 +77,7 @@ impl Database {
         default: DefaultSchema,
         step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        self.session(side).await?.query(default, step).await
+        self.open_session(side).await?.query(default, step).await
     }
 
     /// Runs `steps` in one transaction on the writer. It commits when they return `Ok` and rolls back when they
@@ -86,17 +86,26 @@ impl Database {
         &self,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let mut session = self.session(Side::Writer).await?;
+        let mut session = self.open_session(Side::Writer).await?;
         session.transaction(DefaultSchema::Public, steps).await
     }
 
     /// A connection from `side` for the queries of one operation.
-    pub(crate) async fn session(&self, side: Side) -> Result<Session<'_>, litellm_db::Error> {
+    pub(crate) async fn open_session(&self, side: Side) -> Result<Session<'_>, litellm_db::Error> {
         let connection = match side {
             Side::Read => self.pools.read().await?,
             Side::Writer => self.pools.writer_only().await?,
         };
         Ok(Session::new(connection, self.names_statements))
+    }
+
+    /// A connection from the writer, or from the read replica while the writer is marked down, for a read that must
+    /// see the latest commit yet keep working through a writer outage, as Python's `WriterPinnedClient` does.
+    pub(crate) async fn writer_preferred_session(&self) -> Result<Session<'_>, litellm_db::Error> {
+        Ok(Session::new(
+            self.pools.read_after_write().await?,
+            self.names_statements,
+        ))
     }
 }
 
@@ -106,7 +115,7 @@ pub(crate) struct Session<'a> {
     named: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, strum::VariantArray)]
 pub(crate) enum DefaultSchema {
     Public,
     SearchPath,

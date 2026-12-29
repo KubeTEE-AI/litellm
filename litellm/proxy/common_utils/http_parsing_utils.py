@@ -1,9 +1,11 @@
 import json
 import re
-from collections.abc import Collection, Mapping
+import sys
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Final, Literal, Protocol, Union, get_args, get_origin
+from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias, Union, get_args, get_origin
 
 import meteorjson
 from fastapi import HTTPException, Request, UploadFile, status
@@ -34,13 +36,15 @@ from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
 _STARLETTE_FORM_MEDIA_TYPES: Final = frozenset(media_type.encode() for media_type in _FORM_CONTENT_TYPES)
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 # Binary bodies (e.g. OTLP trace exports on POST /v1/traces) are not JSON: arbitrary bytes used to
 # hit the JSON surrogate-repair path and fail auth with a 400. JSON under these types still parses.
 _BINARY_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-protobuf", "application/protobuf"})
+FORM_JSON_PART: Final = "request"
+_FORM_JSON_PART_ROUTES: Final[frozenset[str]] = frozenset({"/v1/systemone", "/systemone"})
 
 _ANNOTATION_QUALIFIERS: Final[frozenset[object]] = frozenset({Annotated, NotRequired, ReadOnly, Required})
 _DECODED_JSON: Final = TypeAdapter(object)
-_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_PATH_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -113,7 +117,11 @@ def _normalize_media_type(content_type: str) -> str:
     return content_type.split(";", 1)[0].strip().lower()
 
 
-def _is_form_content_type(content_type: str) -> bool:
+def is_multipart_content_type(content_type: str) -> bool:
+    return _normalize_media_type(content_type) == "multipart/form-data"
+
+
+def is_form_content_type(content_type: str) -> bool:
     """
     True iff Starlette's ``request.form()`` will actually parse this body.
 
@@ -124,6 +132,25 @@ def _is_form_content_type(content_type: str) -> bool:
     return _normalize_media_type(content_type) in _FORM_CONTENT_TYPES
 
 
+def _request_content_type(request: Request) -> str:
+    match safe_get_request_headers(request=request).get("content-type"):
+        case str() as content_type:
+            return content_type
+        case _:
+            return ""
+
+
+RequestBodyKind: TypeAlias = Literal["binary", "form", "json"]
+
+
+def request_body_kind(content_type: str) -> RequestBodyKind:
+    """How the proxy parses a request body with this ``Content-Type``: binary bodies as bytes, forms with
+    ``request.form()``, and anything else, a missing type included, as JSON."""
+    if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES or _is_unparsed_form_label(content_type):
+        return "binary"
+    return "form" if is_form_content_type(content_type) else "json"
+
+
 def parses_request_body_like_route() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
@@ -132,7 +159,7 @@ def parses_request_body_like_route() -> bool:
 
 def _is_unparsed_form_label(content_type: str) -> bool:
     return (
-        _is_form_content_type(content_type)
+        is_form_content_type(content_type)
         and parse_options_header(content_type)[0] not in _STARLETTE_FORM_MEDIA_TYPES
         and parses_request_body_like_route()
     )
@@ -214,6 +241,38 @@ def coerce_numeric_form_fields(
     }
 
 
+_DIGIT: Final = 1
+_MINUS: Final = 2
+_BEFORE_A_VALUE: Final = 3
+_NUMBER_MASK: Final = bytes(
+    _DIGIT if 48 <= byte <= 57 else _MINUS if byte == 45 else _BEFORE_A_VALUE if byte in b"[,: \t\n\r" else 0
+    for byte in range(256)
+)
+_SHORTEST_DIGIT_RUN_ORJSON_ROUNDS: Final = bytes((_DIGIT,)) * 19
+_INTEGER_ABOVE_ORJSON_RANGE: Final = bytes((_BEFORE_A_VALUE,)) + bytes((_DIGIT,)) * 20
+_INTEGER_BELOW_ORJSON_RANGE: Final = bytes((_MINUS,)) + _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS
+
+
+def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
+    """``meteorjson`` reads an integer above 2**64-1 or below -2**63 as a float. The first is at least 20 digits right
+    after ``[``, ``,``, ``:`` or whitespace, the second a minus sign then at least 19."""
+    mask: Final = body.translate(_NUMBER_MASK)
+    if _SHORTEST_DIGIT_RUN_ORJSON_ROUNDS not in mask:
+        return False
+    return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
+
+
+def _decode_json_object(body: bytes) -> Mapping[str, object]:
+    """Only a body that may hold an integer ``meteorjson`` rounds is decoded a second time, by the exact stdlib parser."""
+    decoded: Final = _JSON_REQUEST_BODY.validate_python(meteorjson.loads(body))
+    if not _may_hold_an_integer_orjson_rounds(body):
+        return decoded
+    try:
+        return _JSON_REQUEST_BODY.validate_python(json.loads(body))
+    except (ValueError, RecursionError):
+        return decoded
+
+
 @dataclass(frozen=True, slots=True)
 class _ParsedJsonObject:
     value: Mapping[str, object]
@@ -242,7 +301,7 @@ def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _Unenc
     return _ParsedJsonObject(parsed)
 
 
-_JSON_WHITESPACE_BYTES: Final = b" \t\r\n"
+_WITHOUT_JSON_WHITESPACE: Final = str.maketrans("", "", " \t\r\n")
 
 
 def _json_wire_layout(body: bytes) -> tuple[int, str]:
@@ -259,23 +318,17 @@ def _json_wire_layout(body: bytes) -> tuple[int, str]:
     return 0, json.detect_encoding(body[:4])
 
 
-def _first_non_whitespace_char(chunk: bytes, encoding: str) -> str | None:
-    if encoding == "utf-8":
-        stripped_bytes: Final = chunk.lstrip(_JSON_WHITESPACE_BYTES)
-        return chr(stripped_bytes[0]) if stripped_bytes else None
-    stripped_text: Final = chunk.decode(encoding, errors="replace").lstrip(" \t\r\n")
-    return stripped_text[0] if stripped_text else None
+def _non_whitespace_chars(body: bytes) -> Iterator[str]:
+    bom_len, encoding = _json_wire_layout(body)
+    chunk_size: Final = 4096
+    for offset in range(bom_len, len(body), chunk_size):
+        text: Final = body[offset : offset + chunk_size].decode(encoding, errors="replace")
+        yield from text.translate(_WITHOUT_JSON_WHITESPACE)
 
 
 def _starts_like_json_object(body: bytes) -> bool:
-    bom_len, encoding = _json_wire_layout(body)
-    chunk_size: Final = 4096
-    non_empty: Final = (
-        first
-        for offset in range(bom_len, len(body), chunk_size)
-        if (first := _first_non_whitespace_char(body[offset : offset + chunk_size], encoding)) is not None
-    )
-    return next(non_empty, None) == "{"
+    """True iff ``json.loads`` could accept the body as an object: whitespace, ``{``, whitespace, then ``"`` or ``}``."""
+    return "".join(islice(_non_whitespace_chars(body), 2)) in ('{"', "{}")
 
 
 def _over_repair_limit(body: bytes) -> bool:
@@ -321,12 +374,12 @@ def _is_utf8(body: bytes) -> bool:
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
-        return dict(_JSON_REQUEST_BODY.validate_python(meteorjson.loads(body)))
-    except meteorjson.JSONDecodeError as e:
-        if parses_request_body_like_route():
-            return dict(_parsed_or_refused(body, e))
+        return dict(_decode_json_object(body))
     except ValidationError:
         pass
+    except meteorjson.JSONDecodeError as e:
+        if parses_request_body_like_route():
+            return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
     return {}
 
 
@@ -370,14 +423,18 @@ async def _receive_body(request: Request) -> bytes:
     return body
 
 
+def route_takes_form_json_part(route: str) -> bool:
+    """True iff the route reads a multipart body's JSON from its ``FORM_JSON_PART`` part."""
+    return route in _FORM_JSON_PART_ROUTES
+
+
 def is_otlp_trace_request(request: HTTPConnection) -> bool:
-    scope: Final = getattr(request, "scope", None)
-    if not isinstance(scope, Mapping) or scope.get("type") != "http":
+    if request.scope.get("type") != "http":
         return False
-    return scope.get("method") == "POST" and get_route_path(scope) in {"/v1/traces", "/v1/logs"}
+    return request.scope.get("method") == "POST" and get_route_path(request.scope) in {"/v1/traces", "/v1/logs"}
 
 
-def _parse_form_metadata(raw_metadata: str) -> object:
+def parse_form_metadata(raw_metadata: str) -> object:
     """The JSON body path rejects a lone surrogate escape (``"\\ud800"``) with a
     400 because no provider or database can encode it. ``json.loads`` accepts
     the escape, so the multipart ``metadata`` field gets the same check."""
@@ -399,9 +456,24 @@ def _reraise_request_size_error(error: Exception) -> None:
         raise error
 
 
-async def _read_form_data(request: Request) -> FormData:
+_FORM_PAYLOAD_FAILURE_SCOPE_KEY: Final = "litellm_form_payload_failure"
+
+
+def _invalid_form_payload(reason: str) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid form payload: {reason}",
+        type="invalid_request_error",
+        param="request_body",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
+    earlier_failure: Final[object] = request.scope.get(_FORM_PAYLOAD_FAILURE_SCOPE_KEY)
+    if isinstance(earlier_failure, str):
+        raise _invalid_form_payload(earlier_failure)
     try:
-        form_data: Final = await request.form()
+        form_data: Final = await (request.form(max_part_size=sys.maxsize) if uncapped_fields else request.form())
         _record_body_sent(request, len(form_data) > 0)
         _mark_body_received(_declared_content_length(request.headers))
     except ClientDisconnect:
@@ -415,16 +487,12 @@ async def _read_form_data(request: Request) -> FormData:
         # banned-param checks must see the same body the handler
         # acts on.
         verbose_proxy_logger.error("Invalid form payload: %s", e)
-        raise ProxyException(
-            message=f"Invalid form payload: {e}",
-            type="invalid_request_error",
-            param="request_body",
-            code=status.HTTP_400_BAD_REQUEST,
-        )
+        request.scope[_FORM_PAYLOAD_FAILURE_SCOPE_KEY] = str(e)  # rebind-ok: per-request cache the second read needs
+        raise _invalid_form_payload(str(e))
     return form_data
 
 
-async def read_request_body(request: Request | None) -> dict:
+async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
     """
     Safely read the request body and parse it as JSON.
 
@@ -441,21 +509,21 @@ async def read_request_body(request: Request | None) -> dict:
             return {}
 
         # Check if we already read and parsed the body
-        _cached_request_body: Final[dict | None] = _safe_get_request_parsed_body(request=request)
+        _cached_request_body: Final[dict[str, object] | None] = _safe_get_request_parsed_body(request=request)
         if _cached_request_body is not None:
             return _cached_request_body
 
-        _request_headers: Final[dict] = safe_get_request_headers(request=request)
-        content_type: Final = str(_request_headers.get("content-type", ""))
+        content_type: Final = _request_content_type(request)
 
-        if _normalize_media_type(content_type) in _BINARY_CONTENT_TYPES or _is_unparsed_form_label(content_type):
+        kind: Final = request_body_kind(content_type)
+        if kind == "binary":
             binary_body: Final = await _receive_body(request)
             parsed_body = _parse_binary_body(binary_body)
-        elif _is_form_content_type(content_type):
-            form_body: Final = dict(await _read_form_data(request))
+        elif kind == "form":
+            form_body: Final[dict[str, object]] = dict(await _read_form_data(request, uncapped_form_fields))
             raw_metadata: Final = form_body.get("metadata")
             parsed_body = (
-                {**form_body, "metadata": _parse_form_metadata(raw_metadata)}
+                {**form_body, "metadata": parse_form_metadata(raw_metadata)}
                 if isinstance(raw_metadata, str)
                 else form_body
             )
@@ -468,7 +536,7 @@ async def read_request_body(request: Request | None) -> dict:
                 parsed_body = {}
             else:
                 try:
-                    parsed_body = dict(_JSON_REQUEST_BODY.validate_python(meteorjson.loads(body)))
+                    parsed_body = dict(_decode_json_object(body))
                 except meteorjson.JSONDecodeError as e:
                     # The surrogate-repair fallback below runs two full-body re.sub
                     # passes, which block the event loop on multi-MB malformed bodies.
@@ -483,7 +551,7 @@ async def read_request_body(request: Request | None) -> dict:
                             code=status.HTTP_400_BAD_REQUEST,
                         )
                     if not _is_utf8(body) and parses_request_body_like_route():
-                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))
+                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
                         return non_utf8_body
 
@@ -581,13 +649,30 @@ def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
 async def read_raw_json_body(request: Request | None) -> bytes | None:
     if request is None or _safe_get_request_parsed_body(request=request) is None:
         return None
-    content_type: Final = str(safe_get_request_headers(request=request).get("content-type", ""))
-    if _is_form_content_type(content_type) and not _is_unparsed_form_label(content_type):
+    if request_body_kind(_request_content_type(request)) == "form":
         return None
     try:
         return await request.body()
     except RuntimeError:
         return None
+
+
+_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY: Final = "litellm_form_served_from_parsed_body"
+
+
+def cache_form_as_served_body(request: Request, data: Mapping[str, object]) -> None:
+    safe_set_request_parsed_body(request=request, parsed_body=data)
+    request.scope[_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY] = True  # rebind-ok: per-request flag auth's rewrites read
+
+
+def is_form_served_from_parsed_body(request: Request) -> bool:
+    return request.scope.get(_FORM_SERVED_FROM_PARSED_BODY_SCOPE_KEY) is True
+
+
+async def can_rewrite_request_model(request: Request | None) -> bool:
+    if request is not None and is_form_served_from_parsed_body(request):
+        return True
+    return await read_raw_json_body(request=request) is not None
 
 
 def _safe_get_request_parsed_body(request: Request | None) -> dict[str, object] | None:
@@ -626,7 +711,7 @@ _safe_get_request_query_params: Final = safe_get_request_query_params
 
 def safe_set_request_parsed_body(
     request: Request | None,
-    parsed_body: dict,
+    parsed_body: Mapping[str, object],
 ) -> None:
     try:
         if request is None:
@@ -666,10 +751,14 @@ def rewrite_request_model(
     )
     safe_set_request_parsed_body(request=request, parsed_body=body)
     request._json = body  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
-    request._body = meteorjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    try:
+        request._body = meteorjson.dumps(body)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+    except meteorjson.JSONEncodeError:
+        exact_body: Final = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: meteorjson cannot encode this body
 
 
-def safe_get_request_headers(request: Request | None) -> dict:
+def safe_get_request_headers(request: Request | None) -> dict[str, str]:
     """
     [Non-Blocking] Safely get the request headers.
     Caches the result on request.state to avoid re-creating dict(request.headers) per call.
@@ -811,7 +900,7 @@ async def convert_upload_files_to_file_data(
         if values is not None:
             # Check if it's a list of UploadFile objects
             if values and has_attributes(values[0], _ReadableUpload, "read"):
-                files = []
+                files: list[tuple[str | None, bytes, str | None]] = []
                 for f in values:
                     file_content = await require_attributes(f, _ReadableUpload, "read").read()
                     file_info = require_attributes(f, _UploadedFileInfo, "filename", "content_type")
@@ -839,7 +928,7 @@ async def get_request_body(request: Request) -> dict[str, object]:
         content_type: Final = request.headers.get("content-type", "")
         if is_json_content_type(content_type):
             return await read_request_body(request)
-        elif _is_form_content_type(content_type):
+        elif is_form_content_type(content_type):
             return await get_form_data(request)
         else:
             raise ValueError(f"Unsupported content type: {content_type}")
@@ -970,7 +1059,7 @@ def get_tags_from_request_body(request_body: Mapping[str, object]) -> list[str]:
     return [tag for tag in combined_tags if isinstance(tag, str)]
 
 
-def populate_request_with_path_params(request_data: dict, request: Request) -> dict:
+def populate_request_with_path_params(request_data: dict[str, object], request: Request) -> dict[str, object]:
     """
     Copy FastAPI path params and query params into the request payload so downstream checks
     (e.g. vector store RBAC, organization RBAC) see them the same way as body params.
@@ -1014,7 +1103,7 @@ def populate_request_with_path_params(request_data: dict, request: Request) -> d
     return request_data
 
 
-def _add_vector_store_id_from_path(request_data: dict, request: Request) -> None:
+def _add_vector_store_id_from_path(request_data: dict[str, object], request: Request) -> None:
     """
     Parse the request path to find /vector_stores/{vector_store_id}/... segments.
 

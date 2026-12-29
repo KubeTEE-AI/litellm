@@ -11,6 +11,7 @@ from queue import SimpleQueue
 from typing import Final
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 import respx
 
@@ -23,6 +24,7 @@ from litellm.secret_managers.main import (
     get_secret,
     get_secret_str_with_env_fallback,
     normalize_nonempty_secret_str,
+    read_secret_from_manager,
     resolve_local_oidc_reference,
     secret_manager_would_be_consulted,
 )
@@ -536,6 +538,35 @@ def test_secret_manager_would_be_consulted_is_false_without_a_client(monkeypatch
     assert secret_manager_would_be_consulted("os.environ/ANY_NAME") is False
 
 
+class _FailingSecretManager(CustomSecretManager):
+    def sync_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
+        raise RuntimeError("secret manager is down")
+
+    async def async_read_secret(
+        self,
+        secret_name: str,
+        optional_params: dict | None = None,
+        timeout: float | httpx.Timeout | None = None,
+    ) -> str | None:
+        raise RuntimeError("secret manager is down")
+
+
+def test_read_secret_from_manager_raises_where_get_secret_falls_back_to_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "secret_manager_client", _FailingSecretManager())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    monkeypatch.setenv("ROTATED_SECRET", "value-from-process-start")
+
+    assert get_secret("ROTATED_SECRET") == "value-from-process-start"
+    with pytest.raises(RuntimeError, match="secret manager is down"):
+        read_secret_from_manager("ROTATED_SECRET")
+
+
 class _FixedValueSecretManager(CustomSecretManager):
     def __init__(self, value):
         self.value = value
@@ -649,7 +680,7 @@ async def test_async_get_secret_str_with_env_fallback_uses_async_read_secret(
             self,
             secret_name: str,
             optional_params: dict[str, object] | None = None,
-            timeout: float | None = None,
+            timeout: float | int | None = None,
         ) -> str | None:
             sync_calls.append(secret_name)
             return self._values.get(secret_name)
@@ -658,12 +689,12 @@ async def test_async_get_secret_str_with_env_fallback_uses_async_read_secret(
             self,
             secret_name: str,
             optional_params: dict[str, object] | None = None,
-            timeout: float | None = None,
+            timeout: float | int | None = None,
         ) -> str | None:
             async_calls.append(secret_name)
             return self._values.get(secret_name)
 
-    store: Final[dict[str, str]] = {"MICROSOFT_CLIENT_SECRET": "sm-async-ms-value"}
+    store: dict[str, str] = {"MICROSOFT_CLIENT_SECRET": "sm-async-ms-value"}
     monkeypatch.setattr(litellm, "secret_manager_client", _AsyncRecordingSecretManager(store))
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
     monkeypatch.setattr(

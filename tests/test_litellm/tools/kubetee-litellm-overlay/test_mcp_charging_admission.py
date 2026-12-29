@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Budget admission for MCP servers priced by the provider's own invoice.
 
 LiteLLM 1.112 skips the budget check for an MCP tool call it classifies as free
@@ -165,7 +167,7 @@ def test_startup_fails_when_admission_stops_consulting_the_wrapped_helpers(monke
 
 
 def test_startup_fails_when_admission_binds_the_charge_helper_at_import_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.mcp_server import cost_calculator
+    from litellm.cost.tools import mcp as cost_calculator
 
     monkeypatch.setattr(
         auth_checks,

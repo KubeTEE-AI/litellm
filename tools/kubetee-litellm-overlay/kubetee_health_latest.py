@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 # kubetee_health_latest — patch litellm's latest-health-check SQL to be name-first.
 #
 # WHY (2026-10-30): LATEST_HEALTH_CHECKS(_FOR_MODELS)_SQL in

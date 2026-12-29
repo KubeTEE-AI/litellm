@@ -20,9 +20,10 @@ Admins can opt out via two ``litellm`` globals (wired from proxy config):
 """
 
 import asyncio
+import os
 import socket
 from collections.abc import Mapping, Sequence
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv6Address, ip_address, ip_network
 from types import MappingProxyType
 from typing import Any, Final, Protocol, TypeAlias
 from urllib.parse import quote, urlparse, urlsplit, urlunparse
@@ -110,6 +111,10 @@ class SSRFError(ValueError):
     """Raised when a URL targets a blocked network."""
 
 
+class OutboundDNSResolutionError(SSRFError):
+    """Raised when a DNS lookup fails to produce a usable address."""
+
+
 def is_https_url_with_host(url: str) -> bool:
     try:
         parsed_url: Final = urlsplit(url)
@@ -118,8 +123,24 @@ def is_https_url_with_host(url: str) -> bool:
         return False
 
 
-class OutboundDNSResolutionError(SSRFError):
-    """Raised when a DNS lookup fails to produce a usable address."""
+def _normalized_host(host: str) -> str:
+    return host.removeprefix("[").removesuffix("]").rstrip(".").lower()
+
+
+def is_local_host(host: str) -> bool:
+    return is_loopback_host(host) or _normalized_host(host).endswith(".localhost")
+
+
+def is_loopback_host(host: str) -> bool:
+    normalized: Final = _normalized_host(host)
+    if normalized == "localhost":
+        return True
+    try:
+        address: Final = ip_address(normalized)
+    except ValueError:
+        return False
+    effective: Final = address.ipv4_mapped if isinstance(address, IPv6Address) and address.ipv4_mapped else address
+    return effective.is_loopback or effective.is_unspecified
 
 
 class BlockedAddressError(SSRFError):
@@ -355,12 +376,12 @@ def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError], blocked_i
         raise blocked_ip(
             f"URL targets a blocked address ({ip}). "
             "If this is a legitimate internal service, add the host "
-            "to `user_url_allowed_hosts` in litellm_settings."
+            "to `user_url_allowed_hosts` in general_settings."
         )
     return ip
 
 
-def validate_url(url: str) -> tuple[str, str]:
+def validate_url(url: str, *, pin_https: bool = False) -> tuple[str, str]:
     """
     Validate a user-supplied URL and rewrite it to connect to a validated IP.
 
@@ -374,6 +395,7 @@ def validate_url(url: str) -> tuple[str, str]:
 
     Args:
         url: The user-supplied URL to validate.
+        pin_https: Return the checked IP for HTTPS when the caller handles TLS server names.
 
     Returns:
         Tuple of (rewritten_url, host_header).
@@ -413,10 +435,14 @@ def validate_url(url: str) -> tuple[str, str]:
     # to a different server because the cert wouldn't match.
     # When SSL verification is disabled, this defense doesn't apply, so
     # we rewrite to the validated IP like HTTP.
-    from litellm.llms.custom_httpx.http_handler import get_ssl_verify  # noqa: PLC0415
+    from litellm.secret_managers.main import str_to_bool
 
-    ssl_verify: Final = get_ssl_verify()
-    if parsed.scheme == "https" and ssl_verify is not False:
+    env_ssl_verify: Final = os.getenv("SSL_VERIFY")
+    ssl_verify: Final = env_ssl_verify if env_ssl_verify is not None else getattr(litellm, "ssl_verify", True)
+    ssl_verify_disabled: Final = ssl_verify is False or (
+        isinstance(ssl_verify, str) and not os.path.exists(ssl_verify) and str_to_bool(ssl_verify) is False
+    )
+    if parsed.scheme == "https" and not pin_https and not ssl_verify_disabled:
         return url, host_header
 
     # For HTTP, rewrite URL to connect to the validated IP directly
@@ -574,9 +600,6 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
     raise SSRFError("Too many redirects")
 
 
-_DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
-
-
 def validate_outbound_url(url: str) -> tuple[str, ...]:
     """Validate an outbound URL (such as a discovered OAuth endpoint) against SSRF.
 
@@ -623,17 +646,33 @@ async def async_validate_outbound_url(url: str) -> tuple[str, ...]:
     return await asyncio.to_thread(validate_outbound_url, url)
 
 
+def sni_hop_options(
+    client: httpx.AsyncClient, target: str, destination: str, extensions: Mapping[str, object] | None
+) -> tuple[Mapping[str, object] | None, bool]:
+    original: Final = urlsplit(target)
+    if original.scheme != "https" or not original.hostname or original.hostname == urlsplit(destination).hostname:
+        return dict(extensions) if extensions else None, False
+    transport: Final = client._transport_for_url(httpx.URL(destination))  # pyright: ignore[reportPrivateUsage]  # httpx has no public lookup of the transport a URL routes through
+    proxy: Final = getattr(getattr(transport, "_pool", None), "_proxy_url", None)
+    if getattr(proxy, "scheme", None) == b"https":
+        return dict(extensions) if extensions else None, False
+    return {**(extensions or {}), "sni_hostname": original.hostname}, True
+
+
 def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int] | None:
     try:
         parsed: Final = httpx.URL(url)
         host: Final = parsed.host
     except (httpx.InvalidURL, UnicodeError):
         return None
-    if parsed.scheme not in _DEFAULT_PORTS or not host or parsed.port == 0:
+    if parsed.scheme not in _ALLOWED_SCHEMES or not host or parsed.port == 0:
         return None
     if not allow_userinfo and parsed.userinfo:
         return None
-    return parsed.scheme, host, parsed.port if parsed.port is not None else _DEFAULT_PORTS[parsed.scheme]
+    return parsed.scheme, host, parsed.port if parsed.port is not None else _default_port_for_scheme(parsed.scheme)
+
+
+_Origin: TypeAlias = tuple[str, str | None, int | None]
 
 
 def origins_kept_by_redirect(url: str) -> frozenset[tuple[str, str, int]]:
@@ -666,9 +705,6 @@ async def async_get_configured_url(
         if _origin_of(url, allow_userinfo=True) not in configured_origins:
             return await async_safe_get(client, url, **kwargs)
     raise SSRFError("Too many redirects")
-
-
-_Origin: TypeAlias = tuple[str, str | None, int | None]
 
 
 def redirect_keeps_credentials(source: _Origin | None, target: _Origin | None) -> bool:
@@ -725,8 +761,10 @@ async def _checked_next_hop(
         validated_url, host_header = await asyncio.to_thread(validate_url, target)
     except OutboundDNSResolutionError as e:
         raise httpx.ConnectError(str(e), request=request) from e
-    carried: Final = {k: v for k, v in next_request.extensions.items() if k != "sni_hostname"}
-    hop_extensions, sni_rewritten = _sni_hop_options(client, target, validated_url, carried)
+    carried: Final = MappingProxyType(
+        {key: value for key, value in dict[str, object](next_request.extensions).items() if key != "sni_hostname"}
+    )
+    hop_extensions, sni_rewritten = sni_hop_options(client, target, validated_url, carried)
     keeps_caller_headers: Final = same_origin or redirect_keeps_credentials(
         _origin_of(named_origin), _origin_of(target, allow_userinfo=True)
     )
@@ -745,7 +783,7 @@ async def _checked_next_hop(
         httpx.URL(validated_url).copy_with(userinfo=b""),
         headers=hop_headers,
         stream=next_request.stream,
-        extensions=dict(hop_extensions) if hop_extensions else None,
+        extensions=hop_extensions,
     )
 
 

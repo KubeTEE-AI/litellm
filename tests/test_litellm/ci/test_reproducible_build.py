@@ -123,6 +123,12 @@ class DockerfileTests(unittest.TestCase):
             source = re.search(r"from=([^,]+)", mount).group(1)
             self.assertRegex(source, r"^ghcr\.io/astral-sh/uv:[0-9.]+@sha256:[0-9a-f]{64}$")
 
+    def test_no_step_installs_wolfi_packages(self) -> None:
+        # The wolfi repositories drop old releases, so a package step needs exact versions and checksums
+        # to stay reproducible. The base ships every package at a fixed version, so there is none.
+        for run in self._all("RUN"):
+            self.assertNotRegex(run, r"\bapk\b", run)
+
     def test_the_only_run_step_is_the_hash_locked_install(self) -> None:
         runs = self._all("RUN")
         self.assertEqual(len(runs), 1, runs)
@@ -146,8 +152,34 @@ class DockerfileTests(unittest.TestCase):
         for word in ("date", "curl", "wget", "apk ", "git "):
             self.assertNotIn(word, install.replace("--require-hashes", ""))
 
+    def test_the_pypdf_pin_replaces_the_copy_in_the_base(self) -> None:
+        install = next(run for run in self._all("RUN") if "pypdf-pin-requirements" in run)
+        self.assertIn(
+            "--mount=type=bind,source=pypdf_pin/check_install.py,target=/usr/local/bin/kubetee-check-pypdf.py", install
+        )
+        # Into the venv, not into a --target the base's own copy would shadow.
+        step, _, rest = install.partition(" && ")
+        self.assertIn("uv pip install --python /app/.venv/bin/python --no-cache --require-hashes --no-deps", re.sub(r"\s+", " ", step))
+        self.assertNotIn("--target", step)
+        self.assertRegex(
+            re.sub(r"\s+", " ", rest),
+            r"^/app/\.venv/bin/python -I -B /usr/local/bin/kubetee-check-pypdf\.py "
+            r"/app/\.venv/lib/python3\.13/site-packages /tmp/pypdf-pin-requirements\.txt && ",
+        )
+
+    def test_only_litellm_itself_depends_on_pypdf(self) -> None:
+        # Another library in the base that needs pypdf would meet the pinned release untested.
+        packages = (_REPO_ROOT / "uv.lock").read_text(encoding="utf-8").split("[[package]]")
+        users = {re.search(r'(?m)^name = "(.+)"', block).group(1) for block in packages if '{ name = "pypdf"' in block}
+        self.assertEqual(users, {"litellm"})
+
     def test_requirements_pin_every_wheel_by_hash(self) -> None:
-        requirements = (_OVERLAY / "gamma_hotkey_sdk" / "requirements.txt").read_text(encoding="utf-8")
+        for name in ("gamma_hotkey_sdk", "backend_pin", "release_pin", "pypdf_pin"):
+            with self.subTest(name):
+                self._assert_every_wheel_is_pinned_by_hash(_OVERLAY / name / "requirements.txt")
+
+    def _assert_every_wheel_is_pinned_by_hash(self, path: Path) -> None:
+        requirements = path.read_text(encoding="utf-8")
         pinned = [line for line in requirements.splitlines() if re.match(r"^[A-Za-z0-9_.-]+==", line)]
         self.assertGreater(len(pinned), 0)
         blocks = re.split(r"(?m)^(?=[A-Za-z0-9_.-]+==)", requirements)

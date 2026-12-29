@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Refuse LiteLLM custom-code guardrails inside the confidential gateway.
 
 Upstream's custom-code guardrail compiles PROXY_ADMIN-supplied Python with

@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Final, cast
 
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
@@ -223,6 +224,12 @@ class LiteLLMResponsesInteractionsStreamingIterator:
 
     def __iter__(self) -> Iterator[InteractionsAPIStreamingResponse]:
         return self
+
+    def close(self) -> None:
+        close_if_supported(self.responses_stream_iterator)
+
+    async def aclose(self) -> None:
+        await aclose_if_supported(self.responses_stream_iterator)
 
     def __next__(self) -> InteractionsAPIStreamingResponse:
         if self._pending_events:

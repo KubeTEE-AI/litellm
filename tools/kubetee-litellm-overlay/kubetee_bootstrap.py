@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Gateway startup: east-west mTLS material before LiteLLM starts.
 
 Runs from the overlay's entrypoint (kubetee-entrypoint.sh) before LiteLLM:

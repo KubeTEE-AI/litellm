@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """A request the fresh-mint limit refuses makes no gateway mint; the proof recipe is the route's.
 
 The 429 that ``async_pre_call_hook`` raises reaches LiteLLM's failure path,
@@ -109,29 +111,31 @@ def gateway(monkeypatch):
     monkeypatch.setattr(att, "get_attestation_payload", mints.payload)
     monkeypatch.setattr(att, "_attestation_headers", Mints.headers)
 
-    async def backend_headers(data, litellm_call_info, nonce=None):
+    async def backend_headers(data, litellm_call_info, nonce=None, response=None):
         return {"X-KubeTEE-Backend-Attested": "unit-test-backend"}
 
     monkeypatch.setattr(att, "_backend_identity_headers", backend_headers)
+    # Every row stands for a KubeTEE TEE row: a "-tee" group is served only by rows tagged "tee" or
+    # KubeTEE-hosted (kubetee_attestation.refuse_non_tee_row), and these run on mocks or 127.0.0.1.
     router = Router(
         model_list=[
             {
                 "model_name": SERVED,
                 "litellm_params": {"model": "openai/moonshotai/Kimi-K3.1-Pro", "api_key": "sk-unit-test-backend",
                                    "num_retries": 0, "mock_response": "hi"},
-                "model_info": {"id": "served-row"},
+                "model_info": {"id": "served-row", "tags": ["tee"]},
             },
             {
                 "model_name": EMBED,
                 "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "sk-unit-test-backend",
                                    "mock_response": [0.1, 0.2]},
-                "model_info": {"id": "embed-row", "mode": "embedding"},
+                "model_info": {"id": "embed-row", "mode": "embedding", "tags": ["tee"]},
             },
             {
                 "model_name": FAILING,
                 "litellm_params": {"model": "openai/moonshotai/Kimi-K3.1-Pro", "api_key": "sk-unit-test-backend",
                                    "api_base": f"http://127.0.0.1:{_closed_port()}/v1", "num_retries": 0},
-                "model_info": {"id": "failing-row"},
+                "model_info": {"id": "failing-row", "tags": ["tee"]},
             },
         ],
         num_retries=0,
@@ -444,8 +448,7 @@ def test_the_marks_are_bounded():
 
 
 # What a refused request returns to the client, by route. The route's own
-# error handler decides: some keep the 429's headers, some rebuild the error
-# and keep only its message.
+# error handler decides; since LiteLLM 1.115 every one keeps the 429's headers.
 _KEEPS_HEADERS = [
     ("POST", "/v1/chat/completions", CHAT, True),
     ("POST", "/v1/embeddings", {"model": EMBED, "input": "q"}, False),
@@ -453,8 +456,6 @@ _KEEPS_HEADERS = [
     ("POST", "/v1/videos", {"model": SERVED, "prompt": "a cat", "seconds": "4", "aspect_ratio": "1:1"}, False),
     ("GET", "/v1/videos/video_unit_test_1", None, False),
     ("GET", "/v1/videos/video_unit_test_1/content", None, False),
-]
-_REBUILDS_ERROR = [
     ("POST", "/v1/messages", {"model": SERVED, "max_tokens": 8, "messages": [{"role": "user", "content": "q"}]}, True),
     ("POST", "/v1/completions", {"model": SERVED, "prompt": "q"}, False),
     ("POST", "/v1/images/generations", {"model": SERVED, "prompt": "a cat"}, False),
@@ -474,19 +475,6 @@ async def test_a_refusal_on_these_routes_returns_its_headers_and_message(gateway
     assert response.headers["retry-after"] == headers["Retry-After"]
     assert response.headers["x-kubetee-ratelimit-alternative"] == headers["X-KubeTEE-RateLimit-Alternative"]
     message = kubetee_proof.rate_limit_error(1, 60, RETRY_AFTER, proof_recipe=recipe)["error"]["message"]
-    assert response.json()["error"]["message"] == message
-    assert gateway.calls == []
-
-
-@pytest.mark.parametrize("method, path, body, recipe", _REBUILDS_ERROR, ids=[p for _, p, _, _ in _REBUILDS_ERROR])
-async def test_a_refusal_on_these_routes_returns_only_its_message(gateway, monkeypatch, method, path, body, recipe):
-    monkeypatch.setattr(att, "_fresh_mint_limiter", Limiter(allowed=False))
-
-    response = await _call(method, path, body)
-
-    assert response.status_code == 429, response.text
-    assert "retry-after" not in response.headers
-    assert not any(name.startswith("x-kubetee-") for name in response.headers)
-    message = kubetee_proof.rate_limit_error(1, 60, RETRY_AFTER, proof_recipe=recipe)["error"]["message"]
-    assert message in response.text
+    # Some of these handlers put the whole 429 body in the message, others its message alone.
+    assert message in response.json()["error"]["message"]
     assert gateway.calls == []

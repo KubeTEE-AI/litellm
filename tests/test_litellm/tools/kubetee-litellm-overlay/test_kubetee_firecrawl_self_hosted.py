@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 from __future__ import annotations
 
 import importlib.util
@@ -137,7 +139,7 @@ def test_custom_api_base_preserves_the_server_credential_destination_guard(
     monkeypatch.setenv("FIRECRAWL_API_KEY", "server-managed-key")
     monkeypatch.delenv("FIRECRAWL_API_BASE", raising=False)
 
-    with pytest.raises(ValueError, match="Refusing to send the server-configured FIRECRAWL_API_KEY"):
+    with pytest.raises(ValueError, match="Refusing to send FIRECRAWL_API_KEY from the environment"):
         _provider().validate_environment(
             headers={},
             api_base="http://firecrawl.internal:3002/v2",

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """stdout and stderr carry no exception text once the gateway serves requests.
 
 A provider's error text quotes the request it rejected. Each test puts a unique

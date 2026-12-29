@@ -27,10 +27,10 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
-    _hop_headers,
-    _sni_hop_options,
+    sni_hop_options,
     validate_url,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import message_without_speech_metadata
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -43,6 +43,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
     GenericGuardrailAPIRequest,
     GenericGuardrailAPIResponse,
     GuardrailToolParam,
+    structured_messages_from_response,
     tool_calls_to_write_back,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -66,13 +67,26 @@ _HEADER_VALUE_ALLOWLIST: Final = frozenset(
     {
         "host",
         "accept-encoding",
-        "connection",
         "accept",
         "content-type",
         "user-agent",
         "x-stainless-*",
         "x-litellm-*",
         "content-length",
+    }
+)
+
+_HOP_BY_HOP_HEADERS: Final = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
     }
 )
 
@@ -86,6 +100,14 @@ _AFTER_CONNECT_FAILURES: Final = (
     httpx.WriteError,
     httpx.RemoteProtocolError,
 )
+
+
+def _hop_headers(headers: Mapping[str, str], host: str, *, close_connection: bool) -> Mapping[str, str]:
+    result: Final = httpx.Headers(headers)
+    result.setdefault("Host", host)
+    if close_connection:
+        result["Connection"] = "close"
+    return dict(result)
 
 
 def _after_connect_failure(error: Timeout | httpx.TransportError) -> httpx.TransportError | None:
@@ -111,6 +133,36 @@ def _header_value_allowed(
     return False
 
 
+_CONNECTION_CANNOT_NAME: Final = frozenset(
+    {
+        "host",
+        "authorization",
+        "cookie",
+        "set-cookie",
+        "www-authenticate",
+        "authentication-info",
+        "api-key",
+        "x-api-key",
+        "litellm-api-key",
+        "x-litellm-api-key",
+        "forwarded",
+        "x-litellm-rust-peer",
+    }
+)
+_CONNECTION_CANNOT_NAME_PREFIXES: Final = ("content-", "x-forwarded-", "sec-websocket-")
+
+
+def _connection_may_name(header_name: str) -> bool:
+    """Mirrors the Rust gateway's `must_forward`, which keeps these headers even when Connection lists them."""
+    return header_name not in _CONNECTION_CANNOT_NAME and not header_name.startswith(_CONNECTION_CANNOT_NAME_PREFIXES)
+
+
+def _connection_header_names(headers: Mapping[object, object]) -> frozenset[str]:
+    listed: Final = ",".join(str(value) for name, value in headers.items() if str(name).lower() == "connection")
+    named: Final = frozenset(token.strip().lower() for token in listed.split(",")) - {""}
+    return frozenset(filter(_connection_may_name, named))
+
+
 def _sanitize_inbound_headers(
     headers: Mapping[object, object] | None,
     extra_allowlist: set[str] | None = None,
@@ -120,16 +172,21 @@ def _sanitize_inbound_headers(
 
     - Allowlist: default allowlist + extra_allowlist (from litellm_params.extra_headers); only these have values forwarded.
     - All other headers are included with value "[present]" so the guardrail knows the header existed.
+    - Hop-by-hop headers (RFC 9110 section 7.6.1) and the names a Connection header lists are dropped, since they
+      describe the caller's connection to the first hop and a gateway in front of the proxy removes them.
     - Coerces values to str (for JSON serialization).
     """
     if not headers or not isinstance(headers, dict):
         return None
 
+    connection_scoped: Final = _HOP_BY_HOP_HEADERS | _connection_header_names(headers)
     sanitized: Final[dict[str, str]] = {}
     for k, v in headers.items():
         if k is None:
             continue
         key = str(k)
+        if key.lower() in connection_scoped:
+            continue
         if _header_value_allowed(key, extra_allowlist=extra_allowlist):
             try:
                 sanitized[key] = str(v)
@@ -199,9 +256,9 @@ def _is_contained_in(part: JsonValue, whole: JsonValue) -> bool:
     while pending:
         match pending.pop():
             case dict() as part_dict, dict() as whole_dict:
-                if not part_dict.keys() <= whole_dict.keys():
+                if any(value is not None and key not in whole_dict for key, value in part_dict.items()):
                     return False
-                pending.extend((value, whole_dict[key]) for key, value in part_dict.items())
+                pending.extend((value, whole_dict.get(key)) for key, value in part_dict.items())
             case list() as part_list, list() as whole_list:
                 if len(part_list) != len(whole_list):
                     return False
@@ -214,19 +271,25 @@ def _is_contained_in(part: JsonValue, whole: JsonValue) -> bool:
 
 
 def _is_shown_row(shown: AllMessageValues, returned: AllMessageValues) -> bool:
-    return returned == shown
+    try:
+        posted: Final[JsonValue] = _JSON.validate_python(shown)
+        echoed: Final[JsonValue] = _JSON.validate_python(returned)
+    except ValidationError:
+        return False
+    return _is_contained_in(echoed, posted) and _is_contained_in(posted, echoed)
 
 
 def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
     """A server that parses rows with its own message types and echoes them back drops the
     keys those types do not declare. That is still an echo as long as nothing changed and
-    every key the chat completion types declare is kept."""
+    every key the chat completion types declare is kept, apart from LiteLLM's own
+    ``speech_metadata``, which no vendor's message types know."""
     if returned == original:
         return True
     try:
         sent: Final[JsonValue] = _JSON.validate_json(_SENT_ROW.dump_json(original))
         declared: Final[JsonValue] = _JSON.validate_json(
-            _CHAT_ROW.dump_json(_CHAT_ROW.validate_python(original), warnings="error")
+            _CHAT_ROW.dump_json(_CHAT_ROW.validate_python(message_without_speech_metadata(original)), warnings="error")
         )
         echoed: Final[JsonValue] = _JSON.validate_python(returned)
     except (ValidationError, PydanticSerializationError):
@@ -297,7 +360,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
         fail_on_error: bool | None = True,
         forward_messages_as_sent: bool | None = False,
-        extra_headers: list | None = None,
+        extra_headers: Sequence[object] | None = None,
         streaming_end_of_stream_only: bool | None = None,
         streaming_sampling_rate: int | None = None,
         streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = None,
@@ -458,7 +521,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         )
         try:
             url, host_header = await asyncio.wait_for(
-                asyncio.to_thread(validate_url, self.api_base), timeout=lookup_deadline
+                asyncio.to_thread(validate_url, self.api_base, pin_https=True), timeout=lookup_deadline
             )
         except BlockedAddressError:
             raise
@@ -468,8 +531,12 @@ class GenericGuardrailAPI(CustomGuardrail):
             # A name that does not resolve is an unreachable callback, as it was before the check
             raise httpx.ConnectError(str(e)) from e
         client: Final = handler.client
-        extensions, sni_rewritten = _sni_hop_options(client, self.api_base, url, None)
+        extensions, sni_rewritten = sni_hop_options(client, self.api_base, url, None)
         pinned_headers: Final = _hop_headers(headers, host_header, close_connection=sni_rewritten)
+        if extensions is None:
+            return await self.async_handler.post(
+                url=url, json=body, headers=pinned_headers, timeout=self.timeout, follow_redirects=False
+            )
         return await client.post(
             url,
             json=body,
@@ -586,7 +653,7 @@ class GenericGuardrailAPI(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
@@ -686,7 +753,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 images=images,
                 tools=tools,
                 structured_messages=structured_messages,
-                shown_messages=guardrail_request.structured_messages,
+                shown_messages=structured_messages_from_response(guardrail_request_body.get("structured_messages")),
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )

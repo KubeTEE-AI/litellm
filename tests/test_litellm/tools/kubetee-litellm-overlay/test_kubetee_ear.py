@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Pinned tests for the boot-time EAR mint (kubetee_ear) — 2026-10-27 fix.
 
 Two root causes are pinned here so they cannot silently regress:

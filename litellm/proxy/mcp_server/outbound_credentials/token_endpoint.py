@@ -258,7 +258,7 @@ async def _post_form(
     # `httpx.RequestError` (or litellm's `Timeout`, which the handler substitutes for
     # `httpx.TimeoutException`), and a non-JSON body raises `json.JSONDecodeError`; `fetch` maps
     # each to a CredError.
-    from litellm.proxy._experimental.mcp_server.oauth_utils import (  # noqa: PLC0415  # avoid cycle with oauth_utils
+    from litellm.proxy.mcp_server.oauth_utils import (  # noqa: PLC0415  # avoid cycle with oauth_utils
         post_mcp_oauth_endpoint,
         should_follow_mcp_oauth_redirects,
         validate_trusted_oauth_endpoint,

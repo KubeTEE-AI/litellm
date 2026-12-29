@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Trust-scope tests for kubetee_mcp_trust (the MCP-client trust fix).
 
 The property under test: the MCP lane's trust context is *built by measured

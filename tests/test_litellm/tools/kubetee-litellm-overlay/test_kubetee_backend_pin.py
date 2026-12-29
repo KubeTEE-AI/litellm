@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Backend evidence verification and the connection key check (kubetee_backend_pin).
 
 Evidence cases run on documents two backends served through the staging gateway on 2026-12-17, verified at

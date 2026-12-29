@@ -5,6 +5,7 @@ from typing import Final, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.types.llms.base import HiddenParams
 
 _HIDDEN_PARAMS_ATTR: Final = "_hidden_params"
@@ -146,6 +147,11 @@ def fireworks_provider_headers(obj: object) -> Mapping[str, object]:
 def fireworks_provider_headers_hidden_params(obj: object) -> Mapping[str, object]:
     headers: Final = fireworks_provider_headers(obj)
     return {"additional_headers": headers} if headers else {}
+
+
+def recorded_model_prefix(obj: object) -> str | None:
+    prefix: Final = (get_hidden_params(obj) or {}).get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM)
+    return prefix if isinstance(prefix, str) else None
 
 
 def served_from_cache(obj: object) -> bool:

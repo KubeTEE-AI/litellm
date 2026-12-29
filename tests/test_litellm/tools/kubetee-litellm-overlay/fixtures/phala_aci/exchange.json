@@ -1,0 +1,11 @@
+{
+ "attestation": "GET https://inference.phala.com/v1/aci/attestation?nonce=<nonce>, public, without a key; re-indented, nothing left out.",
+ "sessions": "GET https://inference.phala.com/v1/aci/sessions/<id>, public, without a key, as served: a Tinfoil and a Privatemode upstream.",
+ "nonce": "bfdedb1290e825ae27b97aea4be530b0473d7eadb91fa8f7dbd062e1ce5e67dd",
+ "received_at": 1798413376,
+ "release": "gateway-stable-2026-12-24",
+ "keyset_digest": "sha256:5511f909b8935872604c8a630a1249407e05023048f4ea6e50db82189d837841",
+ "tls_spki_sha256": "1669ff83962002622434a1b305fe160d8e31c61ce641d1f1aa715b7085712dcd",
+ "tinfoil": "ca02eefdd2df049e62c985e7e42460653ce9ce821606466042414998c63c88e3",
+ "privatemode": "99fdddfc8c398ae9e3837016ee498293ce2ef381792fc52d651df622b92427e8"
+}

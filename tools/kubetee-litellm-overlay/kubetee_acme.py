@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """TLS certificate for a key generated in the guest (Phase 6 tls_possession).
 
 Runs from kubetee-entrypoint.sh before LiteLLM when KUBETEE_ACME_DIRECTORY is

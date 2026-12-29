@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Pinned conformance tests for the kubetee.attestation.v2 binding.
 
 v2-only: the legacy kubetee.attestation.v1 construction (SHA-256 JCS

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Allow keyless Firecrawl search only on non-Cloud endpoints."""
 
 from __future__ import annotations

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Client-facing errors lose backend internals and keep the reason (kubetee_error_text).
 
 The fixture holds real error bodies the staging gateway returned on 2026-12-13,

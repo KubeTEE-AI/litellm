@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Custom-code guardrails cannot run admin-supplied code inside the confidential gateway."""
 
 from __future__ import annotations

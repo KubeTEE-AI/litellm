@@ -9,10 +9,10 @@ use std::{
 };
 
 use litellm_circuit_breaker::{Breaker, Config, Failure};
-use sqlx::{PgPool, Postgres, pool::PoolConnection};
+use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
 use tokio::{net::TcpStream, sync::Mutex as AsyncMutex};
 
-use crate::{Endpoint, Error};
+use crate::{ConnectOptions, Error};
 
 const RECOVERY: Duration = Duration::from_secs(30);
 /// How long an acquire runs before it checks that the server accepts connections at all. sqlx retries a
@@ -67,7 +67,7 @@ struct ConnectWatch {
 }
 
 impl ConnectWatch {
-    fn of(endpoint: &Endpoint) -> Result<Option<Self>, Error> {
+    fn of(endpoint: &ConnectOptions) -> Result<Option<Self>, Error> {
         if endpoint.socket.is_some() {
             return Ok(None);
         }
@@ -78,7 +78,7 @@ impl ConnectWatch {
         }))
     }
 
-    async fn refused(&self) -> io::Error {
+    async fn wait_for_failure(&self) -> io::Error {
         loop {
             tokio::time::sleep(DIAL_AFTER).await;
             if let Some(kind) = self.failure().await {
@@ -118,7 +118,7 @@ impl FailFastPool {
         tokio::select! {
             biased;
             acquired = self.pool.acquire() => acquired.map_err(Error::from),
-            failure = watch.refused() => Err(Error::ConnectProbe(failure)),
+            failure = watch.wait_for_failure() => Err(Error::ConnectProbe(failure)),
         }
     }
 }
@@ -167,7 +167,7 @@ struct Side {
 }
 
 impl Side {
-    fn new(endpoint: &Endpoint) -> Result<Self, Error> {
+    fn new(endpoint: &ConnectOptions) -> Result<Self, Error> {
         let recycled = Arc::new(Recycled::default());
         let pool = endpoint
             .pool_options()?
@@ -178,7 +178,7 @@ impl Side {
                     Box::pin(async move { Ok(fresh) })
                 }
             })
-            .connect_lazy_with(endpoint.connect_options());
+            .connect_lazy_with(PgConnectOptions::from(endpoint));
         Ok(Self {
             pool: FailFastPool {
                 pool,
@@ -211,11 +211,11 @@ impl Side {
         let admission = self.breaker.admit(Instant::now()).ok()?;
         match self.pool.acquire().await {
             Ok(connection) => {
-                admission.succeeded();
+                admission.record_success();
                 Some(self.checkout(connection))
             }
             Err(_) => {
-                admission.failed(Failure::Hard, Instant::now());
+                admission.record_failure(Failure::Hard, Instant::now());
                 None
             }
         }
@@ -224,7 +224,7 @@ impl Side {
     async fn acquire(&self) -> Result<Checkout<'_>, Error> {
         let result = self.pool.acquire().await;
         if result.is_err() {
-            self.breaker.failed(Failure::Hard, Instant::now());
+            self.breaker.record_failure(Failure::Hard, Instant::now());
         }
         result.map(|connection| self.checkout(connection))
     }
@@ -236,7 +236,7 @@ impl Side {
         tokio::time::timeout(limit, self.acquire())
             .await
             .unwrap_or_else(|_| {
-                self.breaker.failed(Failure::Hard, Instant::now());
+                self.breaker.record_failure(Failure::Hard, Instant::now());
                 Err(Error::ConnectProbe(io::ErrorKind::TimedOut.into()))
             })
     }
@@ -272,7 +272,7 @@ impl Drop for HealthCheckConnecting {
 }
 
 impl Pools {
-    pub fn new(writer: &Endpoint, reader: Option<&Endpoint>) -> Result<Self, Error> {
+    pub fn new(writer: &ConnectOptions, reader: Option<&ConnectOptions>) -> Result<Self, Error> {
         Ok(Self {
             writer: Arc::new(Side::new(writer)?),
             reader: reader.map(Side::new).transpose()?.map(Arc::new),
@@ -354,12 +354,12 @@ mod tests {
     };
 
     use rstest::rstest;
-    use sqlx::{Connection as _, PgConnection};
+    use sqlx::{Connection as _, PgConnection, postgres::PgConnectOptions};
 
     use super::{ConnectWatch, Dial, FailFastPool, Pools, Recycled};
     use crate::{
-        Endpoint, Error, ErrorKind, PoolLimits,
-        test_support::{database_endpoint, local_endpoint},
+        ConnectOptions, Error, ErrorKind, PoolLimits,
+        test_support::{database_connect_options, local_connect_options},
     };
 
     #[rstest]
@@ -413,7 +413,7 @@ mod tests {
         #[case] code: &str,
         #[case] recycled: bool,
     ) -> Result<(), Box<dyn StdError>> {
-        let pools = Pools::new(&database_endpoint()?, None)?;
+        let pools = Pools::new(&database_connect_options()?, None)?;
         let before = backend_pid(&pools).await?;
 
         assert_eq!(pools.recycle_after(&raised(&pools, code).await?), recycled);
@@ -426,9 +426,9 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn a_schema_change_under_a_cached_plan_is_recovered_by_a_recycle()
     -> Result<(), Box<dyn StdError>> {
-        let endpoint = database_endpoint()?;
+        let endpoint = database_connect_options()?;
         let pools = Pools::new(
-            &Endpoint {
+            &ConnectOptions {
                 pool: PoolLimits {
                     max_connections: 1,
                     ..endpoint.pool
@@ -441,7 +441,7 @@ mod tests {
         let select = format!("SELECT * FROM {table}");
         #[expect(clippy::disallowed_methods, reason = "A scratch table needs no schema")]
         let run = |sql: &str| sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
-        let mut admin = PgConnection::connect_with(&endpoint.connect_options()).await?;
+        let mut admin = PgConnection::connect_with(&PgConnectOptions::from(&endpoint)).await?;
         run(&format!("CREATE TABLE {table} (id int)"))
             .execute(&mut admin)
             .await?;
@@ -474,15 +474,15 @@ mod tests {
         Ok(())
     }
 
-    fn read_only(endpoint: &Endpoint) -> Endpoint {
-        Endpoint {
+    fn read_only(endpoint: &ConnectOptions) -> ConnectOptions {
+        ConnectOptions {
             options: vec![("default_transaction_read_only".to_owned(), "on".to_owned())],
             ..endpoint.clone()
         }
     }
 
-    fn unreachable(endpoint: &Endpoint) -> Endpoint {
-        Endpoint {
+    fn unreachable(endpoint: &ConnectOptions) -> ConnectOptions {
+        ConnectOptions {
             host: "127.0.0.1".to_owned(),
             port: 1,
             pool: PoolLimits {
@@ -508,7 +508,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn reads_go_to_the_reader_and_read_after_write_to_the_writer()
     -> Result<(), Box<dyn StdError>> {
-        let writer = database_endpoint()?;
+        let writer = database_connect_options()?;
         let pools = Pools::new(&writer, Some(&read_only(&writer)))?;
 
         assert!(is_read_only(&mut pools.read().await?.connection).await?);
@@ -520,7 +520,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn writes_sent_to_the_reader_fail_read_only() -> Result<(), Box<dyn StdError>> {
-        let writer = database_endpoint()?;
+        let writer = database_connect_options()?;
         let pools = Pools::new(&writer, Some(&read_only(&writer)))?;
         let mut connection = pools.read().await?.connection;
 
@@ -540,7 +540,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn every_read_uses_the_writer_without_a_reader() -> Result<(), Box<dyn StdError>> {
-        let pools = Pools::new(&database_endpoint()?, None)?;
+        let pools = Pools::new(&database_connect_options()?, None)?;
 
         assert!(pools.reader_pool().is_none());
         assert!(!is_read_only(&mut pools.read().await?.connection).await?);
@@ -551,7 +551,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn unreachable_reader_falls_back_once_then_skips_it() -> Result<(), Box<dyn StdError>> {
-        let writer = database_endpoint()?;
+        let writer = database_connect_options()?;
         let pools = Pools::new(&writer, Some(&unreachable(&writer)))?;
 
         assert!(!is_read_only(&mut pools.read().await?.connection).await?);
@@ -565,7 +565,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn reads_stay_on_the_reader_while_the_writer_is_down() -> Result<(), Box<dyn StdError>> {
-        let reader = read_only(&database_endpoint()?);
+        let reader = read_only(&database_connect_options()?);
         let pools = Pools::new(&unreachable(&reader), Some(&reader))?;
 
         assert!(is_read_only(&mut pools.read().await?.connection).await?);
@@ -577,7 +577,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn read_after_write_yields_to_the_reader_while_the_writer_is_down()
     -> Result<(), Box<dyn StdError>> {
-        let reader = read_only(&database_endpoint()?);
+        let reader = read_only(&database_connect_options()?);
         let pools = Pools::new(&unreachable(&reader), Some(&reader))?;
 
         assert!(is_read_only(&mut pools.read_after_write().await?.connection).await?);
@@ -592,7 +592,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn writer_only_fails_while_the_writer_is_down_despite_a_healthy_reader()
     -> Result<(), Box<dyn StdError>> {
-        let reader = read_only(&database_endpoint()?);
+        let reader = read_only(&database_connect_options()?);
         let pools = Pools::new(&unreachable(&reader), Some(&reader))?;
 
         assert!(pools.writer_only().await.is_err());
@@ -605,7 +605,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn writer_only_uses_the_writer_when_a_reader_is_configured()
     -> Result<(), Box<dyn StdError>> {
-        let writer = database_endpoint()?;
+        let writer = database_connect_options()?;
         let pools = Pools::new(&writer, Some(&read_only(&writer)))?;
 
         assert!(!is_read_only(&mut pools.writer_only().await?.connection).await?);
@@ -624,7 +624,8 @@ mod tests {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        let watch = ConnectWatch::of(&local_endpoint(port))?.ok_or("a TCP endpoint has a watch")?;
+        let watch =
+            ConnectWatch::of(&local_connect_options(port))?.ok_or("a TCP endpoint has a watch")?;
 
         let verdicts = futures_util::future::join_all((0..20).map(|_| watch.failure())).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -640,9 +641,10 @@ mod tests {
     async fn a_waiter_fails_once_the_server_starts_refusing() -> Result<(), Box<dyn StdError>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let watch = ConnectWatch::of(&local_endpoint(port))?.ok_or("a TCP endpoint has a watch")?;
+        let watch =
+            ConnectWatch::of(&local_connect_options(port))?.ok_or("a TCP endpoint has a watch")?;
         let started = Instant::now();
-        let waiter = tokio::spawn(async move { watch.refused().await });
+        let waiter = tokio::spawn(async move { watch.wait_for_failure().await });
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(listener);
@@ -660,7 +662,7 @@ mod tests {
         let closed_port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
-        let refusing = local_endpoint(closed_port);
+        let refusing = local_connect_options(closed_port);
         let pools = Pools::new(&refusing, None)?;
         let started = Instant::now();
 
@@ -680,8 +682,8 @@ mod tests {
     }
 
     fn silent(connect_timeout_seconds: Option<f64>) -> Result<ConnectWatch, Box<dyn StdError>> {
-        let endpoint = local_endpoint(1);
-        let watch = ConnectWatch::of(&Endpoint {
+        let endpoint = local_connect_options(1);
+        let watch = ConnectWatch::of(&ConnectOptions {
             pool: PoolLimits {
                 connect_timeout_seconds,
                 ..endpoint.pool
@@ -702,7 +704,7 @@ mod tests {
         let watch = silent(Some(5.0))?;
         let started = tokio::time::Instant::now();
 
-        let failure = watch.refused().await;
+        let failure = watch.wait_for_failure().await;
 
         assert_eq!(failure.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(
@@ -718,7 +720,8 @@ mod tests {
     -> Result<(), Box<dyn StdError>> {
         let watch = silent(None)?;
 
-        let waited = tokio::time::timeout(Duration::from_secs(3600), watch.refused()).await;
+        let waited =
+            tokio::time::timeout(Duration::from_secs(3600), watch.wait_for_failure()).await;
 
         assert!(waited.is_err());
         Ok(())
@@ -730,7 +733,7 @@ mod tests {
     -> Result<(), Box<dyn StdError>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let pool = FailFastPool {
-            pool: local_endpoint(listener.local_addr()?.port()).pool()?,
+            pool: local_connect_options(listener.local_addr()?.port()).pool()?,
             watch: Some(std::sync::Arc::new(silent(Some(0.2))?)),
         };
         let started = Instant::now();
@@ -751,7 +754,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn read_after_write_fails_when_the_only_database_is_down() -> Result<(), Box<dyn StdError>>
     {
-        let pools = Pools::new(&unreachable(&database_endpoint()?), None)?;
+        let pools = Pools::new(&unreachable(&database_connect_options()?), None)?;
 
         assert!(pools.read_after_write().await.is_err());
         Ok(())

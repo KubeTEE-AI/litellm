@@ -21,8 +21,8 @@
 # BASE_REPOSITORY and DEFAULT_BASE_DIGEST come from the workflow env in CI and
 # default to the Dockerfile's pinned base. Test dependencies go to
 # KUBETEE_TEST_DEPS: a fresh /tmp directory in CI, and locally a cache that is
-# reused while uv.lock, pyproject.toml, the Gamma SDK and backend pin
-# requirements, the base digest and the uv image are unchanged.
+# reused while uv.lock, pyproject.toml, the Gamma SDK, backend, release and pypdf
+# pin requirements, the base digest and the uv image are unchanged.
 set -euo pipefail
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -92,6 +92,7 @@ groups_of() {
 all_groups() {
   echo upstream-unit-filtered
   echo upstream-unit-selected
+  echo upstream-unit-pdf
   for path in "$OVERLAY_DIR"/test_*.py; do
     groups_of "${path##*/}"
   done
@@ -120,6 +121,12 @@ spec() {
                /tests/unit/test_router/test_router.py::test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_name
                /tests/unit/proxy/common_utils/test_reset_budget_job.py
                /tests/unit/repositories/test_unit_of_work.py) ;;
+    # The base's own PDF tests, on the pypdf the image pins.
+    upstream-unit-pdf)
+      NET=off
+      WORKDIR=/tests/unit
+      TARGETS=(/tests/unit/litellm_core_utils/test_token_counter.py)
+      KEXPR="pdf" ;;
     overlay:test_*.py|overlay:test_*.py@*/*)
       local file="${1#overlay:}" part=""
       if [ "$file" != "${file%@*}" ]; then part="${file##*@}"; file="${file%@*}"; fi
@@ -159,6 +166,24 @@ spec() {
         # Wire vectors, a local fake instance and relay, evidence fixtures; the real router with the network replaced.
         test_kubetee_chutes_e2ee.py|test_kubetee_chutes_evidence.py)
           NET=off ;;
+        # The real proxy app over the same stand-in for Chutes; the client's check script over loopback TLS.
+        test_kubetee_provider_evidence.py | test_kubetee_served_row.py)
+          NET=off ;;
+        # The same for Phala's and RedPill's service: a stand-in for both hosts behind the real client.
+        test_kubetee_aci_evidence.py | test_kubetee_aci_evidence_proxy.py | test_kubetee_stream_evidence.py)
+          NET=off ;;
+        # The real image dispatch and router; every Chutes answer comes from a mock transport.
+        test_kubetee_chutes_image.py)
+          NET=off ;;
+        # Real proxy app, router and image dispatch billing the Chutes image rows; Chutes is a mock transport.
+        test_kubetee_chutes_image_billing.py)
+          NET=off ;;
+        # Real proxy app, router and decisions handler on the Phala decisions rows; Phala is a mock transport.
+        test_phala_decisions.py)
+          NET=off ;;
+        # The real guardrail, MCP server manager and router; the decision model is a loopback server.
+        test_kubetee_mcp_decision_guard.py)
+          NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)
           NET=off ;;
@@ -177,18 +202,54 @@ spec() {
         # The entrypoint's assertion lines in fresh interpreters, with the sitecustomize hooks.
         test_kubetee_entrypoint_asserts.py)
           NET=off ;;
+        # Real proxy app under uvicorn on loopback, a default aiohttp client, a throwaway signing chain.
+        test_kubetee_evidence_format.py)
+          NET=off ;;
         # Imports the real proxy with the sitecustomize hook (error text middleware).
         test_kubetee_error_text.py)
+          NET=off ;;
+        # Real proxy app under uvicorn on loopback, with every overlay hook.
+        test_kubetee_request_size.py)
           NET=off ;;
         # Real proxy app and router against a local backend, with the overlay's sitecustomize hooks.
         test_kubetee_client_tls.py|test_kubetee_client_tls_scan.py)
           NET=off ;;
+        # Real proxy app and router against a local backend, with the content filter on a row.
+        test_kubetee_content_filter.py)
+          NET=off ;;
+        # Real proxy app and router against local TLS servers.
+        test_kubetee_token_count.py|test_kubetee_text_completion_tls.py)
+          NET=off ;;
+        # The base's PDF code on the pinned pypdf; no request leaves the process.
+        test_kubetee_pypdf_pin.py)
+          NET=off ;;
         # Fixture receipts and synthetic exchanges; the real router path with the network replaced.
         test_kubetee_redpill_receipts.py)
+          NET=off ;;
+        # RedPill's served quote, verified with the pinned library against committed Intel collateral.
+        test_kubetee_redpill_quote.py)
+          NET=off ;;
+        # RedPill's served evidence and a synthetic gateway; the image's own custody libraries.
+        test_kubetee_redpill_evidence.py)
+          NET=off ;;
+        # Synthetic releases and certificates; the pinned Sigstore library with the shipped trust root.
+        test_kubetee_redpill_release.py)
           NET=off ;;
         # Real router and LiteLLM HTTP clients against local TLS backends; quotes verified with the
         # pinned library against committed collateral. Nothing leaves the container.
         test_kubetee_backend_pin.py|test_kubetee_backend_pin_router.py|test_kubetee_tdx_quote.py)
+          NET=off ;;
+        # Three local pods behind the real middlewares, a client from primitives and a WebCrypto client
+        # under the image's own Node, over loopback; the real proxy app for the attestation route.
+        # KUBETEE_REQUIRE_NODE=1: the WebCrypto tests fail, not skip, when the image has no Node 20.
+        test_kubetee_client_e2ee.py)
+          ENVS="$ENVS KUBETEE_REQUIRE_NODE=1"; NET=off ;;
+        # The real btauth/1 middleware (bittensor's HTTP signatures) around the encryption layer.
+        test_kubetee_client_e2ee_btauth.py)
+          NET=off ;;
+        # Real proxy app, router, content filter and accounting with the feature on, against a local
+        # backend: each call plain and encrypted.
+        test_kubetee_client_e2ee_proxy.py)
           NET=off ;;
         test_kubetee_metrics_auth.py|test_kubetee_code_guard.py|test_kubetee_eastwest.py|test_kubetee_acme.py|test_kubetee_skill_scanner_trust.py|test_kubetee_backend_mrconfigid_set.py)
           NET=off ;;
@@ -241,7 +302,9 @@ install_dependencies() {
   local key
   key="$({ echo "kubetee-overlay-test-deps 1 $BASE $UV_IMAGE"
            cat uv.lock pyproject.toml tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt \
-             tools/kubetee-litellm-overlay/backend_pin/requirements.txt; } | sha256)"
+             tools/kubetee-litellm-overlay/backend_pin/requirements.txt \
+             tools/kubetee-litellm-overlay/release_pin/requirements.txt \
+             tools/kubetee-litellm-overlay/pypdf_pin/requirements.txt; } | sha256)"
   if [ -d "$DEPS/test-deps" ] && [ "$(cat "$DEPS/.kubetee-key" 2>/dev/null)" = "$key" ]; then
     echo "test dependencies: reusing $DEPS"
   else
@@ -257,12 +320,17 @@ install_dependencies() {
     # The export runs in the uv image too, so the host can be any platform.
     docker run --rm -v "$ROOT:/src:ro" -w /src --entrypoint /uv "$UV_IMAGE" \
       export --format requirements.txt --no-emit-project --frozen --group dev --group e2e-dev \
-      --no-hashes | grep -v -E '^litellm(-enterprise|-proxy-extras)([ =@]|$)' > "$DEPS/requirements.txt"
+      --no-hashes | grep -v -E '^(litellm(-enterprise|-proxy-extras)?|platformdirs)([ =@]|$)' > "$DEPS/requirements.txt"
     # Public signature tests use the SDK only in this isolated test target,
     # never as a native application import or core dependency.
     cat tools/kubetee-litellm-overlay/gamma_hotkey_sdk/requirements.txt >> "$DEPS/requirements.txt"
     # The quote verification library of kubetee_tdx_quote.py, at the image's pin.
     cat tools/kubetee-litellm-overlay/backend_pin/requirements.txt >> "$DEPS/requirements.txt"
+    # The Sigstore library of kubetee_redpill_release.py, at the image's pins; its platformdirs
+    # replaces the older one the export takes from pylint, which no test runs.
+    cat tools/kubetee-litellm-overlay/release_pin/requirements.txt >> "$DEPS/requirements.txt"
+    # The pypdf the image runs, instead of the base's own.
+    cat tools/kubetee-litellm-overlay/pypdf_pin/requirements.txt >> "$DEPS/requirements.txt"
     docker run --rm \
       --user 0:0 \
       -v "$DEPS/uv:/usr/local/bin/uv:ro" \

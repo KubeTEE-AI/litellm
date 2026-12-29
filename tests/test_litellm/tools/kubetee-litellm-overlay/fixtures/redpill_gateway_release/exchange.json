@@ -1,0 +1,8 @@
+{
+  "attestation": "GET https://tee.redpill.ai/v1/aci/attestation?nonce=<nonce>, public, without a key. Whole, except that the quote is cut after its TD report (632 bytes): the rest is its signature and the host's certificates.",
+  "statements": "GET https://api.github.com/repos/Dstack-TEE/private-ai-gateway/attestations/sha256:9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6, public, without a token. The signed bundles only.",
+  "release": "gateway-stable-2026-12-24",
+  "compose_hash": "9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6",
+  "nonce": "1fdffebff9f5abaaf0c58d8d8a0e7ff979d773c3b6e7e7051a16e30d96ab70a7",
+  "received_at": 1798153856
+}

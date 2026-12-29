@@ -29,7 +29,7 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail 
 )
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.types.guardrails import SupportedGuardrailIntegrations
-from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs
+from litellm.types.utils import ChatCompletionMessageToolCall, GenericGuardrailAPIInputs, TranscriptionResponse
 
 # str.mro() + generator gi_code + code.replace(co_names=...) + __setattr__
 # to swap a function's bytecode and read http_get's real builtins dict.
@@ -807,9 +807,8 @@ async def test_responses_rewrites_buffered_text_when_the_last_event_finishes_a_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("adapter", ["a2a", "chat-completions", "chat-tool"])
+@pytest.mark.parametrize("adapter", ["chat-completions", "chat-tool"])
 async def test_custom_code_applies_structured_edits_alongside_extracted_rewrites(adapter: str) -> None:
-    from litellm.llms.a2a.chat.guardrail_translation.handler import A2AGuardrailHandler
     from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 
     message: Final = {"role": "user", "content": "forecast", "metadata": {"city": "Paris"}}
@@ -818,14 +817,9 @@ async def test_custom_code_applies_structured_edits_alongside_extracted_rewrites
         "messages": [message, {"role": "assistant", "tool_calls": [tool]}],
         "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"default": 1}}}],
     }
-    parts: Final = [{"kind": "text", "text": "forecast"}, {"kind": "data", "data": {"units": "F"}}]
-    a2a: Final = {"params": {"message": {"parts": parts, "metadata": message["metadata"]}}}
     code: Final = _compile(
         "def apply_guardrail(inputs, request_data, input_type):\n"
         "    inputs['structured_messages'][0]['metadata']['city'] = 'London'\n"
-        "    for part in inputs['structured_messages'][0].get('parts', []):\n"
-        "        if part['kind'] == 'data':\n"
-        "            part['data']['units'] = 'C'\n"
         "    inputs['texts'][0] = 'redacted forecast'\n"
         "    if inputs.get('tool_calls'):\n"
         "        inputs['tool_calls'][0]['function']['arguments'] = '{\"city\": \"London\"}'\n"
@@ -837,13 +831,6 @@ async def test_custom_code_applies_structured_edits_alongside_extracted_rewrites
         "    return allow()"
     )
 
-    if adapter == "a2a":
-        result: Final = await A2AGuardrailHandler().process_input_messages(a2a, code)
-        assert result["params"]["message"] == {
-            "parts": [{"kind": "text", "text": "redacted forecast"}, {"kind": "data", "data": {"units": "C"}}],
-            "metadata": {"city": "London"},
-        }
-        return
     result_chat: Final = await OpenAIChatCompletionsHandler().process_input_messages(chat, code)
     if adapter == "chat-tool":
         assert result_chat["tools"][0]["function"]["parameters"]["default"] is True
@@ -985,7 +972,7 @@ def _chat_stream() -> list[litellm.ModelResponseStream]:
             "llms.openai.transcriptions",
             "OpenAIAudioTranscriptionHandler",
             "response",
-            lambda: SimpleNamespace(text="forecast"),
+            lambda: TranscriptionResponse(text="forecast"),
         ),
         ("llms.cohere.rerank", "CohereRerankHandler", "request", {"query": "forecast", "documents": ["weather"]}),
         (
@@ -1042,13 +1029,13 @@ def _chat_stream() -> list[litellm.ModelResponseStream]:
             lambda: [InvokeStreamFrame(raw=b"", event=_ANTHROPIC_DELTA)],
         ),
         (
-            "proxy._experimental.mcp_server",
+            "proxy.mcp_server",
             "MCPGuardrailTranslationHandler",
             "request",
             {"mcp_tool_name": "lookup", "mcp_arguments": {"query": "forecast"}},
         ),
         (
-            "proxy._experimental.mcp_server",
+            "proxy.mcp_server",
             "MCPGuardrailTranslationHandler",
             "response",
             {"content": [{"type": "text", "text": "forecast"}]},
@@ -1655,7 +1642,7 @@ def test_module_level_busy_loop_fails_compilation_at_the_execution_timeout():
     with pytest.raises(CustomCodeCompilationError, match=r"exceeded the 0\.3s execution timeout"):
         CustomCodeGuardrail(custom_code=code, guardrail_name="busy", execution_timeout=0.3)
 
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < DEFAULT_EXECUTION_TIMEOUT_SECONDS / 2
 
 
 @pytest.mark.parametrize("execution_timeout", [0, -1.0])

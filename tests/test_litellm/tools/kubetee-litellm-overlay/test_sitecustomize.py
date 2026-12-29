@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The east-west wrapper preserves every non-mTLS SSLContext return path."""
 
 from __future__ import annotations
@@ -23,10 +25,13 @@ def _no_import_hooks(monkeypatch):
     It also imports the Firecrawl patch, which is not on this process's path
     when the file runs alone (its own container in CI); a stub stands in.
     """
-    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_client_tls", "kubetee_videos", "kubetee_privacy", "kubetee_skill_download_gate", "kubetee_error_text"):
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_mcp_decision_guard", "kubetee_client_tls", "kubetee_videos", "kubetee_chutes_image", "kubetee_privacy", "kubetee_token_count", "kubetee_request_size", "kubetee_skill_download_gate", "kubetee_error_text"):
         stub = ModuleType(name)
         stub.install_on_import = lambda: None
         monkeypatch.setitem(sys.modules, name, stub)
+    hooks = ModuleType("kubetee_import_hooks")
+    hooks.after_import = lambda module_name, callback: None
+    monkeypatch.setitem(sys.modules, "kubetee_import_hooks", hooks)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
 
 

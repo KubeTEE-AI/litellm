@@ -21,7 +21,6 @@ from starlette.types import Scope
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import SSRFError, _origin_of, async_validate_outbound_url
-from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.mcp_server.auth.token_endpoint_auth import (
     TokenEndpointClientAuth,
@@ -471,10 +470,10 @@ async def post_mcp_oauth_endpoint(
 
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         AsyncHTTPHandler,
-        _environment_proxy_mounts,  # pyright: ignore[reportPrivateUsage]  # pinned posts proxy over HTTP/1.1
         blocked_cookie_jar,
         get_default_headers,
         get_ssl_configuration,
+        http2_enabled,
     )
 
     if not pinned_ips or not isinstance(client, AsyncHTTPHandler):
@@ -483,7 +482,7 @@ async def post_mcp_oauth_endpoint(
     # Preserve custom/mock transports (e.g., httpx.MockTransport) that do not open real sockets.
     inner_transport: Final = getattr(getattr(client, "client", None), "_transport", None)
     if inner_transport is not None and not (
-        isinstance(inner_transport, (httpx.AsyncHTTPTransport, AsyncHTTP2ConnectionSpread))
+        isinstance(inner_transport, httpx.AsyncHTTPTransport)
         or type(inner_transport).__name__ == "LiteLLMAiohttpTransport"
     ):
         return await client.post(url, **post_kwargs)
@@ -502,6 +501,7 @@ async def post_mcp_oauth_endpoint(
         verify=get_ssl_configuration(cached=False),
         cert=os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate),
     )
+    h2: Final = http2_enabled()
     use_env_proxies: Final = not (
         AsyncHTTPHandler.should_use_aiohttp_transport()
         and (
@@ -513,10 +513,11 @@ async def post_mcp_oauth_endpoint(
         expected_host=expected_host,
         pinned_ips=effective_ips,
         ssl_context=ssl_context,
+        http2=h2,
         local_address="0.0.0.0" if force_ipv4 else None,
     )
     mounts: Final = _pin_proxy_mounts(
-        _environment_proxy_mounts(lambda proxy_url: httpx.AsyncHTTPTransport(proxy=proxy_url, verify=ssl_context))
+        AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_context, cert=None)
         if use_env_proxies
         else None,
         pinned_ips=effective_ips,
@@ -530,6 +531,7 @@ async def post_mcp_oauth_endpoint(
         headers=get_default_headers(),
         cookies=blocked_cookie_jar(),
         follow_redirects=False,
+        http2=h2,
         trust_env=use_env_proxies,
     )
     async with pinned_client:
@@ -956,7 +958,7 @@ def _matches_trusted_origin_entry(netloc: str, entry: str) -> bool:
 
 
 def _normalize_native_redirect_uri(
-    parsed,
+    parsed: ParseResult,
 ) -> str:
     """Lowercase scheme, netloc, and path for allowlist comparison."""
     return urlunparse(
@@ -1001,7 +1003,7 @@ def _native_wildcard_prefix_matches(normalized: str, prefix: str) -> bool:
     return suffix[0] == "/"
 
 
-def _matches_trusted_native_redirect_uri(parsed) -> bool:
+def _matches_trusted_native_redirect_uri(parsed: ParseResult) -> bool:
     """Allowlisted private-use / custom-scheme OAuth callbacks for native MCP clients."""
     if parsed.fragment:
         return False

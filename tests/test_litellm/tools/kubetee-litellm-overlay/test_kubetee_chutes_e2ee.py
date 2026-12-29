@@ -1,8 +1,10 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Chutes end-to-end encryption (kubetee_chutes_e2ee): off, record and enforce.
 
 The network is a local stand-in for Chutes (chutes_e2ee_support.FakeChutes): the public model list, discovery
 with single-use nonces bound to an instance, the /e2e/invoke relay with its error answers, an instance that
-opens the request and seals the answer, the single-instance evidence route, and the published measurement
+opens the request and seals the answer, the chute's evidence route, and the published measurement
 list and image digests. It is written from the documented framing,
 apart from the module under test. fixtures/chutes_e2ee/wire-vectors.json holds blobs sealed by another
 ML-KEM-768 implementation (PQClean, the one Chutes' client uses), so the wire format is checked across two
@@ -15,6 +17,7 @@ import base64
 import datetime
 import gzip
 import ipaddress
+import itertools
 import json
 import logging
 import re
@@ -303,6 +306,56 @@ def test_a_discovery_answer_that_is_not_well_formed_is_refused(body):
     assert raised.value.outcome == "discovery_failed"
 
 
+def with_nonces(*nonces: Any) -> bytes:
+    one = json.loads(discovery_answer())["instances"][0]
+    return discovery_answer(instances=[{**one, "nonces": list(nonces)}])
+
+
+@pytest.mark.parametrize("nonce", [
+    "V1StGXR8_Z5jdHi6B-myT0aQ9LkWc3Ep.7f3a91c2",  # what the deployed API issues: 41 characters, one a dot
+    "V1StGXR8_Z5jdHi6B-myT0aQ9LkWc3Ep",  # what Chutes' published source issues: token_urlsafe(24)
+    support.issued_nonce(), "n" * 16, "." * 128,
+])
+def test_a_nonce_in_the_deployed_or_the_published_shape_is_accepted(nonce):
+    (ticket,) = e2ee.parse_discovery(with_nonces(nonce), now=0.0)
+    assert ticket.nonce == nonce
+    httpx.Request("POST", e2ee.INVOKE_URL, headers={"X-E2E-Nonce": nonce})  # it goes out as it came
+
+
+NEAR = "V1StGXR8_Z5jdHi6B-myT0aQ9LkWc3Ep.7f3a91c2"
+
+
+@pytest.mark.parametrize("nonce", [
+    "", "n" * 15, "n" * 129, None, 7, [NEAR], NEAR + "\r\nX-Injected: 1", NEAR + "\n", "\n" + NEAR, NEAR + " ", " " + NEAR,
+    NEAR.replace(".", " "), NEAR.replace(".", "\t"), NEAR.replace(".", "\x00"), NEAR.replace(".", ":"), NEAR.replace(".", ","),
+    NEAR.replace(".", ";"), NEAR.replace(".", "/"), NEAR.replace(".", "+"), NEAR.replace(".", "="), NEAR.replace(".", "~"),
+    NEAR.replace(".", "%2E"), NEAR.replace(".", "\u00b7"), NEAR.replace(".", "\uff0e"), NEAR.replace("1", "\u0661"),
+], ids=repr)
+def test_a_nonce_close_to_the_shape_is_refused_with_the_whole_answer(nonce):
+    for nonces in ((nonce,), (NEAR, nonce)):
+        with pytest.raises(e2ee.Refused) as raised:
+            e2ee.parse_discovery(with_nonces(*nonces), now=0.0)
+        assert raised.value.outcome == "discovery_failed"
+
+
+def test_a_nonce_seen_twice_is_refused_within_an_instance_and_across_instances():
+    one = json.loads(discovery_answer())["instances"][0]
+    two = {"instance_id": "instance-1", "e2e_pubkey": FakeInstance("instance-1").e2e_pubkey}
+    for instances in ([{**one, "nonces": [NEAR, NEAR]}], [{**one, "nonces": [NEAR]}, {**two, "nonces": [NEAR]}]):
+        with pytest.raises(e2ee.Refused) as raised:
+            e2ee.parse_discovery(discovery_answer(instances=instances), now=0.0)
+        assert raised.value.outcome == "discovery_failed"
+    tickets = e2ee.parse_discovery(discovery_answer(instances=[
+        {**one, "nonces": [NEAR]}, {**two, "nonces": [NEAR + "0"]}]), now=0.0)
+    assert [(ticket.instance_id, ticket.nonce) for ticket in tickets] == [("instance-0", NEAR), ("instance-1", NEAR + "0")]
+
+
+@pytest.mark.parametrize("expires_at", [0, 1, 4102444800, "2026-12-24T00:00:00Z", None])
+def test_the_lifetime_is_counted_here_whatever_time_chutes_clock_states(expires_at):
+    (ticket, *_) = e2ee.parse_discovery(discovery_answer(nonce_expires_at=expires_at), now=1000.0)
+    assert ticket.expires_at == 1055.0
+
+
 def test_two_instances_with_one_id_or_one_key_are_refused_and_none_is_no_instances():
     one = json.loads(discovery_answer())["instances"][0]
     for second in ({**one, "nonces": ["m" * 20]}, {**one, "instance_id": "instance-1", "nonces": ["m" * 20]}):
@@ -349,8 +402,8 @@ async def test_a_nonce_is_only_used_with_the_key_its_own_discovery_answer_named(
     class OnlyTheSecondKey:
         """Stands for the evidence check: the instance's evidence binds the second key and nothing else."""
 
-        async def check_many(self, instances: list[evidence.Instance], *, api_key: str, wait: bool) -> Any:
-            assert api_key == API_KEY and all(instance.chute_id == CHUTE_ID for instance in instances)
+        async def check_many(self, instances: list[evidence.Instance], *, wait: bool) -> Any:
+            assert all(instance.chute_id == CHUTE_ID for instance in instances)
             return {instance.instance_id: evidence.Admission(
                 instance.e2e_pubkey == checked.e2e_pubkey,
                 "admitted" if instance.e2e_pubkey == checked.e2e_pubkey else "report_data_key_mismatch", "")
@@ -364,8 +417,8 @@ async def test_a_nonce_is_only_used_with_the_key_its_own_discovery_answer_named(
     # A nonce is handed out for the key it was issued with, and for no other.
     assert discovery.take(CHUTE_ID, API_KEY, "instance-0", checked.e2e_pubkey) is None
     clock.advance(e2ee.REDISCOVER_AFTER + 1)
-    ticket, admitted = await link._choose(CHUTE_ID, API_KEY, set())
-    assert admitted and len(calls) == 2
+    ticket, exchange = await link._choose(CHUTE_ID, API_KEY, set())
+    assert exchange.admission.ok and exchange.instance.e2e_pubkey == ticket.e2e_pubkey and len(calls) == 2
     assert ticket.e2e_pubkey == checked.e2e_pubkey and ticket.nonce.startswith("second-")
     # What the request is sealed to opens with the checked key, not with the earlier one.
     blob = e2ee.seal_request(BODY, ticket.e2e_pubkey, e2ee.new_response_key())
@@ -588,7 +641,7 @@ async def test_a_model_the_list_does_not_name_fails_and_never_uses_the_plain_rou
         response, data = await send(link, {**BODY, "model": "unit/Unknown-TEE"})
         assert (response.status_code, error_code(data)) == (502, "chutes_e2ee_chute_unresolved")
     assert chutes.calls == {"models": 1, "discovery": 0, "invoke": 0, "evidence": 0, "plain": 0, "measurements": 0, "digests": 0,
-                            "chute_evidence": 0}
+                            "instance_evidence": 0}
     # A model that appears later is found after the retry delay, not on every request.
     chutes.models["unit/Unknown-TEE"] = CHUTE_ID
     clock.advance(e2ee.MODELS_RETRY + 1)
@@ -837,22 +890,29 @@ async def test_the_shared_pool_keeps_its_connection_across_requests_and_client_c
         await server.wait_closed()
 
 
-async def test_an_instance_that_restarts_with_a_new_key_is_checked_at_once_and_served(chutes):
-    """The same instance id with a new key: its evidence is asked for on the next request, for that instance
-    alone, and the request is served to the new key. No earlier answer has to run out first."""
+async def test_an_instance_that_restarts_with_a_new_key_is_checked_as_new_and_served(chutes, monkeypatch):
+    """The same instance id with a new key: nothing the old key passed counts for it, and it is served once an
+    answer binds it, which is asked for as soon as the chute may be asked again."""
     clock = Clock()
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(verify_quote=support.shell_quote_verifier,
+                                                                    clock=lambda: support.time_now() + clock.now))
+    clock.now = 0.0
     chutes.instances = chutes.instances[:1]
     link = transport(e2ee.ENFORCE, discovery=e2ee.Discovery(clock=clock))
     response, _ = await send(link)
-    assert response.status_code == 200 and chutes.evidence_asked == ["instance-0"]
+    assert response.status_code == 200 and chutes.calls["evidence"] == 1
     before = chutes.instances[0]
     chutes.instances[0] = FakeInstance("instance-0")  # it restarted
     assert chutes.instances[0].e2e_pubkey != before.e2e_pubkey
     clock.advance(chutes.nonce_lifetime + 1)  # the nonces issued with the earlier key have run out
+    response, data = await send(link)
+    # The answer held is the old guest's: it says nothing about the new key, and the chute was asked a minute ago.
+    assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
+    assert chutes.calls["evidence"] == 1 and chutes.calls["discovery"] == 2 and chutes.calls["invoke"] == 1
+    clock.advance(evidence.EVIDENCE_FLOOR)
     response, _ = await send(link)
-    assert response.status_code == 200 and chutes.calls["discovery"] == 2
-    assert chutes.evidence_asked == ["instance-0", "instance-0"] and chutes.calls["chute_evidence"] == 0
-    assert evidence.outcome_counts() == {"admitted": 2} and e2ee.outcome_counts() == {"served": 2}
+    assert response.status_code == 200 and chutes.calls["evidence"] == 2 and chutes.calls["instance_evidence"] == 0
+    assert evidence.outcome_counts() == {"admitted": 2}  # a restart is not counted as a mismatch
     assert len(chutes.opened) == 2  # the stand-in opened the second request with the new key
     # Both keys of that instance id are now verified, each once: a third request asks for no evidence.
     response, _ = await send(link)
@@ -987,7 +1047,7 @@ async def test_only_chat_and_text_completions_are_carried_and_nothing_else_goes_
     assert chutes.requests == []  # refused before any network call
     listing = await link.handle_async_request(request(b"", "/v1/models", method="GET"))  # listing models carries no content
     assert listing.status_code == 200 and chutes.calls == {"models": 1, "discovery": 0, "invoke": 0, "evidence": 0, "plain": 0, "measurements": 0, "digests": 0,
-                            "chute_evidence": 0}
+                            "instance_evidence": 0}
     assert e2ee.outcome_counts() == {"not_covered": 4}
 
 
@@ -1029,10 +1089,9 @@ async def test_record_serves_at_once_and_counts_the_evidence_check(chutes, caplo
         for _ in range(6):
             assert (await send(link))[0].status_code == 200
     assert e2ee.outcome_counts() == {"served_unadmitted": 1, "served": 6}
-    # One evidence request per instance, each with a nonce of its own and the row's key; none is repeated.
-    assert sorted(chutes.evidence_asked) == ["instance-0", "instance-1", "instance-2"]
-    assert len(set(chutes.evidence_nonces)) == 3 and all(evidence.HEX64.fullmatch(nonce) for nonce in chutes.evidence_nonces)
-    assert chutes.calls["measurements"] == 1 and chutes.calls["digests"] == 1 and chutes.calls["chute_evidence"] == 0
+    # One evidence call for the chute, with a nonce of the gateway's own; it is not repeated.
+    assert chutes.calls["evidence"] == 1 and evidence.HEX64.fullmatch(chutes.evidence_nonces[0])
+    assert chutes.calls["measurements"] == 1 and chutes.calls["digests"] == 1 and chutes.calls["instance_evidence"] == 0
     assert evidence.outcome_counts() == {"admitted": 3}
     assert "outcome=admitted reason=VM image 1.6.0" in caplog.text and "gpu=gpu_nonce_bound" in caplog.text
 
@@ -1047,7 +1106,7 @@ async def test_record_serves_over_the_encrypted_route_when_every_evidence_check_
             response, data = await send(link)
             assert response.status_code == 200 and json.loads(data) == chutes.answer
     assert e2ee.outcome_counts() == {"served_unadmitted": 10}
-    assert chutes.calls["invoke"] == 10 and chutes.calls["plain"] == 0 and chutes.calls["evidence"] == 3
+    assert chutes.calls["invoke"] == 10 and chutes.calls["plain"] == 0 and chutes.calls["evidence"] == 1
     failed = evidence.outcome_counts()["measurement_not_listed"]
     assert failed == 3  # one count per instance, not one per request
     # The list was fetched once: a copy less than a minute old is not fetched again for a quote it does not list.
@@ -1085,11 +1144,34 @@ async def test_enforce_waits_for_the_check_and_serves_admitted_instances(chutes)
     for _ in range(5):
         response, data = await send(link)
         assert response.status_code == 200 and e2ee.marker_state(response.headers[e2ee.STATE_HEADER]) == "enforce"
-    assert e2ee.outcome_counts() == {"served": 5} and chutes.calls["evidence"] == 3
-    # The measurement list, then the evidence of an instance, came before the first encrypted request.
+    assert e2ee.outcome_counts() == {"served": 5} and chutes.calls["evidence"] == 1
+    # The measurement list, then the chute's evidence, came before the first encrypted request.
     order = [item.url.path.rsplit("/", 1)[-1] for item in chutes.requests if item.url.host == "api.chutes.ai"]
     assert order.index("measurements") < order.index("evidence") < order.index("invoke")
-    assert set(chutes.invoked) <= set(chutes.evidence_asked)
+
+
+async def test_the_evidence_route_asking_for_a_key_shows_under_an_outcome_of_its_own(chutes, caplog):
+    chutes.evidence_status = 401
+    with caplog.at_level(logging.INFO, logger="kubetee.chutes_evidence"):
+        response, _ = await send(transport(e2ee.RECORD))
+        await checked()
+    assert response.status_code == 200 and e2ee.outcome_counts() == {"served_unadmitted": 1}
+    assert evidence.outcome_counts() == {"evidence_unauthorized": 3} and chutes.calls["evidence"] == 1
+    assert "outcome=evidence_unauthorized reason=the evidence route refuses a call without a key (status 401)" in caplog.text
+    # The same failure under enforce serves nothing.
+    evidence.ADMISSIONS.clear()
+    response, data = await send(transport(e2ee.ENFORCE))
+    assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance") and chutes.calls["plain"] == 0
+
+
+async def test_enforce_uses_no_instance_the_evidence_answer_lists_as_failed_or_excluded(chutes):
+    chutes.evidence_failed, chutes.evidence_excluded = {"instance-0"}, {"instance-1"}
+    chutes.evidence_labels = {"instance-2": None}  # the row that is there says nothing about whose it is
+    link = transport(e2ee.ENFORCE)
+    for _ in range(8):
+        assert (await send(link))[0].status_code == 200
+    assert set(chutes.invoked) == {"instance-2"} and chutes.calls["evidence"] == 1
+    assert evidence.outcome_counts() == {"admitted": 1, "evidence_instance_failed": 1, "evidence_instance_excluded": 1}
 
 
 async def test_enforce_serves_vm_image_1_6_instances_whose_quote_binds_their_workload(chutes):
@@ -1154,7 +1236,7 @@ async def test_enforce_refuses_instances_on_a_vm_image_before_1_6_unless_platfor
     response, data = await send(transport(e2ee.ENFORCE))
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
     assert evidence.outcome_counts() == {"vm_version_below_minimum": 3, "verifier_error": 3}
-    assert chutes.calls["evidence"] == 3 and chutes.calls["invoke"] == 0
+    assert chutes.calls["evidence"] == 1 and chutes.calls["invoke"] == 0
     # With the platform-only setting as well they are served, and each admission is counted under its own name.
     support.allow_platform_only(monkeypatch)
     monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(verify_quote=support.shell_quote_verifier))
@@ -1167,13 +1249,17 @@ async def test_enforce_refuses_instances_on_a_vm_image_before_1_6_unless_platfor
 
 async def test_enforce_stops_using_an_instance_whose_measurement_chutes_withdraws(chutes, monkeypatch):
     clock = Clock()
-    admissions = evidence.Admissions(verify_quote=support.shell_quote_verifier,
+    started = support.time_now() - clock()
+    admissions = evidence.Admissions(verify_quote=support.shell_quote_verifier, clock=lambda: started + clock(),
                                      listed=evidence.PublishedList(clock=clock))
     monkeypatch.setattr(evidence, "ADMISSIONS", admissions)
     chutes.evidence_rows = {"instance-2": {"registers": support.registers(PUBLISHED[7])}}  # another 1.6.0 host class
     link = transport(e2ee.ENFORCE, discovery=e2ee.Discovery(clock=clock))
-    for _ in range(12):
-        assert (await send(link))[0].status_code == 200
+    turns = itertools.count()
+    with monkeypatch.context() as draw:  # each instance in turn: 12 random draws miss one of the three in 2 runs of 100
+        draw.setattr(e2ee.secrets, "randbelow", lambda size: next(turns) % size)
+        for _ in range(12):
+            assert (await send(link))[0].status_code == 200
     await checked()
     assert set(chutes.invoked) == {"instance-0", "instance-1", "instance-2"} and chutes.calls["measurements"] == 1
     # Chutes withdraws the image two of the three run. Once the list has been read again, at the latest one age
@@ -1186,13 +1272,13 @@ async def test_enforce_stops_using_an_instance_whose_measurement_chutes_withdraw
     assert set(chutes.invoked) == {"instance-2"} and chutes.calls["measurements"] == 2
     await checked()  # the new checks of the two ran behind the requests, which the third instance served
     assert evidence.outcome_counts() == {"admitted": 3, "measurement_withdrawn": 2, "measurement_not_listed": 2}
-    assert chutes.calls["evidence"] == 5 and e2ee.outcome_counts() == {"served": 20}
+    assert chutes.calls["evidence"] == 2 and e2ee.outcome_counts() == {"served": 20}
     # When the list cannot be read at all past the limit, nothing is served: an admission does not outlive it.
     chutes.measurements_status = 503
     clock.advance(evidence.DEFAULT_LIST_MAX_AGE + 1)
     response, data = await send(link)
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
-    assert chutes.calls["evidence"] == 5  # and no guest is asked for a quote that could not be judged
+    assert chutes.calls["evidence"] == 2  # and no guest is asked for a quote that could not be judged
     chutes.measurements_status = 200
     clock.advance(evidence.REFERENCE_REFETCH + 1)
     assert (await send(link))[0].status_code == 200 and chutes.invoked[-1] == "instance-2"
@@ -1212,7 +1298,7 @@ async def test_record_does_not_wait_for_the_measurement_list(chutes, monkeypatch
     assert (await send(link))[0].status_code == 200 and e2ee.outcome_counts() == {"served_unadmitted": 2, "served": 1}
     await asyncio.wait({evidence.ADMISSIONS.listed._task})
     assert (await send(link))[0].status_code == 200 and e2ee.outcome_counts() == {"served_unadmitted": 2, "served": 2}
-    assert chutes.calls["measurements"] == 2 and chutes.calls["evidence"] == 3
+    assert chutes.calls["measurements"] == 2 and chutes.calls["evidence"] == 1
 
 
 @pytest.mark.parametrize("failure", [503, "not json", "empty"])
@@ -1260,7 +1346,7 @@ async def test_enforce_fails_the_request_when_no_instance_passes(chutes, changes
         response, data = await send(link)
         assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
         assert response.headers["x-should-retry"] == "false"
-    assert chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0 and chutes.calls["evidence"] == 3
+    assert chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0 and chutes.calls["evidence"] == 1
     assert evidence.outcome_counts() == {outcome: 3} and e2ee.outcome_counts() == {"no_admitted_instance": 3}
 
 
@@ -1303,15 +1389,15 @@ async def test_enforce_fails_when_the_evidence_route_does_not_answer_and_does_no
     for _ in range(4):
         response, data = await send(link)
         assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
-    # One request per instance; none is repeated within its delay.
-    assert chutes.calls["evidence"] == 3 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
+    # One call for the chute, not repeated within its delay.
+    assert chutes.calls["evidence"] == 1 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
     assert evidence.outcome_counts() == {outcome: 3}
 
 
 async def test_enforce_waits_once_per_request_for_an_evidence_route_that_does_not_answer(chutes, monkeypatch):
     never = asyncio.Event()
 
-    async def hangs(_: str, __: str, ___: str) -> bytes:
+    async def hangs(_: str, __: str) -> bytes:
         await never.wait()
         return b""
     waits: list[float] = []
@@ -1324,14 +1410,14 @@ async def test_enforce_waits_once_per_request_for_an_evidence_route_that_does_no
     monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(fetch=hangs, verify_quote=support.shell_quote_verifier, wait=0.05))
     response, data = await send(transport(e2ee.ENFORCE))
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
-    # The request waited once, for the evidence checks. (Each of the three checks, a task of its own, had waited
-    # for the first fetch of the measurement list before it asked its instance.)
-    assert waits.count(evidence.LIST_WAIT) == 3 and chutes.calls["measurements"] == 1
+    # The request waited once, for the evidence checks. (The evidence call, a task of its own, had waited for the
+    # first fetch of the measurement list before it asked Chutes.)
+    assert waits.count(evidence.LIST_WAIT) == 1 and chutes.calls["measurements"] == 1
     by_request = [wait for wait in waits if wait != evidence.LIST_WAIT]
     assert len(by_request) == 1 and 0 < by_request[0] <= 0.05 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
     assert evidence.outcome_counts() == {}  # a check that has not ended is not an outcome yet
-    for state in evidence.ADMISSIONS._states.values():
-        state.task.cancel()
+    for item in (*evidence.ADMISSIONS._states.values(), *evidence.ADMISSIONS._chutes.values()):
+        item.task.cancel()
     await asyncio.sleep(0)
 
 
@@ -1496,6 +1582,13 @@ CHUTES_TEE = {"api_base": "https://llm.chutes.ai/v1", "model": f"openai/{MODEL}"
     ("record", CHUTES_TEE, "acompletion", None),
     ("record", CHUTES_TEE, "atext_completion", None),
     ("record", CHUTES_TEE, "anthropic_messages", None),
+    # The Responses API on a row whose calls LiteLLM turns into chat completions; no other value, no other call.
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": True}, "aresponses", None),
+    ("enforce", {**CHUTES_TEE, "use_chat_completions_api": True}, "aresponses", None),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": False}, "aresponses", "aresponses"),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": "true"}, "aresponses", "aresponses"),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": True}, "aembedding", "aembedding"),
+    ("record", {**CHUTES_TEE, "use_chat_completions_api": True}, "acompact_responses", "acompact_responses"),
     # Off, another host, and a Chutes row the setting does not govern.
     ("off", CHUTES_TEE, "aresponses", None),
     ("record", {**CHUTES_TEE, "api_base": "https://tee.redpill.ai/v1"}, "aresponses", None),
@@ -1534,6 +1627,19 @@ def test_the_text_completion_client_is_the_guarded_one_for_chutes_and_litellms_o
         monkeypatch.setattr(e2ee, "MODE", mode)
         plain = text.build_async_openai_client(api_key="k", api_base=base, litellm_params=row)
         assert not isinstance(plain._client._transport, e2ee.E2EETransport)
+
+
+def test_the_start_check_refuses_a_base_that_no_longer_bridges(monkeypatch):
+    import redpill_tee
+
+    from litellm.responses import main as responses
+    keep_litellm_functions(monkeypatch)
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    e2ee.install_guards(redpill_tee.build_public_upstream_client)
+    e2ee.assert_guards()
+    monkeypatch.setattr(responses, "_bridges_to_chat_completions", lambda *_args: False)
+    with pytest.raises(RuntimeError, match="use_chat_completions_api"):
+        e2ee.assert_guards()
 
 
 def test_the_start_check_matches_the_setting(monkeypatch, caplog):
@@ -1640,7 +1746,7 @@ def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
         return types.SimpleNamespace(_hidden_params={"additional_headers": headers})
     name = f"llm_provider-{e2ee.STATE_HEADER}"
     monkeypatch.setattr(e2ee, "MODE", "record")
-    recorded, enforced = e2ee._mark("record"), e2ee._mark("enforce")
+    recorded, enforced = e2ee._mark("record", None), e2ee._mark("enforce", None)
     assert recorded != enforced and len(recorded) >= 32
     assert e2ee.response_headers(response({name: recorded})) == {"X-KubeTEE-Upstream-E2EE": "record"}
     assert e2ee.response_headers(response({name: enforced})) == {"X-KubeTEE-Upstream-E2EE": "enforce"}
@@ -1660,7 +1766,7 @@ def test_the_response_header_needs_a_token_the_transport_issued(monkeypatch):
     monkeypatch.setattr(e2ee.time, "monotonic", lambda: now + e2ee.MARKER_TTL + 1)
     assert e2ee.response_headers(response({name: recorded})) == {} and e2ee.marker_state(enforced) is None
     monkeypatch.setattr(e2ee, "MAX_MARKERS", 4)
-    issued = [e2ee._mark("record") for _ in range(9)]
+    issued = [e2ee._mark("record", None) for _ in range(9)]
     assert len(e2ee._markers) <= 4 and e2ee.marker_state(issued[-1]) == "record" and e2ee.marker_state(issued[0]) is None
 
 
@@ -1839,7 +1945,7 @@ async def test_a_router_request_with_no_admitted_instance_fails_with_a_provider_
         await complete(router)
     assert getattr(raised.value, "status_code", None) == 503
     assert "encrypted route" in str(raised.value) and "SECRET" not in str(raised.value)
-    assert chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0 and chutes.calls["evidence"] == 3
+    assert chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0 and chutes.calls["evidence"] == 1
 
 
 async def test_a_router_request_on_a_changed_answer_fails_and_is_not_sent_anywhere_else(router, chutes, monkeypatch):
@@ -1849,6 +1955,161 @@ async def test_a_router_request_on_a_changed_answer_fails_and_is_not_sent_anywhe
         await complete(router)
     assert getattr(raised.value, "status_code", None) in {500, 502} and "SECRET" not in str(raised.value)
     assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
+
+
+# --- a second provider behind the Chutes row ------------------------------------------------------------------
+# The router walks the ``order`` levels of the group when a call fails. The refusal's ``x-should-retry: false``
+# speaks to the OpenAI client's own retries; it does not stop that walk.
+
+OTHER_PROVIDER = "https://inference.phala.com/v1"
+
+
+@pytest.fixture
+def two_providers(router, chutes, monkeypatch):
+    """The Chutes row at order 1 and another TEE provider's row at order 2, under the gateway's router settings."""
+    import redpill_tee
+
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.router import Router
+
+    monkeypatch.setenv("PHALA_AI_API_KEY", "other-key")
+    plain: list[httpx.Request] = []
+
+    async def network(_transport: Any, item: httpx.Request) -> httpx.Response:
+        if item.url.host != "inference.phala.com":
+            return await chutes(item)
+        plain.append(item)
+        body = json.loads(await item.aread())
+        if item.url.path.endswith("/responses"):
+            return httpx.Response(200, json={
+                "id": "resp_1", "object": "response", "created_at": 1, "status": "completed", "model": "unit/model",
+                "output": [{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "OTHER", "annotations": []}]}],
+                "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}, request=item)
+        if body.get("stream"):
+            text = "".join([support.chunk({"role": "assistant", "content": "OTHER"}, support.usage(1)),
+                            support.chunk({}, support.usage(1), finish="stop"), "data: [DONE]\n\n"])
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=text.encode(), request=item)
+        answer = {**support.ANSWER, "choices": [{"index": 0, "finish_reason": "stop",
+                                                 "message": {"role": "assistant", "content": "OTHER"}}]}
+        return httpx.Response(200, json=answer, request=item)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", network)
+    monkeypatch.setattr(LiteLLMAiohttpTransport, "handle_async_request", network)  # LiteLLM's own for /v1/responses
+
+    def row(order: int, row_id: str, model: str, base: str, key: str, origin: str) -> dict[str, Any]:
+        return {"model_name": "unit-tee",
+                "litellm_params": {"model": f"openai/{model}", "api_base": base, "api_key": f"os.environ/{key}",
+                                   "num_retries": 0, "order": order},
+                "model_info": {"id": row_id, "tags": [f"origin={origin}", "tee"], "allow_fail_open": False,
+                               "upstream_tracking": "receipt-forwarded-unverified"}}
+    both = Router(model_list=[row(1, "chutes-row", MODEL, redpill_tee.CHUTES.api_base, "CHUTES_API_KEY", "chutes"),
+                              row(2, "other-row", "unit/model", OTHER_PROVIDER, "PHALA_AI_API_KEY", "phala")],
+                  num_retries=3, cooldown_time=5, allowed_fails=3, enable_pre_call_checks=True)
+    return both, plain
+
+
+async def ask_both(router: Any, **kwargs: Any) -> Any:
+    return await router.acompletion(model="unit-tee", messages=MESSAGES, **kwargs)
+
+
+def served_by(response: Any) -> str:
+    return response._hidden_params["model_id"]
+
+
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+async def test_the_first_provider_serves_while_the_encrypted_route_works(two_providers, chutes, monkeypatch, mode):
+    both, other = two_providers
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    response = await ask_both(both)
+    assert served_by(response) == "chutes-row" and state_of(response) == mode
+    assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0 and other == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_request_enforce_refuses_goes_to_the_next_provider_and_never_to_chutes_in_plain(
+        two_providers, chutes, monkeypatch, stream):
+    both, other = two_providers
+    monkeypatch.setattr(e2ee, "MODE", "enforce")
+    chutes.evidence_rows = {instance.instance_id: NOT_LISTED for instance in chutes.instances}
+    response = await ask_both(both, stream=stream)
+    assert served_by(response) == "other-row"
+    if stream:
+        assert "".join([chunk.choices[0].delta.content or "" async for chunk in response if chunk.choices]) == "OTHER"
+    else:
+        assert response.choices[0].message.content == "OTHER"
+    assert len(other) == 1 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
+    assert e2ee.outcome_counts() == {"no_admitted_instance": 1}  # tried once: the row asks for no retry
+    assert state_of(response) is None and e2ee.response_headers(response) == {}  # not marked as encrypted to Chutes
+
+
+FAILURES = {
+    "discovery fails": lambda chutes: setattr(chutes, "discovery_status", (502, {})),
+    "discovery is rate limited": lambda chutes: setattr(chutes, "discovery_status", (429, {})),
+    "the account is refused": lambda chutes: setattr(chutes, "discovery_status", (401, {})),
+    "the relay answers 500": lambda chutes: setattr(chutes, "invoke_any", [(500, "x")] * 9),
+    "the relay answers 400": lambda chutes: setattr(chutes, "invoke_any", [(400, "x")] * 9),
+    "the answer does not decrypt": lambda chutes: setattr(chutes, "tamper", lambda data: data[:-3] + bytes(3)),
+}
+
+
+@pytest.mark.parametrize("failure", sorted(FAILURES))
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+async def test_a_failure_of_the_encrypted_route_goes_to_the_next_provider_in_both_states(
+        two_providers, chutes, monkeypatch, mode, failure):
+    both, other = two_providers
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    FAILURES[failure](chutes)
+    response = await ask_both(both)
+    assert served_by(response) == "other-row" and len(other) == 1 and chutes.calls["plain"] == 0
+
+
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+async def test_a_stream_cut_before_any_text_is_served_by_the_next_provider_and_a_later_cut_is_an_error(
+        two_providers, chutes, monkeypatch, mode):
+    both, other = two_providers
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    chutes.cut_stream_after = 1
+    stream = await ask_both(both, stream=True)
+    assert "".join([chunk.choices[0].delta.content or "" async for chunk in stream if chunk.choices]) == "OTHER"
+    assert len(other) == 1 and chutes.calls["plain"] == 0
+    # Once part of the answer went out, nobody else continues it.
+    chutes.cut_stream_after = 6
+    with pytest.raises(Exception, match="stream_truncated"):
+        async for _ in await ask_both(both, stream=True):
+            pass
+    assert len(other) == 1 and chutes.calls["plain"] == 0 and chutes.calls["invoke"] == 2
+
+
+async def test_with_every_provider_failing_the_client_gets_an_error_and_chutes_no_plain_request(
+        two_providers, chutes, monkeypatch):
+    both, _ = two_providers
+    monkeypatch.setattr(e2ee, "MODE", "enforce")
+    chutes.evidence_rows = {instance.instance_id: NOT_LISTED for instance in chutes.instances}
+    sent: list[str] = []
+
+    async def network(_transport: Any, item: httpx.Request) -> httpx.Response:
+        if item.url.host != "inference.phala.com":
+            return await chutes(item)
+        sent.append(item.url.path)
+        return httpx.Response(503, json={"error": {"message": "down"}}, request=item)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", network)
+    for _ in range(6):  # past the failures that send a row into cooldown
+        with pytest.raises(Exception):  # noqa: B017, PT011 -- LiteLLM's own exception types
+            await ask_both(both)
+    assert sent and chutes.calls["plain"] == 0 and chutes.calls["invoke"] == 0
+
+
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+async def test_messages_and_responses_go_to_the_next_provider_when_there_is_one(two_providers, chutes, monkeypatch, mode):
+    """The Chutes row refuses these call types with a 400 before anything is sent. The router walks on after a
+    400 too, so a client sees the 400 only where the group has no further order level."""
+    both, other = two_providers
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    for call in ("messages", "responses"):
+        assert "OTHER" in json.dumps(await UNCARRIED[call](both), default=str)
+    assert [item.url.path for item in other] == ["/v1/responses"] * 2 and chutes.requests == []
+    assert e2ee.outcome_counts() == {"not_covered": 2}
 
 
 # --- the calls LiteLLM does not send through the chat client --------------------------------------------------
@@ -1947,6 +2208,50 @@ async def test_messages_served_through_chat_completions_is_carried(router, chute
     assert invoke.headers["x-e2e-path"] == "/v1/chat/completions" and PROMPT.encode() not in invoke.content
     assert "SECRET-ANSWER" in json.dumps(response, default=str)
     assert e2ee.outcome_counts() == {"served_unadmitted": 1}
+
+
+@pytest.fixture
+def bridged(router, chutes, monkeypatch):
+    """The Chutes row with ``use_chat_completions_api``, through the row guard, and LiteLLM's other HTTP client."""
+    import redpill_tee
+
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.router import Router
+
+    async def network(_transport: Any, item: httpx.Request) -> httpx.Response:
+        return await chutes(item)
+    monkeypatch.setattr(LiteLLMAiohttpTransport, "handle_async_request", network)
+    params = {"model": f"openai/{MODEL}", "api_base": redpill_tee.CHUTES.api_base, "num_retries": 0,
+              "api_key": "os.environ/CHUTES_API_KEY", "use_chat_completions_api": True}
+    info = {"id": "bridged-row", "tags": ["origin=chutes", "tee"], "allow_fail_open": False,
+            "upstream_tracking": "receipt-forwarded-unverified"}
+    redpill_tee.validate_public_upstream_deployment(params, info)  # what the admin API runs on the row
+    return Router(model_list=[{"model_name": "unit-tee", "litellm_params": params, "model_info": info}])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mode", ["record", "enforce"])
+@pytest.mark.parametrize("call", ["responses", "messages"])
+async def test_a_row_that_bridges_to_chat_completions_carries_responses_and_messages(bridged, chutes, monkeypatch, call, mode, stream):
+    monkeypatch.setattr(e2ee, "MODE", mode)
+    if call == "responses":
+        answer = await bridged.aresponses(model="unit-tee", input=PROMPT, num_retries=0, stream=stream)
+    else:
+        answer = await bridged.aanthropic_messages(model="unit-tee", messages=MESSAGES, max_tokens=16, num_retries=0, stream=stream)
+    read = "".join([str(event) async for event in answer]) if stream else json.dumps(answer, default=str)
+    assert "SECRET" in read and "ANSWER" in read
+    assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
+    (invoke,) = [item for item in chutes.requests if item.url.path == "/e2e/invoke"]
+    assert invoke.headers["x-e2e-path"] == "/v1/chat/completions" and PROMPT.encode() not in invoke.content
+    assert invoke.headers["x-e2e-stream"] == ("true" if stream else "false")
+    assert PROMPT in json.dumps(chutes.opened[-1]["messages"])
+
+
+async def test_a_request_that_asks_for_the_bridge_itself_is_carried_or_refused_and_never_plain(router, chutes, monkeypatch):
+    """The field on the request, not on the row: LiteLLM reads the same value, so the call is a chat completion."""
+    monkeypatch.setattr(e2ee, "MODE", "record")
+    await router.aresponses(model="unit-tee", input=PROMPT, num_retries=0, use_chat_completions_api=True)
+    assert chutes.calls["invoke"] == 1 and chutes.calls["plain"] == 0
 
 
 async def test_off_leaves_the_other_call_types_to_litellm(router, chutes, monkeypatch):

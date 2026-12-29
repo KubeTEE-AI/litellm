@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """MCP-client trust scope — split the east-west trust anchor from public trust.
 
 The gateway runs with a process-global ``litellm_settings.ssl_verify`` pointing

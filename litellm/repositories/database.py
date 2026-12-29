@@ -18,7 +18,7 @@ from litellm.proxy.db.native_database import (
     writer_token_rotation,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeDatabaseFailure
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -45,7 +45,7 @@ def _token_refresh(
 @dataclass(frozen=True, slots=True)
 class Database:
     prisma: "PrismaClient"
-    native: NativeDatabase | None
+    native: RustDatabase | None
     tasks: "tuple[asyncio.Task[None], ...]" = ()
 
     @classmethod
@@ -71,7 +71,7 @@ class Database:
                     reader_url, reader_connections, replica=True, client_identity=client_identity(reader_url)
                 )
             )
-            native: Final = await NativeDatabase.connect(
+            native: Final = await RustDatabase.connect(
                 ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=proxy_service_logging),
                 writer,
                 reader,
@@ -129,7 +129,7 @@ async def _ping_prisma(prisma: "PrismaClient", round_trip_seconds: float) -> Non
         verbose_proxy_logger.info("Prisma reconnected after a failed database health check")
 
 
-async def _ping_rust(rust_pool: NativeDatabase, round_trip_seconds: float) -> None:
+async def _ping_rust(rust_pool: RustDatabase, round_trip_seconds: float) -> None:
     await asyncio.wait_for(rust_pool.health_check(), timeout=round_trip_seconds)
 
 
@@ -159,7 +159,7 @@ async def refuse_unreachable(
             failure.cause,
         )
     for failure in unreachable:
-        if isinstance(failure.cause, NativeDatabaseFailure) and failure.cause.tls_rejected:
+        if isinstance(failure.cause, RustDatabaseFailure) and failure.cause.tls_rejected:
             verbose_proxy_logger.error(
                 "The %s database pool failed its TLS handshake, which does not resolve on its own, "
                 "so allow_requests_on_db_unavailable does not keep the proxy booting",

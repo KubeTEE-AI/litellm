@@ -7,7 +7,6 @@ import { parseAsStringLiteral, useQueryState } from "nuqs";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { isProxyAdminRole } from "@/utils/roles";
 import { ErrorState } from "@/components/shared/ErrorState";
-import { Page } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -31,7 +30,7 @@ export default function CustomerSettings() {
   const canManage = Boolean(accessToken && isProxyAdminRole(userRole));
   if (!canManage) return <ErrorState message={t("customerPortal.hierarchy.adminOnly")} />;
   return (
-    <Page>
+    <>
       <PageHeader>
         <PageHeaderTitle>
           <Settings />
@@ -66,6 +65,6 @@ export default function CustomerSettings() {
           </TabsContent>
         ))}
       </Tabs>
-    </Page>
+    </>
   );
 }

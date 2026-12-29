@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Fail-closed RFC 9261 response headers for the KubeTEE gateway overlay."""
 
 from __future__ import annotations
@@ -27,11 +29,17 @@ _SPEC.loader.exec_module(kea)
 
 def _load_gateway():
     for name in (
+        "kubetee_evidence_format",
         "kubetee_backend_mrconfigid",
         "kubetee_binding",
         "kubetee_ear",
         "kubetee_proof",
         "kubetee_ephemeral",
+        "kubetee_provider_evidence",
+        "kubetee_stream_evidence",
+        "kubetee_redpill_receipts",
+        "kubetee_aci_evidence",
+        "kubetee_served",
     ):
         spec = importlib.util.spec_from_file_location(
             name, _MODULE_PATH.parent / f"{name}.py"
@@ -46,9 +54,20 @@ def _load_gateway():
         "litellm.integrations.custom_logger": types.ModuleType(
             "litellm.integrations.custom_logger"
         ),
+        "litellm.router_rust": types.ModuleType("litellm.router_rust"),
+        "litellm.router_rust.invoke": types.ModuleType("litellm.router_rust.invoke"),
+        "litellm.router_rust.invoke.streaming": types.ModuleType("litellm.router_rust.invoke.streaming"),
         "fastapi": types.ModuleType("fastapi"),
     }.items():
         sys.modules[name] = module
+    # The module refuses to load without the stream recovery class it guards.
+    streaming = sys.modules["litellm.router_rust.invoke.streaming"]
+    setattr(sys.modules["litellm.router_rust.invoke"], "streaming", streaming)
+    setattr(
+        streaming,
+        "StreamAttempt",
+        type("StreamAttempt", (), {name: lambda self, *args: None for name in ("fallback", "fallback_sync", "retry")}),
+    )
     setattr(
         sys.modules["litellm.integrations.custom_logger"],
         "CustomLogger",

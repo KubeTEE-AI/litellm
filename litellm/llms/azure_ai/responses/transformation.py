@@ -250,13 +250,15 @@ class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
     def _effort_resolves_to_none(model: str, effort: str | None) -> bool:
         return AzureAIGPT5Config.effort_resolves_to_none(model, effort)
 
-    def validate_environment(self, headers: dict, model: str, litellm_params: GenericLiteLLMParams | None) -> dict:
+    def validate_environment(
+        self, headers: Mapping[str, object], model: str, litellm_params: GenericLiteLLMParams | None
+    ) -> dict[str, object]:
         params: Final = litellm_params or GenericLiteLLMParams()
         api_base: Final = AzureFoundryModelInfo.get_api_base(params.api_base)
         on_project: Final = api_base is not None and bool(foundry_project_root(httpx.URL(api_base)))
         auth_params: Final = with_foundry_project_scope(params, api_base)
         auth_headers: Final = get_azure_ai_auth_headers(
-            api_key=AzureFoundryModelInfo.get_api_key(params.api_key),
+            api_key=AzureFoundryModelInfo.get_api_key(params.api_key, litellm_params=auth_params),
             litellm_params=auth_params.model_dump(),
             api_key_header="Authorization" if on_project else api_key_header_for_base(api_base),
         )
@@ -316,7 +318,7 @@ class AzureAIResponsesAPIConfig(AzureOpenAIResponsesAPIConfig):
     def supports_native_websocket(self) -> bool:
         return False
 
-    def get_complete_url(self, api_base: str | None, litellm_params: dict) -> str:
+    def get_complete_url(self, api_base: str | None, litellm_params: object) -> str:
         resolved_base: Final = AzureFoundryModelInfo.get_api_base(api_base)
         if resolved_base is None:
             raise ValueError(

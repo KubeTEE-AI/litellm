@@ -31,7 +31,7 @@ async fn writer_connection(pools: &Pools) -> Result<PoolConnection<Postgres>, Er
             .map(|checkout| checkout.connection);
     };
     let pools = pools.clone();
-    let opened = tokio::spawn(async move {
+    let opened = litellm_call_scope::spawn_detached(async move {
         let _connecting = connecting;
         let checkout = pools
             .writer()
@@ -59,8 +59,8 @@ mod tests {
 
     use super::{Reachability, health_check};
     use crate::{
-        Endpoint, ErrorKind, PoolLimits, Pools,
-        test_support::{database_endpoint, local_endpoint},
+        ConnectOptions, ErrorKind, PoolLimits, Pools,
+        test_support::{database_connect_options, local_connect_options},
         within,
     };
 
@@ -68,7 +68,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn answers_when_the_database_is_up() -> Result<(), Box<dyn StdError>> {
-        let reachability = health_check(&Pools::new(&database_endpoint()?, None)?).await?;
+        let reachability = health_check(&Pools::new(&database_connect_options()?, None)?).await?;
 
         assert_eq!(reachability, Reachability::Pinged);
         Ok(())
@@ -79,7 +79,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn a_saturated_writer_answers_busy_without_waiting_for_a_connection()
     -> Result<(), Box<dyn StdError>> {
-        let endpoint = database_endpoint()?;
+        let endpoint = database_connect_options()?;
         let pools = Pools::new(&endpoint, None)?;
         let mut held = Vec::new();
         for _ in 0..endpoint.pool.max_connections {
@@ -109,7 +109,7 @@ mod tests {
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn a_connection_still_opening_when_the_caller_gives_up_joins_the_pool()
     -> Result<(), Box<dyn StdError>> {
-        let pools = Pools::new(&database_endpoint()?, None)?;
+        let pools = Pools::new(&database_connect_options()?, None)?;
 
         let gave_up = health_check(&pools).now_or_never().is_none();
         let joined = tokio::time::timeout(Duration::from_secs(5), async {
@@ -133,7 +133,7 @@ mod tests {
     async fn silent_server() -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn StdError>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let server = tokio::spawn(async move {
+        let server = litellm_call_scope::spawn_detached(async move {
             let mut silent = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
                 silent.push(stream);
@@ -152,7 +152,7 @@ mod tests {
     async fn a_slot_still_connecting_to_a_silent_server_does_not_pass_the_next_check()
     -> Result<(), Box<dyn StdError>> {
         let (port, server) = silent_server().await?;
-        let pools = Pools::new(&local_endpoint(port), None)?;
+        let pools = Pools::new(&local_connect_options(port), None)?;
 
         abandon_a_check(&pools).await;
         let next = within(Some(Duration::from_millis(500)), health_check(&pools)).await;
@@ -167,7 +167,7 @@ mod tests {
     async fn the_pool_closes_promptly_after_a_check_against_a_silent_server_is_abandoned()
     -> Result<(), Box<dyn StdError>> {
         let (port, server) = silent_server().await?;
-        let pools = Pools::new(&local_endpoint(port), None)?;
+        let pools = Pools::new(&local_connect_options(port), None)?;
 
         abandon_a_check(&pools).await;
         let closed = tokio::time::timeout(Duration::from_secs(1), pools.close()).await;
@@ -182,9 +182,9 @@ mod tests {
     async fn an_abandoned_connect_to_a_silent_server_frees_its_slot_at_the_connect_timeout()
     -> Result<(), Box<dyn StdError>> {
         let (port, server) = silent_server().await?;
-        let endpoint = local_endpoint(port);
+        let endpoint = local_connect_options(port);
         let pools = Pools::new(
-            &Endpoint {
+            &ConnectOptions {
                 pool: PoolLimits {
                     connect_timeout_seconds: Some(0.2),
                     ..endpoint.pool
@@ -215,7 +215,7 @@ mod tests {
     async fn abandoned_checks_against_a_silent_server_hold_at_most_one_pool_slot()
     -> Result<(), Box<dyn StdError>> {
         let (port, server) = silent_server().await?;
-        let mut endpoint = local_endpoint(port);
+        let mut endpoint = local_connect_options(port);
         endpoint.pool.max_connections = 4;
         let pools = Pools::new(&endpoint, None)?;
 
@@ -237,7 +237,7 @@ mod tests {
         let closed_port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
-        let pools = Pools::new(&local_endpoint(closed_port), None)?;
+        let pools = Pools::new(&local_connect_options(closed_port), None)?;
         let started = Instant::now();
 
         let error = health_check(&pools)

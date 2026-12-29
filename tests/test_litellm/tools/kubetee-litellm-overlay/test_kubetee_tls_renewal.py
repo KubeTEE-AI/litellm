@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Expiry guard for the guest's ACME certificate (Phase 6 tls_possession).
 
 A certificate issued at container start is renewed by restarting the

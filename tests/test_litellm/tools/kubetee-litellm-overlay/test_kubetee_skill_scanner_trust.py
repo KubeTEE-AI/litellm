@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The Skills Hub scan client reaches a KubeTEE scanner over east-west mutual TLS 1.3 only."""
 
 from __future__ import annotations

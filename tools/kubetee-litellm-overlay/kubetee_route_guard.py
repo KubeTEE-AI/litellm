@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 # KubeTEE route guard for the LiteLLM gateway.
 #
 # Baked into ghcr.io/kubetee-ai/litellm-database:<tag> (NOT ConfigMap-mounted
@@ -25,7 +27,7 @@
 #
 # kubetee.8 (2026-10-07): also 404s video STATUS/CONTENT polls whose
 # video_id cannot resolve to a router deployment. Hit 2026-10-06 20:10-20:20
-# UTC (Belarel): 148x 500 "OpenAIException - Cannot connect to host
+# UTC (one client): 148x 500 "OpenAIException - Cannot connect to host
 # api.openai.com:443 ssl:True [SSLCertVerificationError ...]" — the client
 # polled GET /v1/videos/{id} with raw/unresolvable IDs; the proxy's
 # video_status endpoint defaults custom_llm_provider to "openai" when the
@@ -40,6 +42,26 @@
 # normally. avideo_content is covered by the same rule — content of an
 # unresolvable id hits the same fallback path.
 #
+# Relays on the caller's own subscription (2026-12-24, LiteLLM 1.115.0):
+# upstream mounts /antigravity/code-assist/* (Google), /backend-api/codex/*
+# (ChatGPT, for the Codex CLI) and /cursor-cli/* (Cursor, for its CLI) on the
+# first request that names them. Each sends the caller's prompt to that provider
+# with the caller's own sign-in: no model row, no attestation and no "-tee" rule
+# applies to it. None has a setting to turn it off. remove_relay_routes empties
+# each module's router right after it is imported (sitecustomize registers it),
+# so the paths answer 404 with or without a key. The Codex module's functions
+# stay: user_api_key_auth imports them for the native Codex path, which it only
+# reads as a dependency of a mounted route. LiteLLMRoutes' path lists only
+# classify a path for a key's permissions; they mount nothing.
+# hide_relay_descriptions keeps the relays out of /openapi.json, where LiteLLM
+# lists the features it has not loaded. assert_installed checks the real app.
+# Codex CLI users reach our models through POST /v1/responses.
+#
+# The public price list (2026-12-28, LiteLLM 1.115.1): GET
+# /public/litellm_model_cost_map always answers with LiteLLM's own catalog, as
+# LiteLLM does for catalog_only=true. LiteLLM has no setting for that.
+# serve_only_the_catalog changes the route; assert_installed asks the app.
+#
 # How: CustomLogger.async_pre_call_hook fires inside
 # base_process_llm_request BEFORE provider routing, with a call_type unique
 # to the list route ("avideo_list" — distinct from "avideo_generation" used
@@ -50,10 +72,34 @@
 # skip_guardrails param defaults False and only skips guardrail pipelines,
 # not plain CustomLogger callbacks).
 
+#
+# Decisions model on a chat route (2026-12-19): a decisions row
+# (model_info.mode "decisions" or "evaluation", upstream's
+# is_decisions_model_mode) is served only on POST /v1/systemone and
+# /v1/decisions. A request naming it on /v1/chat/completions, /v1/messages or
+# /v1/responses got a 400 whose text ("the gateway could not route the
+# request") did not say why. It is now refused here, still with a 400, with a
+# message that names the model kind, the route to use and the request shape.
+# Keyed on the row's mode, never on the model name; a group with any row that
+# is not a decisions row is left to the router.
+#
+# Any other model on a decision route (2026-12-22): the same rule in reverse.
+# No provider in the base answers a decision through a chat model, so a chat
+# model named on /v1/systemone or /v1/decisions was sent to its provider as a
+# decision and came back as a 500 (staging: a TLS verification error). A group
+# whose every row declares a mode, none of them a decisions mode, is refused
+# with a 400. A row without a mode could be anything, so its group is left to
+# the router.
+
+import asyncio
+import functools
+import importlib
+import inspect
 import threading
 from typing import Any
 
-from fastapi import HTTPException, status
+import httpx
+from fastapi import APIRouter, HTTPException, status
 from litellm.integrations.custom_logger import CustomLogger
 
 # call_types blocked for ALL keys (admin included). Blocklist, not
@@ -69,7 +115,182 @@ _BLOCKED_CALL_TYPES = frozenset({"avideo_list"})
 # pod (east-west-only CA trust). 404 these before routing instead.
 _VIDEO_POLL_CALL_TYPES = frozenset({"avideo_status", "avideo_content"})
 
+LAZY_FEATURES_MODULE = "litellm.proxy._lazy_features"
+RELAY_MODULES = (
+    "litellm.proxy.pass_through_endpoints.antigravity_subscription",
+    "litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints",
+    "litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
+)
+_RELAY_PATHS = ("/antigravity", "/backend-api/codex", "/cursor-cli")
+_COST_MAP_PATH = "/public/litellm_model_cost_map"
+_COST_MAP_CHECK_ROW = "kubetee-start-check-row"
+_COST_MAP_CHECK_ENTRY = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1e-06, "db_model": True}
+_COST_MAP_TRIES = 5
+
+
+def remove_relay_routes(module: Any) -> None:
+    """Leave the module's router empty: LiteLLM includes it in the app after this has run."""
+    if not isinstance(module.router, APIRouter):
+        raise RuntimeError(f"kubetee_route_guard: {module.__name__}.router is not an APIRouter")
+    module.router = APIRouter()
+
+
+def hide_relay_descriptions(module: Any) -> None:
+    """Keep the relays out of the API description, where LiteLLM lists each feature it has not loaded."""
+    inject = module.inject_lazy_stubs
+
+    @functools.wraps(inject)
+    def inject_lazy_stubs(schema: dict, loaded_modules: Any, *args: Any, **kwargs: Any) -> dict:
+        return inject(schema, frozenset(loaded_modules) | frozenset(RELAY_MODULES), *args, **kwargs)
+
+    module.inject_lazy_stubs = inject_lazy_stubs
+
+
+def _relay_paths(paths: Any) -> list:
+    return sorted({path for path in paths if any(relay in path for relay in _RELAY_PATHS)})
+
+
+def _cost_map_routes(routes: Any) -> list:
+    return [route for route in routes if getattr(route, "path", None) == _COST_MAP_PATH]
+
+
+def serve_only_the_catalog(module: Any) -> None:
+    """Make the public price list answer with LiteLLM's catalog alone, whatever ``catalog_only`` says.
+
+    Changes the route on the module's router: LiteLLM includes it in the app after this has run.
+    """
+    routes = _cost_map_routes(module.router.routes)
+    if len(routes) != 1:
+        raise RuntimeError(
+            f"kubetee_route_guard: {module.__name__} does not mount {_COST_MAP_PATH} once; read its new place"
+        )
+    upstream = routes[0].endpoint
+    if "catalog_only" not in inspect.signature(upstream).parameters:
+        raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} no longer takes catalog_only; read its new form")
+
+    @functools.wraps(upstream)
+    async def catalog(catalog_only: bool = False) -> Any:
+        return await upstream(catalog_only=True)
+
+    routes[0].endpoint = catalog
+
+
+async def _shows_the_check_row(app: Any, paths: list) -> bool:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://start-check") as client:
+        for path in paths:
+            for query in ("", "?catalog_only=false", "?catalog_only=true"):
+                answer = await client.get(path + query)
+                if answer.status_code != 200:
+                    raise RuntimeError(f"kubetee_route_guard: {path}{query} answers {answer.status_code}")
+                if _COST_MAP_CHECK_ROW in answer.text:
+                    return True
+    return False
+
+
+def _assert_only_the_catalog(app: Any) -> None:
+    """Ask the app itself for the price list, on every path it has, while the live map holds a row of this check."""
+    import litellm
+
+    paths = sorted({path for path in (getattr(r, "path", "") for r in app.routes) if path.endswith(_COST_MAP_PATH)})
+    if _COST_MAP_PATH not in paths:
+        raise RuntimeError(f"kubetee_route_guard: the app does not serve {_COST_MAP_PATH}; read its new place")
+    for _ in range(_COST_MAP_TRIES):
+        litellm.model_cost[_COST_MAP_CHECK_ROW] = dict(_COST_MAP_CHECK_ENTRY)
+        try:
+            shown = asyncio.run(_shows_the_check_row(app, paths))
+        finally:
+            # LiteLLM refreshes the map in a thread at start. A new map does not hold the row: the answers prove nothing.
+            still_there = litellm.model_cost.pop(_COST_MAP_CHECK_ROW, None) is not None
+        if shown:
+            raise RuntimeError(f"kubetee_route_guard: {_COST_MAP_PATH} shows the gateway's own rows")
+        if still_there:
+            return
+    raise RuntimeError("kubetee_route_guard: LiteLLM's cost map was replaced during every check")
+
+
+def assert_installed(app: Any) -> None:
+    """Fail unless the app, with every lazily mounted route on it, serves and describes no subscription relay.
+
+    Fails too when the public price list holds more than LiteLLM's catalog. Mounts the lazy routes on ``app`` (as
+    kubetee_client_tls.assert_route_list does) and calls the price list: call it in the process that runs the start
+    checks, not in a serving one.
+    """
+    features = importlib.import_module(LAZY_FEATURES_MODULE)
+    moved = [name for name in RELAY_MODULES if all(feature.module_path != name for feature in features.LAZY_FEATURES)]
+    if moved:
+        raise RuntimeError(f"kubetee_route_guard: LiteLLM no longer mounts {', '.join(moved)}; read its new place")
+    features.register_all_features(app)
+    served = _relay_paths(str(getattr(route, "path", "")) for route in app.routes)
+    if served:
+        raise RuntimeError(f"kubetee_route_guard: the app serves {served}")
+    described = _relay_paths(features.inject_lazy_stubs({}, frozenset()).get("paths", {}))
+    if described:
+        raise RuntimeError(f"kubetee_route_guard: the API description lists {described}")
+    _assert_only_the_catalog(app)
+
+
 _RULES_LOCK = threading.Lock()
+
+# Chat-shaped call types (chat completions, Anthropic messages, Responses).
+_CHAT_SHAPED_CALL_TYPES = frozenset(
+    {"acompletion", "completion", "anthropic_messages", "aresponses", "responses"}
+)
+DECISIONS_MODEL_CODE = "decisions_model_on_chat_route"
+DECISIONS_MODEL_MESSAGE = (
+    "This model is a decisions model and does not answer chat requests. "
+    'Send it to POST /v1/systemone (or POST /v1/decisions) with a JSON body {"model", "state", "questions"}.'
+)
+
+
+# Decision call types (POST /v1/systemone, POST /v1/decisions).
+_DECISION_CALL_TYPES = frozenset({"asystemone", "systemone", "adecisions", "decisions"})
+NOT_A_DECISIONS_MODEL_CODE = "not_a_decisions_model"
+NOT_A_DECISIONS_MODEL_MESSAGE = (
+    "This model does not answer decision requests. Name a decisions model on POST /v1/systemone "
+    "or POST /v1/decisions, or send a chat model to POST /v1/chat/completions."
+)
+
+
+def _group_modes(model: Any) -> list:
+    """The mode each deployment of the named group declares (None where it declares none); empty when unknown."""
+    if not isinstance(model, str) or not model:
+        return []
+    from litellm.proxy import proxy_server
+
+    router = getattr(proxy_server, "llm_router", None)
+    if router is None:
+        return []
+    modes = []
+    for deployment in router.registry().deployments(model, source="all") or []:
+        info = deployment.get("model_info") if isinstance(deployment, dict) else None
+        modes.append(info.get("mode") if isinstance(info, dict) else None)
+    return modes
+
+
+def _is_decisions_group(model: Any) -> bool:
+    """True when every deployment of the named group is a decisions row (by its mode)."""
+    from litellm.types.utils import is_decisions_model_mode
+
+    modes = _group_modes(model)
+    return bool(modes) and all(is_decisions_model_mode(mode) for mode in modes)
+
+
+def _is_other_mode_group(model: Any) -> bool:
+    """True when every deployment of the named group declares a mode and none of them is a decisions mode."""
+    from litellm.types.utils import is_decisions_model_mode
+
+    modes = _group_modes(model)
+    return bool(modes) and all(mode and not is_decisions_model_mode(mode) for mode in modes)
+
+
+def _model_refusal(message: str, code: str) -> HTTPException:
+    """A 400 in the OpenAI error shape that names the `model` parameter."""
+    refusal = HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={"error": {"message": message, "type": "invalid_request_error", "param": "model", "code": code}},
+    )
+    refusal.param = "model"  # read into the OpenAI error's `param`
+    return refusal
 
 
 def _is_blocked(call_type: Any) -> bool:
@@ -104,7 +325,8 @@ def _video_id_is_resolvable(video_id: Any) -> bool:
 
 
 class KubeTEERouteGuard(CustomLogger):
-    """Rejects blocked call_types before routing. No other behavior."""
+    """Rejects, before routing: blocked call_types, unresolvable video polls, and a model on the wrong kind of route
+    (a decisions model on a chat route, any other model on a decision route)."""
 
     async def async_pre_call_hook(
         self,
@@ -143,6 +365,20 @@ class KubeTEERouteGuard(CustomLogger):
                     }
                 },
             )
+        if call_type in _CHAT_SHAPED_CALL_TYPES and isinstance(data, dict):
+            try:
+                decisions = _is_decisions_group(data.get("model"))
+            except Exception:  # noqa: BLE001  # never break a chat request over this check
+                decisions = False
+            if decisions:
+                raise _model_refusal(DECISIONS_MODEL_MESSAGE, DECISIONS_MODEL_CODE)
+        if call_type in _DECISION_CALL_TYPES and isinstance(data, dict):
+            try:
+                other_mode = _is_other_mode_group(data.get("model"))
+            except Exception:  # noqa: BLE001  # never break a decision request over this check
+                other_mode = False
+            if other_mode:
+                raise _model_refusal(NOT_A_DECISIONS_MODEL_MESSAGE, NOT_A_DECISIONS_MODEL_CODE)
 
 
 kubetee_route_guard_logger = KubeTEERouteGuard()

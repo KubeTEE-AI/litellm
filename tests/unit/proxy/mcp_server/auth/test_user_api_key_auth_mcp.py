@@ -7062,17 +7062,20 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
     registry without any change to its stored permission. Reverting the team-side
     expansion collapses this to the inert literal and the result no longer contains the
     real servers."""
+    from litellm.proxy import proxy_server
     from litellm.proxy._types import (
         LiteLLM_ObjectPermissionTable,
         LiteLLM_TeamTable,
         SpecialMCPServerName,
     )
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
     from litellm.types.mcp import MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
     monkeypatch.setattr(global_mcp_server_manager, "registry", {})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
 
@@ -7114,7 +7117,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         _start_patches(patches)
         try:
             result = await MCPRequestHandler._get_allowed_mcp_servers_for_team(auth)
-            assert set(result) == {"srv-x", "srv-y"}
+            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID}
 
             global_mcp_server_manager.registry["srv-z"] = MCPServer(
                 server_id="srv-z",
@@ -10568,7 +10571,7 @@ class TestAdmittedSubjectPerTeamOrgCap:
         # patch missed (it returned the full registry before capping).
         assert set(result) == {"srv1"}
 
-    async def test_fresh_org_ceiling_reflects_revocation_between_team_checks(
+    async def test_fresh_org_ceiling_is_read_once_per_snapshot_across_team_checks(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from litellm.proxy.auth import auth_checks
@@ -10577,14 +10580,13 @@ class TestAdmittedSubjectPerTeamOrgCap:
             "team-a": _make_team("team-a", ["srv1"], org_id="org-a"),
             "team-b": _make_team("team-b", ["srv2"], org_id="org-a"),
         }
-        initial: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1", "srv2"])
-        updated: Final = initial.model_copy(update={"mcp_servers": ["srv1"]})
+        ceiling: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1"])
         auth: Final = _make_admitted_subject("sso-user")
         auth.requires_fresh_policy = True
-        read_org_permission: Final = AsyncMock(side_effect=(initial, updated))
+        read_org_permission: Final = AsyncMock(return_value=ceiling)
 
         with (
-            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": initial}),
+            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": ceiling}),
             monkeypatch.context() as permission_patch,
         ):
             permission_patch.setattr(auth_checks, "get_object_permission", read_org_permission)
@@ -10592,6 +10594,8 @@ class TestAdmittedSubjectPerTeamOrgCap:
                 result: Final = await MCPRequestHandler.get_allowed_mcp_servers(auth)
 
         assert result == ["srv1"]
+        read_org_permission.assert_awaited_once()
+        assert read_org_permission.await_args.kwargs["check_db_only"] is True
 
     async def test_org_row_without_object_permission_does_not_cap(self):
         teams = {"team-a": _make_team("team-a", ["srv1", "srv2"], org_id="org-a")}
@@ -11302,6 +11306,7 @@ class TestGetUserObjectPermission:
         return prisma_client
 
     async def test_resolves_through_the_shared_permission_cache(self, rust_auth_stores: RustAuthStores):
+        from litellm.caching.dual_cache import DualCache
 
         user_row = MagicMock()
         user_row.object_permission_id = "perm-1"
@@ -11373,6 +11378,7 @@ class TestGetUserObjectPermission:
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
 
     async def test_unreadable_user_row_places_no_ceiling(self, rust_auth_stores: RustAuthStores):
+        from litellm.caching.dual_cache import DualCache
 
         prisma_client = MagicMock()
         rust_auth_stores.user.error = Exception("db down")
@@ -11731,6 +11737,7 @@ class TestScopedSessionAdmission:
 async def test_fresh_mcp_user_permission_link_ignores_cached_and_replica_grants(
     monkeypatch, rust_auth_stores: RustAuthStores, failure
 ):
+    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
 
@@ -11902,6 +11909,55 @@ async def test_catalog_refresh_uses_current_virtual_key_policy_and_keeps_session
     assert caller.team_id == "old-team" and not caller.requires_fresh_policy
     assert refreshed.access_group_ids == current_groups
     assert caller.access_group_ids == ["original-group"]
+
+
+def _agent_caller(case: str) -> UserAPIKeyAuth:
+    from litellm.types.agents import AgentResponse
+    from litellm.types.proxy.agent_identity import ManagedAgentContext
+
+    policy: Final = AgentResponse(agent_id="runner", agent_name="Runner", agent_card_params={}, identity_managed=True)
+    mode: Final = "delegated" if case == "managed-delegated" else "autonomous"
+    context: Final = ManagedAgentContext(
+        agent_id="runner", binding_revision="current", mode=mode, user_id="reader" if mode == "delegated" else None
+    )
+    caller: Final = UserAPIKeyAuth(api_key="fixture", agent_id="runner")
+    caller.via_virtual_key = case in ("key-bound", "key-rebound")
+    if case.startswith("managed"):
+        return caller.model_copy(update={"managed_agent_policy": policy, "managed_agent_context": context})
+    return caller.model_copy(update={"jwt_claims": {"agent": "runner"}}) if case == "jwt" else caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "key-bound",
+        "key-rebound",
+        "jwt",
+        "managed-autonomous",
+        "managed-delegated",
+        "no-database",
+        "managed-no-database",
+    ],
+)
+async def test_catalog_refresh_of_an_agent_caller_reads_no_agent_policy(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, case: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = None if case.endswith("no-database") else MagicMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    bound: Final = "other" if case == "key-rebound" else "runner"
+    rust_auth_stores.key.writer = {"fixture": {"token": "fixture", "agent_id": bound}}
+    caller: Final = _agent_caller(case)
+
+    refreshed: Final = await MCPRequestHandler.refresh_catalog_authority(caller)
+
+    assert refreshed is not None and refreshed.requires_fresh_policy
+    assert (refreshed.agent_id, refreshed.managed_agent_policy) == (caller.agent_id, caller.managed_agent_policy)
+    assert database is None or database.mock_calls == []
+    assert rust_auth_stores.user.sign_ins == []
 
 
 @pytest.mark.asyncio
@@ -13673,7 +13729,11 @@ async def test_admin_owned_team_key_reaches_only_its_team_mcp_servers(
         update={"team_id": key_team_id, "user_role": owner_role, **credential_shape}
     )
 
-    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers | {
+        ARTIFACTS_MCP_ID
+    }
 
 
 @pytest.mark.asyncio
@@ -13690,3 +13750,186 @@ async def test_admin_dashboard_session_keeps_the_whole_mcp_registry(
     assert set(await global_mcp_server_manager.get_allowed_mcp_servers(dashboard_session)) == set(
         global_mcp_server_manager.get_registry()
     )
+
+
+def _passthrough_server(name: str, *, auth_type: str = "true_passthrough", dcr_bridge: bool = False) -> MCPServer:
+    from litellm.types.mcp import MCPAuth
+
+    return MCPServer(
+        server_id=f"{name}-id",
+        name=name,
+        url=f"https://mcp.example/{name}",
+        transport="http",
+        auth_type=MCPAuth(auth_type),
+        dcr_bridge=dcr_bridge,
+        available_on_public_internet=True,
+    )
+
+
+def _mcp_http_scope(path: str, headers: list[tuple[bytes, bytes]]) -> dict[str, object]:
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+    }
+
+
+def _auth_header_value(token: str) -> str:
+    return " ".join(("Bearer", token))
+
+
+@pytest.mark.asyncio
+async def test_passthrough_team_header_ignored_when_flag_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    server: Final = _passthrough_server("network")
+    upstream_auth: Final = _auth_header_value("upstream-token")
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+
+    auth, _, _, _, oauth_headers, _ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"authorization", upstream_auth.encode()), (b"x-litellm-team-id", b"network-team")],
+        )
+    )
+
+    assert auth.team_id is None
+    assert auth.mcp_passthrough_team_id is None
+    assert oauth_headers == {"Authorization": upstream_auth}
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    assert metadata["user_api_key_team_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "extra_headers", "servers"),
+    [
+        ("/mcp/network", (), (_passthrough_server("network"),)),
+        (
+            "/mcp",
+            ((b"x-mcp-servers", b"net-a,net-b"),),
+            (_passthrough_server("net-a"), _passthrough_server("net-b")),
+        ),
+        (
+            "/mcp/delegated",
+            (),
+            (_passthrough_server("delegated", auth_type="oauth_delegate", dcr_bridge=True),),
+        ),
+    ],
+)
+async def test_passthrough_team_header_plumbs_to_spend_metadata_when_flag_enabled(
+    path: str,
+    extra_headers: tuple[tuple[bytes, bytes], ...],
+    servers: tuple[MCPServer, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_passthrough_trust_team_header": True})
+    for server in servers:
+        monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+
+    is_all_passthrough: Final = all(s.is_true_passthrough for s in servers)
+    upstream_auth: Final = _auth_header_value("upstream-token")
+    auth_headers: Final[tuple[tuple[bytes, bytes], ...]] = (
+        ((b"authorization", upstream_auth.encode()),) if is_all_passthrough else ()
+    )
+    headers: Final[list[tuple[bytes, bytes]]] = [
+        (b"x-litellm-team-id", b"  network-team  "),
+        *extra_headers,
+        *auth_headers,
+    ]
+
+    auth, _, _, _, oauth_headers, _ = await MCPRequestHandler.process_mcp_request(_mcp_http_scope(path, headers))
+
+    assert auth.team_id is None
+    assert auth.mcp_passthrough_team_id == "network-team"
+    if is_all_passthrough:
+        assert oauth_headers == {"Authorization": upstream_auth}
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    assert metadata["user_api_key_team_id"] == "network-team"
+
+
+@pytest.mark.asyncio
+async def test_passthrough_team_header_does_not_override_authenticated_team_or_apply_to_non_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    passthrough: Final = _passthrough_server("network")
+    static_server: Final = _passthrough_server("static", auth_type="bearer_token")
+    gateway_auth: Final = _auth_header_value("fake-key").encode()
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_passthrough_trust_team_header": True})
+    monkeypatch.setitem(global_mcp_server_manager.registry, passthrough.server_id, passthrough)
+    monkeypatch.setitem(global_mcp_server_manager.registry, static_server.server_id, static_server)
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+        AsyncMock(return_value=UserAPIKeyAuth(api_key="fake-key", team_id="real-team")),
+    )
+
+    key_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"x-litellm-api-key", gateway_auth), (b"x-litellm-team-id", b"spoofed-team")],
+        )
+    )
+    assert key_auth.team_id == "real-team"
+    assert key_auth.mcp_passthrough_team_id is None
+
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+        AsyncMock(return_value=UserAPIKeyAuth(api_key="fake-key")),
+    )
+    non_pt_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/static",
+            [(b"x-litellm-api-key", gateway_auth), (b"x-litellm-team-id", b"spoofed-team")],
+        )
+    )
+    assert non_pt_auth.mcp_passthrough_team_id is None
+
+    blank_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope("/mcp/network", [(b"x-litellm-team-id", b"   ")])
+    )
+    assert blank_auth.mcp_passthrough_team_id is None
+
+    dup_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"x-litellm-team-id", b"team-a"), (b"x-litellm-team-id", b"team-b")],
+        )
+    )
+    assert dup_auth.mcp_passthrough_team_id == "team-b"
+
+    forged: Final = UserAPIKeyAuth.model_validate({"mcp_passthrough_team_id": "forged-team"})
+    assert forged.mcp_passthrough_team_id is None
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000"),
+        ("  att.network_team-01  ", "att.network_team-01"),
+        ("a" * 255, "a" * 255),
+        ("a" * 256, None),
+        ("team:window:2026-12-08", None),
+        ("team with space", None),
+        ("-leading-dash", None),
+        (".leading-dot", None),
+        ("team/slash", None),
+        ("team\nnewline", None),
+        ("team-\u00e9", None),
+        ("", None),
+        ("   ", None),
+    ],
+)
+def test_passthrough_team_header_allowlist_and_length_bounds(raw_value: str, expected: str | None) -> None:
+    assert MCPRequestHandler.parse_trusted_passthrough_team_id({"x-litellm-team-id": raw_value}) == expected

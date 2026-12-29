@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 import asyncio
 import importlib.util
 import json
@@ -459,6 +461,12 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     proxy_server = _fake_native_header_modules(monkeypatch)
     proxy_server.app = app
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
+    # The fake ``litellm`` above is not LiteLLM: the Chutes image provider registers on the real one only, and
+    # the token count module patches the real proxy only.
+    for name in ("kubetee_chutes_image", "kubetee_token_count"):
+        stub = ModuleType(name)
+        stub.install_on_import = lambda: None
+        monkeypatch.setitem(sys.modules, name, stub)
     factory_calls = []
     _configure_factory(monkeypatch, _valid_provider_bindings(), factory_calls)
 
@@ -472,33 +480,53 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
 def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
-    # The custom-code refusal, the metrics identity, the connection-setting refusal, the video fixes, the privacy
-    # invariants and the client error text install themselves on every start; record that sitecustomize asks,
+    # The custom-code refusal, the metrics identity, the MCP call check, the connection-setting refusal, the video fixes, the privacy
+    # invariants, the local token counts, the request size limit and the client error text install themselves on every start; record that sitecustomize asks,
     # without hooking this process (their own tests cover what they install).
     installs = []
     for name in (
         "kubetee_code_guard",
         "kubetee_metrics_auth",
+        "kubetee_mcp_decision_guard",
         "kubetee_client_tls",
         "kubetee_videos",
+        "kubetee_chutes_image",
         "kubetee_privacy",
+        "kubetee_token_count",
+        "kubetee_request_size",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ):
         stub = ModuleType(name)
         stub.install_on_import = lambda name=name: installs.append(name)
         monkeypatch.setitem(sys.modules, name, stub)
+    # The relays on a caller's own subscription and the public price list are the patches sitecustomize registers itself.
+    hooked = []
+    hooks = ModuleType("kubetee_import_hooks")
+    hooks.after_import = lambda module_name, callback: hooked.append(module_name)
+    monkeypatch.setitem(sys.modules, "kubetee_import_hooks", hooks)
     before = list(sys.meta_path)
 
     runpy.run_path(str(OVERLAY / "sitecustomize.py"))
 
     assert sys.meta_path == before
+    assert hooked == [
+        "litellm.proxy.pass_through_endpoints.antigravity_subscription",
+        "litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints",
+        "litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
+        "litellm.proxy._lazy_features",
+        "litellm.proxy.public_endpoints.public_endpoints",
+    ]
     assert installs == [
         "kubetee_code_guard",
         "kubetee_metrics_auth",
+        "kubetee_mcp_decision_guard",
         "kubetee_client_tls",
         "kubetee_videos",
+        "kubetee_chutes_image",
         "kubetee_privacy",
+        "kubetee_token_count",
+        "kubetee_request_size",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ]
@@ -585,6 +613,13 @@ def test_real_litellm_proxy_import_attaches_btauth_and_serves_the_customer_spec(
     helpers.assert_customer_spec(documents["openapi"], "https://llm.kubetee.ai")
     chat = documents["openapi"]["paths"]["/v1/chat/completions"]["post"]["requestBody"]["content"]["application/json"]
     assert {"reasoning_effort", "max_completion_tokens", "model", "messages"} <= set(chat["schema"]["properties"])
+    # The decision routes are documented from LiteLLM's own body and answer models.
+    systemone = documents["openapi"]["paths"]["/v1/systemone"]["post"]
+    systemone_body = systemone["requestBody"]["content"]["application/json"]["schema"]
+    assert {"state", "questions", "model"} <= set(systemone_body["required"])
+    assert systemone["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/DecisionsResponse")
+    decisions_body = documents["openapi"]["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]["application/json"]
+    assert {"input", "questions", "model"} <= set(decisions_body["schema"]["required"])
     assert documents["services"]["services"][0] == {
         "type": "openapi",
         "endpoint": "https://llm.kubetee.ai/gamma/openapi.json",

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """CI-enforced gates for proof-of-inference + the fresh-mint 429 gate.
 
 Two independent client opt-in headers, both on the SAME routed serving pod:
@@ -137,7 +139,7 @@ class _Resp:
 def _install_seams():
     """Patch the network + signing seams so the hooks run offline."""
 
-    async def fake_backend(data, litellm_call_info, nonce=None):
+    async def fake_backend(data, litellm_call_info, nonce=None, response=None):
         return {
             "X-KubeTEE-Backend-Evidence-Digest": _BACKEND_DIGEST,
             "X-KubeTEE-Backend-Endpoint": "https://pod.example/v1",

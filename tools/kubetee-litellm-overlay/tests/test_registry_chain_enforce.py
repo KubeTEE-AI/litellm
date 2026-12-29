@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Gateway matcher anti-rollback enforcement (Phase 6 §3.2) — wiring tests.
 
 The registry `chain` (transition-hash chain + monotonic floor) must be enforced

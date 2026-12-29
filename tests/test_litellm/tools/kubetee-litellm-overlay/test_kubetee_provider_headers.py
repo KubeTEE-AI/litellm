@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Who served a response: X-KubeTEE-Provider and the backend labels, through the real router.
 
 Each case sends a request through upstream's ``Router`` (the Rust router core), builds the

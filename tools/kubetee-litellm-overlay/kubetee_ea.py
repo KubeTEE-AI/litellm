@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """RFC 9261 exported-authenticator response contract for the KubeTEE gateway.
 
 The TLS exporter and authenticator are minted by the in-guest TLS stack. This

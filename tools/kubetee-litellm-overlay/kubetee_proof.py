@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """KubeTEE proof-of-inference (kubetee.proof.v1) + fresh-mint rate limiting.
 
 This module is PURE: it imports only `kubetee_binding` (sibling, pure), the
@@ -61,17 +63,23 @@ assembles the response and silicon cannot sign arbitrary post-hoc data).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import time
-from collections.abc import Mapping
+import weakref
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 import kubetee_binding
+
+_log: Final = logging.getLogger("kubetee.proof")
 
 PROOF_PURPOSE: Final = "kubetee.proof.v1"
 PROOF_VERSION: Final = "kubetee.proof.v1"
@@ -424,6 +432,98 @@ def jcs_json(obj: Any) -> str:
     raise TypeError(f"JCS: unsupported type {type(obj).__name__}")
 
 
+PIECE: Final = 65_536  # characters
+_PIECE_ITEMS: Final = 1_024
+HASHED_AT_ONCE: Final = 2**20  # characters
+# What is done of a digest on the event loop, before the rest goes to its thread: at most about a millisecond.
+BRIEF_TEXT: Final = 65_536  # characters
+BRIEF_WORK: Final = 1_000  # pieces, and what ``_Work`` counts
+
+
+class _Work:
+    """What a walk did besides writing its pieces, in units about as long as a piece takes."""
+
+    __slots__ = ("done",)
+
+    def __init__(self) -> None:
+        self.done = 0
+
+
+def jcs_pieces(value: Any, work: _Work | None = None) -> Iterator[str]:
+    """The text of ``jcs_json(json_tree(value))`` for a parsed JSON value, in pieces of bounded size.
+
+    For values as large as a request. The pieces keep any one call into C short: it holds the interpreter lock, and
+    with it the event loop, from another thread as well. Runs of integers and of strings are written by the C encoder.
+    The open levels are on a stack here, not on Python's: a piece costs the same at every depth. ``work`` counts what
+    is done before anything is written, ahead of doing it; an empty piece only gives the caller the chance to stop.
+    """
+    work = work or _Work()
+    levels = [_level(value, work)]
+    while levels:
+        for part in levels[-1]:
+            if type(part) is str:
+                yield part
+            else:
+                levels.append(_level(part, work))
+                break
+        else:
+            levels.pop()
+
+
+def _level(value: Any, work: _Work) -> Iterator[Any]:
+    """The pieces of one value; an object or array in it comes as it is, to be written in its place."""
+    kind: Final = type(value)
+    if kind is str and len(value) <= PIECE:
+        yield jcs_json(value)
+    elif kind is str:
+        yield '"'
+        for start in range(0, len(value), PIECE):
+            yield _plain(value[start:start + PIECE])
+        yield '"'
+    elif kind is dict:
+        work.done += len(value)
+        yield "{"
+        work.done += sum(len(str(name)) for name in value) // 64
+        yield ""
+        for index, (name, item) in enumerate(sorted(
+                ((str(name), item) for name, item in value.items()), key=lambda pair: pair[0].encode("utf-16-be"))):
+            yield f"{',' if index else ''}{jcs_json(name)}:"
+            yield from _item(item, work)
+        yield "}"
+    elif kind is list or kind is tuple:
+        yield "["
+        for start in range(0, len(value), _PIECE_ITEMS):
+            run = value[start:start + _PIECE_ITEMS]
+            work.done += len(run) // 8
+            kinds = set(map(type, run))
+            if start:
+                yield ","
+            if (kinds == {int} and -(2**53) < min(run) and max(run) < 2**53) or (
+                    kinds == {str} and sum(map(len, run)) <= PIECE):
+                yield _plain(run)
+                continue
+            for index, item in enumerate(run):
+                if index:
+                    yield ","
+                yield from _item(item, work)
+        yield "]"
+    elif value is None or kind in (bool, int, float):
+        yield jcs_json(value)
+    else:
+        work.done += BRIEF_WORK  # not JSON: how long this takes is not known
+        yield ""
+        yield jcs_json(json_tree(value))
+
+
+def _item(value: Any, work: _Work) -> Iterator[Any]:
+    return iter((value,)) if type(value) in (dict, list, tuple) else _level(value, work)
+
+
+def _plain(value: Any) -> str:
+    """A string, or a run of integers or strings, as canonical JSON without its quotes or brackets."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))[1:-1]
+
+
 def json_tree(obj: Any) -> Any:
     """The JSON value tree the proxy serializes for `obj`.
 
@@ -532,6 +632,126 @@ def decision_proof_inputs(data: Mapping[str, Any] | None, response: Any) -> Deci
         request_digest=req_digest,
         request_input=req_recipe,
     )
+
+
+# ---------------------------------------------------------------------------
+# Routes without a recipe of their own whose response carries a provider's
+# evidence (kubetee_provider_evidence): the statement binds the request, and
+# with it the envelope's digest. The answer is not covered; a receipt in the
+# envelope hashes the provider's bytes, not the client's.
+#
+# Only used there. Without such evidence these routes keep the proof error.
+# ---------------------------------------------------------------------------
+_EVIDENCE_REQUEST_FIELDS: Final = (
+    ("/completions", ("model", "prompt")),  # not /chat/completions, which has the chat recipe
+    ("/embeddings", ("input", "model")),
+    ("/responses", ("input", "model")),
+)
+
+
+def evidence_request_recipe(path: str) -> tuple[tuple[str, ...], str] | None:
+    """(request fields, recipe) for a request path; None for one without."""
+    for suffix, fields in _EVIDENCE_REQUEST_FIELDS:
+        if path.rstrip("/").endswith(suffix) and not path.rstrip("/").endswith(_CHAT_PATH_SUFFIXES):
+            return fields, f"sha256(utf8(jcs(pick(request,[{','.join(fields)}]))))"
+    return None
+
+
+def picked_request_digest(request: Mapping[str, Any], fields: tuple[str, ...]) -> str:
+    """The digest of those request fields the request has. Also the client's recomputation."""
+    return RequestDigest(request, fields).finish()
+
+
+class RequestDigest:
+    """The digest of ``picked_request_digest``, which can be begun in one thread and finished in another."""
+
+    def __init__(self, request: Mapping[str, Any], fields: tuple[str, ...]) -> None:
+        self._work: Final = _Work()
+        self._pieces: Final = jcs_pieces({name: request[name] for name in fields if name in request}, self._work)
+        self._hash: Final = hashlib.sha256()
+        self.batch: list[str] = []  # written, not hashed yet
+
+    def begin(self) -> str | None:
+        """A bounded part of the work: the digest of a small request, or None for one that has to be finished."""
+        size = 0
+        for piece in self._pieces:
+            self.batch.append(piece)
+            size += len(piece)
+            if size >= BRIEF_TEXT or len(self.batch) + self._work.done >= BRIEF_WORK:
+                return None
+        return self._end()
+
+    def finish(self) -> str:
+        """The rest, however long. The hash is fed in large batches: hashlib lets go of the interpreter lock in every
+        update, and each time the wait of another thread for its turn starts again. Fed piece by piece, a thread would
+        keep the event loop out throughout."""
+        size = 0
+        for piece in self._pieces:
+            self.batch.append(piece)
+            size += len(piece)
+            if size >= HASHED_AT_ONCE:
+                self._feed()
+                size = 0
+        return self._end()
+
+    def _feed(self) -> None:
+        self._hash.update("".join(self.batch).encode("utf-8"))
+        self.batch = []
+
+    def _end(self) -> str:
+        self._feed()
+        return f"sha256:{self._hash.hexdigest()}"
+
+
+# By the logging object the gateway makes for the request, for as long as it lives. A string: why there is no digest.
+_evidence_requests: Final[weakref.WeakKeyDictionary[Any, DecisionProof | str]] = weakref.WeakKeyDictionary()
+# Not the event loop's own pool, which also looks up the names of the providers. One thread: the work is Python's,
+# so a second one would only take turns with it, and with the event loop.
+_hasher: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kubetee-request-digest")
+
+
+async def keep_evidence_request(data: Mapping[str, Any]) -> None:
+    """Keep the digest of the request as it came in, before a provider is chosen. Never raises.
+
+    LiteLLM edits the items of ``input`` in place for the provider it tries (encrypted reasoning, item ids): read
+    after the answer, the request would no longer be the one the client sent. The caller waits for the digest, so
+    nothing changes the request meanwhile. A small request is hashed here; one that can have megabytes is finished in
+    a thread, one after the other. A client that leaves before its turn takes no turn.
+    """
+    request = data.get("litellm_logging_obj")
+    if request is None:
+        return
+    found: DecisionProof | str
+    try:
+        path = _request_path(data)
+        recipe = None if path is None else evidence_request_recipe(path)
+        if path is None or recipe is None or any(name not in data for name in recipe[0]):
+            return
+        work: Final = RequestDigest(data, recipe[0])
+        digest: Final = work.begin() or await asyncio.get_running_loop().run_in_executor(_hasher, work.finish)
+        found = DecisionProof(route=path, response_mode=MODE_REQUEST_BOUND, response_input=recipe[1],
+                              response_digest=digest, request_digest=digest, request_input=recipe[1])
+    except Exception as error:  # noqa: BLE001 -- the request goes on; its evidence is left out
+        found = "the request could not be hashed"
+        _log.warning("proof: %s: %s", found, type(error).__name__)
+    _evidence_requests[request] = found
+
+
+def _kept(data: Mapping[str, Any] | None) -> DecisionProof | str | None:
+    request = None if data is None else data.get("litellm_logging_obj")
+    return None if request is None else _evidence_requests.get(request)
+
+
+def evidence_proof_inputs(data: Mapping[str, Any] | None) -> DecisionProof | None:
+    """The proof inputs ``keep_evidence_request`` kept; None where it kept none. Never made from the request now."""
+    kept = _kept(data)
+    return kept if isinstance(kept, DecisionProof) else None
+
+
+def evidence_request_error(data: Mapping[str, Any] | None) -> str | None:
+    """Why the digest of this request could not be made; None where that did not happen."""
+    kept = _kept(data)
+    return kept if isinstance(kept, str) else None
 
 
 # ---------------------------------------------------------------------------

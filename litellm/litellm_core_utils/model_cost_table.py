@@ -5,7 +5,8 @@ from __future__ import annotations
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -14,7 +15,7 @@ from typing import Final, Generic, ParamSpec, TypeVar
 
 from pydantic import TypeAdapter
 
-from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -24,23 +25,14 @@ Info = TypeVar("Info")
 class AliasedCostEntry(dict[str, object]):
     """A ``litellm.model_cost`` row, the one object every alias name of a model is served under."""
 
-    __slots__ = ("based_on", "lineage", "names", "registered_fields")
+    __slots__ = ("names", "registered_fields")
 
     def __init__(
-        self,
-        entry: Mapping[str, object],
-        names: tuple[str, ...],
-        registered_fields: frozenset[str] = frozenset(),
-        lineage: object | None = None,
-        based_on: object | None = None,
+        self, entry: Mapping[str, object], names: tuple[str, ...], registered_fields: frozenset[str] = frozenset()
     ) -> None:
         super().__init__(entry)
         self.names: tuple[str, ...] = names
         self.registered_fields: frozenset[str] = registered_fields
-        # A scheduled price switch keeps the lineage of the row it replaces, a registration starts a new one and
-        # names the lineage it read in ``based_on``, so a write can tell a switched row from a newer registration
-        self.lineage: object = object() if lineage is None else lineage
-        self.based_on: object | None = based_on
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,23 +43,26 @@ class ModelCostVersion:
 
 
 class _Writes:
-    __slots__ = ("count",)
+    __slots__ = ("_lock", "count")
 
     def __init__(self) -> None:
+        self._lock: Final = threading.Lock()
         self.count: int = 0
 
     def record(self) -> None:
-        self.count += 1
+        with self._lock:
+            self.count += 1
 
 
 _WRITES: Final = _Writes()
 
 
-def model_cost_version() -> ModelCostVersion:
+def model_cost_version(*, apply_due_prices: bool = True) -> ModelCostVersion:
     import litellm
 
     table: Final = litellm.model_cost
-    _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
+    if apply_due_prices:
+        _apply_scheduled_pricing(table)  # pyright: ignore[reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
     return ModelCostVersion(table=id(table), size=len(table), writes=_WRITES.count)
 
 
@@ -75,6 +70,8 @@ SCHEDULED_PRICING: Final = "scheduled_pricing"
 _SCHEDULE_CHECK_SECONDS: Final = 3600
 _NOT_A_PRICE: Final = frozenset({"effective_at", "source"})
 _SCHEDULE: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_RATE_BLOCK: Final = TypeAdapter(Mapping[object, object])
+_TIER_ROWS: Final = TypeAdapter(list[object])
 
 
 class _ScheduleCheck:
@@ -89,11 +86,11 @@ class _ScheduleCheck:
 
 
 _SCHEDULE_CHECK: Final = _ScheduleCheck()
-_ROW_WRITES: Final = threading.Lock()
 
 
 def when_scheduled_prices_move(drop_cached_prices: Callable[[], None]) -> None:
-    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive."""
+    """Calls the bound method ``drop_cached_prices`` each time a scheduled price moves, while its owner is alive. It
+    runs inside that move's lock, so it reads the version with ``model_cost_version(apply_due_prices=False)``."""
     with _SCHEDULE_CHECK.lock:
         _SCHEDULE_CHECK.listeners = (*_SCHEDULE_CHECK.listeners, weakref.WeakMethod(drop_cached_prices))
 
@@ -142,23 +139,34 @@ def _due_prices(row: Mapping[str, object], now: datetime) -> Mapping[str, object
     from litellm.utils import without_overridden_price_variants
 
     overrides: Final = {name: row.get(name) for name in protected}
-    updates: Final = without_overridden_price_variants(scheduled_prices, overrides)
-    return {name: value for name, value in updates.items() if _differs(row, name, value)}
+    updates: Final = without_overridden_price_variants(scheduled_prices, overrides, preserve_scheduled_precedence=True)
+    # A masked variant may already be live if the flat rate was registered after the switch.
+    return {name: value for name in scheduled_prices if _differs(row, name, value := updates.get(name))}
 
 
 def _differs(row: Mapping[str, object], name: str, value: object) -> bool:
-    return name in row if value is None else row.get(name) != value
+    if value is None:
+        return name in row
+    current: Final = row.get(name)
+    if current != value:
+        return True
+    if name == "off_peak_pricing":
+        return _rate_block_changes_billability(current, value)
+    if name == "tiered_pricing" and isinstance(current, list) and isinstance(value, list):
+        return any(
+            _rate_block_changes_billability(old, new)
+            for old, new in zip(_TIER_ROWS.validate_python(current), _TIER_ROWS.validate_python(value))
+        )
+    return False
 
 
-def _with_prices(row: Mapping[str, object], prices: Mapping[str, object]) -> Mapping[str, object]:
-    fields: Final = {
-        name: value for name, value in {**row, **prices}.items() if name not in prices or prices[name] is not None
-    }
-    return (
-        AliasedCostEntry(fields, row.names, row.registered_fields, row.lineage, row.based_on)
-        if isinstance(row, AliasedCostEntry)
-        else fields
-    )
+def _rate_block_changes_billability(current: object, value: object) -> bool:
+    if not isinstance(current, Mapping) or not isinstance(value, Mapping):
+        return False
+    # Python equates False and True with 0 and 1, but billing rejects boolean rates.
+    old_rates: Final = _RATE_BLOCK.validate_python(current)
+    new_rates: Final = _RATE_BLOCK.validate_python(value)
+    return any(isinstance(rate, bool) != isinstance(new_rates.get(key), bool) for key, rate in old_rates.items())
 
 
 def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
@@ -179,16 +187,10 @@ def _apply_scheduled_pricing(table: Mapping[str, object]) -> None:
             if isinstance(row, dict) and SCHEDULED_PRICING in row
         }
         moved: Final = tuple((row, prices) for row in scheduled.values() if (prices := _due_prices(row, now)))  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # a row is untyped JSON
-        switched: Final = {id(row): _with_prices(row, prices) for row, prices in moved}  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # a row is untyped JSON
-        if switched and isinstance(table, dict):
-            with _ROW_WRITES:
-                table.update(  # pyright: ignore[reportUnknownMemberType]  # litellm.model_cost is an untyped dict
-                    {
-                        key: switched[id(row)]
-                        for key, row in tuple(table.items())  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]  # litellm.model_cost is an untyped dict
-                        if scheduled.get(id(row)) is row and id(row) in switched  # pyright: ignore[reportUnknownArgumentType]  # a row is untyped JSON
-                    }
-                )
+        for row, prices in moved:  # pyright: ignore[reportUnknownVariableType]  # a row is untyped JSON
+            row.update({name: value for name, value in prices.items() if value is not None})  # pyright: ignore[reportUnknownMemberType]  # a row is untyped JSON
+            for name in (name for name, value in prices.items() if value is None):
+                del row[name]
         alive: Final = tuple(
             (listener, drop) for listener in _SCHEDULE_CHECK.listeners if (drop := listener()) is not None
         )
@@ -224,27 +226,9 @@ def publish(table: dict[str, object]) -> None:
     _WRITES.record()
 
 
-def _sharing(rows: Mapping[str, object], key: str, row: object) -> tuple[str, ...]:
-    """Every alias of ``row`` that shares the row object ``key`` serves, when a scheduled price switch swapped that
-    object in after the registration read the row it replaced."""
-    replaced: Final = rows.get(key)
-    if (
-        not isinstance(row, AliasedCostEntry)
-        or not isinstance(replaced, AliasedCostEntry)
-        or replaced.lineage is not row.based_on
-    ):
-        return ()
-    return tuple(name for name in row.names if rows.get(name) is replaced)
-
-
-def _under_every_shared_name(rows: Mapping[str, object], written: Mapping[str, object]) -> Mapping[str, object]:
-    return dict(chain.from_iterable(((name, row) for name in _sharing(rows, key, row)) for key, row in written.items()))
-
-
 def write(rows: dict[str, object], written: Mapping[str, object]) -> None:
     """Writes one registration's rows into ``rows``, the published table."""
-    with _ROW_WRITES:
-        rows.update({**_under_every_shared_name(rows, written), **written})
+    rows.update(written)
     _WRITES.record()
 
 
@@ -256,27 +240,76 @@ def changed_in_place() -> None:
     _WRITES.record()
 
 
+@dataclass(frozen=True, slots=True)
+class FailedLookup(Generic[R]):
+    """The default a failed lookup answered with, which ``VersionCached`` keeps for
+    ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the failure, so the lookup is sent again at most that often."""
+
+    value: R
+
+
+@dataclass(frozen=True, slots=True)
+class _Failure(Generic[R]):
+    value: R
+    failed_at: float
+
+
 class VersionCached(Generic[P, R]):
-    """Decorates ``function`` with an ``lru_cache`` keyed on the ``litellm.model_cost`` version each call read, and
-    exposes that cache's ``cache_clear`` and ``cache_info``."""
+    """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
+    read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
+    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
 
-    __slots__ = ("_at", "cache_clear", "cache_info")
+    __slots__ = ("_call", "cache_clear", "cache_info")
 
-    def __init__(self, function: Callable[P, R]) -> None:
+    def __init__(self, function: Callable[P, R | FailedLookup[R]], maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE) -> None:
+        clears: Final = _Writes()
+
+        class Failed(Exception):
+            def __init__(self, value: R) -> None:
+                super().__init__()
+                self.value: Final = value
+
         def at(
+            _generation: int,
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
         ) -> R:
-            return function(*args, **kwargs)
+            result: Final = function(*args, **kwargs)
+            if isinstance(result, FailedLookup):
+                raise Failed(result.value)
+            return result
 
-        cached: Final = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(at)
-        self._at: Final = cached
-        self.cache_clear: Final = cached.cache_clear
-        self.cache_info: Final = cached.cache_info
+        lasting: Final = lru_cache(maxsize=maxsize)(at)
+        failures: Final = OrderedDict[Hashable, _Failure[R]]()
+
+        def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
+            version: Final = model_cost_version()
+            generation: Final = clears.count
+            key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
+            recent: Final = failures.get(key)
+            if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
+                return recent.value
+            try:
+                return lasting(generation, version, *args, **kwargs)
+            except Failed as failed:
+                failures.pop(key, None)
+                failures[key] = _Failure(failed.value, time.monotonic())
+                if len(failures) > DEFAULT_MAX_LRU_CACHE_SIZE:
+                    failures.popitem(last=False)
+                return failed.value
+
+        def cache_clear() -> None:
+            clears.record()
+            lasting.cache_clear()
+            failures.clear()
+
+        self._call: Final = call
+        self.cache_clear: Final = cache_clear
+        self.cache_info: Final = lasting.cache_info
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
-        return self._at(model_cost_version(), *args, **kwargs)
+        return self._call(*args, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """The gateway generates the id of every call; what a client sends as one is ignored.
 
 LiteLLM takes ``litellm_call_id`` from the ``x-litellm-call-id`` request header, and on some
@@ -777,13 +779,14 @@ def test_the_billing_modules_do_not_key_on_the_call_id():
         assert FIELD not in source and HEADER not in source, name
 
 
-def test_attestation_reads_the_call_id_only_for_the_refusal_mark():
-    """The fresh-mint refusal mark is keyed by the gateway-generated call id; nothing else there reads it."""
+def test_attestation_reads_the_call_id_only_for_the_refusal_mark_and_the_provider_evidence():
+    """The fresh-mint refusal mark and the evidence of an outside provider's TEE are kept by the gateway-generated
+    call id; nothing else there reads it."""
     lines = (OVERLAY / "kubetee_attestation.py").read_text(encoding="utf-8").splitlines()
     code = [n for n, line in enumerate(lines) if (FIELD in line or HEADER in line) and not line.lstrip().startswith("#")]
-    assert len(code) == 1
-    start = max(n for n in range(code[0]) if lines[n].startswith("def "))
-    assert lines[start].startswith("def _refusal_key(")
+    starts = [lines[max(n for n in range(at) if lines[n].startswith(("def ", "async def ")))] for at in code]
+    assert [start.split("(")[0] for start in starts] == [
+        "def _refusal_key", "def _follow_stream", "async def _backend_identity_headers"]
     # And only the mark's own two functions use that helper.
     callers = [n for n, line in enumerate(lines) if "_refusal_key" in line and not line.lstrip().startswith("#")]
     assert len(callers) == 3

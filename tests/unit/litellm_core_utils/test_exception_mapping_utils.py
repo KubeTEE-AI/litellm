@@ -1,7 +1,7 @@
 import functools
 import json
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import Any, Final, Literal, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -3764,13 +3764,28 @@ def test_openai_error_matched_by_its_message_keeps_the_upstream_body(
     assert error_response.request.content == b""
 
 
+def _wrapped_error_body(error_object: Mapping[str, object]) -> Mapping[str, object]:
+    return {"error": error_object}
+
+
+def _flat_error_body(error_object: Mapping[str, object]) -> Mapping[str, object]:
+    return {"object": "error", **error_object}
+
+
+def _flat_marker_around_wrapped_error_body(error_object: Mapping[str, object]) -> Mapping[str, object]:
+    return {"object": "error", "message": "outer summary", "param": "outer", "error": error_object}
+
+
+@pytest.mark.parametrize(
+    "relayed_body", (_wrapped_error_body, _flat_error_body, _flat_marker_around_wrapped_error_body)
+)
 def test_openai_compatible_error_relayed_as_json_text_keeps_its_param_and_plain_message(
+    relayed_body: Callable[[Mapping[str, object]], Mapping[str, object]],
     quiet_exception_mapping: None,
 ) -> None:
     upstream_message: Final = "max_tokens must be at least 1, got -5. (parameter=max_tokens, value=-5)"
-    relayed_text: Final = json.dumps(
-        {"error": {"message": upstream_message, "type": "BadRequestError", "param": "max_tokens", "code": 400}}
-    )
+    error_object: Final = {"message": upstream_message, "type": "BadRequestError", "param": "max_tokens", "code": 400}
+    relayed_text: Final = json.dumps(relayed_body(error_object))
 
     with pytest.raises(litellm.BadRequestError) as raised:
         exception_type(
@@ -3783,7 +3798,16 @@ def test_openai_compatible_error_relayed_as_json_text_keeps_its_param_and_plain_
     assert raised.value.message == f"litellm.BadRequestError: Hosted_vllmException - {upstream_message}"
 
 
-@pytest.mark.parametrize("message", ("plain text failure", '{"error": "plain text failure"}', "[1, 2]"))
+@pytest.mark.parametrize(
+    "message",
+    (
+        "plain text failure",
+        '{"error": "plain text failure"}',
+        "[1, 2]",
+        '{"message": "plain text failure", "param": "max_tokens"}',
+        '{"object": "error", "message": {"detail": "plain text failure"}, "param": "max_tokens"}',
+    ),
+)
 def test_openai_compatible_error_without_a_relayed_error_object_keeps_its_message(
     message: str, quiet_exception_mapping: None
 ) -> None:
@@ -4426,3 +4450,88 @@ def test_a_deeply_nested_provider_error_keeps_its_status() -> None:
             original_exception=BaseLLMException(status_code=400, message=nested),
             custom_llm_provider="hosted_vllm",
         )
+
+
+def _botocore_credential_errors() -> tuple[Exception, ...]:
+    from botocore.exceptions import (
+        LoginRefreshRequired,
+        NoCredentialsError,
+        PartialCredentialsError,
+        ProfileNotFound,
+        SSOTokenLoadError,
+        TokenRetrievalError,
+        UnauthorizedSSOTokenError,
+    )
+
+    return (
+        TokenRetrievalError(provider="sso", error_msg="Token has expired and refresh failed"),
+        UnauthorizedSSOTokenError(),
+        SSOTokenLoadError(error_msg="Token for example.awsapps.com does not exist"),
+        LoginRefreshRequired(),
+        NoCredentialsError(),
+        PartialCredentialsError(provider="env", cred_var="AWS_SECRET_ACCESS_KEY"),
+        ProfileNotFound(profile="missing-profile"),
+    )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "bedrock_mantle"])
+@pytest.mark.parametrize("credential_error", _botocore_credential_errors(), ids=lambda error: type(error).__name__)
+def test_bedrock_unusable_aws_credentials_answer_401_without_a_bug_report(
+    credential_error: Exception, custom_llm_provider: str
+) -> None:
+    with pytest.raises(litellm.AuthenticationError) as excinfo:
+        exception_type(
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            original_exception=credential_error,
+            custom_llm_provider=custom_llm_provider,
+        )
+
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.response.status_code == 401
+    assert str(credential_error) in excinfo.value.message
+    assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["bedrock", "bedrock_mantle"])
+def test_bedrock_aws_login_without_permission_answers_403(custom_llm_provider: str) -> None:
+    from botocore.exceptions import LoginInsufficientPermissions
+
+    with pytest.raises(litellm.PermissionDeniedError) as excinfo:
+        exception_type(
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            original_exception=LoginInsufficientPermissions(),
+            custom_llm_provider=custom_llm_provider,
+        )
+
+    assert excinfo.value.status_code == 403
+    assert excinfo.value.response.status_code == 403
+
+
+def test_bedrock_credential_source_outage_stays_a_retryable_connection_error() -> None:
+    from botocore.exceptions import CredentialRetrievalError
+
+    with pytest.raises(litellm.APIConnectionError) as excinfo:
+        exception_type(
+            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            original_exception=CredentialRetrievalError(provider="container-role", error_msg="connection refused"),
+            custom_llm_provider="bedrock",
+        )
+
+    assert excinfo.value.status_code == 500
+
+
+def test_bedrock_mantle_without_usable_aws_credentials_answers_401() -> None:
+    from botocore.exceptions import ProfileNotFound
+
+    from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
+
+    signing_failure: Final = BedrockMantleAuthError()
+    signing_failure.__cause__ = ProfileNotFound(profile="missing-profile")
+
+    with pytest.raises(litellm.AuthenticationError) as excinfo:
+        exception_type(
+            model="openai.gpt-6-sol", original_exception=signing_failure, custom_llm_provider="bedrock_mantle"
+        )
+
+    assert excinfo.value.status_code == 401
+    assert "github.com/BerriAI/litellm/issues/new" not in excinfo.value.message

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Final
 
 import litellm
+from litellm._internal_context import reporting_nested_tool_call_failure
 from litellm._uuid import uuid
 from litellm.constants import BACKGROUND_INTERACTION_COST_POLLING_ENABLED
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
@@ -23,7 +24,6 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _is_unbilled_in_progress_interaction,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _is_unbilled_interaction_response,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _tracked_app_id,  # pyright: ignore[reportPrivateUsage]  # the cost callback's app attribution
-    billable_failure_guardrails,
     failure_spend_rows,
     failure_spend_start_time,
     tracks_failure_spend,
@@ -225,13 +225,8 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
     if not isinstance(auth, UserAPIKeyAuth) or not isinstance(exception, Exception):
         return None
     completed_cost: Final = _mapping(request.get("standard_logging_object")).get("cost_finalized") is True
-    billable_entries: Final = billable_failure_guardrails(request)
-    track: Final = tracks_failure_spend(request, exception, auth, completed_cost, billable_entries=billable_entries)
-    rows: Final = (
-        failure_spend_rows(request, exception, auth, args.traceback_str, billable_entries=billable_entries)
-        if track
-        else ()
-    )
+    track: Final = tracks_failure_spend(request, exception, auth, completed_cost)
+    rows: Final = failure_spend_rows(request, exception, auth, args.traceback_str) if track else ()
     start_time: Final = failure_spend_start_time(request)
     end_time: Final = datetime.now(timezone.utc) if completed_cost else _local_now()
     committed: Final = list(_committed_spend_scope(auth).tracked())
@@ -249,6 +244,7 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
         },
         "enrich": not isinstance(exception, DBLookupDeadlineExceeded),
         "track": track,
+        "nested_tool_call": reporting_nested_tool_call_failure(),
         "window_resets": _window_resets(auth.budget_reservation),
         "rows": [
             _row(

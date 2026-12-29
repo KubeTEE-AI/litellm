@@ -49,7 +49,7 @@ impl JwtKeyMappingRepository {
 
     /// The hashed key an active mapping gives the claim in exactly the scope of `jwt_issuer`, where `None` is
     /// the issuer-agnostic scope. It never falls back from an issuer's scope to the agnostic one.
-    pub async fn mapped_token(
+    pub async fn find_mapped_token(
         &self,
         jwt_claim_name: &str,
         jwt_claim_value: &str,
@@ -68,7 +68,7 @@ impl JwtKeyMappingRepository {
     }
 
     /// Every claim, active or not, mapped to any of `tokens`, so their cached answers can be evicted.
-    pub async fn mapped_claims(
+    pub async fn find_mapped_claims(
         &self,
         tokens: &[String],
     ) -> Result<Vec<MappedClaim>, litellm_db::Error> {

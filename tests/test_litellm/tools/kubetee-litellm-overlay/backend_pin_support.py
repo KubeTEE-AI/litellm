@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Shared pieces of the backend pin tests: committed evidence, a test CA, and local TLS backends.
 
 Not a test file. The evidence fixtures are what a client of the staging gateway received on 2026-12-17; the

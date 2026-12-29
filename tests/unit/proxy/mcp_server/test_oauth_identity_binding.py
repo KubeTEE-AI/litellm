@@ -700,12 +700,12 @@ async def test_discovered_jwks_on_the_issuer_origin_is_fetched_like_the_issuer(
     binding: Final = MCPOAuthIdentityBinding(mode="enforce", issuer="https://idp.internal", audiences=[AUDIENCE])
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         with patch(  # test-quality-ok: no HTTP dependency injection seam exists for JWKS fetching
-            "litellm.proxy._experimental.mcp_server.oauth_identity_binding.get_async_httpx_client",
+            "litellm.proxy.mcp_server.oauth_identity_binding.get_async_httpx_client",
             return_value=client,
         ):
             if fetched:
                 assert await _fetch_issuer_jwks(binding) == [_PUBLIC_JWK]
             else:
-                with pytest.raises(SSRFError, match="keys.internal") as refused:
+                with pytest.raises(SSRFError, match=r"keys\.internal") as refused:
                     await _fetch_issuer_jwks(binding)
                 assert "10.0.0.8" not in str(refused.value)

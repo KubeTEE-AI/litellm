@@ -9,6 +9,8 @@ from functools import cache
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
+from typing_extensions import ReadOnly, TypedDict
+
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
@@ -131,6 +133,10 @@ class _DataLakeServiceClient(Protocol):
     def get_file_system_client(self, *, file_system: str) -> _DataLakeFileSystemClient: ...
 
 
+class _AzureStorageLoggingKwargs(TypedDict, total=False):
+    standard_logging_object: ReadOnly[StandardLoggingPayload | None]
+
+
 @dataclass(frozen=True, slots=True)
 class AzureStorageLogQueueItem:
     payload: StandardLoggingPayload
@@ -221,7 +227,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     def azure_storage_blob_endpoint(self) -> str:
         return f"https://{self.azure_storage_account_name}.blob.{self.azure_storage_endpoint_suffix}"
 
-    async def async_log_success_event(self, kwargs, response_obj: object, start_time: datetime, end_time: datetime):
+    async def async_log_success_event(
+        self, kwargs: _AzureStorageLoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
+    ):
         """
         Async Log success events to Azure Blob Storage
 
@@ -244,7 +252,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         except Exception as e:
             verbose_logger.exception("AzureBlobStorageLogger Layer Error - %s", e)
 
-    async def async_log_failure_event(self, kwargs, response_obj: object, start_time: datetime, end_time: datetime):
+    async def async_log_failure_event(
+        self, kwargs: _AzureStorageLoggingKwargs, response_obj: object, start_time: datetime, end_time: datetime
+    ):
         """
         Async Log failure events to Azure Blob Storage
 

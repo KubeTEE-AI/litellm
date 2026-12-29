@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Evidence check of the key a Chutes instance publishes, before the gateway encrypts a request to it.
 
 Used by ``kubetee_chutes_e2ee`` (``KUBETEE_CHUTES_E2EE``): in the ``record`` state the result is counted and
@@ -30,12 +32,29 @@ publishes for the instance's chute version. What it does not state: what that co
 images are not reproducible and a chute's code is delivered at start). A platform-only admission states the
 first sentence only, not which chute or model the guest serves.
 
-What is checked, per instance, on the answer of
-``GET https://api.chutes.ai/instances/{instance_id}/evidence?nonce=<64 hex>`` (with the row's key, as discovery
-is; a fresh nonce of the gateway's own):
+Where the evidence comes from: the chute's own route,
+``GET https://api.chutes.ai/chutes/{chute_id}/evidence?nonce=<64 hex>&include_amd=false``. It is public for a
+public chute, so **no key is sent**: the answer is not trusted for where it came from, only for what the checks
+below prove about it. One call makes every instance of the chute produce a quote over the same nonce, a fresh
+one of the gateway's own for each call. The per-instance route is not used: in Chutes' published source it
+passes only an account key with the admin flag.
 
-1. The row is Intel TDX evidence (``tee_type`` ``tdx``). AMD rows are only returned with ``include_amd=true``,
-   which is not passed; an AMD instance is refused.
+Which row belongs to an instance is decided by the binding in the quote, not by the row's ``instance_id`` or
+its place in the list: the row whose REPORTDATA is the one check 8 computes from the gateway's nonce and the
+exact ``e2e_pubkey`` discovery returned. That first look reads the quote without verifying it and only picks
+the row; every check then runs on it. Where several rows claim the key, each is checked until one passes, those
+that carry the instance's id first, with at most ``MAX_QUOTES_PER_KEY`` quote verifications. The id only sets
+the order: a junk row beside the genuine one refuses nothing, unless as many junk rows as that limit carry the
+id too. A row that merely carries the instance's id is checked too when no row binds the key, so that the
+refusal says why (its key binding cannot pass). An instance the answer lists as failed
+(``evidence_instance_failed``) or excluded (``evidence_instance_excluded``), or leaves out
+(``evidence_missing``), is not admitted.
+
+What is checked, per instance:
+
+1. The row is Intel TDX evidence (``tee_type`` ``tdx``). AMD instances are left out of the answer
+   (``include_amd=false``, stated because Chutes has announced that the default will change); an AMD row is
+   refused.
 2. The row's ``signature`` is RSA PKCS#1 v1.5 with SHA-256 over the exact bytes of ``attested_body``, under the
    key of the row's ``certificate`` (RSA of 2048 bits or more, inside its validity window).
 3. The signed body carries the gateway's nonce and the row's quote.
@@ -71,12 +90,28 @@ Supplemental, recorded and never part of the decision: the GPU evidence (count w
 ``n``). The GPU's and the NVSwitch's own signatures, certificate chains and reference measurements are not
 verified here.
 
-An instance's evidence is requested once. Its key is created inside the guest at start and does not change,
-so an admission of (instance, key) is kept (the least recently used leave beyond ``MAX_INSTANCES``) and its
-evidence is not requested again: each evidence request makes the guest produce a fresh quote. An instance that
-comes back with another key is checked as new. A failed check is repeated on a later use, with a growing
-delay. Evidence requests are bounded per process (``EVIDENCE_PER_MINUTE``, ``EVIDENCE_CONCURRENCY``) and stop
-for the stated delay when Chutes rate-limits them.
+Evidence is asked for as rarely as the checks allow, because each call makes every guest of the chute produce a
+quote. An instance's key is created inside the guest at start and does not change, so an admission of
+(instance, key) is kept (the least recently used leave beyond ``MAX_INSTANCES``) and asks for nothing more. An
+instance that comes back with another key is checked as new. Per process and chute there is one call in flight
+at a time, shared by every instance and request that waits for it. The next call for that chute starts at least
+``EVIDENCE_FLOOR`` seconds after the last one started, also where that one failed or never connected: a call
+that got no answer may still have made the guests produce quotes. Only a 429 says that no guest was asked: then
+the next call waits for the delay Chutes states, held between ``MIN_PAUSE`` and ``MAX_PAUSE``.
+
+An answer is held up to ``ANSWER_KEPT`` seconds, and at most ``MAX_ANSWERS`` are held; what is past either
+limit is let go on the next use of any chute. An instance discovery names later is checked from the answer held
+where a row binds its key (where none does, the answer is older than the key's first sighting and says nothing
+about it: the check waits for the next one). A failed check is repeated on a later use with a growing delay
+(``RETRY_FIRST`` to ``RETRY_MAX``; ``RETRY_SETTLED`` for a VM image below the minimum, which the same key cannot
+change) and needs a newer answer, unless what failed was not the evidence but something it is judged with
+(``NOT_THE_EVIDENCE``: the quote's collateral, a published list): then the answer held is used again. All calls
+of a process are bounded too (``EVIDENCE_PER_MINUTE``, ``EVIDENCE_CONCURRENCY``). So, per process and chute: no
+calls while every listed instance is admitted; about one per hour while the only refused ones run an image
+below the minimum; about one per ``RETRY_MAX`` for other lasting refusals. Chutes itself answers an address
+without a key once per chute and minute. Processes behind one address share that: after a start they get their
+first answer one after the other, and a call that is turned away (``evidence_rate_limited``) is not held
+against the instance.
 
 A use that waits for evidence checks (``enforce``) also waits for a list that is due, up to ``LIST_WAIT``; a
 use that does not (``record``) starts the fetch and is answered from what is held, so the request that finds
@@ -101,6 +136,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.cookiejar
 import json
 import logging
 import os
@@ -110,7 +146,7 @@ import ssl
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
 import httpx
@@ -122,9 +158,14 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 API_HOST: Final = "api.chutes.ai"
 API_ORIGIN: Final = f"https://{API_HOST}"
 EVIDENCE_WAIT: Final = 45.0  # the longest a request waits for an evidence check (enforce)
-FETCH_TIMEOUT: Final = httpx.Timeout(40.0, connect=10.0)  # the guest takes up to 30 s to gather its evidence
+FETCH_TIMEOUT: Final = httpx.Timeout(40.0, connect=10.0)
+EVIDENCE_TIMEOUT: Final = httpx.Timeout(130.0, connect=10.0)  # Chutes gathers every instance's evidence for up to 120 s
+EVIDENCE_DEADLINE: Final = 150.0  # one call, from its start to its last byte
 REFERENCE_TIMEOUT: Final = httpx.Timeout(20.0, connect=10.0)
-MAX_EVIDENCE_BYTES: Final = 8 * 1024 * 1024  # one instance's evidence; an eight-GPU row is about 350 KiB
+# One chute's evidence, and its rows: the limits of Chutes' own verifier. An eight-GPU row is up to about 350 KiB.
+MAX_EVIDENCE_BYTES: Final = 32 * 1024 * 1024
+MAX_EVIDENCE_ROWS: Final = 128
+OFF_LOOP_FROM: Final = 256 * 1024  # an answer or a row's signed body of this size or more is read in a worker thread
 MAX_CERTIFICATE_BYTES: Final = 16 * 1024
 MAX_BODY_BYTES: Final = 4 * 1024 * 1024
 MAX_QUOTE_BYTES: Final = 64 * 1024
@@ -135,9 +176,17 @@ MAX_CHUTES: Final = 256  # chute states kept by discovery; rows fix the models, 
 MAX_INSTANCES: Final = 4096  # (instance, key) states kept
 RETRY_FIRST: Final = 60.0  # a failed check of an instance is not repeated sooner; doubles per failure
 RETRY_MAX: Final = 900.0
-EVIDENCE_PER_MINUTE: Final = 10  # evidence requests this process starts in any 60 seconds
-EVIDENCE_CONCURRENCY: Final = 4
-RATE_LIMIT_PAUSE: Final = 60.0  # after a rate-limited evidence request that names no delay
+RETRY_SETTLED: Final = 3600.0  # after a refusal the same guest and key cannot get out of (SETTLED)
+# Between two evidence calls for one chute, unless the first got a 429 (then the delay it states, MIN_PAUSE to
+# MAX_PAUSE). Chutes' own limit is one per 60 s.
+EVIDENCE_FLOOR: Final = 120.0
+MAX_QUOTES_PER_KEY: Final = 4  # quote verifications one check of an instance key may cost; one row is the rule
+ANSWER_KEPT: Final = 900.0  # an evidence answer is held this long for instances discovery names later
+MAX_ANSWERS: Final = 8  # evidence answers held, one per chute
+EVIDENCE_PER_MINUTE: Final = 10  # evidence calls this process starts in any 60 seconds, all chutes together
+EVIDENCE_CONCURRENCY: Final = 4  # evidence calls in flight, one per chute
+RATE_LIMIT_PAUSE: Final = 60.0  # after a rate-limited evidence call that names no delay
+MIN_PAUSE: Final = 10.0  # the delay a 429 states is held between these two
 MAX_PAUSE: Final = 300.0
 
 MEASUREMENTS_URL: Final = f"{API_ORIGIN}/servers/tdx/measurements"
@@ -181,7 +230,10 @@ OUTCOMES: Final = (
     "evidence_fetch_failed",
     "evidence_rate_limited",
     "evidence_malformed",
-    "evidence_missing",  # the evidence route does not know the instance, or answered for another one
+    "evidence_unauthorized",  # 401 or 403: the evidence route asks for a key, and none is sent
+    "evidence_instance_failed",  # the answer lists the instance as one whose evidence could not be gathered
+    "evidence_instance_excluded",  # the answer lists the instance as left out by its TEE type (AMD)
+    "evidence_missing",  # the answer leaves the instance out, or the route does not know the chute
     "tee_type_unsupported",
     "certificate_invalid",
     "signature_invalid",
@@ -210,6 +262,10 @@ OUTCOMES: Final = (
     "nvswitch_count_unlisted",  # the matched entry does not say how many NVSwitches the host class has
     "verifier_error",
 )
+SETTLED: Final = frozenset({"vm_version_below_minimum"})  # the hardware signed for the image; a new image has a new key
+# What failed is not the evidence but something it is judged with: the same answer may still pass later.
+NOT_THE_EVIDENCE: Final = frozenset({"collateral_unavailable", "image_digests_unavailable", "measurements_unavailable",
+                                     "quote_verifier_unavailable"})
 GPU_OUTCOMES: Final = ("gpu_nonce_bound", "gpu_absent", "gpu_malformed", "gpu_count_out_of_range",
                        "gpu_arch_mismatch", "gpu_nonce_mismatch", "gpu_not_checked")
 GPU_NOT_VERIFIED: Final = "GPU signature, certificate chain and reference measurements not verified"
@@ -229,10 +285,21 @@ class Rejected(Exception):
 
 
 @dataclass(frozen=True)
+class Check:
+    """The evidence an admission was decided on. The fields after the first two are of a check that passed."""
+    nonce: str  # the gateway's own, 64 hex characters
+    asked_at: float  # when the evidence was asked for with it (Unix time)
+    quote_sha256: str | None = None
+    measurement: tuple[str, tuple[str, str, str, str]] | None = None  # MRTD and RTMR0..RTMR3
+    vm_version: str | None = None  # the VM image of the published entry they matched
+
+
+@dataclass(frozen=True)
 class Admission:
     ok: bool
     outcome: str
     reason: str
+    check: Check | None = field(default=None, compare=False)  # None: no evidence answer was judged
 
 
 # --- metrics and the log line -------------------------------------------------------------------------------
@@ -785,6 +852,7 @@ class CheckedRow:
     """A row that passed checks 1 to 5: what the remaining checks read."""
     quote: Quote
     signed_evidence: Mapping[str, Any]  # the evidence object of the signed body
+    quote_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -828,8 +896,13 @@ def gpu_supplemental(devices_json: object, binding: bytes, reference: Reference)
     return "gpu_nonce_bound"
 
 
-async def check_row(row: Mapping[str, Any], nonce_hex: str, now: float, verify_quote: QuoteVerifier) -> CheckedRow:
-    """Checks 1 to 5 of the module docstring on one evidence row; raises ``Rejected``."""
+async def _sized(size: int, work: Callable[..., Any], *args: Any) -> Any:
+    """``work(*args)``, in a worker thread where ``size`` bytes of input would hold the event loop."""
+    return await asyncio.to_thread(work, *args) if size >= OFF_LOOP_FROM else work(*args)
+
+
+def _open_row(row: Mapping[str, Any], nonce_hex: str, now: float) -> tuple[bytes, bytes, Mapping[str, Any]]:
+    """What a row's own signature vouches for: its quote, the hash of the signing key, the signed evidence."""
     if row.get("tee_type") != "tdx":
         raise Rejected("tee_type_unsupported", "the evidence is not Intel TDX")
     try:
@@ -858,13 +931,20 @@ async def check_row(row: Mapping[str, Any], nonce_hex: str, now: float, verify_q
     quote_text: Final = row.get("quote")
     if len(quotes) != 1 or not isinstance(quote_text, str) or quotes[0] != quote_text:
         raise Rejected("quote_mismatch", "the signed body does not carry the row's quote")
-    quote: Final = await verify_quote(_b64(quote_text, "quote", MAX_QUOTE_BYTES))
+    spki: Final = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return _b64(quote_text, "quote", MAX_QUOTE_BYTES), hashlib.sha256(spki).digest(), evidence
+
+
+async def check_row(row: Mapping[str, Any], nonce_hex: str, now: float, verify_quote: QuoteVerifier) -> CheckedRow:
+    """Checks 1 to 5 of the module docstring on one evidence row; raises ``Rejected``."""
+    signed: Final = row.get("attested_body")
+    raw, key_hash, evidence = await _sized(len(signed) if isinstance(signed, str) else 0, _open_row, row, nonce_hex, now)
+    quote: Final = await verify_quote(raw)
     if len(quote.report_data) != 64:
         raise Rejected("quote_invalid", "REPORTDATA is not 64 bytes")
-    spki: Final = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    if not hmac.compare_digest(quote.report_data[32:], hashlib.sha256(spki).digest()):
+    if not hmac.compare_digest(quote.report_data[32:], key_hash):
         raise Rejected("report_data_cert_mismatch", "REPORTDATA does not bind the evidence signing key")
-    return CheckedRow(quote=quote, signed_evidence=evidence)
+    return CheckedRow(quote=quote, signed_evidence=evidence, quote_sha256=hashlib.sha256(raw).hexdigest())
 
 
 def key_binding(nonce_hex: str, e2e_pubkey: str) -> bytes:
@@ -885,13 +965,16 @@ def parse_workload(value: object) -> Workload:
     return Workload(digest, chute_id, config_id)  # type: ignore[arg-type]  -- both checked to be str above
 
 
+def _workload_part(workload: Workload, gpu_evidence_raw: str, nvswitch_evidence_raw: str) -> bytes:
+    """``d || c || k || g || s``: what the binding of 1.6.0 hashes after ``n``."""
+    return (bytes.fromhex(workload.image_digest.removeprefix("sha256:"))
+            + hashlib.sha256(workload.chute_id.encode()).digest() + hashlib.sha256(workload.config_id.encode()).digest()
+            + hashlib.sha256(gpu_evidence_raw.encode()).digest() + hashlib.sha256(nvswitch_evidence_raw.encode()).digest())
+
+
 def workload_binding(n: bytes, workload: Workload, gpu_evidence_raw: str, nvswitch_evidence_raw: str) -> bytes:
     """REPORTDATA[0:32] of a quote issued to a pod on VM image 1.6.0 or later (192 bytes hashed)."""
-    return hashlib.sha256(
-        n + bytes.fromhex(workload.image_digest.removeprefix("sha256:"))
-        + hashlib.sha256(workload.chute_id.encode()).digest() + hashlib.sha256(workload.config_id.encode()).digest()
-        + hashlib.sha256(gpu_evidence_raw.encode()).digest() + hashlib.sha256(nvswitch_evidence_raw.encode()).digest()
-    ).digest()
+    return hashlib.sha256(n + _workload_part(workload, gpu_evidence_raw, nvswitch_evidence_raw)).digest()
 
 
 def _device_evidence(row: Mapping[str, Any], name: str) -> str:
@@ -969,15 +1052,24 @@ class _Fetcher:
 _fetcher: _Fetcher | None = None
 
 
+def no_cookies() -> http.cookiejar.CookieJar:
+    """A jar that takes no cookie and sends none, from or to any host."""
+    return http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+
+
 def client() -> httpx.AsyncClient:
-    """One reused client for discovery, the model list and evidence, per event loop."""
+    """One reused client for discovery, the model list and evidence, per event loop.
+
+    Discovery carries the row's key and evidence carries none: the client keeps no cookie, so nothing Chutes sets
+    on the one is sent on the other.
+    """
     global _fetcher
     loop = asyncio.get_running_loop()
     if _fetcher is None or _fetcher.loop is not loop or _fetcher.client.is_closed:
         old = _fetcher
         _fetcher = _Fetcher(loop, httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(verify=TLS, limits=httpx.Limits(max_connections=16)),
-            timeout=FETCH_TIMEOUT, follow_redirects=False))
+            timeout=FETCH_TIMEOUT, follow_redirects=False, cookies=no_cookies()))
         if old is not None and not old.client.is_closed and old.loop.is_running():
             asyncio.run_coroutine_threadsafe(old.client.aclose(), old.loop)
     return _fetcher.client
@@ -1011,14 +1103,19 @@ def retry_after(headers: Mapping[str, str], default: float, maximum: float) -> f
     return min(float(value), maximum) if value.isdigit() else default
 
 
-async def fetch_evidence(instance_id: str, nonce_hex: str, api_key: str) -> bytes:
-    """The evidence of one instance, for this nonce. The route takes the row's key, as discovery does."""
-    if not INSTANCE_ID.fullmatch(instance_id) or not HEX64.fullmatch(nonce_hex):
-        raise Rejected("verifier_error", "instance id or nonce is not well formed")
+async def fetch_chute_evidence(chute_id: str, nonce_hex: str) -> bytes:
+    """The evidence of every instance of one chute, for this nonce. Public; no key is sent.
+
+    A key would not help: Chutes refuses one that lacks the scope even on this public route.
+    """
+    if not CHUTE_ID.fullmatch(chute_id) or not HEX64.fullmatch(nonce_hex):
+        raise Rejected("verifier_error", "chute id or nonce is not well formed")
     try:
-        status, headers, body = await get(f"{API_ORIGIN}/instances/{instance_id}/evidence?nonce={nonce_hex}",
-                                          headers={"Authorization": f"Bearer {api_key}"}, limit=MAX_EVIDENCE_BYTES)
-    except httpx.HTTPError as error:
+        async with asyncio.timeout(EVIDENCE_DEADLINE):
+            status, headers, body = await get(
+                f"{API_ORIGIN}/chutes/{chute_id}/evidence?nonce={nonce_hex}&include_amd=false",
+                limit=MAX_EVIDENCE_BYTES, timeout=EVIDENCE_TIMEOUT)
+    except (httpx.HTTPError, TimeoutError) as error:
         raise Rejected("evidence_fetch_failed", f"evidence fetch failed ({type(error).__name__})") from error
     if status == 200:
         return body
@@ -1026,40 +1123,145 @@ async def fetch_evidence(instance_id: str, nonce_hex: str, api_key: str) -> byte
         limited: Final = Rejected("evidence_rate_limited", "the evidence route is rate limited")
         limited.retry_after = retry_after(headers, RATE_LIMIT_PAUSE, MAX_PAUSE)  # type: ignore[attr-defined]
         raise limited
+    if status in (401, 403):
+        raise Rejected("evidence_unauthorized", f"the evidence route refuses a call without a key (status {status})")
     if status == 404:
-        raise Rejected("evidence_missing", "the evidence route does not know the instance")
-    if status == 409:  # an AMD SEV-SNP instance, which the route leaves out unless asked with include_amd
-        raise Rejected("tee_type_unsupported", "the instance is not Intel TDX")
+        raise Rejected("evidence_missing", "the evidence route does not know the chute")
     raise Rejected("evidence_fetch_failed", f"evidence fetch status {status}")
+
+
+# --- one answer of the evidence route -------------------------------------------------------------------------
+
+def _claimed_report_data(quote_text: object) -> bytes:
+    """REPORTDATA[0:32] as a TDX quote (v4 or v5) states it, **not verified**: it only picks the row to check."""
+    try:
+        raw: Final = _b64(quote_text, "quote", MAX_QUOTE_BYTES)
+    except Rejected:
+        return b""
+    # A 48-byte header, in v5 the body's type and size (6 bytes), then the TD report with REPORTDATA at 520.
+    start: Final = {b"\x04\x00": 48 + 520, b"\x05\x00": 48 + 6 + 520}.get(raw[:2])
+    return raw[start:start + 32] if start is not None and len(raw) >= start + 64 else b""
+
+
+@dataclass(frozen=True)
+class EvidenceRow:
+    """One row as Chutes returned it, with what tells whose key its quote claims to bind."""
+    row: Mapping[str, Any]
+    claimed: bytes  # REPORTDATA[0:32], unverified; empty where it cannot be read
+    workload_part: bytes | None  # what the binding of 1.6.0 hashes after n; None where the row has none
+
+    @classmethod
+    def read(cls, row: Mapping[str, Any]) -> EvidenceRow:
+        part: bytes | None = None
+        if row.get("workload") is not None:
+            try:
+                part = _workload_part(parse_workload(row["workload"]), _device_evidence(row, "gpu_evidence_raw"),
+                                      _device_evidence(row, "nvswitch_evidence_raw"))
+            except (Rejected, ValueError):  # ValueError: text that has no UTF-8 form
+                part = None
+        return cls(row, _claimed_report_data(row.get("quote")), part)
+
+    def claims(self, n: bytes) -> bool:
+        """Whether the quote claims to bind this nonce and key, alone or with the row's workload."""
+        return self.claimed != b"" and (hmac.compare_digest(self.claimed, n) or (
+            self.workload_part is not None
+            and hmac.compare_digest(self.claimed, hashlib.sha256(n + self.workload_part).digest())))
+
+
+@dataclass(frozen=True)
+class Answer:
+    """One finished evidence call of a chute: its rows, or why there are none."""
+    number: int  # 1 for the first call of the chute, then one more with each
+    nonce: str
+    asked_at: float
+    rows: tuple[EvidenceRow, ...] = ()
+    failed: frozenset[str] = frozenset()  # instance ids whose evidence Chutes could not gather
+    excluded: frozenset[str] = frozenset()  # instance ids left out by their TEE type
+    failure: Rejected | None = None
+    size: int = 0  # bytes of the answer as received
+
+    def rows_for(self, instance: Instance) -> list[Mapping[str, Any]]:
+        """The rows to check for this instance key; none when the answer leaves the instance out."""
+        if instance.instance_id in self.excluded:
+            raise Rejected("evidence_instance_excluded", "Chutes left the instance out of the answer by its TEE type")
+        if instance.instance_id in self.failed:
+            raise Rejected("evidence_instance_failed", "Chutes could not gather the instance's evidence")
+        n: Final = key_binding(self.nonce, instance.e2e_pubkey)
+        claiming: Final = [item.row for item in self.rows if item.claims(n)]
+        if claiming:  # the id is a label anyone can write: it says which row to try first, not which one is genuine
+            return sorted(claiming, key=lambda row: row.get("instance_id") != instance.instance_id)
+        # A row that names the instance binds another key: the check of it says what is wrong with it.
+        return [item.row for item in self.rows if item.row.get("instance_id") == instance.instance_id][:1]
+
+    def judges(self, instance: Instance, seen_at: float) -> bool:
+        """Whether this answer can say anything about an instance key discovery first named at ``seen_at``.
+
+        One asked for later can. One asked for before can only confirm the key: where no row binds it, the
+        instance may have started, or restarted with this key, after Chutes gathered the evidence.
+        """
+        if self.asked_at >= seen_at:
+            return True
+        n: Final = key_binding(self.nonce, instance.e2e_pubkey)
+        return any(item.claims(n) for item in self.rows)
+
+
+def _listed_ids(value: object) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list):
+        raise Rejected("evidence_malformed", "the evidence answer's lists of instance ids are not lists")
+    return frozenset(item for item in value if isinstance(item, str))
+
+
+def parse_answer(body: bytes, number: int, nonce: str, asked_at: float) -> Answer:
+    """The answer of the chute's evidence route. A row that is not an object is skipped; the others stay."""
+    answer: Final = parse_json(body, "the evidence answer")
+    rows: Final = answer.get("evidence") if isinstance(answer, dict) else None
+    if not isinstance(rows, list) or len(rows) > MAX_EVIDENCE_ROWS:
+        raise Rejected("evidence_malformed", "the evidence answer has no list of rows within the limit")
+    return Answer(number, nonce, asked_at, tuple(EvidenceRow.read(row) for row in rows if isinstance(row, dict)),
+                  _listed_ids(answer.get("failed_instance_ids")), _listed_ids(answer.get("excluded_instance_ids")),
+                  size=len(body))
 
 
 # --- admissions -----------------------------------------------------------------------------------------------
 
-Fetch = Callable[[str, str, str], Awaitable[bytes]]
+Fetch = Callable[[str, str], Awaitable[bytes]]  # chute id, nonce
 
 
 @dataclass
 class _State:
+    seen_at: float  # when discovery first named this instance key here
     admission: Admission | None = None  # the result of the last finished check
     task: asyncio.Task[None] | None = None
     retry_at: float = 0.0  # a failed check is not repeated before
     failures: int = 0
+    answered: int = 0  # the number of the evidence answer it was last checked on; the next check needs a newer one
     measurement: tuple[str, tuple[str, str, str, str]] | None = None  # MRTD and RTMRs of the admitted quote
     serial: int = 0  # the measurement list the admission was last held to
     listed_at: float = float("-inf")  # when that list was fetched
 
 
+@dataclass
+class _Chute:
+    answer: Answer | None = None  # the last evidence answer with rows
+    task: asyncio.Task[Answer] | None = None  # the evidence call in flight
+    calls: int = 0
+    next_at: float = 0.0  # no evidence call before
+
+
 class Admissions:
     """Per (chute, instance, key): one evidence check, and its result for as long as its measurement is listed.
 
-    The evidence of an admitted (instance, key) is not requested a second time. Its admission is held to every
+    Evidence is asked for per chute: one call at a time, ``EVIDENCE_FLOOR`` seconds apart, whose answer serves
+    every instance that needs one. An admitted (instance, key) needs none. Its admission is held to every
     measurement list fetched after it: while the measurement is on the list, at or above the minimum VM image
     version, the admission stands; once it is not, the admission is dropped (``measurement_withdrawn``) and the
     instance is checked as new. An admission counts only while the list it was last held to is within the age
     limit: when no newer list can be fetched it answers ``measurements_unavailable`` until one is.
     """
 
-    def __init__(self, fetch: Fetch = fetch_evidence, verify_quote: QuoteVerifier = shared_quote_verifier,
+    def __init__(self, fetch: Fetch = fetch_chute_evidence, verify_quote: QuoteVerifier = shared_quote_verifier,
                  clock: Callable[[], float] = time.time, listed: PublishedList | None = None,
                  digests: PublishedDigests | None = None, wait: float = EVIDENCE_WAIT,
                  minimum: Callable[[], tuple[int, int, int]] = minimum_vm_version,
@@ -1073,15 +1275,15 @@ class Admissions:
         self._minimum: Final = minimum
         self._per_minute: Final = per_minute
         self._states: Final[dict[tuple[str, str, str], _State]] = {}
-        self._starts: Final[deque[float]] = deque()  # when the evidence requests of the last minute started
-        self._tasks: set[asyncio.Task[None]] = set()  # the checks in flight
-        self._paused_until = 0.0
+        self._chutes: Final[dict[str, _Chute]] = {}
+        self._starts: Final[deque[float]] = deque()  # when the evidence calls of the last minute started
+        self._calls: set[asyncio.Task[Answer]] = set()  # the evidence calls in flight
 
     def clear(self) -> None:
         self._states.clear()
+        self._chutes.clear()
         self._starts.clear()
-        self._tasks = set()
-        self._paused_until = 0.0
+        self._calls = set()
         self.listed.clear()
         self.digests.clear()
 
@@ -1089,7 +1291,7 @@ class Admissions:
         key: Final = (instance.chute_id, instance.instance_id, hashlib.sha256(instance.e2e_pubkey.encode()).hexdigest())
         state = self._states.pop(key, None)  # taken out and put back: the order is least recently used first
         if state is None:
-            state = _State()
+            state = _State(seen_at=self._clock())
             for old in list(self._states):
                 if len(self._states) < MAX_INSTANCES:
                     break
@@ -1134,14 +1336,15 @@ class Admissions:
             if self.listed.in_force(state.listed_at):
                 return state.admission
             return Admission(False, "measurements_unavailable",
-                             "admitted on a measurement list older than the limit; no newer one could be fetched")
+                             "admitted on a measurement list older than the limit; no newer one could be fetched",
+                             state.admission.check)
         if state.task is not None and not state.task.done():
             return Admission(False, PENDING, "the evidence check of this instance is running")
         if state.admission is not None:
             return state.admission
         return Admission(False, PENDING, "the evidence check of this instance has not started")
 
-    async def check_many(self, instances: list[Instance], *, api_key: str = "", wait: bool) -> dict[str, Admission]:
+    async def check_many(self, instances: list[Instance], *, wait: bool) -> dict[str, Admission]:
         """The admission of each instance key, by instance id.
 
         An instance key that passed is answered from memory, once held to the measurement list in force: its
@@ -1149,13 +1352,14 @@ class Admissions:
         hold for a measurement list that is due, and, with none admitted, until the first check passes, every
         started check has ended, or the limit is reached.
         """
+        self._let_go()
         states: Final = {instance.instance_id: self._state(instance) for instance in instances}
         await self._hold_to_list(states, wait)
         tasks: set[asyncio.Task[None]] = set()
         for instance in instances:
             state = states[instance.instance_id]
             if state.admission is None or not state.admission.ok:
-                task = self._start(state, instance, api_key)
+                task = self._start(state, instance)
                 if task is not None:
                     tasks.add(task)
         if wait:
@@ -1168,65 +1372,188 @@ class Admissions:
                 _, tasks = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
         return {instance_id: self._result(state) for instance_id, state in states.items()}
 
-    async def check(self, instance: Instance, *, api_key: str = "", wait: bool) -> Admission:
+    async def check(self, instance: Instance, *, wait: bool) -> Admission:
         """The admission of one instance key. ``wait``: hold for its check, up to the limit."""
-        return (await self.check_many([instance], api_key=api_key, wait=wait))[instance.instance_id]
+        return (await self.check_many([instance], wait=wait))[instance.instance_id]
 
-    def _start(self, state: _State, instance: Instance, api_key: str) -> asyncio.Task[None] | None:
+    def _start(self, state: _State, instance: Instance) -> asyncio.Task[None] | None:
         """The running check of this instance key, a new one when one may start, else None."""
         loop: Final = asyncio.get_running_loop()
         if state.task is not None and not state.task.done() and state.task.get_loop() is loop:
             return state.task
-        now: Final = self._clock()
-        while self._starts and now - self._starts[0] >= 60.0:
-            self._starts.popleft()
-        # A check of a loop that has closed will never end: it is not counted as in flight.
-        self._tasks = {task for task in self._tasks if not task.done() and not task.get_loop().is_closed()}
-        if (now < state.retry_at or now < self._paused_until or len(self._tasks) >= EVIDENCE_CONCURRENCY
-                or len(self._starts) >= self._per_minute):
+        if self._clock() < state.retry_at:
             return None
-        self._starts.append(now)
-        state.task = loop.create_task(self._run(state, instance, api_key))
-        self._tasks.add(state.task)
+        source: Final = self._evidence_for(state, instance)
+        if source is None:
+            return None
+        state.task = loop.create_task(self._run(state, instance, source))
         return state.task
 
-    async def _run(self, state: _State, instance: Instance, api_key: str) -> None:
-        nonce: Final = secrets.token_hex(32)
+    def _chute(self, chute_id: str) -> _Chute:
+        chute = self._chutes.pop(chute_id, None)  # taken out and put back: least recently used first
+        if chute is None:
+            chute = _Chute()
+            for old in list(self._chutes):
+                if len(self._chutes) < MAX_CHUTES:
+                    break
+                task = self._chutes[old].task
+                if task is None or task.done():
+                    del self._chutes[old]
+        self._chutes[chute_id] = chute
+        return chute
+
+    def _let_go(self) -> None:
+        """Drop the answers past their age, of every chute."""
+        now: Final = self._clock()
+        for chute in self._chutes.values():
+            if chute.answer is not None and now - chute.answer.asked_at > ANSWER_KEPT:
+                chute.answer = None
+
+    def _evidence_for(self, state: _State, instance: Instance) -> Answer | asyncio.Task[Answer] | None:
+        """The answer to check this instance on: one held, the call in flight, a new call where one may start."""
+        loop: Final = asyncio.get_running_loop()
+        now: Final = self._clock()
+        chute: Final = self._chute(instance.chute_id)
+        held: Final = chute.answer
+        if held is not None and held.number > state.answered and held.judges(instance, state.seen_at):
+            return held
+        if chute.task is not None and not chute.task.done() and not chute.task.get_loop().is_closed():
+            return chute.task if chute.task.get_loop() is loop else None
+        while self._starts and now - self._starts[0] >= 60.0:
+            self._starts.popleft()
+        # A call of a loop that has closed will never end: it is not counted as in flight.
+        self._calls = {task for task in self._calls if not task.done() and not task.get_loop().is_closed()}
+        if now < chute.next_at or len(self._calls) >= EVIDENCE_CONCURRENCY or len(self._starts) >= self._per_minute:
+            return None
+        self._starts.append(now)
+        chute.calls += 1
+        chute.task = loop.create_task(self._ask(chute, instance.chute_id, chute.calls, now))
+        self._calls.add(chute.task)
+        return chute.task
+
+    def _accepted_minimum(self) -> tuple[int, int, int]:
         try:
-            reference, gpu, state.measurement, minimum = await self._check(instance, nonce, api_key)
+            return self._minimum()
+        except ValueError as error:
+            raise Rejected("verifier_error", "the minimum VM image version setting is not accepted") from error
+
+    def _give_back(self, start: float) -> None:
+        """Take a start out of the minute's count: the call was not made, or is counted from when it was."""
+        if start in self._starts:
+            self._starts.remove(start)
+
+    async def _ask(self, chute: _Chute, chute_id: str, number: int, start: float) -> Answer:
+        """One evidence call for a chute, with a nonce of its own. It does not raise: a failure is an answer.
+
+        ``start`` is its place in the minute's count, given back when no request is made.
+        """
+        nonce: Final = secrets.token_hex(32)
+        asked_at = self._clock()
+        try:
+            try:
+                self._accepted_minimum()
+                await self.listed.ensure()  # no guest is asked for a quote that could not be judged
+            finally:
+                self._give_back(start)
+            asked_at = self._clock()
+            self._starts.append(asked_at)
+            chute.next_at = asked_at + EVIDENCE_FLOOR
+            body: Final = await self._fetch(chute_id, nonce)
+            answer = await _sized(len(body), parse_answer, body, number, nonce, asked_at)
+        except Rejected as error:
+            failure = error.with_traceback(None)  # which holds this frame, and with it the body that was read
+        except Exception as error:  # noqa: BLE001 -- a call never raises into a check
+            failure = Rejected("verifier_error", type(error).__name__)
+        else:
+            chute.answer = answer
+            held: Final = [other for other in self._chutes.values() if other.answer is not None and other is not chute]
+            for other in held[:max(0, len(held) + 1 - MAX_ANSWERS)]:
+                other.answer = None
+            _log.info("chutes evidence: answer: chute=%s rows=%d failed=%d excluded=%d", _text(chute_id, 64),
+                      len(answer.rows), len(answer.failed), len(answer.excluded))
+            return answer
+        finally:
+            # A finished task keeps its result: without this the answer would live on after it is let go.
+            chute.task = None
+            self._calls.discard(asyncio.current_task())  # type: ignore[arg-type]
+        if failure.outcome == "evidence_rate_limited":  # no guest was asked: the delay Chutes states, not the floor
+            chute.next_at = self._clock() + max(MIN_PAUSE, getattr(failure, "retry_after", RATE_LIMIT_PAUSE))
+        _log.warning("chutes evidence: no answer: chute=%s outcome=%s reason=%s", _text(chute_id, 64), failure.outcome,
+                     _text(failure.reason))
+        # A new exception: the cause of the one caught may hold the body too.
+        return Answer(number, nonce, asked_at, failure=Rejected(failure.outcome, failure.reason))
+
+    async def _check_rows(self, rows: list[Mapping[str, Any]], instance: Instance, nonce: str,
+                          minimum: tuple[int, int, int]) -> tuple[CheckedRow, Reference, str]:
+        """The first of the rows that passes every check. With none, the failure that says most is raised: one that
+        is not the evidence's, then one of a row whose quote verified, then the first."""
+        spent = 0
+
+        async def counted(raw: bytes) -> Quote:
+            nonlocal spent
+            spent += 1
+            return await self._verify_quote(raw)
+        worst: tuple[int, str, str] | None = None
+        for index, row in enumerate(rows):
+            if spent >= MAX_QUOTES_PER_KEY:
+                break
+            if index:
+                await asyncio.sleep(0)  # a row that fails early never waits: let other requests run between two
+            checked: CheckedRow | None = None
+            try:
+                checked = await check_row(row, nonce, self._clock(), counted)
+                reference, gpu = await admit_row(row, checked, instance, nonce, self.listed, self.digests, minimum)
+                return checked, reference, gpu
+            except Rejected as error:
+                outcome, reason = error.outcome, error.reason
+            except Exception as error:  # noqa: BLE001 -- a row that breaks a check does not stop the next one
+                outcome, reason = "verifier_error", type(error).__name__
+            weight = 2 if outcome in NOT_THE_EVIDENCE else 1 if checked is not None else 0
+            if worst is None or weight > worst[0]:
+                worst = (weight, outcome, reason)
+        if worst is None:
+            raise Rejected("evidence_missing", "the evidence answer leaves the instance out")
+        raise Rejected(worst[1], worst[2])
+
+    async def _run(self, state: _State, instance: Instance, source: Answer | asyncio.Task[Answer]) -> None:
+        check: Check | None = None
+        try:
+            answer: Final = source if isinstance(source, Answer) else await asyncio.shield(source)
+            before: Final = state.answered
+            state.answered = answer.number
+            if answer.failure is not None:
+                raise Rejected(answer.failure.outcome, answer.failure.reason)
+            if not await _sized(answer.size, answer.judges, instance, state.seen_at):
+                return  # it stays pending: the next answer will say
+            check = Check(answer.nonce, answer.asked_at)
+            rows: Final = await _sized(answer.size, answer.rows_for, instance)
+            minimum: Final = self._accepted_minimum()
+            try:
+                checked, reference, gpu = await self._check_rows(rows, instance, answer.nonce, minimum)
+            except Rejected as error:
+                if error.outcome in NOT_THE_EVIDENCE:
+                    state.answered = before  # this answer may be used again
+                raise
+            state.measurement = (checked.quote.mrtd, checked.quote.rtmrs)
             if not self._listed_now(state, minimum):  # a list fetched while the rest of the check ran
                 raise Rejected("measurement_withdrawn", "the measurement is no longer on the published list")
         except Rejected as error:
-            failure = error
+            failure = error.with_traceback(None)  # which holds this frame, and with it the answer
         except Exception as error:  # noqa: BLE001 -- a check never raises into a request
             failure = Rejected("verifier_error", type(error).__name__)
         else:
             outcome: Final = ADMITTED if reference.vm_version >= WORKLOAD_FROM else ADMITTED_PLATFORM_ONLY
-            state.admission, state.failures = Admission(True, outcome, f"VM image {_text(reference.version, 32)}"), 0
+            version: Final = _text(reference.version, 32)
+            passed: Final = Check(answer.nonce, answer.asked_at, checked.quote_sha256, state.measurement, version)
+            state.admission, state.failures = Admission(True, outcome, f"VM image {version}", passed), 0
             record(instance.instance_id, outcome, state.admission.reason, gpu)
             return
-        state.failures += 1
-        state.retry_at = self._clock() + min(RETRY_FIRST * 2 ** min(state.failures - 1, 8), RETRY_MAX)
-        if failure.outcome == "evidence_rate_limited":
-            self._paused_until = self._clock() + getattr(failure, "retry_after", RATE_LIMIT_PAUSE)
-        state.admission = Admission(False, failure.outcome, failure.reason)
+        if failure.outcome != "evidence_rate_limited":  # which says nothing about the instance
+            state.failures += 1
+            state.retry_at = self._clock() + (RETRY_SETTLED if failure.outcome in SETTLED else min(
+                RETRY_FIRST * 2 ** min(state.failures - 1, 8), RETRY_MAX))
+        state.admission = Admission(False, failure.outcome, failure.reason, check)
         record(instance.instance_id, failure.outcome, failure.reason)
-
-    async def _check(self, instance: Instance, nonce: str, api_key: str
-                     ) -> tuple[Reference, str, tuple[str, tuple[str, str, str, str]], tuple[int, int, int]]:
-        try:
-            minimum = self._minimum()
-        except ValueError as error:
-            raise Rejected("verifier_error", "the minimum VM image version setting is not accepted") from error
-        await self.listed.ensure()  # no guest is asked for a quote that could not be judged
-        row: Final = parse_json(await self._fetch(instance.instance_id, nonce, api_key), "the evidence answer")
-        if not isinstance(row, dict):
-            raise Rejected("evidence_malformed", "the evidence answer is not an object")
-        if row.get("instance_id") != instance.instance_id:
-            raise Rejected("evidence_missing", "the evidence answer is not for this instance")
-        checked: Final = await check_row(row, nonce, self._clock(), self._verify_quote)
-        reference, gpu = await admit_row(row, checked, instance, nonce, self.listed, self.digests, minimum)
-        return reference, gpu, (checked.quote.mrtd, checked.quote.rtmrs), minimum
 
 
 ADMISSIONS: Final = Admissions()

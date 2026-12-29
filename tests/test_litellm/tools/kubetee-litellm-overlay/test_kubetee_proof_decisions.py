@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Shield-1.0.0
+# Copyright (c) 2026 KubeTEE AI LTD
 """Proof-of-inference on the decision routes (/v1/systemone, /v1/decisions).
 
 A decision request has no `messages` and its response no `choices`, so the chat
@@ -203,7 +205,7 @@ def _ed25519():
 
 
 def _install_seams():
-    async def fake_backend(data, litellm_call_info, nonce=None):
+    async def fake_backend(data, litellm_call_info, nonce=None, response=None):
         return {
             "X-KubeTEE-Backend-Evidence-Digest": _BACKEND_DIGEST,
             "X-KubeTEE-Backend-Endpoint": "https://pod.example/v1",
