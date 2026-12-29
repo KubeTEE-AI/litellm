@@ -94,6 +94,7 @@ def test_the_entrypoint_assertion_lines_are_found():
     for call in (
         "kubetee_privacy.assert_installed()",
         "kubetee_videos.assert_installed()",
+        "kubetee_mcp_started_calls.assert_installed()",
         "assert_download_gate(_app)",
         "assert_hotkey_auth(_app)",
         "redpill_tee.assert_installed()",

@@ -103,7 +103,7 @@ def gateway(monkeypatch, tmp_path):
     pin.set_mode("report")
 
     # sitecustomize, as the image runs it, with the other overlays' import hooks left out.
-    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_mcp_decision_guard", "kubetee_videos",
+    for name in ("kubetee_code_guard", "kubetee_metrics_auth", "kubetee_mcp_decision_guard", "kubetee_mcp_started_calls", "kubetee_videos",
                  "kubetee_privacy", "kubetee_token_count", "kubetee_skill_download_gate", "kubetee_error_text"):
         stub = ModuleType(name)
         stub.install_on_import = lambda: None

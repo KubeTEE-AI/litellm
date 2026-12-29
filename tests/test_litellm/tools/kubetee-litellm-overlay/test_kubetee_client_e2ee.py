@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -41,12 +42,19 @@ from fastapi.responses import JSONResponse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import client_e2ee_support as s  # noqa: E402
+import kubetee_request_size as request_size  # noqa: E402
 
 gateway = s.gateway
 OVERLAY = s.OVERLAY
 NOW = 1_766_620_800.0
+# What must not be readable anywhere is looked for with its space: a random key id or ciphertext may hold the digits.
 MESSAGES = [{"role": "user", "content": "the secret plan is 4711"}]
 CHAT = {"model": "m1", "messages": MESSAGES}
+MIB = 1024 * 1024
+# The largest document the general size layer passes without asking for a key and for memory.
+FREE = request_size.FREE_MB * request_size.MB
+# The size of the documents that measure the work: enough to see a long step, small enough for every build.
+LARGE = 16 * MIB
 
 
 class Clock:
@@ -449,7 +457,7 @@ def test_what_leaves_the_gateway_holds_no_plaintext_and_is_padded():
         document, content_key = world.seal(payload, 0)
         raw = run(s.call_asgi(pod.app, headers=s.e2ee_headers(**{"x-kubetee-proof": "1"}), body=document))
         wire = raw.body + b"".join(k + v for k, v in raw.headers)
-        for secret in (b"4711", b"secret plan", b"echo", b"request-bound", content_key, content_key.hex().encode()):
+        for secret in (b" 4711", b"secret plan", b"echo: ", b"request-bound", content_key, content_key.hex().encode()):
             assert secret not in wire and secret not in document
         if payload.get("stream"):
             events = [json.loads(block[6:]) for block in raw.body.split(b"\n\n") if block]
@@ -683,7 +691,7 @@ def test_an_altered_request_is_refused_and_never_reaches_the_application(name):
     response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=_altered(document, ALTERATIONS[name])))
     assert response.status == 400 and refusal_code(response) == gateway.CODE_DECRYPT
     assert world.pods[0].seen == []
-    assert b"4711" not in response.body
+    assert b" 4711" not in response.body
 
 
 def test_a_request_for_another_path_or_method_does_not_decrypt():
@@ -742,6 +750,62 @@ def test_a_replay_whose_window_ends_while_it_is_opened_is_refused(monkeypatch):
     world.clock.now = NOW + gateway.MAX_SKEW_S
     assert refusal_code(run(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=fresh))) == gateway.CODE_STALE
     assert len(pod.seen) == 1
+
+
+def _behind_the_request_size(pod: s.Pod, total: int) -> Any:
+    """The pod with what counts a request outside its encryption, as on the gateway: bytes of memory in all."""
+
+    async def key(_scope):
+        return "a key"
+
+    return request_size.RequestSizeMiddleware(
+        request_size.RequestContentMiddleware(pod.app),
+        budget=request_size.MemoryBudget(total, wait_s=0.0),
+        signed_memory=request_size.SignedMemory(0),
+        limits=request_size.Limits(free=100, request=10**6, signed=100, step=100),
+        keys=key,
+        signed=lambda _scope: False,
+        rates=request_size.Rates(byte=2, plain_byte=1, body=request_size.Parts(100, 100, 100)),
+    )
+
+
+def _call_behind(app: Any, document: bytes) -> s.RawResponse:
+    headers = {**s.e2ee_headers(), "content-length": str(len(document))}
+    return run(s.call_asgi(app, headers=headers, body=document))
+
+
+def test_what_an_encrypted_request_holds_is_counted_when_it_is_opened():
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    messages = [{"role": "user", "content": "the secret plan is 4711"}] * 40
+    document, content_key = world.seal({**CHAT, "messages": messages}, 0)
+    app = _behind_the_request_size(pod, 10_000)
+    refused = _call_behind(app, document)
+    assert refused.status == 413 and refusal_code(refused) == gateway.CODE_TOO_LARGE
+    assert pod.seen == [] and app.budget.held == 0
+    # It was refused before it was recorded: the same document is answered where there is room for it.
+    answered = _call_behind(_behind_the_request_size(pod, 40_000), document)
+    assert s.open_json_response(answered.body, content_key)[0]["status"] == 200
+    assert len(pod.seen) == 1
+
+
+def test_an_opened_request_without_room_may_be_sent_again():
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    document, content_key = world.seal({**CHAT, "messages": MESSAGES * 40}, 0)
+    app = _behind_the_request_size(pod, 40_000)
+    other = app.budget.share("another key")
+    assert run(app.budget.grow(other, 30_000))
+    refused = _call_behind(app, document)
+    assert refusal_code(refused) == gateway.CODE_BUSY and refused.header("retry-after") == "1"
+    app.budget.release(other)
+    answered = _call_behind(app, document)
+    assert s.open_json_response(answered.body, content_key)[0]["status"] == 200
+    assert len(pod.seen) == 1 and app.budget.held == 0
+
+
+def test_the_document_type_is_the_one_the_request_size_knows():
+    assert gateway.CONTENT_TYPE == request_size._ENCRYPTED_TYPE
 
 
 def test_a_document_is_accepted_once_whatever_its_outcome():
@@ -1135,9 +1199,10 @@ def test_a_document_over_the_size_limit_is_refused_before_and_while_it_is_read()
     assert reached == []
 
 
-def test_the_size_limit_is_sixteen_mebibytes_and_is_checked_before_anything_is_read():
-    """A chat request is far smaller; the limit bounds what anyone can make a pod parse before authentication."""
-    assert gateway.MAX_ENVELOPE == 16 * 1024 * 1024
+def test_the_size_limit_is_that_of_any_request_and_is_checked_before_anything_is_read():
+    """An encrypted request may be as large as a plain one. The general size layer, outside this one, asks for a key
+    and for memory before more than 1 MB is read; without a key its limits are smaller."""
+    assert gateway.MAX_ENVELOPE == request_size.MAX_REQUEST_MB * request_size.MB == 512 * MIB
     world = World(("pod-a",))
     read: list[int] = []
 
@@ -1248,22 +1313,21 @@ def test_large_documents_are_opened_one_at_a_time(monkeypatch):
 
     opened = object()
     monkeypatch.setattr(gateway, "open_request", slow)
-    held = gateway.OFF_LOOP_OPENERS + gateway.OFF_LOOP_WAITING
+    sizes = [gateway.OFF_LOOP_FROM, FREE, FREE + 1, 64 * MIB] * 3
 
     async def scenario():
-        return await asyncio.gather(
-            *[pod.middleware._open([b"x"], gateway.OFF_LOOP_FROM, pod.key, "POST", s.PATH) for _ in range(held)]
-        )
+        return await asyncio.gather(*[pod.middleware._open([b"x"], size, pod.key, "POST", s.PATH) for size in sizes])
 
-    assert run(scenario()) == [opened] * held
+    assert run(scenario()) == [opened] * len(sizes)
     assert most == gateway.OFF_LOOP_OPENERS == 1
-    assert pod.middleware._large == 0 and not pod.middleware._openers.locked()
+    assert pod.middleware._unreserved == 0 and not pod.middleware._openers.locked()
 
 
-def test_a_large_document_beyond_what_the_layer_holds_is_refused_and_can_be_sent_again(monkeypatch):
-    """One document in the worker thread and eight waiting, each up to 16 MiB in memory: the next one is
-    answered ``503 kubetee_e2ee_busy`` and holds nothing. It was not opened, so it is not in the replay
-    record, and the same document is accepted when there is room."""
+def test_documents_nobody_reserved_memory_for_are_bounded_by_their_bytes(monkeypatch):
+    """A document of up to 1 MB was read without a key check, and no memory is reserved for it. Together those in the
+    worker thread and those that wait for it are 16 MiB at most: the next one is answered ``503 kubetee_e2ee_busy``
+    and holds nothing. It was not opened, so it is not in the replay record, and the same document is accepted when
+    there is room."""
     world = World(("pod-a",))
     pod = world.pods[0]
     release = threading.Event()
@@ -1274,11 +1338,13 @@ def test_a_large_document_beyond_what_the_layer_holds_is_refused_and_can_be_sent
         return real(*args, **kwargs)
 
     monkeypatch.setattr(gateway, "open_request", gated)
-    held = gateway.OFF_LOOP_OPENERS + gateway.OFF_LOOP_WAITING
-    assert held == 9
-    sealed = [world.seal(_large_chat(300_000), 0) for _ in range(held + 1)]
-    assert all(len(document) >= gateway.OFF_LOOP_FROM for document, _ in sealed)
-    extra, extra_key = sealed[held]
+    assert gateway.UNRESERVED_TOTAL == 16 * MIB
+    extra, extra_key = world.seal(_large_chat(750_000), 0)
+    held = 16
+    sealed = [world.seal(_large_chat(750_000), 0) for _ in range(held)]
+    in_line = sum(len(document) for document, _ in sealed)
+    assert all(gateway.OFF_LOOP_FROM < len(document) <= FREE for document, _ in [*sealed, (extra, extra_key)])
+    assert in_line <= gateway.UNRESERVED_TOTAL < in_line + len(extra)
     read: list[int] = []
 
     async def declared_large() -> list[dict[str, Any]]:
@@ -1299,8 +1365,8 @@ def test_a_large_document_beyond_what_the_layer_holds_is_refused_and_can_be_sent
         return sent
 
     async def scenario():
-        waiting = [asyncio.ensure_future(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document)) for document, _ in sealed[:held]]
-        await _until(lambda: pod.middleware._large == held)
+        waiting = [asyncio.ensure_future(s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document)) for document, _ in sealed]
+        await _until(lambda: pod.middleware._unreserved == in_line)
         # Its length is not declared: it is read, and refused when it is whole.
         refused = await s.call_asgi(pod.app, headers=s.e2ee_headers(), body_chunks=[extra[:1000], extra[1000:]])
         # Its length is declared: it is refused before any of it is read.
@@ -1310,7 +1376,7 @@ def test_a_large_document_beyond_what_the_layer_holds_is_refused_and_can_be_sent
         monkeypatch.setattr(gateway, "open_request", real)
         quick = await s.call_asgi(pod.app, headers=s.e2ee_headers(), body=small)
         monkeypatch.setattr(gateway, "open_request", gated)
-        during = pod.middleware._large
+        during = pod.middleware._unreserved
         release.set()
         answers = await asyncio.wait_for(asyncio.gather(*waiting), 60)
         again = await s.call_asgi(pod.app, headers=s.e2ee_headers(), body=extra)
@@ -1325,17 +1391,65 @@ def test_a_large_document_beyond_what_the_layer_holds_is_refused_and_can_be_sent
     assert unread[0]["status"] == 503 and read == []
     assert dict(unread[0]["headers"])[b"x-kubetee-e2ee-error"] == gateway.CODE_BUSY.encode()
     assert s.open_json_response(quick.body, small_key)[0]["status"] == 200
-    assert during == held  # the refused ones were never counted
-    for answer, (_, content_key) in zip(answers, sealed[:held], strict=True):
+    assert during == in_line  # the refused ones were never counted
+    for answer, (_, content_key) in zip(answers, sealed, strict=True):
         assert s.open_json_response(answer.body, content_key)[0]["status"] == 200
     assert s.open_json_response(again.body, extra_key)[0]["status"] == 200
-    assert pod.middleware._large == 0 and len(pod.seen) == held + 2
+    assert pod.middleware._unreserved == 0 and len(pod.seen) == held + 2
 
 
-def test_a_document_stays_counted_while_the_worker_thread_has_it(monkeypatch):
-    """A thread cannot be stopped. A request cancelled while its document is in the thread keeps its place
-    until the thread is done; one cancelled while it waits gives its place back at once. The refusal the
-    thread then raises for nobody is not reported as an exception that was never read."""
+def test_a_document_with_reserved_memory_is_never_refused_for_the_line(monkeypatch):
+    """Over 1 MB a request holds its memory in the budget of the general size layer before it is read, and that is
+    what bounds how many wait here. Callers without a key can fill the line of the small ones: that never refuses a
+    document of a caller who has one, and those never take room from the small ones."""
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    release = threading.Event()
+    opened = object()
+
+    def gated(*args, **kwargs):
+        release.wait(30)
+        return opened
+
+    monkeypatch.setattr(gateway, "open_request", gated)
+
+    async def body():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    def declared(size: int):
+        return pod.middleware._read([(b"content-length", str(size).encode())], body)
+
+    async def scenario():
+        opening = lambda size: asyncio.ensure_future(pod.middleware._open([b"x"], size, pod.key, "POST", s.PATH))  # noqa: E731
+        large = [opening(size) for size in (FREE + 1, 100 * MIB, gateway.MAX_ENVELOPE)]
+        await asyncio.sleep(0.01)
+        beside_large = pod.middleware._unreserved
+        small = [opening(FREE) for _ in range(gateway.UNRESERVED_TOTAL // FREE)]
+        await _until(lambda: pod.middleware._unreserved == gateway.UNRESERVED_TOTAL)
+        for refused in (opening(gateway.OFF_LOOP_FROM), declared(gateway.OFF_LOOP_FROM), opening(FREE), declared(FREE)):
+            with pytest.raises(gateway.E2EEError, match=gateway.CODE_BUSY):
+                await refused
+        read = [await declared(size) for size in (gateway.OFF_LOOP_FROM - 1, FREE + 1, gateway.MAX_ENVELOPE)]
+        large.append(opening(FREE + 1))
+        await asyncio.sleep(0.01)
+        waiting = [task.done() for task in large]
+        release.set()
+        return beside_large, read, waiting, await asyncio.wait_for(asyncio.gather(*large, *small), 60)
+
+    try:
+        beside_large, read, waiting, results = run(scenario())
+    finally:
+        release.set()
+    assert beside_large == 0 and read == [([b"{}"], 2)] * 3
+    assert waiting == [False] * 4 and results == [opened] * 20
+    assert pod.middleware._unreserved == 0 and not pod.middleware._openers.locked()
+
+
+def test_a_cancelled_request_ends_when_the_worker_thread_has_let_go_of_its_document(monkeypatch):
+    """A thread cannot be stopped. The memory reserved for a request is given back when the request ends, so one that
+    is cancelled while its document is in the thread ends when the thread is done; one that is cancelled while it
+    waits ends at once. The refusal the thread then raises for nobody is not reported as an exception that was
+    never read."""
     world = World(("pod-a",))
     pod = world.pods[0]
     started, release = threading.Event(), threading.Event()
@@ -1346,34 +1460,223 @@ def test_a_document_stays_counted_while_the_worker_thread_has_it(monkeypatch):
         raise gateway.E2EEError(gateway.CODE_DECRYPT)
 
     monkeypatch.setattr(gateway, "open_request", gated)
+    size = gateway.OFF_LOOP_FROM
 
     async def scenario():
         unread: list[dict[str, Any]] = []
         asyncio.get_running_loop().set_exception_handler(lambda loop, context: unread.append(context))
-        opening = lambda: asyncio.ensure_future(pod.middleware._open([b"x"], gateway.OFF_LOOP_FROM, pod.key, "POST", s.PATH))  # noqa: E731
+        opening = lambda: asyncio.ensure_future(pod.middleware._open([b"x"], size, pod.key, "POST", s.PATH))  # noqa: E731
         in_thread, in_line = opening(), opening()
-        await _until(lambda: started.is_set() and pod.middleware._large == 2)
+        await _until(lambda: started.is_set() and pod.middleware._unreserved == 2 * size)
         in_line.cancel()
         with pytest.raises(asyncio.CancelledError):
             await in_line
-        after_waiting = pod.middleware._large
+        after_waiting = pod.middleware._unreserved
         in_thread.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await in_thread
-        after_thread = pod.middleware._large, pod.middleware._openers.locked()
+        ended, _ = await asyncio.wait({in_thread}, timeout=0.1)
+        during = bool(ended), pod.middleware._unreserved, pod.middleware._openers.locked()
         release.set()
-        await _until(lambda: pod.middleware._large == 0)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(in_thread, 30)
+        after_thread = pod.middleware._unreserved, pod.middleware._openers.locked()
         del in_thread, in_line
         gc.collect()
         await asyncio.sleep(0.01)
-        return after_waiting, after_thread, pod.middleware._openers.locked(), unread
+        return after_waiting, during, after_thread, unread
 
     try:
-        after_waiting, after_thread, locked, unread = run(scenario())
+        after_waiting, during, after_thread, unread = run(scenario())
     finally:
         release.set()
-    assert after_waiting == 1 and after_thread == (1, True)
-    assert locked is False and unread == []
+    assert after_waiting == size and during == (False, size, True)
+    assert after_thread == (0, False) and unread == []
+
+
+def test_a_request_cancelled_twice_ends_and_its_document_stays_counted(monkeypatch):
+    """Who cancels again does not wait for the thread. The document is counted, and the thread taken, until it is done."""
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    started, release = threading.Event(), threading.Event()
+
+    def gated(*args, **kwargs):
+        started.set()
+        release.wait(30)
+        return object()
+
+    monkeypatch.setattr(gateway, "open_request", gated)
+    size = gateway.OFF_LOOP_FROM
+
+    async def scenario():
+        task = asyncio.ensure_future(pod.middleware._open([b"x"], size, pod.key, "POST", s.PATH))
+        await _until(started.is_set)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0.01)
+        ended = task.cancelled(), pod.middleware._unreserved, pod.middleware._openers.locked()
+        release.set()
+        await _until(lambda: not pod.middleware._openers.locked())
+        return ended, pod.middleware._unreserved
+
+    try:
+        ended, after = run(scenario())
+    finally:
+        release.set()
+    assert ended == (True, size, True) and after == 0
+
+
+# --- behind the general size layer, which asks for a key and for memory before it reads more than 1 MB -------------
+
+
+KEY = {"authorization": f"Bearer {s.API_KEY}"}
+
+
+def _behind_the_size_layer(pod: s.Pod, *, total: int = 64 * MIB, signed_total: int = 8 * MIB) -> request_size.RequestSizeMiddleware:
+    """The real size layer around a pod, in its order on the gateway. One key is usable; ``x-signed`` stands for the
+    complete headers of a signature. A body reserves one byte for each of its own."""
+    nothing = request_size.Parts(0, 0, 0)
+
+    async def keys(scope: Any) -> Any:
+        presented = dict(scope["headers"]).get(b"authorization")
+        return "good" if presented == KEY["authorization"].encode() else request_size.unauthorized("No usable key.")
+
+    return request_size.RequestSizeMiddleware(
+        request_size.RequestContentMiddleware(pod.app),
+        budget=request_size.MemoryBudget(total),
+        signed_memory=request_size.SignedMemory(signed_total),
+        limits=request_size.Limits(signed=4 * MIB),
+        rates=request_size.Rates(byte=1, plain_byte=1, body=nothing, arguments=nothing, text=nothing),
+        keys=keys,
+        signed=lambda scope: b"x-signed" in dict(scope["headers"]),
+    )
+
+
+async def _sent_through(app: Any, document: bytes, headers: dict[str, str], *, declared: bool) -> tuple[int, bytes, int]:
+    """The status, the body and how much of ``document`` was asked for, in pieces of 64 KiB."""
+    at = 0
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal at
+        chunk = document[at : at + 65_536]
+        at += len(chunk)
+        return {"type": "http.request", "body": chunk, "more_body": at < len(document)}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    length = {"content-length": str(len(document))} if declared else {}
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "https",
+        "path": s.PATH, "raw_path": s.PATH.encode(), "query_string": b"", "root_path": "",
+        "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in {"content-type": s.CONTENT_TYPE, **headers, **length}.items()],
+    }  # fmt: skip
+    await app(scope, receive, send)
+    return sent[0]["status"], b"".join(message.get("body", b"") for message in sent[1:]), at
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "counted"])
+@pytest.mark.parametrize("name", ["no key", "a wrong key", "signed, over its own limit"])
+def test_a_large_document_without_a_usable_key_is_refused_before_it_is_read_or_opened(monkeypatch, name, declared):
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    app = _behind_the_size_layer(pod)
+    document, _ = world.seal(_large_chat(4 * MIB), 0)
+    headers = {"no key": {}, "a wrong key": {"authorization": "Bearer sk-unit-other"}, "signed, over its own limit": {"x-signed": "1"}}[name]
+    touched: list[str] = []
+    monkeypatch.setattr(gateway, "open_request", lambda *args, **kwargs: touched.append("opened"))
+    status, body, read = run(_sent_through(app, document, headers, declared=declared))
+    signed = name.startswith("signed")
+    assert status == (413 if signed else 401) and touched == [] and pod.seen == []
+    assert json.loads(body)["error"]["code"] == ("request_too_large" if signed else "401")
+    # What is not declared is counted: up to the limit, and the piece that passes it.
+    assert read == 0 if declared else read <= (4 * MIB if signed else FREE) + 65_536
+    assert app.budget.held == app.signed_memory.held == 0
+
+
+def test_a_document_of_up_to_one_megabyte_needs_no_key_to_be_opened():
+    """As before: it is opened, and the application answers for the key."""
+    world = World(("pod-a",))
+    app = _behind_the_size_layer(world.pods[0])
+    document, content_key = world.seal(_large_chat(750_000), 0)
+    status, body, read = run(_sent_through(app, document, {}, declared=True))
+    assert gateway.OFF_LOOP_FROM < len(document) <= FREE and read == len(document)
+    assert status == 401 and s.open_json_response(body, content_key)[0]["status"] == 401
+
+
+def test_a_large_document_holds_its_reservation_while_it_waits_is_opened_and_is_answered(monkeypatch):
+    """The memory of a document over 1 MB is that of the budget, and one reservation covers all of its life: the pieces
+    that arrive, the wait for the thread, the opening, and the application's work on what was in it, which decides how
+    much stays reserved. A second one that does not fit beside it is not read until the first has been answered."""
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    documents = [world.seal(_large_chat(3 * MIB), 0) for _ in range(2)]
+    size, content = len(documents[0][0]), len(json.dumps(_large_chat(3 * MIB)).encode())
+    app = _behind_the_size_layer(pod, total=size + content - 1)
+    steps: list[tuple[str, int]] = []
+    real, chat = gateway.open_request, pod.middleware.inner
+
+    def recording(*args, **kwargs):
+        steps.append(("opening", app.budget.held))
+        return real(*args, **kwargs)
+
+    async def answering(scope, receive, send):
+        steps.append(("answering", app.budget.held))
+        await asyncio.sleep(0.02)
+        await chat(scope, receive, send)
+        steps.append(("answered", app.budget.held))
+
+    monkeypatch.setattr(gateway, "open_request", recording)
+    pod.middleware.inner = answering
+
+    async def scenario():
+        return await asyncio.gather(*[_sent_through(app, document, KEY, declared=True) for document, _ in documents])
+
+    answers = run(scenario())
+    assert [status for status, _, _ in answers] == [200, 200] and app.budget.held == 0
+    assert steps == [("opening", size), ("answering", content), ("answered", content)] * 2
+
+
+@pytest.mark.parametrize("by", ["a task", "a cancel scope"])
+def test_a_cancelled_request_keeps_its_reservation_until_the_thread_is_done(monkeypatch, by):
+    """A middleware of Starlette's own kind cancels through a scope of anyio, which cancels again and again until
+    the task has ended."""
+    world = World(("pod-a",))
+    pod = world.pods[0]
+    app = _behind_the_size_layer(pod)
+    document, _ = world.seal(_large_chat(MIB), 0)
+    started, release = threading.Event(), threading.Event()
+    real = gateway.open_request
+
+    def gated(*args, **kwargs):
+        started.set()
+        release.wait(30)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "open_request", gated)
+
+    async def scenario():
+        scope = anyio.CancelScope()
+
+        async def request():
+            with scope:
+                await _sent_through(app, document, KEY, declared=True)
+            raise asyncio.CancelledError
+
+        task = asyncio.ensure_future(request())
+        await _until(started.is_set)
+        (task if by == "a task" else scope).cancel()
+        await asyncio.wait({task}, timeout=0.1)
+        during = app.budget.held
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 30)
+        return during
+
+    try:
+        during = run(scenario())
+    finally:
+        release.set()
+    assert during == len(document) and app.budget.held == 0 and pod.seen == []
 
 
 async def _in_pieces(app: Any, document: bytes, nonce: str | None = None, piece: int = 65_536) -> tuple[int, str | None]:
@@ -1493,21 +1796,20 @@ def test_refused_large_documents_are_not_held_after_their_refusal(name):
     answers, held, most = run(scenario())
     assert answers == {(status, code)}
     assert held < len(document) and most < len(document), (held, most)
-    assert pod.middleware._large == 0 and not pod.middleware._openers.locked()
+    assert pod.middleware._unreserved == 0 and not pod.middleware._openers.locked()
 
 
 @pytest.mark.parametrize("size", [100_000, 750_000], ids=["opened in place", "opened in the thread"])
 def test_a_document_is_not_held_while_its_refusal_waits_for_the_attestation(size):
     """The answer to a key the instance does not hold carries its attestation, which takes as long as
-    it takes. The document is gone before the wait begins: nine requests that wait (as many large
-    documents as the layer takes at a time) hold less than one."""
+    it takes. The document is gone before the wait begins: nine requests that wait hold less than one."""
     world = World(("pod-a",))
     pod = world.pods[0]
     stranger = _stranger()
     document, _ = s.seal_request(json.dumps(_large_chat(size)).encode(), {s.kid_of(stranger): stranger}, ts=str(int(NOW)))
     assert (len(document) >= gateway.OFF_LOOP_FROM) is (size == 750_000)
     real = pod.attest
-    many = gateway.OFF_LOOP_OPENERS + gateway.OFF_LOOP_WAITING
+    many = 9
 
     async def scenario():
         go = asyncio.Event()
@@ -1530,7 +1832,7 @@ def test_a_document_is_not_held_while_its_refusal_waits_for_the_attestation(size
         return held, await asyncio.wait_for(asyncio.gather(*requests), 60)
 
     held, answers = run(scenario())
-    assert set(answers) == {(409, gateway.CODE_KEY_UNKNOWN)} and len(pod.mints) == many == 9
+    assert set(answers) == {(409, gateway.CODE_KEY_UNKNOWN)} and len(pod.mints) == many
     assert held < len(document), held
 
 
@@ -1548,8 +1850,7 @@ def test_a_large_document_that_no_thread_takes_gives_its_place_back(monkeypatch,
     caplog.set_level(logging.DEBUG)
     world = World(("pod-a",))
     pod = world.pods[0]
-    held = gateway.OFF_LOOP_OPENERS + gateway.OFF_LOOP_WAITING
-    sealed = [world.seal(_large_chat(300_000), 0) for _ in range(held + 1)]
+    sealed = [world.seal(_large_chat(300_000), 0) for _ in range(10)]
     (failed, failed_key), rest = sealed[0], sealed[1:]
     failures = ["once"]
     given: list[int] = []
@@ -1590,7 +1891,7 @@ def test_a_large_document_that_no_thread_takes_gives_its_place_back(monkeypatch,
             first = None
         else:
             first = await s.call_asgi(pod.app, headers=s.e2ee_headers(), body=failed)
-        after = pod.middleware._large, pod.middleware._openers.locked()
+        after = pod.middleware._unreserved, pod.middleware._openers.locked()
         answers = await asyncio.wait_for(
             asyncio.gather(*[s.call_asgi(pod.app, headers=s.e2ee_headers(), body=document) for document, _ in rest]), 60
         )
@@ -1606,7 +1907,7 @@ def test_a_large_document_that_no_thread_takes_gives_its_place_back(monkeypatch,
         assert s.open_json_response(answer.body, content_key)[0]["status"] == 200
     # It was never opened, so it is not in the replay record.
     assert s.open_json_response(again.body, failed_key)[0]["status"] == 200
-    assert pod.middleware._large == 0 and not pod.middleware._openers.locked() and len(pod.seen) == held + 1
+    assert pod.middleware._unreserved == 0 and not pod.middleware._openers.locked() and len(pod.seen) == len(sealed)
     # The call the executor kept ran for nobody, with an empty list: it held no document while it waited.
     assert sorted(given) == sorted([0] * (how == "no thread can be started") + [len(document) for document, _ in sealed])
 
@@ -1636,7 +1937,7 @@ _MIXED_SIZES = [0, 1, 2, 50, 4000, gateway.READ_PIECE - 1, gateway.READ_PIECE, g
 def test_a_body_is_held_in_few_pieces_however_small_the_pieces_it_arrives_in(piece):
     """A server hands a body over as it arrives, and the sender decides how: a byte at a time is a
     message of one byte each (measured with the server of the image). Held as they come, the bytes of
-    a 16 MiB body are sixteen million objects and more than a gibibyte, joined in one long step. They
+    16 MiB of a body are sixteen million objects and more than a gibibyte, joined in one long step. They
     are put together as they are read: of two pieces that follow each other, one is ``READ_PIECE`` or more."""
     rng = random.Random(str(piece))
     body = b"" if piece == "empty" else rng.randbytes(5 * gateway.READ_PIECE + 12_345)
@@ -1678,11 +1979,11 @@ def test_a_document_sent_a_byte_at_a_time_is_opened_like_any_other(monkeypatch):
     assert pieces == [len(document) // gateway.READ_PIECE + 1]
 
 
-# Documents of the largest size that are not the format. Each made the JSON parser, given the whole
+# Large documents that are not the format. Each made the JSON parser, given the whole
 # document, build millions of objects or read megabytes; each is refused before the parser sees it.
 def _filled(head: bytes, unit: bytes, tail: bytes) -> bytes:
-    body = head + unit * ((gateway.MAX_ENVELOPE - len(head) - len(tail)) // len(unit)) + tail
-    assert gateway.MAX_ENVELOPE - len(unit) < len(body) <= gateway.MAX_ENVELOPE
+    body = head + unit * ((LARGE - len(head) - len(tail)) // len(unit)) + tail
+    assert LARGE - len(unit) < len(body) <= LARGE
     return body
 
 
@@ -1702,7 +2003,7 @@ HOSTILE = {
     "digits": lambda: _filled(b'{"v":', b"7", b"}"),
     "escapes": lambda: _filled(b'{"v":"', b"\\u0041", b'"}'),
     "white space": lambda: _filled(b'{"v":"kubetee-e2ee/1"', b" ", b"}"),
-    "four long strings": lambda: b'{"v":[' + b",".join([b'"' + b"A" * (gateway.MAX_ENVELOPE // 4 - 16) + b'"'] * 4) + b"]}",
+    "four long strings": lambda: b'{"v":[' + b",".join([b'"' + b"A" * (LARGE // 4 - 16) + b'"'] * 4) + b"]}",
     "a long string beside the ciphertext": lambda: _valid_frame(b"A" * 8_000_000, recipients='"' + "A" * 8_000_000 + '"'),
     "a long ciphertext twice": lambda: _valid_frame(b"A" * 8_000_000, ct='"' + "A" * 8_000_000 + '"'),
     "a long ciphertext that is not base64url": lambda: _valid_frame(b"A" * 8_000_000 + b"\n" + b"A" * 8_000_000),
@@ -1712,23 +2013,23 @@ HOSTILE = {
 }
 
 
-def _largest_document(world: World) -> tuple[bytes, bytes, dict[str, Any]]:
+def _large_document(world: World) -> tuple[bytes, bytes, dict[str, Any]]:
     chat = _large_chat(12_570_000)
     document, content_key = world.seal(chat, 0)
-    assert gateway.MAX_ENVELOPE - 65_536 < len(document) <= gateway.MAX_ENVELOPE
+    assert LARGE - 65_536 < len(document) <= LARGE
     return document, content_key, chat
 
 
 _VALID_OPENING: list[float] = []
 
 
-def _time_to_open_a_valid_document_of_the_largest_size() -> float:
+def _time_to_open_a_valid_large_document() -> float:
     """Measured once: what the gateway spends on a document it accepts, the yardstick for one it refuses."""
     if not _VALID_OPENING:
         world = World(("pod-a",))
         timings = []
         for _ in range(2):
-            document = _largest_document(world)[0]
+            document = _large_document(world)[0]
             started = time.perf_counter()
             gateway.open_request(document, world.pods[0].key, method="POST", path=s.PATH, now=NOW)
             timings.append(time.perf_counter() - started)
@@ -1737,7 +2038,7 @@ def _time_to_open_a_valid_document_of_the_largest_size() -> float:
 
 
 @pytest.mark.parametrize("name", sorted(HOSTILE))
-def test_a_hostile_document_of_the_largest_size_never_reaches_the_json_parser_whole(monkeypatch, name):
+def test_a_large_hostile_document_never_reaches_the_json_parser_whole(monkeypatch, name):
     """What bounds the work on a document that anyone can send: the JSON parser is given 16 KiB at most, and
     refusing the document costs less than opening a valid one of its size (it cost five times as much)."""
     world = World(("pod-a",))
@@ -1769,18 +2070,18 @@ def test_a_hostile_document_of_the_largest_size_never_reaches_the_json_parser_wh
         with pytest.raises(gateway.E2EEError):
             gateway.parse_envelope(document)
         timings.append(time.perf_counter() - started)
-    assert min(timings) < _time_to_open_a_valid_document_of_the_largest_size(), name
+    assert min(timings) < _time_to_open_a_valid_large_document(), name
     # And through the layer, where a document of this size goes to the worker thread.
     response = run(s.call_asgi(world.pods[0].app, headers=s.e2ee_headers(), body=document))
     assert response.status == 400 and refusal_code(response) == refusal.value.code
-    assert world.pods[0].seen == [] and world.pods[0].middleware._large == 0
+    assert world.pods[0].seen == [] and not world.pods[0].middleware._openers.locked()
 
 
-def test_a_document_of_the_largest_size_is_opened_in_small_steps(monkeypatch):
+def test_a_large_document_is_opened_in_small_steps(monkeypatch):
     """16 MiB, real: the parser is given the document without its ciphertext, and the ciphertext is decoded
     a piece at a time. No single call into C holds megabytes, so none holds the interpreter lock for long."""
     world = World(("pod-a",))
-    document, content_key, chat = _largest_document(world)
+    document, content_key, chat = _large_document(world)
     parsed: list[int] = []
     decoded: list[int] = []
     real_loads, real_decode = json.loads, gateway.binascii.a2b_base64
@@ -1888,7 +2189,7 @@ async def _behind_a_busy_thread(seconds: float) -> None:
 @pytest.mark.parametrize(
     ("kind", "count"), [("valid", 1), ("valid", 4), ("empty objects", 1), ("empty objects", 4), ("four long strings", 4)]
 )
-def test_opening_documents_of_the_largest_size_holds_the_event_loop_no_longer_than_a_busy_thread_does(kind, count):
+def test_opening_large_documents_holds_the_event_loop_no_longer_than_a_busy_thread_does(kind, count):
     """Measured, with real documents of 16 MiB through the real layer and its worker thread.
 
     The thread shares the interpreter lock with the event loop, so a call into C that takes 30 ms holds the
@@ -1910,7 +2211,7 @@ def test_opening_documents_of_the_largest_size_holds_the_event_loop_no_longer_th
         world = World(("pod-a",))
         pod = world.pods[0]
         if kind == "valid":
-            documents = [_largest_document(world)[0] for _ in range(count)]
+            documents = [_large_document(world)[0] for _ in range(count)]
         else:
             documents = [bytes(HOSTILE[kind]()) for _ in range(count)]
         received = _as_received(documents)
@@ -1919,7 +2220,7 @@ def test_opening_documents_of_the_largest_size_holds_the_event_loop_no_longer_th
             assert all(isinstance(result, gateway.OpenedRequest) for result in results), results
         else:
             assert all(isinstance(result, gateway.E2EEError) and result.code == gateway.CODE_MALFORMED for result in results)
-        assert pod.middleware._large == 0
+        assert not pod.middleware._openers.locked()
         behind, _, _ = _longest_stall(lambda: _behind_a_busy_thread(max(took, 0.1)))  # noqa: B023
         measured.append((stall, behind))
         if attempt >= 2:
@@ -2013,7 +2314,7 @@ def test_an_opened_request_does_not_show_its_content_or_its_keys():
     opened = gateway.open_request(document, world.pods[0].key, method="POST", path=s.PATH, now=NOW)
     for shown in (repr(opened), str(opened), f"{opened}", f"{opened!r}", "%s" % (opened,)):
         assert shown == f"OpenedRequest(expires={opened.expires})"
-        for secret in ("4711", "secret", content_key.hex(), repr(content_key), opened.request_id.hex(), repr(opened.request_id)):
+        for secret in (" 4711", "secret", content_key.hex(), repr(content_key), opened.request_id.hex(), repr(opened.request_id)):
             assert secret not in shown
     assert opened.plaintext == json.dumps(CHAT).encode() and opened.content_key == content_key
 
@@ -2099,7 +2400,7 @@ def test_a_responses_request_that_does_not_plainly_say_store_false_is_refused(bo
     assert raw.header("x-kubetee-e2ee") == s.VERSION and raw.header("x-kubetee-e2ee-error") is None
     # The error form of the route, with fixed text, and only the client can read it.
     assert json.loads(answer) == {"error": gateway.STORE_ERROR} and b"store" not in raw.body
-    assert world.pods[0].seen == [] and gateway.CODE_STORE in caplog.text and "4711" not in caplog.text
+    assert world.pods[0].seen == [] and gateway.CODE_STORE in caplog.text and " 4711" not in caplog.text
 
 
 def test_a_responses_request_that_is_not_kept_reaches_the_application_as_it_was_written():
@@ -2417,7 +2718,7 @@ def test_logs_hold_no_plaintext_no_key_and_no_nonce(caplog):
     private = world.pods[0].key.private.private_bytes(
         serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
     )
-    for secret in ("4711", "secret plan", content_key.hex(), s.b64u(content_key), nonce, private.hex(), s.b64u(private)):
+    for secret in (" 4711", "secret plan", content_key.hex(), s.b64u(content_key), nonce, private.hex(), s.b64u(private)):
         assert secret not in text
 
 
@@ -2450,6 +2751,46 @@ def test_content_that_ends_in_zero_bytes_survives_padding():
 def test_padding_comes_off_at_the_last_mark_only(content):
     assert gateway.unpad(content + b"\x80") == content
     assert gateway.unpad(content + b"\x80" + bytes(300)) == content == s.unpad(content + b"\x80" + bytes(300))
+
+
+@pytest.mark.parametrize("piece", [1, 2, 7, 1 << 20])
+def test_the_padding_is_found_whatever_the_size_of_the_pieces_it_is_looked_for_in(monkeypatch, piece):
+    monkeypatch.setattr(gateway, "SEARCH_PIECE", piece)
+    chance = random.Random(piece)
+    for _ in range(500):
+        padded = bytes(chance.choice(b"\x00\x00\x00\x80a") for _ in range(chance.randrange(0, 30)))
+        mark = padded.rstrip(b"\x00")
+        if mark.endswith(b"\x80"):
+            assert gateway.unpad(padded) == mark[:-1], padded
+        else:
+            with pytest.raises(gateway.E2EEError, match=gateway.CODE_DECRYPT):
+                gateway.unpad(padded)
+
+
+def test_a_long_padding_is_read_in_small_steps():
+    """A client chooses how much it pads. One search over megabytes of zero bytes would hold the interpreter lock, and
+    with it the event loop, for all of them: 1 MiB at a time, except for the one copy of the content."""
+
+    class Watched(bytes):
+        steps: list[int] = []
+
+        def __getitem__(self, at):
+            piece = bytes.__getitem__(self, at)
+            self.steps.append(len(piece) if isinstance(piece, bytes) else 1)
+            return piece
+
+        def _whole(self, *args):
+            raise AssertionError("searched in one step")
+
+        find = rfind = index = rindex = count = strip = rstrip = _whole
+
+    content = b"x" * (3 * MIB)
+    assert gateway.unpad(Watched(content + b"\x80" + bytes(5 * MIB))) == content
+    assert Watched.steps.pop() == len(content) and max(Watched.steps) <= gateway.SEARCH_PIECE
+    Watched.steps.clear()
+    with pytest.raises(gateway.E2EEError, match=gateway.CODE_DECRYPT):
+        gateway.unpad(Watched(bytes(5 * MIB)))
+    assert max(Watched.steps) <= gateway.SEARCH_PIECE
 
 
 def test_a_record_is_sealed_once_per_number_and_never_after_the_final_one():
@@ -3004,6 +3345,7 @@ def installed(monkeypatch, tmp_path):
     seen: list[bytes] = []
     app = _application(seen)
     s.kubetee_error_text.install(app)
+    request_size.install(app)
     assert gateway.install(app) is True
     app.add_middleware(GammaHotkeyMiddleware)  # btauth/1 is added with add_middleware, after the others
     GammaHotkeyMiddleware.wire = []
@@ -3017,7 +3359,7 @@ def test_installed_it_sits_inside_btauth_and_the_error_text_middleware_and_the_s
     assert line == f"client E2EE on, key {gateway.pod_key().kid}"
     app.build_middleware_stack()
     names = [middleware.cls.__name__ for middleware in app.user_middleware]
-    assert names == ["ErrorTextMiddleware", "GammaHotkeyMiddleware", "ClientE2EEMiddleware"]
+    assert names == ["ErrorTextMiddleware", "RequestSizeMiddleware", "GammaHotkeyMiddleware", "ClientE2EEMiddleware"]
 
 
 def test_installed_a_request_is_verified_on_its_wire_bytes_then_decrypted_and_answered_encrypted(installed):
@@ -3065,18 +3407,23 @@ def test_the_start_check_fails_without_the_key_out_of_order_or_twice(installed, 
     gateway.assert_installed(app)
     order = list(app.user_middleware)
     by_name = {middleware.cls.__name__: middleware for middleware in order}
-    btauth, errors, e2ee = (by_name[name] for name in ("GammaHotkeyMiddleware", "ErrorTextMiddleware", "ClientE2EEMiddleware"))
+    btauth, errors, size, e2ee = (
+        by_name[name] for name in ("GammaHotkeyMiddleware", "ErrorTextMiddleware", "RequestSizeMiddleware", "ClientE2EEMiddleware")
+    )
 
     for outermost_first, reason in (
-        ([e2ee, errors, btauth], "inside the error text middleware"),
-        ([btauth, e2ee, errors], "inside the error text middleware"),
-        ([errors, e2ee, btauth], "inside btauth/1"),
-        ([e2ee, btauth, errors], "inside the error text middleware"),
+        ([e2ee, errors, size, btauth], "inside the error text middleware"),
+        ([size, btauth, e2ee, errors], "inside the error text middleware"),
+        ([errors, size, e2ee, btauth], "inside btauth/1"),
+        ([size, e2ee, btauth, errors], "inside the error text middleware"),
+        # Without the general size layer outside it, anyone could have 512 MB opened.
+        ([errors, btauth, e2ee, size], "inside the request size middleware"),
+        ([errors, btauth, e2ee], "inside the request size middleware"),
     ):
         app.user_middleware[:] = outermost_first
         with pytest.raises(RuntimeError, match=reason):
             gateway.assert_installed(app)
-    for accepted in ([btauth, errors, e2ee], [errors, btauth, e2ee]):
+    for accepted in ([btauth, errors, size, e2ee], [errors, size, btauth, e2ee]):
         app.user_middleware[:] = accepted
         gateway.assert_installed(app)
     app.user_middleware[:] = [*order, Middleware(gateway.ClientE2EEMiddleware)]

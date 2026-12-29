@@ -41,6 +41,7 @@ import httpx
 import kubetee_chutes_e2ee
 import kubetee_chutes_image
 import openai
+from pydantic import BaseModel
 
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import stamp_litellm_bill_on_usage
@@ -816,6 +817,31 @@ def stamp_charged_usage_cost(response: object) -> None:
     stamp_litellm_bill_on_usage(response, usage, float(charge))
 
 
+def _foreign_costs(block: BaseModel) -> list[str]:
+    """The ``cost*`` members of an answer's block that LiteLLM passed on unread; ``cost`` is the gateway's charge."""
+    return [name for name in block.model_extra or {} if name.startswith("cost") and name != "cost"]
+
+
+def without_upstream_cost_fields(response: object) -> object:
+    """``response`` as the client gets it: ``usage.cost`` (the gateway's charge) and no other ``cost*`` member.
+
+    An outside provider can put its own charge to KubeTEE into ``usage`` under another name, and LiteLLM's
+    non-streaming chat and text completions return every member they do not know. The spend rows are written
+    from this same object after the answer, so the client gets a copy and the logged object stays as it is.
+    """
+    usage: Final = getattr(response, "usage", None)
+    if not isinstance(response, BaseModel) or not isinstance(usage, BaseModel):
+        return response
+    if not _foreign_costs(response) and not _foreign_costs(usage):
+        return response
+    shown_usage: Final = usage.model_copy()
+    shown: Final = response.model_copy(update={"usage": shown_usage})
+    for block in (shown, shown_usage):
+        for name in _foreign_costs(block):
+            block.model_extra.pop(name)  # not delattr: a decisions answer's usage block is frozen
+    return shown
+
+
 # Rows tagged ``origin=saygm`` are sent without Anthropic ``cache_control`` marks on
 # /v1/chat/completions, because that upstream refuses them. LiteLLM keeps the marks for an
 # ``openai`` row whose api_base is not on openai.com
@@ -1259,8 +1285,9 @@ def assert_decisions_installed() -> None:
 
 
 class RedPillTee(CustomLogger):
-    """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost``, removing
-    cache marks from chat completions calls of rows tagged origin=saygm, and forwarding Phala's receipt headers."""
+    """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost`` and no cost an
+    upstream reports, removing cache marks from chat completions calls of rows tagged origin=saygm, and forwarding
+    Phala's receipt headers."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1268,7 +1295,7 @@ class RedPillTee(CustomLogger):
 
     async def async_post_call_success_hook(self, data: dict, user_api_key_dict: Any, response: Any) -> Any:
         stamp_charged_usage_cost(response)
-        return response
+        return without_upstream_cost_fields(response)
 
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
         """Cache marks removed from a chat completions call of a row tagged origin=saygm."""
