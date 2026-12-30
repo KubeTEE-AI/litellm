@@ -107,6 +107,7 @@ import logging
 import re
 import sys
 import uuid
+from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, Final
 
@@ -190,7 +191,13 @@ _ROUTER_LINES: Final = re.compile(
     r"|model=[^\n]*?context_window_fallbacks=|Set 'context_window_fallback')[^\n]*",
     re.M,
 )
+# What ``_drop_cooldown`` removes. The pattern is kept as the meaning only: the function gives its
+# result, and the tests compare the two.
 _COOLDOWN: Final = re.compile(r"Passed model=[^\n]*?pre-call-checks=\S+,\s*cooldown_list=\[[^\]]*\]")
+_COOLDOWN_START: Final = "Passed model="
+_COOLDOWN_CHECKS: Final = "pre-call-checks="
+_COOLDOWN_LIST: Final = re.compile(r",\s*cooldown_list=\[")
+_NOT_SPACE: Final = re.compile(r"\S*")
 _TRACEBACK_HEAD: Final = re.compile(r"^\s*Traceback \(most recent call last\):\s*$")
 _TRACEBACK_FRAME: Final = re.compile(r"^\s*File \"[^\"]*\", line \d+(?:, in .*)?$")
 _LOG_STAMP: Final = re.compile(r"\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*")
@@ -245,7 +252,8 @@ EMPTY_MESSAGE: Final = "The model backend rejected the request."
 # nothing with them, so none of the text is sent (see ``provider_terms``).
 NOT_AVAILABLE_MESSAGE: Final = "This model is not available right now. Try again later or use another model."
 # How LiteLLM marks an upstream's text; the gateway's own refusals carry neither form.
-_UPSTREAM_TEXT: Final = re.compile(r"\w*Exception\s+-\s|\bError code:\s*\d{3}\s*-\s")
+# Only searched for, never replaced: letters in front of "Exception" change nothing.
+_UPSTREAM_TEXT: Final = re.compile(r"Exception\s+-\s|\bError code:\s*\d{3}\s*-\s")
 _ACCOUNT_SETTING: Final = re.compile(r"\b(?:api[ _-]?key|account)(?:['’]s|s)?\s+settings?\b", re.I)
 _PRIVATE_HEADER: Final = re.compile(r"(?<![\w./-])x-[a-z0-9]+(?:-[a-z0-9]+)+(?![\w/-]|\.\w)", re.I)
 _HEADER_WORD: Final = re.compile(r"\bheaders?\b", re.I)
@@ -448,6 +456,58 @@ def _dig_text(text: str) -> str | None:
     return None
 
 
+def _drop_cooldown(text: str) -> str:
+    """What ``_COOLDOWN.sub("", text)`` gives."""
+    if _COOLDOWN_START not in text:
+        return text
+    last_close: Final = text.rfind("]")
+    # The commas after which a list opens that is closed later, and where each list opens.
+    commas: Final[list[int]] = []
+    opened: Final[list[int]] = []
+    for found in _COOLDOWN_LIST.finditer(text):
+        if found.end() <= last_close:
+            commas.append(found.start())
+            opened.append(found.end())
+    if not commas:
+        return text
+    # Every "pre-call-checks=" whose value (no blank in it) ends at one of those commas: the last one.
+    checks: Final[list[int]] = []
+    lists: Final[list[int]] = []
+    run_from = run_end = -1
+    at = text.find(_COOLDOWN_CHECKS)
+    while at >= 0:
+        value = at + len(_COOLDOWN_CHECKS)
+        if not run_from <= value <= run_end:
+            run_from, run_end = value, _NOT_SPACE.match(text, value).end()  # type: ignore[union-attr]
+        index = bisect_right(commas, run_end - 1) - 1
+        if index >= 0 and commas[index] > value:
+            checks.append(at)
+            lists.append(index)
+        at = text.find(_COOLDOWN_CHECKS, at + 1)
+    if not checks:
+        return text
+    pieces: Final[list[str]] = []
+    kept = 0
+    line_from = line_end = -1
+    start = text.find(_COOLDOWN_START)
+    while start >= 0:
+        after = start + len(_COOLDOWN_START)
+        if not line_from <= after <= line_end:
+            line_from, line_end = after, text.find("\n", after)
+            if line_end < 0:
+                line_end = len(text)
+        index = bisect_left(checks, after)
+        if index < len(checks) and checks[index] < line_end:
+            end = text.index("]", opened[lists[index]]) + 1
+            pieces.append(text[kept:start])
+            kept = end
+            start = text.find(_COOLDOWN_START, end)
+        else:
+            start = text.find(_COOLDOWN_START, start + 1)
+    pieces.append(text[kept:])
+    return "".join(pieces)
+
+
 def _strip_chain(text: str) -> str:
     while True:
         stripped = _CHAIN_PREFIX.sub("", text, count=1)
@@ -605,7 +665,7 @@ def clean_message(
         where = _SCHEMA_WHERE.search(text, dump)
         text = text[:dump].rstrip() + (f" (at {where.group(1)})" if where else "")
     text = _drop_tracebacks(text)
-    text = _COOLDOWN.sub("", text)
+    text = _drop_cooldown(text)
     text = _ROUTER_LINES.sub("", text)
     text = _LOG_STAMP.sub("", text)
     text = _scrub_hosts(text)
@@ -634,7 +694,7 @@ def provider_terms(message: str, status: int) -> str | None:
     text = clean_message(message)[0]
     about_the_request = status in _REQUEST_STATUSES
     if not (_ACCOUNT_SETTING.search(text) or (_PRIVATE_HEADER.search(text) and _HEADER_WORD.search(text))):
-        words = f"{_ECHO.sub(' ', text)} {_envelope_code(message) or ''}"
+        words = f"{_without_echo(text, ' ')} {_envelope_code(message) or ''}"
         if about_the_request or not _COMMERCIAL.search(words):
             return None
     return CONFIG_ERROR_MESSAGE if about_the_request else NOT_AVAILABLE_MESSAGE
@@ -720,6 +780,38 @@ _TOKEN: Final = re.compile(r"[A-Za-z][\w.-]{2,63}")
 # A client's value echoed back: "(got …)", or a quoted string ('…' or "…" that
 # opens and closes at a word boundary, so "model's" is not a quote).
 _ECHO: Final = re.compile(r"""\(got [^)]*\)|(?<!\w)'[^'\n]*'(?!\w)|(?<!\w)"[^"\n]*"(?!\w)""")
+_ECHO_QUOTED: Final = re.compile(r"""(?<!\w)'[^'\n]*'(?!\w)|(?<!\w)"[^"\n]*"(?!\w)""")
+_ECHO_OPEN: Final = re.compile(r"""(?P<got>\(got )|""" + _ECHO_QUOTED.pattern)
+
+
+def _without_echo(text: str, instead: str) -> str:
+    """What ``_ECHO.sub(instead, text)`` gives.
+
+    After the last ")" no "(got …)" can close, so only quoted values are replaced from there on.
+    Up to it, a "(got " always closes at the next ")".
+    """
+    last_close: Final = text.rfind(")")
+    pieces: Final[list[str]] = []
+    kept = 0
+    found = _ECHO_OPEN.search(text)
+    while found is not None:
+        start, end = found.span()
+        if found.lastgroup == "got":
+            if end > last_close:
+                break
+            end = text.index(")", end) + 1
+        pieces.append(text[kept:start])
+        pieces.append(instead)
+        kept = end
+        found = _ECHO_OPEN.search(text, end)
+    if found is not None:  # a "(got " that cannot close: only quoted values are left to replace
+        # Searched from the character after its "(": the opening holds no quote, so its end gives the same.
+        for quoted in _ECHO_QUOTED.finditer(text, found.start() + 1):
+            pieces.append(text[kept:quoted.start()])
+            pieces.append(instead)
+            kept = quoted.end()
+    pieces.append(text[kept:])
+    return "".join(pieces)
 
 
 def _envelope_code(message: str) -> str | None:
@@ -755,7 +847,7 @@ def provider_code(message: str, status: int, cleaned: str | None = None, param: 
     if token:
         return token
     if status in (400, 413) and param is None:
-        reason = _ECHO.sub("", cleaned if cleaned is not None else clean_message(message)[0])
+        reason = _without_echo(cleaned if cleaned is not None else clean_message(message)[0], "")
         if _CONTEXT_LENGTH.search(reason):
             return "context_length_exceeded"
     return None

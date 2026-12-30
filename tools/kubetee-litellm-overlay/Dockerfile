@@ -263,6 +263,17 @@ COPY --chmod=0644 kubetee_token_count.py /app/.venv/lib/python3.13/site-packages
 #   is worked out from the container's limit. The entrypoint asserts it. No setting, no package added.
 COPY --chmod=0644 kubetee_request_size.py /app/.venv/lib/python3.13/site-packages/
 
+# kubetee_request_entries.py: always on; a request names at most 100 of each thing that only the gateway reads
+#   (header fields, query parameters, tags, guardrails, model names, fallbacks) and has a path of at most 32
+#   segments, 100 names and 8192 characters; more is refused with 400. The entrypoint asserts it, and stops the
+#   start when a function of LiteLLM that it wraps has changed. No setting, no package added.
+COPY --chmod=0644 kubetee_request_entries.py /app/.venv/lib/python3.13/site-packages/
+
+# kubetee_redaction.py: always on; LiteLLM's redaction of secrets in log lines and error texts gives the same
+#   text as before. It stops the start when LiteLLM's two patterns or the two functions that use them have
+#   another text than the one it was written for. The entrypoint asserts it. No setting, no package added.
+COPY --chmod=0644 kubetee_redaction.py /app/.venv/lib/python3.13/site-packages/
+
 # Wrap the base ENTRYPOINT (/app/docker-entrypoint.sh): strict key custody
 # first, then exec the base entrypoint with the original CMD args.
 ENTRYPOINT ["/app/docker/kubetee-entrypoint.sh"]

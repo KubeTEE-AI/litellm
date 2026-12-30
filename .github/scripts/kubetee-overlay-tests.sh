@@ -214,6 +214,12 @@ spec() {
         # Real proxy app under uvicorn on loopback, with every overlay hook.
         test_kubetee_request_size.py)
           NET=off ;;
+        # Real proxy app under uvicorn on loopback, with every overlay hook.
+        test_kubetee_request_entries.py)
+          NET=off ;;
+        # LiteLLM's own patterns from the pinned source, and the real proxy app under uvicorn on loopback.
+        test_kubetee_redaction.py)
+          NET=off ;;
         # Real proxy app and router against a local backend, with the overlay's sitecustomize hooks.
         test_kubetee_client_tls.py|test_kubetee_client_tls_scan.py)
           NET=off ;;

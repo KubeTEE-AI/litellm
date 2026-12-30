@@ -133,6 +133,7 @@ from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import kubetee_error_text
+import kubetee_request_entries
 import kubetee_request_size
 
 VERSION: Final = "kubetee-e2ee/1"
@@ -950,7 +951,9 @@ async def _is_not_kept(scope: dict[str, Any], plaintext: bytes) -> bool:
     try:
         body: Final = await read_request_body(Request(scope, receive))
     except Exception:  # noqa: BLE001  # a body LiteLLM refuses says nothing plainly
-        return False
+        # A body refused for a list with too many entries is refused again when the application reads it, in
+        # the words of that refusal: the application answers it, and nothing of it reaches a provider.
+        return kubetee_request_entries.is_refused(scope)
     return REWRITING_MEMBERS.isdisjoint(body) and body.get("store") is False and not body.get("background")
 
 

@@ -163,6 +163,21 @@ import kubetee_request_size  # noqa: E402
 
 kubetee_request_size.install_on_import()
 
+# Always on: a request names at most 100 of each thing that only the gateway
+# reads (header fields, query parameters, tags, guardrails, model names,
+# fallbacks), and a path of at most 32 segments (kubetee_request_entries).
+# Right inside the request size middleware. kubetee-entrypoint.sh asserts it.
+import kubetee_request_entries  # noqa: E402
+
+kubetee_request_entries.install_on_import()
+
+# Always on: LiteLLM's redaction of secrets in log lines and error texts gives
+# the same text as before (kubetee_redaction). It refuses a LiteLLM whose
+# patterns have another text. kubetee-entrypoint.sh asserts it.
+import kubetee_redaction  # noqa: E402
+
+kubetee_redaction.install_on_import()
+
 # Always on: errors returned to clients on inference routes keep the field and
 # the reason but lose backend internals (paths, tracebacks, engine and provider
 # names, internal rows, fallback narration), and every response loses the
