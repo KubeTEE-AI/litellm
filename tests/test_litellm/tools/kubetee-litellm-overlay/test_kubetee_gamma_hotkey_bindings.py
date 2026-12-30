@@ -463,7 +463,7 @@ def test_sitecustomize_attaches_opt_in_auth_to_an_already_imported_proxy(monkeyp
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
     # The fake ``litellm`` above is not LiteLLM: the Chutes image provider registers on the real one only, and
     # the token count module and the one for sent tool calls patch the real proxy only.
-    for name in ("kubetee_chutes_image", "kubetee_token_count", "kubetee_mcp_started_calls"):
+    for name in ("kubetee_chutes_image", "kubetee_token_count", "kubetee_mcp_started_calls", "kubetee_redaction"):
         stub = ModuleType(name)
         stub.install_on_import = lambda: None
         monkeypatch.setitem(sys.modules, name, stub)
@@ -481,7 +481,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
     monkeypatch.delenv("KUBETEE_GAMMA_AUTH_FACTORY", raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_firecrawl_self_hosted", ModuleType("kubetee_firecrawl_self_hosted"))
     # The custom-code refusal, the metrics identity, the MCP call check, the connection-setting refusal, the video fixes, the privacy
-    # invariants, the local token counts, the request size limit and the client error text install themselves on every start; record that sitecustomize asks,
+    # invariants, the local token counts, the request size limit, the limit on entries and the client error text install themselves on every start; record that sitecustomize asks,
     # without hooking this process (their own tests cover what they install).
     installs = []
     for name in (
@@ -495,6 +495,8 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_privacy",
         "kubetee_token_count",
         "kubetee_request_size",
+        "kubetee_request_entries",
+        "kubetee_redaction",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ):
@@ -529,6 +531,8 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_privacy",
         "kubetee_token_count",
         "kubetee_request_size",
+        "kubetee_request_entries",
+        "kubetee_redaction",
         "kubetee_error_text",
         "kubetee_skill_download_gate",
     ]

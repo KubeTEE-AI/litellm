@@ -788,6 +788,65 @@ async def test_an_error_of_each_route_is_the_plain_error_of_that_route_encrypted
 
 
 @on_module_loop
+@pytest.mark.parametrize("key", [MASTER_KEY, None], ids=["a key", "no key"])
+@pytest.mark.parametrize("more", [{}, {"store": True}, {"background": True}], ids=["as asked", "to be kept", "in the background"])
+@pytest.mark.parametrize("path", [s.PATH, RESPONSES, MESSAGES, EMBEDDINGS])
+async def test_a_list_with_too_many_entries_is_refused_in_the_same_words_in_both_forms(proxy, path, more, key):
+    """The refusal of a list over the limit of entries (kubetee_request_entries) names the list, also for an
+    encrypted Responses request, whose body this layer reads ahead of the application."""
+    ask = _chat(TEXT, PLAIN) if path == s.PATH else _ask(path)
+    plain, opened = await _both(proxy, {**ask, **more, "tags": [f"t{number}" for number in range(101)]}, key=key, path=path)
+    assert plain.status_code == 400, plain.text
+    message = "This request has 101 entries in 'tags'. The gateway accepts at most 100."
+    assert json.loads(opened.body)["error"]["message"] == message, opened.body
+    assert BACKEND.calls == [] and proxy.calls == []
+
+
+@on_module_loop
+@pytest.mark.parametrize("key", [MASTER_KEY, None], ids=["a key", "no key"])
+@pytest.mark.parametrize(
+    ("more", "sentence"),
+    [
+        ("/b" * 40, "This request has 43 segments in its path. The gateway accepts at most 32."),
+        ("/" + "a," * 100, "This request has 101 names in its path. The gateway accepts at most 100."),
+        ("/" + "c" * 9000, "This request has 9021 characters in its path. The gateway accepts at most 8192."),
+    ],
+    ids=["segments", "names", "characters"],
+)
+@pytest.mark.parametrize("path", [s.PATH, RESPONSES, MESSAGES, EMBEDDINGS])
+async def test_a_path_over_a_limit_is_refused_in_the_same_words_in_both_forms(proxy, path, more, sentence, key):
+    """The path is counted before anything reads the request (kubetee_request_entries): the answer is the same
+    short one whether the body is encrypted or not, and holds nothing of the request."""
+    longer = path + more
+    sentence = sentence.replace("9021", str(len(longer))).replace("43", str(longer.count("/")))
+    BACKEND.calls.clear()
+    proxy.calls.clear()
+    plain = await _plain(_ask(path) if path != s.PATH else _chat(TEXT, PLAIN), key=key, path=longer)
+    document, _ = _sealed(_ask(path) if path != s.PATH else _chat(TEXT, PLAIN), path=longer)
+    encrypted = await _send(document, {**_auth(key), "Content-Type": s.CONTENT_TYPE}, path=longer)
+    for answer in (plain, encrypted):
+        assert answer.status_code == 400, answer.text
+        assert answer.json()["error"]["message"] == sentence, answer.text
+        assert len(answer.content) < 300
+    assert BACKEND.calls == [] and proxy.calls == []
+    # The longest path of each kind that passes is answered by the application, encrypted or not.
+    within = path + "/b" * (32 - path.count("/"))
+    document, _ = _sealed(_ask(path) if path != s.PATH else _chat(TEXT, PLAIN), path=within)
+    for answer in (await _plain({}, key=key, path=within),
+                   await _send(document, {**_auth(key), "Content-Type": s.CONTENT_TYPE}, path=within)):
+        assert "The gateway accepts at most" not in answer.text, answer.text
+
+
+@on_module_loop
+async def test_a_responses_request_with_as_many_entries_as_the_limit_is_answered_in_both_forms(proxy):
+    plain, opened = await _both(proxy, {**_ask(RESPONSES), "tags": [f"t{number}" for number in range(100)]}, path=RESPONSES)
+    assert plain.status_code == 200 and ANSWERS[RESPONSES] in opened.body, plain.text
+    # One over the limit does not open the rule on answers that a provider would keep.
+    kept = await _encrypted({**_ask(RESPONSES), "store": True, "tags": ["a"]}, path=RESPONSES)
+    assert kept.status == 400 and json.loads(kept.body) == {"error": gateway.STORE_ERROR}
+
+
+@on_module_loop
 @on_each_route
 async def test_the_encrypted_part_of_each_route_says_which_row_answered(proxy, path):
     plain, opened = await _both(proxy, _ask(path), path=path)

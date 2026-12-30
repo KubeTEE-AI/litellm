@@ -3276,3 +3276,183 @@ def test_the_route_list_check_fails_when_litellm_runs_a_model_on_a_listed_route(
     monkeypatch.setattr(RouteChecks, "runs_inference_checks", staticmethod(lambda route: route == "/spend/logs"))
     with pytest.raises(RuntimeError, match="/spend/logs is listed .* LiteLLM runs a model on it"):
         tls.assert_route_list(proxy_server.app)
+
+
+# --- upstream's refusal of a request body that repeats a long value ---
+
+URL_BEFORE, URL_AFTER = tls.REFUSAL_SENTENCES[0]
+REFERENCE_BEFORE, REFERENCE_AFTER = tls.REFUSAL_SENTENCES[1]
+# Made-up key material: the line between the two marks is letters, not a key.
+MADE_UP_BLOCK = "-----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END RSA PRIVATE KEY-----"
+MANY_WORDS = "word " * 400
+LONG_VALUES = {
+    "words": "http://" + MANY_WORDS,
+    "quotes inside": "http://it's 'a' \"b\" " + MANY_WORDS + "'",
+    "a quote at each end": "'http://" + MANY_WORDS + "'",
+    "the closing sentence inside": "http://a" + URL_AFTER + MANY_WORDS,
+    "the opening sentence inside": "http://" + MANY_WORDS + URL_BEFORE + "x",
+    "both sentences inside": URL_AFTER + MANY_WORDS + URL_BEFORE,
+    "several lines": "http://a\n" + MANY_WORDS + "\nb",
+    "a key block": "http://a " + MADE_UP_BLOCK + MANY_WORDS,
+    "a key block at the start": MADE_UP_BLOCK + MANY_WORDS,
+    "a key block at the end": "http://" + MANY_WORDS + MADE_UP_BLOCK,
+    "a key block without its end": "http://" + MANY_WORDS + MADE_UP_BLOCK[:70],
+    "a URL with a password": "http://user:hunter2word@db.example.org/" + MANY_WORDS,
+    "an object as text": json.dumps({"type": "service_account", "private_key_id": "0123abcd", "a": [MANY_WORDS]}),
+    "a list as text": json.dumps([MANY_WORDS, {"a": "http://b"}]),
+    "no blanks": "http://" + "a" * 5000,
+}
+
+
+def _left_out(count: int) -> str:
+    return f"({count:,} characters left out)"
+
+
+@pytest.mark.parametrize("value", LONG_VALUES)
+def test_a_long_refused_value_is_left_out_and_its_length_stands_in_its_place(value):
+    refused = LONG_VALUES[value]
+    assert tls.without_the_value(URL_BEFORE + refused + URL_AFTER) == URL_BEFORE + _left_out(len(refused)) + URL_AFTER
+    # The sentence that names its value without quotes.
+    assert (
+        tls.without_the_value(REFERENCE_BEFORE + refused + REFERENCE_AFTER)
+        == REFERENCE_BEFORE + _left_out(len(refused)) + REFERENCE_AFTER
+    )
+
+
+def test_the_reason_and_the_advice_of_a_long_refusal_stay():
+    short = tls.without_the_value(URL_BEFORE + LONG_VALUES["a key block"] + URL_AFTER)
+    assert short.startswith("Rejected Request: URL-valued fallback destination '(2,")
+    assert short.endswith("' is not allowed. " + URL_AFTER.split(". ", 1)[1]) and "api_base" in short
+    assert len(short) < 300 and "PRIVATE KEY" not in short and "word" not in short
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Rejected Request: another sentence about '" + MANY_WORDS + "' and what to do.",
+        URL_BEFORE + MANY_WORDS,
+        URL_BEFORE + MANY_WORDS + URL_AFTER + " More.",
+        MANY_WORDS + URL_AFTER,
+        "rejected request: " + MANY_WORDS + REFERENCE_AFTER,
+        MADE_UP_BLOCK[:70] + MANY_WORDS,
+        MANY_WORDS + MADE_UP_BLOCK,
+        # The two parts of a sentence with one blank between them, where each needs its own.
+        REFERENCE_BEFORE + REFERENCE_AFTER[1:],
+    ],
+)
+def test_a_long_refusal_with_other_words_is_answered_with_its_length_only(text):
+    assert tls.without_the_value(text) == f"{tls.REFUSAL_OTHER} ({len(text):,} characters left out)."
+
+
+MADE_UP_NAMES = {
+    "a key of a fallback entry": (lambda name: {"fallbacks": [{"model": "fallback-row", name: 1}]}, "fallbacks[].", ""),
+    "a key of a saved fallback entry": (
+        lambda name: {"router_settings": {"fallbacks": [{"model": "fallback-row", name: 1}]}},
+        "router_settings.fallbacks[].",
+        "",
+    ),
+    "a canned answer at the root": (lambda name: {name: 1}, "", tls.MOCK_PREFIX),
+    "a canned answer in extra_body": (lambda name: {"extra_body": {name: 1}}, "extra_body.", tls.MOCK_PREFIX),
+}
+
+
+@pytest.mark.parametrize("place", MADE_UP_NAMES)
+def test_a_refused_name_the_client_made_up_is_reported_by_its_beginning(place):
+    body, prefix, start = MADE_UP_NAMES[place]
+    route = "/key/update" if "saved" in place else "/v1/chat/completions"
+    whole = (start + "n" * tls.MAX_REPORTED_NAME)[: tls.MAX_REPORTED_NAME]
+    assert tls.refused_field({**_chat("m"), **body(whole)}, auth_utils, route) == prefix + whole
+    long = start + MANY_WORDS + MADE_UP_BLOCK
+    reported = tls.refused_field({**_chat("m"), **body(long)}, auth_utils, route)
+    assert reported == prefix + long[: tls.MAX_REPORTED_NAME]
+    assert len(tls.refusal_message(reported)) < 400
+
+
+def test_every_listed_name_is_reported_whole():
+    listed = (
+        *tls.REFUSED_FIELDS,
+        *tls.SELECTOR_FIELDS,
+        *tls.CALL_ARGUMENT_FIELDS,
+        *tls.TIMEOUT_FIELDS,
+        *tls.control_fields(),
+    )
+    assert max(len(name) for name in listed) < tls.MAX_REPORTED_NAME
+    assert len(tls.MOCK_OPT_IN) < tls.MAX_REPORTED_NAME and tls.MAX_HEADER_NAME < tls.MAX_REPORTED_NAME
+
+
+URL_VALUED_FALLBACKS = {
+    "a name in the list": lambda url: {"fallbacks": [url]},
+    "after another name": lambda url: {"fallbacks": ["fallback-row", url]},
+    "an entry": lambda url: {"fallbacks": [{"model": url}]},
+    "in a group": lambda url: {"fallbacks": [{"dead-row": [url]}]},
+    "for a context window": lambda url: {"context_window_fallbacks": [url]},
+    "for a context window, in a group": lambda url: {"context_window_fallbacks": [{"dead-row": [url]}]},
+    "for a content policy": lambda url: {"content_policy_fallbacks": [{"model": url}]},
+    "in an entry of an entry": lambda url: {"fallbacks": [{"model": "fallback-row", "fallbacks": [url]}]},
+    "the first of two": lambda url: {"fallbacks": [url, "https://other.example/" + MANY_WORDS]},
+    "in two lists": lambda url: {"fallbacks": [url], "context_window_fallbacks": ["https://other.example/x"]},
+}
+
+
+def _refusal_of(body: dict, check=None, settings=None) -> ValueError:
+    with pytest.raises(ValueError) as refused:
+        (check or auth_utils.is_request_body_safe)(
+            request_body=body, general_settings=settings or {}, llm_router=None, model="m"
+        )
+    assert type(refused.value) is ValueError and len(refused.value.args) == 1
+    return refused.value
+
+
+@pytest.mark.parametrize("form", URL_VALUED_FALLBACKS)
+@pytest.mark.parametrize("value", ["words", "quotes inside", "the closing sentence inside", "a key block", "no blanks"])
+def test_upstreams_refusal_of_a_url_valued_fallback_keeps_its_words_without_a_long_value(form, value):
+    """The sentence is upstream's own. If the first part fails after a base update, upstream changed its words:
+    ``REFUSAL_SENTENCES`` has to follow, or a long refusal of this kind is answered with its length only."""
+    url = "https://made-up.example/v1"
+    assert _refusal_of({**_chat("m"), **URL_VALUED_FALLBACKS[form](url)}).args[0] == URL_BEFORE + url + URL_AFTER
+    long = "https://made-up.example/" + LONG_VALUES[value]
+    refusal = _refusal_of({**_chat("m"), **URL_VALUED_FALLBACKS[form](long)})
+    assert refusal.args[0] == URL_BEFORE + _left_out(len(long)) + URL_AFTER
+    assert refusal.__context__ is None and refusal.__cause__ is None  # the long text is not kept with it
+
+
+def test_upstreams_refusal_that_names_a_key_of_the_request_has_the_listed_words():
+    """Upstream reaches this sentence only with ``allow_client_side_credentials``, which the gateway does not set."""
+    upstream = auth_utils.is_request_body_safe.__wrapped__
+    opted_in = {"allow_client_side_credentials": True}
+    for name in ("made_up_name", "a name with 'quotes' and blanks", MANY_WORDS + MADE_UP_BLOCK):
+        body = {**_chat("m"), "user_config": {"default_litellm_params": {name: "os.environ/MADE_UP_NAME"}}}
+        assert _refusal_of(body, upstream, opted_in).args[0] == REFERENCE_BEFORE + name + REFERENCE_AFTER
+        assert "user_config is not allowed in request body" in _refusal_of(body, upstream).args[0]
+
+
+def test_a_refusal_of_upstreams_check_is_shortened_where_it_is_raised():
+    long = URL_BEFORE + MANY_WORDS + URL_AFTER
+    at_the_limit = URL_BEFORE + "a" * (tls.REFUSAL_LIMIT - len(URL_BEFORE) - len(URL_AFTER)) + URL_AFTER
+    over_the_limit = "a" * (tls.REFUSAL_LIMIT + 1 - len(URL_BEFORE) - len(URL_AFTER))
+    other = "Rejected Request: other words " + MANY_WORDS
+    raised = {}
+
+    def original(*args, **kwargs):
+        raise raised["error"]
+
+    guarded = tls._guard(original, auth_utils)
+    for error, text in (
+        (ValueError(long), URL_BEFORE + _left_out(len(MANY_WORDS)) + URL_AFTER),
+        (ValueError(at_the_limit), None),
+        (ValueError(at_the_limit.replace("'a", "'aa", 1)), URL_BEFORE + _left_out(len(over_the_limit)) + URL_AFTER),
+        (ValueError(other), f"{tls.REFUSAL_OTHER} ({len(other):,} characters left out)."),
+        (ValueError(long, "second"), None),
+        (ValueError(), None),
+        (ValueError(len(long)), None),
+        (KeyError(long), None),
+        (type("Other", (ValueError,), {})(long), None),
+    ):
+        raised["error"] = error
+        with pytest.raises(type(error)) as caught:
+            guarded(request_body={})
+        if text is None:
+            assert caught.value is error
+        else:
+            assert caught.value.args == (text,) and caught.value.__context__ is None
+    assert len(at_the_limit) == tls.REFUSAL_LIMIT

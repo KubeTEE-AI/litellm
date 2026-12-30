@@ -176,6 +176,14 @@ become an ``auth_error``, a plain ``ValueError`` a 401). It is a ``ValueError``
 too, because LiteLLM's other callers of the check catch that and report the
 text the way they report upstream's refusals.
 
+The text of a refusal stays short. A refused name the client made up (a key of
+a fallback entry, a ``mock_`` name) is reported by its first
+``MAX_REPORTED_NAME`` characters. Two sentences of upstream's own check repeat
+a value of the request; when such a refusal is longer than ``REFUSAL_LIMIT``
+characters, the value is left out and its number of characters stands in its
+place, between upstream's reason and upstream's advice
+(``without_the_value``). A shorter refusal of upstream is passed on unchanged.
+
 Unconditional: sitecustomize installs it in every gateway process, and
 kubetee-entrypoint.sh asserts it on the loaded proxy before LiteLLM starts.
 """
@@ -238,6 +246,8 @@ REFUSED_HEADERS: Final[frozenset[str]] = frozenset({"x-stainless-raw-response"})
 HEADER_NAME: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 MAX_HEADER_NAME: Final = 64
 MAX_HEADER_VALUE: Final = 1024
+# How much of a refused name the refusal repeats.
+MAX_REPORTED_NAME: Final = 128
 # Routes whose own ``extra_headers`` parameter is a list of header names to forward to an MCP
 # server or an agent: no header is set from it, and no model is called. A path under one of these.
 HEADER_NAME_LIST_ROUTES: Final[tuple[str, ...]] = ("/v1/agents", "/v1/mcp/server", "/mcp-rest/test")
@@ -600,6 +610,8 @@ def _places(body: Mapping[str, object], auth_utils: Any) -> Iterator[tuple[str, 
 def refused_field(body: object, auth_utils: Any | None = None, route: object = None) -> str | None:
     """The first refused field ``body`` carries on ``route``, as the client wrote it, or None.
 
+    A name longer than ``MAX_REPORTED_NAME`` is given by its first characters.
+
     Without ``route``, or on a route this module does not list, no name is the route's own.
     """
     if not isinstance(body, Mapping):
@@ -608,7 +620,8 @@ def refused_field(body: object, auth_utils: Any | None = None, route: object = N
     for prefix, fields, place in _places(body, module):
         name = _first_refused(fields, route=route if place == _ROOT else None, place=place)
         if name is not None:
-            return prefix + name
+            # A name the client made up is reported by its beginning; every listed name is shorter.
+            return prefix + name[:MAX_REPORTED_NAME]
     # The same wait, set through the per-request router settings.
     override = _as_mapping(body.get("router_settings_override"), module)
     if override is not None and not _is_seconds(override.get("timeout")):
@@ -643,13 +656,53 @@ def refused_in_request(request: object) -> tuple[str, str] | None:
     return None
 
 
+# A refusal of upstream's check up to this length is passed on as it is.
+REFUSAL_LIMIT: Final = 1280
+# The sentences of that check that repeat a value of the request: the text before the value and the text after it.
+# The first repeats a fallback given as a URL, the second a name whose value is a secret reference.
+REFUSAL_SENTENCES: Final = (
+    (
+        "Rejected Request: URL-valued fallback destination '",
+        "' is not allowed. Configure custom endpoints with api_base instead, or add the destination host to "
+        "`provider_url_destination_allowed_hosts` in litellm_settings.",
+    ),
+    (
+        "Rejected Request: ",
+        " holds a secret reference, which only a deployment or credential a proxy admin configures can carry.",
+    ),
+)
+REFUSAL_OTHER: Final = "Rejected Request: the request body is not allowed"
+
+
+def without_the_value(text: str) -> str:
+    """A refusal longer than ``REFUSAL_LIMIT`` with the number of characters of the repeated value in its place.
+
+    The reason before the value and the advice after it are upstream's own words and stay as they are. The value
+    is everything between them, whatever it holds (quotes, the sentences themselves, several lines), and it is
+    left out as a whole: no part of it is repeated, so nothing of it needs to be cleaned. A long text with
+    other words than the listed sentences is answered with ``REFUSAL_OTHER`` and its length.
+    """
+    for before, after in REFUSAL_SENTENCES:
+        left_out = len(text) - len(before) - len(after)
+        if left_out > 0 and text.startswith(before) and text.endswith(after):
+            return f"{before}({left_out:,} characters left out){after}"
+    return f"{REFUSAL_OTHER} ({len(text):,} characters left out)."
+
+
 def _guard(original: Callable[..., bool], auth_utils: Any) -> Callable[..., bool]:
     def is_request_body_safe(*args: Any, **kwargs: Any) -> bool:
         body = kwargs["request_body"] if "request_body" in kwargs else (args[0] if args else None)
         field = refused_field(body, auth_utils, kwargs.get("route"))
         if field is not None:
             raise _refusal(field)
-        return original(*args, **kwargs)
+        try:
+            return original(*args, **kwargs)
+        except ValueError as error:
+            text = error.args[0] if type(error) is ValueError and len(error.args) == 1 else None
+            if not isinstance(text, str) or len(text) <= REFUSAL_LIMIT:
+                raise
+            short = without_the_value(text)
+        raise ValueError(short)
 
     setattr(is_request_body_safe, _MARKER, True)
     is_request_body_safe.__wrapped__ = original  # type: ignore[attr-defined]
