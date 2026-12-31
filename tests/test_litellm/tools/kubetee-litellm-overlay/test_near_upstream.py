@@ -4,7 +4,8 @@
 
 NEAR AI's catalog also holds models of other providers, and aliases, under ids that carry no TEE mark. So a row
 names one of a fixed list of ids, exactly; every request carries the header that keeps NEAR AI from resolving an
-alias; and a request LiteLLM would send with another client than the gateway's is refused.
+alias; and a request LiteLLM would send with another client than the gateway's is refused, as is one that asks for a
+search the provider would run. An answer another provider served is a failure of the row.
 
 The requests go through the real proxy app and router. Both providers are stand-ins at the HTTP transport, so what
 was sent is what the test saw.
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chutes_e2ee_support as support  # noqa: E402
 
 import kubetee_attestation as att  # noqa: E402
+import kubetee_chutes_image  # noqa: E402
 import kubetee_error_text as error_text  # noqa: E402
 import kubetee_provider_evidence  # noqa: E402
 import redpill_tee  # noqa: E402
@@ -128,32 +131,118 @@ def test_the_example_rows_of_the_readme_pass():
 def runtime(monkeypatch):
     monkeypatch.setenv("NEAR_API_KEY", KEYS["near"])
     monkeypatch.setenv("PHALA_AI_API_KEY", KEYS["phala"])
+    for name in ("REDPILL_API_KEY", "CHUTES_API_KEY", "SAYGM_API_KEY"):
+        monkeypatch.setenv(name, "another-row-key")
+    monkeypatch.setenv("ELSEWHERE", "https://elsewhere.example/v1")
     redpill_tee.apply_redpill_tee_trust()
 
 
-async def test_every_way_a_row_is_written_refuses_another_model(runtime):
+async def refused_on_every_path(good: dict[str, Any], changes: dict[str, Any], match: str) -> None:
     """The admin API's create and update, the config file, and the router's own two ways to build a row."""
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.management_endpoints import model_management_endpoints as management
     from litellm.router import Router
     from litellm.router_api import ChangeSet
     from litellm.types.router import Deployment, updateDeployment
 
-    good, bad = deployment(near_row()), deployment(near_row("z-ai/glm-5.3"))
-    table = Mock()
-    with pytest.raises(ValueError, match="exactly one of"):
+    good, bad, table = deployment(good), deployment({**good, **changes}), Mock()
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    with pytest.raises(ValueError, match=match):
+        await management.ModelManagementAuthChecks.can_user_make_model_call(
+            model_params=Deployment(**bad), user_api_key_dict=admin, prisma_client=table, premium_user=False)
+    with pytest.raises(ValueError, match=match):
         await management.add_model_to_db(Deployment(**bad), Mock(user_id="admin"), table)
     assert table.mock_calls == []
-    with pytest.raises(ValueError, match="exactly one of"):
+    with pytest.raises(ValueError, match=match):
         management.update_db_model(Deployment(**good), updateDeployment.model_validate(
-            {"litellm_params": {"model": "openai/z-ai/glm-5.3"}, "model_info": {}}))
-    with pytest.raises(ValueError, match="exactly one of"):
+            {"litellm_params": changes, "model_info": {}}))
+    with pytest.raises(ValueError, match=match):
         redpill_tee.validate_redpill_config({"model_list": [good, bad]}, resolved=True)
-    with pytest.raises(ValueError, match="exactly one of"):
+    with pytest.raises(ValueError, match=match):
         Router(model_list=[bad])
     router = Router(model_list=[good])
-    with pytest.raises(ValueError, match="exactly one of"):
+    with pytest.raises(ValueError, match=match):
         router.apply(ChangeSet(upsert=[Deployment(**bad)]))
     assert len(router.model_list) == 1
+
+
+async def test_every_way_a_row_is_written_refuses_another_model(runtime):
+    await refused_on_every_path(near_row(), {"model": "openai/z-ai/glm-5.3"}, "exactly one of")
+
+
+def outside_row(origin: str, model: str, api_base: str, key_env: str, *tags: str, **info: Any) -> dict[str, Any]:
+    return near_row(model, api_base=api_base, api_key=f"os.environ/{key_env}",
+                    model_info={"id": f"{origin}-row", "tags": [f"origin={origin}", *tags], **info})
+
+
+ROWS = {
+    "near": near_row(),
+    "phala": phala_row(),
+    "redpill": outside_row("redpill", "qwen/qwen3.8-27b", "https://tee.redpill.ai/v1", "REDPILL_API_KEY", "tee",
+                           access_groups=["origin-redpill-models"]),
+    "chutes": outside_row("chutes", "moonshotai/Kimi-K3.1-TEE", "https://llm.chutes.ai/v1", "CHUTES_API_KEY", "tee"),
+    "saygm": outside_row("saygm", "claude-opus-5-5", "https://api.saygm.com/v1", "SAYGM_API_KEY"),
+    "chutes-image": {**outside_row("chutes", "", "https://vonkaiser-qwen-image-tee.chutes.ai/generate", "CHUTES_API_KEY",
+                                   "tee", mode="image_generation"), "model": "kubetee_chutes_image/qwen-image-tee"},
+}
+OWN_PROVIDER = {name: "kubetee_chutes_image" if name == "chutes-image" else "openai" for name in ROWS}
+
+
+@pytest.mark.parametrize("name", ROWS)
+def test_a_row_may_write_the_provider_its_model_names(runtime, name):
+    from litellm.router import Router
+    kubetee_chutes_image.register()
+    for row in (ROWS[name], {**ROWS[name], "custom_llm_provider": OWN_PROVIDER[name]}):
+        redpill_tee.validate_public_upstream_deployment(row)
+        router = Router(model_list=[deployment(row)])
+        router.model_list = list(router.model_list)  # what the router keeps of a row passes again
+        assert len(router.model_list) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"base_url": "https://elsewhere.example/v1"}, {"base_url": NEAR_BASE}, {"base_url": ""}, {"base_url": "os.environ/ELSEWHERE"},
+    {"custom_llm_provider": "hosted_vllm"}, {"custom_llm_provider": "openai_like"}, {"custom_llm_provider": "chutes"},
+    {"custom_llm_provider": "OpenAI"}, {"custom_llm_provider": ""}], ids=str)
+@pytest.mark.parametrize("name", ROWS)
+async def test_a_row_of_an_outside_provider_names_its_address_in_api_base_only(runtime, name, changes):
+    await refused_on_every_path(ROWS[name], changes, "in api_base only")
+
+
+@pytest.mark.parametrize("changes", [
+    {"base_url": NEAR_BASE}, {"api_base": None, "base_url": "https://llm.chutes.ai/v1"},
+    {"api_base": None, "custom_llm_provider": "chutes"}, {"api_base": None, "model": "chutes/some/model"},
+    {"custom_llm_provider": "kubetee_chutes_image"}], ids=str)
+async def test_a_row_that_reaches_an_outside_provider_another_way_needs_its_tags_and_key(runtime, changes):
+    own = {"model": "openai/local", "api_base": "https://backend.example/v1", "api_key": "unit", "model_info": {"id": "own-row"}}
+    if "api_base" in changes:  # an update cannot take a field out of a row: the stored row has none
+        own.pop("api_base")
+        changes = {key: value for key, value in changes.items() if key != "api_base"}
+    assert redpill_tee.is_public_upstream_row({**own, **changes}, {})
+    await refused_on_every_path(own, changes, "deployments require")
+
+
+async def test_a_stored_row_that_writes_its_provider_can_be_updated(runtime, monkeypatch):
+    """The admin API stores every text of a row encrypted; the check reads the provider as it was written."""
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.common_utils import encrypt_decrypt_utils as crypto
+    from litellm.proxy.management_endpoints.model_management_endpoints import ModelManagementAuthChecks
+    from litellm.types.router import Deployment, updateDeployment
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-unit-test-salt")
+
+    async def update(**stored: Any) -> bool:
+        row = deployment(near_row(**stored))
+        row["litellm_params"] = {key: crypto.encrypt_value_helper(value) if isinstance(value, str) else value
+                                 for key, value in row["litellm_params"].items()}
+        patch = {"api_base": NEAR_BASE, "api_key": "os.environ/NEAR_API_KEY", "input_cost_per_token": 1e-6}
+        return await ModelManagementAuthChecks.can_user_make_model_call(
+            model_params=Deployment(**row), prisma_client=Mock(), premium_user=False, incoming_params=patch,
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN), member_operation="update",
+            incoming_model_params=updateDeployment.model_validate({"litellm_params": patch}))
+    assert await update(custom_llm_provider="openai") is True
+    for stored in ({"custom_llm_provider": "hosted_vllm"}, {"base_url": "https://elsewhere.example/v1"}):
+        with pytest.raises(ValueError, match="in api_base only"):
+            await update(**stored)
 
 
 # --- the client, below LiteLLM ----------------------------------------------------------------------------------
@@ -170,6 +259,27 @@ def test_no_client_is_built_for_another_model(is_async, named):
     with pytest.raises(ValueError, match="exactly one of"):
         redpill_tee.build_public_upstream_client(**{
             "is_async": is_async, "api_base": NEAR_BASE, "litellm_params": client_params(), **named})
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("origin", ["near", "phala", "redpill", "chutes", "saygm"])
+def test_no_client_is_built_for_a_row_of_an_outside_provider_at_another_address(runtime, is_async, origin):
+    """Chat completions and text completions, whatever put the address there."""
+    from litellm.llms.openai.completion import handler as text
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+
+    row, name = ROWS[origin], "build_async_openai_client" if is_async else "build_openai_client"
+    params = {"model_info": row["model_info"]}
+    for api_base in ("https://elsewhere.example/v1", None):
+        with pytest.raises(ValueError, match="deployments require"):
+            OpenAIChatCompletion()._get_openai_client(is_async=is_async, api_base=api_base, api_key="unit", litellm_params=params)
+        with pytest.raises(ValueError, match="deployments require"):
+            getattr(text, name)(api_base=api_base, api_key="unit", litellm_params=params, timeout=5.0, max_retries=0,
+                                organization=None, static_key_http_client_factory=lambda: None)
+    for more in ({"custom_llm_provider": "hosted_vllm"}, {"base_url": row["api_base"]}):
+        with pytest.raises(ValueError, match="in api_base only"):
+            OpenAIChatCompletion()._get_openai_client(is_async=is_async, api_base=row["api_base"], api_key="unit",
+                                                      litellm_params={**params, **more})
 
 
 @pytest.mark.parametrize("is_async", [True, False])
@@ -235,12 +345,14 @@ class CutStream(httpx.AsyncByteStream):
 
 
 class Network:
-    """NEAR AI and Phala; ``down`` answers for a provider instead, ``cut`` breaks NEAR AI's stream after so many events."""
+    """NEAR AI and Phala; ``down`` answers for a provider instead, ``cut`` breaks NEAR AI's stream after so many events,
+    ``served_by`` is what NEAR AI's answers name as the serving provider."""
 
     def __init__(self) -> None:
         self.sent: list[tuple[str, httpx.Request, dict[str, Any]]] = []
         self.down: dict[str, tuple[int, dict[str, Any]]] = {}
         self.cut: int | None = None
+        self.served_by: list[str] = []
 
     async def __call__(self, _transport: Any, request: httpx.Request) -> httpx.Response:
         name = {"cloud-api.near.ai": "near", "inference.phala.com": "phala"}[request.url.host]
@@ -250,10 +362,11 @@ class Network:
             status, error = self.down[name]
             return httpx.Response(status, json={"error": error}, request=request)
         text = request.url.path == TEXT
+        served_by = [("X-Serving-Provider", value) for value in self.served_by if name == "near"]
         if not body.get("stream"):
-            return httpx.Response(200, json=support.TEXT_ANSWER if text else support.ANSWER, request=request)
+            return httpx.Response(200, json=support.TEXT_ANSWER if text else support.ANSWER, headers=served_by, request=request)
         events = support.TEXT_EVENTS if text else support.EVENTS
-        headers = {"content-type": "text/event-stream"}
+        headers = [("content-type", "text/event-stream"), *served_by]
         if name == "near" and self.cut is not None:
             return httpx.Response(200, stream=CutStream(events[:self.cut]), headers=headers, request=request)
         return httpx.Response(200, content="".join(events).encode(), headers=headers, request=request)
@@ -360,6 +473,93 @@ async def test_other_routes_never_reach_near(network):
     assert network.sent == []
 
 
+# --- a search the provider would run ----------------------------------------------------------------------------
+
+FUNCTION = {"name": "web_search", "description": "The caller's own tool.", "parameters": {"type": "object", "properties": {}}}
+SEARCHES = [
+    *[(path, {"tools": [{"type": kind}]}) for path in (CHAT, TEXT, RESPONSES)
+      for kind in ("web_context_search", "web_search", "web_search_preview", "web_search_2025_08_26")],
+    *[(path, {"web_search_options": options}) for path in (CHAT, TEXT) for options in ({}, {"search_context_size": "low"})],
+    (CHAT, {"tools": [{"type": "function", "function": FUNCTION}, {"type": "web_context_search"}]}),
+    *[(path, {"extra_body": more}) for path in (CHAT, TEXT)
+      for more in ({"tools": [{"type": "web_context_search"}]}, {"web_search_options": {}})],
+    (RESPONSES, {"tools": [{"type": "function", **FUNCTION}, {"type": "web_search"}]}),
+    (ANTHROPIC, {"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]}),
+    (ANTHROPIC, {"tools": [{"type": "web_context_search", "name": "web_context_search"}]}),
+    (ANTHROPIC, {"tools": [{"name": "web_search", "input_schema": FUNCTION["parameters"]}]}),  # LiteLLM reads it as the search
+]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("path", "body"), SEARCHES, ids=str)
+async def test_a_search_the_provider_would_run_never_reaches_near(network, monkeypatch, path, body, stream):
+    response = await network.ask(path, stream=stream, **body)
+    assert response.status_code == 400 and "web search" in response.text, response.text
+    assert network.sent == []
+    serve(monkeypatch, near_row(order=1, use_chat_completions_api=True), phala_row(order=2, use_chat_completions_api=True))
+    await network.ask(path, stream=stream, **body)
+    # LiteLLM itself refuses web_search_options on a text completion of the next row.
+    assert network.asked == ([] if path == TEXT and "web_search_options" in body else ["phala"])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("path", "tool"), [
+    (CHAT, {"type": "function", "function": FUNCTION}), (RESPONSES, {"type": "function", **FUNCTION}),
+    # Not named "web_search": see SEARCHES.
+    (ANTHROPIC, {"name": "search_web", "input_schema": FUNCTION["parameters"]}),
+    (ANTHROPIC, {"type": "custom", "name": "search_web", "input_schema": FUNCTION["parameters"]})], ids=str)
+async def test_a_function_tool_is_sent_as_before(network, path, tool, stream):
+    response = await network.ask(path, stream=stream, tools=[tool])
+    assert response.status_code == 200, response.text
+    ((name, _, body),) = network.sent
+    assert name == "near" and [(sent["type"], sent["function"]["name"]) for sent in body["tools"]] == [
+        ("function", "search_web" if path == ANTHROPIC else "web_search")]
+
+
+# --- the provider an answer names -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("path", [CHAT, TEXT, RESPONSES, ANTHROPIC])
+async def test_an_answer_another_provider_served_is_a_failure_of_the_row(network, monkeypatch, caplog, path, stream):
+    network.served_by = ["Someone-Else"]
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        response = await network.ask(path, stream=stream)
+    assert response.status_code >= 500 and network.asked == ["near"]
+    assert "SECRET" not in response.text and "someone-else" not in response.text.lower()
+    (line,) = [record.getMessage() for record in caplog.records if "serving provider" in record.getMessage()]
+    assert GLM in line and "SECRET" not in line and "hello" not in line
+    serve(monkeypatch, near_row(order=1, use_chat_completions_api=True), phala_row(order=2, use_chat_completions_api=True))
+    network.sent.clear()
+    response = await network.ask(path, stream=stream)
+    if path == TEXT and stream:  # LiteLLM asks no next row after any provider's failure here
+        assert response.status_code >= 500 and network.asked == ["near"] and "SECRET" not in response.text
+        return
+    assert (response.status_code, network.asked) == (200, ["near", "phala"]) and "SECRET" in response.text
+    assert response.headers["x-kubetee-provider"] == "phala"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("served_by", "used"), [
+    (["near"], True), (["NEAR"], True), ([" Near "], True), (["near", "near"], True), (["near", "other"], False),
+    (["near, other"], False), (["near-other"], False), ([""], False)])
+async def test_only_near_itself_counts_as_the_serving_provider(network, served_by, used, stream):
+    network.served_by = served_by
+    response = await network.ask(stream=stream)
+    assert (response.status_code == 200) is used and ("SECRET" in response.text) is used
+
+
+@pytest.mark.parametrize(("status", "served_by"), [(200, "other"), (400, "other"), (200, "a\tb" + "c" * 200)])
+def test_the_sync_client_reads_the_serving_provider_too(monkeypatch, caplog, status, served_by):
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _transport, request: httpx.Response(
+        status, json=support.ANSWER, headers={"x-serving-provider": served_by}, request=request))
+    client = redpill_tee.build_public_upstream_client(is_async=False, api_base=NEAR_BASE, api_key="unit",
+                                                      litellm_params=client_params(), max_retries=2)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"), pytest.raises(openai.InternalServerError):
+        client.chat.completions.create(model=GLM, messages=[{"role": "user", "content": "hello"}])
+    (line,) = [record.getMessage() for record in caplog.records if "serving provider" in record.getMessage()]
+    assert "\t" not in line and "ccc" not in line
+
+
 # --- order fallback inside one group ----------------------------------------------------------------------------
 
 DOWN = [(429, {"message": "slow down", "type": "rate_limit"}), (500, {"message": "engine down"}),
@@ -414,13 +614,19 @@ def test_client_error_text_hides_near_hosts():
         "litellm.InternalServerError: OpenAIException - upstream https://cloud-api.near.ai/v1/chat/completions returned 502"
         " (cloud-api.near.ai:443)")
     assert "near.ai" not in cleaned and "returned 502" in cleaned
-    kept, _ = error_text.clean_message("upstream notnear.ai returned 502, linear.air is near")
-    assert "notnear.ai" in kept and "linear.air is near" in kept
+    for said in ("Could not reach cloud-api.near.ai. Try again.", "Could not reach cloud-api.near.ai:443. Try again.",
+                 "Try again at https://cloud-api.near.ai.", "The request went to cloud-api.near.ai."):
+        assert "near.ai" not in error_text.clean_message(said)[0], said
+    kept, _ = error_text.clean_message("upstream notnear.ai returned 502, linear.air is near, see cloud.near.ai.example")
+    assert "notnear.ai" in kept and "linear.air is near" in kept and "cloud.near.ai.example" in kept
 
 
 @pytest.mark.parametrize(("status", "message"), [
     (400, f"Model '{GLM}' is an alias of 'other/model' and the request set x-no-aliasing. Use the canonical model name."),
     (402, "Insufficient credits. Add credits at https://cloud-platform.near.ai to continue."),
+    (402, "API key spend limit exceeded."),
+    (401, "Invalid or expired API key"),
+    (401, "Workspace not found for API key"),
     (403, "This model is not allowed by your account settings."),
     (502, "upstream cloud-api.near.ai:443 closed the connection"),
 ])
@@ -429,7 +635,8 @@ async def test_a_client_never_reads_nears_address_or_its_words_about_our_account
     response = await network.ask()
     assert response.status_code >= 400
     said = response.text.lower()
-    for word in ("near.ai", "x-no-aliasing", "alias", "credits", "account settings", "other/model", "openaiexception"):
+    for word in ("near.ai", "x-no-aliasing", "alias", "credits", "account settings", "other/model", "openaiexception",
+                 "api key", "spend", "expired", "workspace"):
         assert word not in said, response.text
 
 

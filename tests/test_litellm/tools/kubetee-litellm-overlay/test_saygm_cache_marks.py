@@ -168,8 +168,10 @@ def gateway(monkeypatch):
     from litellm.router_rust.surface.registry import HostRegistry
 
     # The origin=saygm row policy refuses a row whose api_base is not that upstream's. The rows here point at
-    # the local backend, so its build step is bypassed for this router only (the policy has its own tests).
+    # the local backend, so its build step is bypassed for this router only (the policy has its own tests), and
+    # so is the same check where the client is built.
     monkeypatch.setattr(HostRegistry, "_build_validate", HostRegistry._build_validate._redpill_original)
+    monkeypatch.setattr(redpill_tee, "needs_public_client", lambda *_: False)
     backend = Backend()
     router = Router(
         model_list=[
