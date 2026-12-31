@@ -32,7 +32,8 @@ _PYTHON_C = re.compile(r"^\s*/app/\.venv/bin/python -c '([^']*)'\s*$")
 _GUARD = re.compile(r'^\s*if \[ -n "\$\{([A-Z0-9_]+)\+set\}" \]; then\s*$')
 
 # Variables that make sitecustomize register more import hooks.
-_OPT_INS = ("KUBETEE_GAMMA_AUTH_FACTORY", "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS", "KUBETEE_CLIENT_E2EE")
+_OPT_INS = ("KUBETEE_GAMMA_AUTH_FACTORY", "KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS", "KUBETEE_CLIENT_E2EE",
+            "KUBETEE_CHUTES_E2EE")
 _CLIENT_E2EE_KEY_STEP = "/app/.venv/bin/python -m kubetee_client_e2ee"
 _COMBINATIONS = {
     "defaults": {},
@@ -51,6 +52,11 @@ _COMBINATIONS = {
     "client e2ee alone": {"KUBETEE_CLIENT_E2EE": "on"},
     # Set to off: the entrypoint step and the import hook run, and install nothing.
     "client e2ee set to off": {"KUBETEE_CLIENT_E2EE": "off"},
+    # The proxy app checks the Chutes instances ahead of requests.
+    "chutes e2ee": {"KUBETEE_CHUTES_E2EE": "enforce"},
+    "chutes e2ee set to off": {"KUBETEE_CHUTES_E2EE": "off"},
+    # The clients of NEAR AI's rows with the checks in front, and its evidence for clients.
+    "near evidence": {"KUBETEE_NEAR_EVIDENCE": "enforce", "KUBETEE_PROVIDER_EVIDENCE": "on"},
 }
 
 _FACTORY_MODULE = textwrap.dedent("""
@@ -95,9 +101,12 @@ def test_the_entrypoint_assertion_lines_are_found():
         "kubetee_privacy.assert_installed()",
         "kubetee_videos.assert_installed()",
         "kubetee_mcp_started_calls.assert_installed()",
+        "kubetee_mcp_caller_key.assert_installed()",
         "assert_download_gate(_app)",
         "assert_hotkey_auth(_app)",
         "redpill_tee.assert_installed()",
+        "kubetee_chutes_e2ee.assert_checks_ahead(_app)",
+        "kubetee_near_evidence.assert_checks_ahead(_app)",
         "kubetee_client_tls.assert_installed(_app)",
         "kubetee_token_count.assert_installed()",
         "kubetee_route_guard.assert_installed(_app)",

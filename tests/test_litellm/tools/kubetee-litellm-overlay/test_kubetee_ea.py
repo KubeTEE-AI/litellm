@@ -38,6 +38,10 @@ def _load_gateway():
         "kubetee_provider_evidence",
         "kubetee_stream_evidence",
         "kubetee_redpill_receipts",
+        "kubetee_redpill_evidence",
+        "kubetee_model_files",
+        "kubetee_checks_ahead",
+        "kubetee_near_evidence",
         "kubetee_aci_evidence",
         "kubetee_served",
     ):

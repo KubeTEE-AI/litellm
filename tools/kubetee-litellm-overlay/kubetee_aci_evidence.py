@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
 # Copyright (c) 2026 KubeTEE AI LTD
-"""Evidence of Phala's and RedPill's TEE for the client that asks for it (``kubetee_provider_evidence``).
+"""Evidence of Phala's, RedPill's and NEAR AI's TEE for the client that asks for it (``kubetee_provider_evidence``).
 
-Both providers answer through the same attested service, a TDX guest that speaks ACI (``aci/1``) and signs a
+Phala and RedPill answer through the same attested service, a TDX guest that speaks ACI (``aci/1``) and signs a
 receipt for every answer. This module keeps, for each client call, the exchanges the gateway had with it, has
 their receipts checked by ``kubetee_redpill_receipts`` when a client asked, and states the result in an envelope
 of kind ``aci-receipt/1``. Only with ``KUBETEE_PROVIDER_EVIDENCE=on``; off, nothing here runs.
+
+NEAR AI is another service, with checks and an envelope of its own (``kubetee_near_evidence``, ``near-receipt/1``).
+Its exchanges are kept here too, apart from those of the other two: the envelope of one kind says nothing of an
+attempt at the other. With ``KUBETEE_NEAR_EVIDENCE=record`` its receipts are read when a client asks, counted, and not
+stated.
 
 Facts of the envelope: ``exchanges``, every request of the call that was, or may have been, sent to one of the
 two hosts, in order. Each has:
@@ -23,6 +28,12 @@ two hosts, in order. Each has:
   claims (``status:source``) and their ``scope``. This is the provider's statement, read from that record: only the
   record's hash is checked. Some upstreams prove a router in front of the model and not the model's machine
   (``scope`` says so), and some prove nothing by hardware: a strict client refuses by these fields;
+- ``model_files``: which model files the machine that answered checked before its server started, read by this gateway
+  from that record (``kubetee_model_files``). The files come from the machine's evidence. Which host and which model of
+  the machine this is about is what the record says, signed by the provider's attested gateway through the receipt. Null
+  without a record. It decides nothing below, and no answer waits for it: the first answer of a session says that the
+  check has not finished. The one field that can be missing: a header without room for all of it leaves out this field of
+  the attempts before the answer, then that of the answer, then the whole envelope. The last chunk of a stream has it all;
 - ``outcome`` and ``verified``.
 
 ``verified`` needs the outcome of a pass of ``kubetee_redpill_receipts`` (quote, evidence, signed release and
@@ -50,11 +61,14 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
+import kubetee_model_files
+import kubetee_near_evidence as near
 import kubetee_provider_evidence
 import kubetee_redpill_receipts as receipts
 
 KIND: Final = "aci-receipt/1"
 PROVIDERS: Final[Mapping[str, str]] = {receipts.HOST: "redpill", receipts.PHALA_HOST: "phala"}  # as in X-KubeTEE-Provider
+NEAR: Final = "near"
 WAIT_SECONDS: float = 10.0
 MAX_CALL_DEPTH: Final = 8  # calls inside calls whose exchanges are still counted for the outer ones
 HARDWARE: Final = "asserted:hardware_proven"
@@ -83,11 +97,16 @@ class Exchange:
     api_key: str = field(repr=False)  # the row's: its receipt is readable with it only
     own: bool = True  # sent by this call, not by a call made inside it
 
+    @property
+    def near(self) -> bool:
+        return isinstance(self.capture, near.Exchange)
+
 
 @dataclass
 class _Attempt:
-    """One provider call at one of the two hosts. ``seen``: the transport had its request."""
+    """One provider call at one of the hosts whose exchanges are kept. ``seen``: the transport had its request."""
     seen: bool = False
+    near: bool = False
 
 
 @dataclass
@@ -97,9 +116,12 @@ class _Call:
     complete: bool = True
     made: int = 0  # provider calls of any host
 
-    def whole(self) -> bool:
-        """Whether ``exchanges`` has every request that this call sent to one of the two hosts."""
-        return self.complete and all(attempt.seen for attempt in self.attempts)
+    def whole(self, *, near: bool = False) -> bool:
+        """Whether ``exchanges`` has every request that this call sent to NEAR AI, or to one of the two ACI hosts."""
+        return self.complete and all(attempt.seen for attempt in self.attempts if attempt.near == near)
+
+    def of(self, *, near: bool) -> tuple[Exchange, ...]:
+        return tuple(item for item in self.exchanges if item.near == near)
 
 
 # As kubetee_chutes_e2ee keeps its own: by the call id the gateway generates (no client can choose it), for as long
@@ -135,11 +157,12 @@ _SENT_AS_THEY_ARE: Final = frozenset({"acompletion", "atext_completion", "aembed
 def _attempt(kwargs: Mapping[str, Any], call_type: object) -> _Attempt | None:
     """The attempt to be seen by the transport, or None: another provider, or a route LiteLLM turns into a chat
     completion, which comes here as a call of its own."""
-    if not _is_provider(kwargs.get("api_base")):
+    host: Final = _host(kwargs.get("api_base"))
+    if host not in PROVIDERS and (host != near.HOST or near.MODE == near.OFF):
         return None
     turned: Final = kwargs.get("use_chat_completions_api") is True and getattr(
         call_type, "value", call_type) not in _SENT_AS_THEY_ARE
-    return None if turned else _Attempt()
+    return None if turned else _Attempt(near=host == near.HOST)
 
 
 def note_call(kwargs: Mapping[str, Any] | None, call_type: object = None) -> None:
@@ -166,7 +189,7 @@ def note_call(kwargs: Mapping[str, Any] | None, call_type: object = None) -> Non
 
 
 def note_exchange(capture: receipts.Capture, api_key: str) -> None:
-    """The transport sent a request of the current call to one of the two hosts, or tried to."""
+    """The transport sent a request of the current call to one of the hosts above, or tried to."""
     chain: Final = _chain.get() if _records() else ()
     if chain and chain[-1][3] is not None:
         chain[-1][3].seen = True
@@ -249,6 +272,15 @@ async def _check(exchange: Exchange, until: float) -> Finding:
     return Finding(True, outcome, said, reason, session.upstream)
 
 
+def _model_files(exchange: Exchange, finding: Finding) -> dict[str, Any] | None:
+    """What is known now of the files behind this exchange; None unless its session record is the one it names."""
+    capture: Final = exchange.capture
+    if finding.upstream is None or capture.session_id is None:
+        return None
+    return kubetee_model_files.for_receipt(
+        kubetee_model_files.records(capture.host).read(capture.session_id), capture.receipt)
+
+
 def _facts(exchange: Exchange, finding: Finding, *, answered: bool) -> dict[str, Any]:
     capture: Final = exchange.capture
     verified: Final = capture.receipt is not None  # its signature, hashes and connection
@@ -262,12 +294,15 @@ def _facts(exchange: Exchange, finding: Finding, *, answered: bool) -> dict[str,
 
 
 def _served(call: _Call, answer: Mapping[str, str]) -> Exchange | None:
-    """The exchange the served answer is made from: the one with its receipt id. LiteLLM keeps no upstream header of
-    a text completion: then the only one that was answered, if this call sent it as a text completion."""
-    answers: Final = [item for item in call.exchanges if item.capture.status == 200]
+    """The exchange the served answer is made from: the one with its receipt id or, of NEAR AI, its answer id. LiteLLM
+    keeps no upstream header of a text completion: then the only one that was answered, if this call sent it as one."""
+    answers: Final = [item for item in call.of(near=False) if item.capture.status == 200]
     if answer:
         receipt_id: Final = answer.get("x-receipt-id")
         named: Final = [item for item in answers if receipt_id and item.capture.receipt_id == receipt_id]
+        answer_id: Final = answer.get(near.ANSWER_HEADER)
+        named.extend(item for item in call.of(near=True)
+                     if answer_id and item.capture.status == 200 and item.capture.receipt_id == answer_id)
         return named[0] if len(named) == 1 else None
     only: Final = answers[0] if len(answers) == 1 else None
     return only if only is not None and only.own and only.capture.endpoint == TEXT_PATH else None
@@ -279,20 +314,27 @@ async def provider_evidence(call_id: str, answer: Mapping[str, str]) -> kubetee_
     ``answer``: the upstream headers of the answer that is served.
     """
     call: Final = _calls.get(call_id) if _records() else None
-    if call is None or not call.whole():
+    served: Final = None if call is None else _served(call, answer)
+    if call is None or served is None or not call.whole(near=served.near):
         return None
-    served: Final = _served(call, answer)
-    if served is None or not served.capture.completed:
+    if served.near and near.MODE == near.RECORD:  # counted and logged; the client is told what it is told with off
+        receipts._in_background(functools.partial(near.beside, served.capture, served.api_key, WAIT_SECONDS))
+        return None
+    if not served.capture.completed:
         return None
     return await _stated(call, served, time.monotonic() + WAIT_SECONDS)
 
 
 async def _stated(call: _Call, served: Exchange, until: float) -> kubetee_provider_evidence.ProviderEvidence | None:
-    exchanges: Final = tuple(call.exchanges)
-    findings: Final = await asyncio.gather(*(_check(item, until) for item in exchanges))
-    if len(call.exchanges) != len(exchanges) or not call.whole():
+    exchanges: Final = call.of(near=served.near)
+    check: Final = _check_near if served.near else _check
+    findings: Final = await asyncio.gather(*(check(item, until) for item in exchanges))
+    if len(call.of(near=served.near)) != len(exchanges) or not call.whole(near=served.near):
         return None  # the call went on meanwhile: this list would not be whole
+    if served.near:
+        return _near_evidence(exchanges, findings, served)
     provider: Final = PROVIDERS[served.capture.host]
+    files: Final = [_model_files(item, finding) for item, finding in zip(exchanges, findings)]
     failure: Final = next((item for item in findings if not item.verified), None)
     decides: Final = failure or findings[exchanges.index(served)]
     _record(provider, decides.outcome, decides.reason, passed=failure is None)
@@ -302,10 +344,35 @@ async def _stated(call: _Call, served: Exchange, until: float) -> kubetee_provid
                  f"provider: {' and '.join(upstreams)}")
     else:
         label = failure.label
+    facts: Final = [_facts(item, finding, answered=item is served) for item, finding in zip(exchanges, findings)]
+    answer: Final = exchanges.index(served)
+    behind: Final = files[answer]
+    checked: Final = "; model files checked by its machine at the start" if (
+        failure is None and behind is not None and behind["state"] == kubetee_model_files.CHECKED) else ""
+    # Where a header has no room, the files go first: those behind the other attempts, then those behind the answer.
+    evidence: kubetee_provider_evidence.ProviderEvidence | None = None
+    for kept, more in (((), ""), ((answer,), checked), (range(len(facts)), checked)):
+        evidence = kubetee_provider_evidence.ProviderEvidence(
+            provider=provider, kind=KIND, tee="tdx", verified=failure is None, label=label + more, outcome=decides.outcome,
+            facts={"exchanges": [{**each, "model_files": files[number]} if number in kept else each
+                                 for number, each in enumerate(facts)]},
+            shorter=evidence)
+    return evidence
+
+
+async def _check_near(exchange: Exchange, until: float) -> near.Finding:
+    found: Final = await _within(until + 1, near.finding(exchange.capture, exchange.api_key, until))
+    return found or near.Finding(False, NOT_FINISHED, f"receipt check: {NOT_FINISHED}", "the check took too long")
+
+
+def _near_evidence(exchanges: tuple[Exchange, ...], findings: list[near.Finding],
+                   served: Exchange) -> kubetee_provider_evidence.ProviderEvidence:
+    failure: Final = next((item for item in findings if not item.verified), None)
+    decides: Final = failure or findings[exchanges.index(served)]
+    _record(NEAR, decides.outcome, decides.reason, passed=failure is None)
     return kubetee_provider_evidence.ProviderEvidence(
-        provider=provider, kind=KIND, tee="tdx", verified=failure is None, label=label, outcome=decides.outcome,
-        facts={"exchanges": [
-            _facts(item, finding, answered=item is served) for item, finding in zip(exchanges, findings)]})
+        provider=NEAR, kind=near.KIND, tee="tdx", verified=failure is None, label=decides.label, outcome=decides.outcome,
+        facts=near.facts([(item.capture, found) for item, found in zip(exchanges, findings)], served.capture))
 
 
 # --- streams --------------------------------------------------------------------------------------------------
@@ -339,34 +406,45 @@ class FollowedStream:
         if not capture.completed:
             return self._without(NOT_READ, "the provider's answer was not read to its end")
         # A provider call after the headers, to any host, can have continued the text.
-        if self._call.made != self._made or [
-                item for item in self._call.exchanges if item.capture.status == 200] != [self._served]:
+        if self._call.made != self._made or [item for item in self._call.of(near=self._served.near)
+                                             if item.capture.status == 200] != [self._served]:
             return self._without(CONTINUED, "more than one answer was made for this request")
-        evidence: Final = await _stated(self._call, self._served, until) if self._call.whole() else None
+        whole: Final = self._call.whole(near=self._served.near)
+        evidence: Final = await _stated(self._call, self._served, until) if whole else None
         if evidence is None:
             return self._without(NOT_WHOLE, "a request of this call was not captured")
+        if self._served.near:
+            found: Final = capture.found
+            return StreamFinding(evidence, evidence.outcome, capture.response_sha256, NOT_COMPARED if found is None else
+                                 MATCH if found.verified else DIFFERS if found.reason == near.OTHER_ANSWER else NOT_COMPARED,
+                                 None if found is None else found.receipt)
         compared: Final = (MATCH if capture.receipt is not None else DIFFERS if capture.checked is not None
                            and capture.checked[0] == "response_hash_mismatch" else NOT_COMPARED)
         return StreamFinding(evidence, evidence.outcome, capture.response_sha256, compared, capture.receipt)
 
     def _without(self, outcome: str, reason: str) -> StreamFinding:
         capture: Final = self._served.capture
-        _record(PROVIDERS[capture.host], outcome, reason, passed=False)
+        _record(NEAR if self._served.near else PROVIDERS[capture.host], outcome, reason, passed=False)
         return StreamFinding(None, outcome, capture.response_sha256 if capture.completed else None)
+
+
+def follows(provider: str) -> bool:
+    """Whether a stream of this provider can end with evidence of it."""
+    return provider != NEAR or near.MODE == near.ENFORCE
 
 
 def follow_stream(call_id: str, answer: Mapping[str, str]) -> FollowedStream | None:
     """The streamed answer with these upstream headers; None where no exchange is known to be the one served."""
     call: Final = _calls.get(call_id) if _records() else None
-    served: Final = None if call is None or not call.whole() else _served(call, answer)
-    return None if call is None or served is None else FollowedStream(call, served)
+    served: Final = None if call is None else _served(call, answer)
+    return None if call is None or served is None or not call.whole(near=served.near) else FollowedStream(call, served)
 
 
 # --- the outcome, counted and logged --------------------------------------------------------------------------
 
 _counts: Final[Counter[tuple[str, str]]] = Counter()
 _prometheus: Final = receipts._check_counter(
-    "kubetee_provider_evidence_outcomes", "Answers of Phala and RedPill whose evidence a client asked for, by outcome.",
+    "kubetee_provider_evidence_outcomes", "Answers of NEAR AI, Phala and RedPill whose evidence a client asked for, by outcome.",
     ("provider", "outcome"))
 
 
@@ -391,12 +469,16 @@ TEXT_CLIENT_BUILDER: Final = "build_async_openai_client"
 MARK: Final = "_kubetee_aci_evidence"
 
 
-def _is_provider(api_base: object) -> bool:
+def _host(api_base: object) -> str | None:
     import httpx
     try:
-        return isinstance(api_base, str) and httpx.URL(api_base).host in PROVIDERS
+        return httpx.URL(api_base).host if isinstance(api_base, str) else None
     except httpx.InvalidURL:
-        return False
+        return None
+
+
+def _is_provider(api_base: object) -> bool:
+    return _host(api_base) in PROVIDERS
 
 
 def install_text_client(build_client: Callable[..., Any]) -> bool:

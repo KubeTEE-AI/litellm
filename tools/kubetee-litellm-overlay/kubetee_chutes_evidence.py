@@ -66,7 +66,7 @@ What is checked, per instance:
    ``SubjectPublicKeyInfo``.
 6. MRTD and RTMR0..RTMR3 equal one entry of the published list, in a copy no older than
    ``KUBETEE_CHUTES_MEASUREMENTS_MAX_AGE_SECONDS`` (default 900). The list is kept in memory and fetched again
-   when the copy reaches that age, ahead of it (from half of it) while requests come in, and when a quote
+   when the copy reaches that age, ahead of it (from half of it) while it is in use, and when a quote
    matches no entry of the copy held; in every case at most once per ``REFERENCE_REFETCH`` seconds. A list
    that cannot be fetched, or does not parse, admits nothing once the copy held has reached the limit.
 7. The matched entry's VM image version is at or above the minimum. The version is taken from the matched
@@ -90,6 +90,8 @@ Supplemental, recorded and never part of the decision: the GPU evidence (count w
 ``n``). The GPU's and the NVSwitch's own signatures, certificate chains and reference measurements are not
 verified here.
 
+No request asks for evidence where an instance that passed is known: ``kubetee_chutes_e2ee`` looks at the
+instances of every model beside the requests (``Ahead``), and this module says what it may ask and when.
 Evidence is asked for as rarely as the checks allow, because each call makes every guest of the chute produce a
 quote. An instance's key is created inside the guest at start and does not change, so an admission of
 (instance, key) is kept (the least recently used leave beyond ``MAX_INSTANCES``) and asks for nothing more. An
@@ -97,7 +99,8 @@ instance that comes back with another key is checked as new. Per process and chu
 at a time, shared by every instance and request that waits for it. The next call for that chute starts at least
 ``EVIDENCE_FLOOR`` seconds after the last one started, also where that one failed or never connected: a call
 that got no answer may still have made the guests produce quotes. Only a 429 says that no guest was asked: then
-the next call waits for the delay Chutes states, held between ``MIN_PAUSE`` and ``MAX_PAUSE``.
+the next call waits for the delay Chutes states, held between ``MIN_PAUSE`` and ``MAX_PAUSE``. A call that
+failed is held against no instance: each is checked on the next answer, whenever the chute may be asked again.
 
 An answer is held up to ``ANSWER_KEPT`` seconds, and at most ``MAX_ANSWERS`` are held; what is past either
 limit is let go on the next use of any chute. An instance discovery names later is checked from the answer held
@@ -105,7 +108,8 @@ where a row binds its key (where none does, the answer is older than the key's f
 about it: the check waits for the next one). A failed check is repeated on a later use with a growing delay
 (``RETRY_FIRST`` to ``RETRY_MAX``; ``RETRY_SETTLED`` for a VM image below the minimum, which the same key cannot
 change) and needs a newer answer, unless what failed was not the evidence but something it is judged with
-(``NOT_THE_EVIDENCE``: the quote's collateral, a published list): then the answer held is used again. All calls
+(``NOT_THE_EVIDENCE``: the quote's collateral, a published list): then the answer held is used again after
+``RETRY_FIRST``. The checks of one answer verify one quote per turn of the event loop. All calls
 of a process are bounded too (``EVIDENCE_PER_MINUTE``, ``EVIDENCE_CONCURRENCY``). So, per process and chute: no
 calls while every listed instance is admitted; about one per hour while the only refused ones run an image
 below the minimum; about one per ``RETRY_MAX`` for other lasting refusals. Chutes itself answers an address
@@ -113,9 +117,10 @@ without a key once per chute and minute. Processes behind one address share that
 first answer one after the other, and a call that is turned away (``evidence_rate_limited``) is not held
 against the instance.
 
-A use that waits for evidence checks (``enforce``) also waits for a list that is due, up to ``LIST_WAIT``; a
-use that does not (``record``) starts the fetch and is answered from what is held, so the request that finds
-the list past its limit is counted as not admitted and the next one is not.
+A use that waits for evidence checks (``enforce``, with no admitted instance known) also waits for a list that
+is due, within the same limit; a use that does not starts the fetch and is answered from what is held, so the one
+that finds the list past its limit is counted as not admitted and the next one is not. The looks beside the
+requests keep the list ahead of its limit.
 
 An admission lasts only while its measurement is published. Every admitted instance is held to each
 measurement list fetched after its admission, without a new evidence request: if its MRTD and RTMRs are no
@@ -145,7 +150,7 @@ import secrets
 import ssl
 import time
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -155,9 +160,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from kubetee_checks_ahead import LoopLock
+
 API_HOST: Final = "api.chutes.ai"
 API_ORIGIN: Final = f"https://{API_HOST}"
-EVIDENCE_WAIT: Final = 45.0  # the longest a request waits for an evidence check (enforce)
+EVIDENCE_WAIT: Final = 45.0  # the longest a request waits for an evidence check (enforce, no other provider)
 FETCH_TIMEOUT: Final = httpx.Timeout(40.0, connect=10.0)
 EVIDENCE_TIMEOUT: Final = httpx.Timeout(130.0, connect=10.0)  # Chutes gathers every instance's evidence for up to 120 s
 EVIDENCE_DEADLINE: Final = 150.0  # one call, from its start to its last byte
@@ -183,8 +190,10 @@ EVIDENCE_FLOOR: Final = 120.0
 MAX_QUOTES_PER_KEY: Final = 4  # quote verifications one check of an instance key may cost; one row is the rule
 ANSWER_KEPT: Final = 900.0  # an evidence answer is held this long for instances discovery names later
 MAX_ANSWERS: Final = 8  # evidence answers held, one per chute
-EVIDENCE_PER_MINUTE: Final = 10  # evidence calls this process starts in any 60 seconds, all chutes together
-EVIDENCE_CONCURRENCY: Final = 4  # evidence calls in flight, one per chute
+EVIDENCE_PER_MINUTE: Final = 20  # evidence calls this process starts in any 60 seconds, all chutes together
+EVIDENCE_CONCURRENCY: Final = 8  # evidence calls in flight, one per chute
+KNOWN_FOR: Final = 600.0  # an admitted instance counts as one that serves this long after discovery last named it
+LEARN_FOR: Final = 180.0  # after an answer: how long discovery is asked more often for instances only the answer names
 RATE_LIMIT_PAUSE: Final = 60.0  # after a rate-limited evidence call that names no delay
 MIN_PAUSE: Final = 10.0  # the delay a 429 states is held between these two
 MAX_PAUSE: Final = 300.0
@@ -382,23 +391,6 @@ def _b64(value: object, what: str, maximum: int) -> bytes:
         return base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as error:
         raise Rejected("evidence_malformed", f"{what} is not base64") from error
-
-
-# --- one lock per running loop --------------------------------------------------------------------------------
-
-class LoopLock:
-    """An asyncio lock per running loop (a lock belongs to the loop that first waits on it)."""
-
-    def __init__(self) -> None:
-        self._locks: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
-
-    def get(self) -> asyncio.Lock:
-        loop: Final = asyncio.get_running_loop()
-        held: Final = self._locks.get(id(loop))
-        if held is None or held[0] is not loop:
-            self._locks = {key: value for key, value in self._locks.items() if not value[0].is_closed()}
-            self._locks[id(loop)] = (loop, asyncio.Lock())
-        return self._locks[id(loop)][1]
 
 
 # --- the minimum VM image version -----------------------------------------------------------------------------
@@ -1232,6 +1224,7 @@ Fetch = Callable[[str, str], Awaitable[bytes]]  # chute id, nonce
 @dataclass
 class _State:
     seen_at: float  # when discovery first named this instance key here
+    named_at: float = 0.0  # when it was last asked about: discovery had named it within a nonce's lifetime
     admission: Admission | None = None  # the result of the last finished check
     task: asyncio.Task[None] | None = None
     retry_at: float = 0.0  # a failed check is not repeated before
@@ -1278,17 +1271,29 @@ class Admissions:
         self._chutes: Final[dict[str, _Chute]] = {}
         self._starts: Final[deque[float]] = deque()  # when the evidence calls of the last minute started
         self._calls: set[asyncio.Task[Answer]] = set()  # the evidence calls in flight
+        self._held_to = 0  # the number of the measurement list every admission was last held to
+        self._turn: Final = LoopLock()
+
+    @property
+    def limit(self) -> float:
+        """The longest a use waits for evidence checks, in seconds."""
+        return self._wait
 
     def clear(self) -> None:
         self._states.clear()
         self._chutes.clear()
         self._starts.clear()
         self._calls = set()
+        self._held_to = 0
         self.listed.clear()
         self.digests.clear()
 
+    @staticmethod
+    def _key(instance: Instance) -> tuple[str, str, str]:
+        return instance.chute_id, instance.instance_id, hashlib.sha256(instance.e2e_pubkey.encode()).hexdigest()
+
     def _state(self, instance: Instance) -> _State:
-        key: Final = (instance.chute_id, instance.instance_id, hashlib.sha256(instance.e2e_pubkey.encode()).hexdigest())
+        key: Final = self._key(instance)
         state = self._states.pop(key, None)  # taken out and put back: the order is least recently used first
         if state is None:
             state = _State(seen_at=self._clock())
@@ -1299,6 +1304,7 @@ class Admissions:
                 if task is None or task.done():
                     del self._states[old]
         self._states[key] = state
+        state.named_at = self._clock()
         return state
 
     def _listed_now(self, state: _State, minimum: tuple[int, int, int]) -> bool:
@@ -1310,23 +1316,27 @@ class Admissions:
         state.serial, state.listed_at = serial, fetched_at
         return True
 
-    async def _hold_to_list(self, states: Mapping[str, _State], wait: bool) -> None:
-        """Hold the admitted ones to the list in force; drop those whose measurement left it."""
-        admitted: Final = {instance_id: state for instance_id, state in states.items()
-                           if state.admission is not None and state.admission.ok}
-        if not admitted:
+    async def _hold_to_list(self, states: Iterable[_State], wait: float) -> None:
+        """With one of these admitted: hold every admission to the list in force; drop those whose measurement left it."""
+        if not any(state.admission is not None and state.admission.ok for state in states):
             return
-        if not wait and not self.listed.fresh:
-            self.listed.refresh()  # a request that does not wait for checks does not wait for the list either
+        fresh: Final = self.listed.fresh
+        if wait <= 0 and not fresh:
+            self.listed.refresh()  # a use that does not wait for checks does not wait for the list either
             return
         try:
-            await self.listed.current()
+            async with asyncio.timeout(None if fresh else wait):
+                await self.listed.current()
             minimum = self._minimum()
-        except (Rejected, ValueError):
+        except (Rejected, ValueError, TimeoutError):
             return  # nothing to hold them to: each one answers for as long as its own list is within the limit
         serial: Final = self.listed.serial
-        for instance_id, state in admitted.items():
-            if state.serial == serial or self._listed_now(state, minimum):
+        if serial == self._held_to:
+            return
+        self._held_to = serial
+        for (_, instance_id, _), state in self._states.items():
+            if (state.admission is None or not state.admission.ok or state.serial == serial
+                    or self._listed_now(state, minimum)):
                 continue
             state.admission, state.measurement, state.failures, state.retry_at = None, None, 0, 0.0
             record(instance_id, "measurement_withdrawn", "the measurement is no longer on the published list")
@@ -1344,17 +1354,71 @@ class Admissions:
             return state.admission
         return Admission(False, PENDING, "the evidence check of this instance has not started")
 
-    async def check_many(self, instances: list[Instance], *, wait: bool) -> dict[str, Admission]:
+    def admitted(self, instance: Instance) -> bool:
+        """Whether this instance key is admitted now, from memory. Nothing is started."""
+        state: Final = self._states.get(self._key(instance))
+        return state is not None and self._result(state).ok
+
+    def serves(self, chute_id: str) -> bool:
+        """Whether an admitted instance of this chute is known that discovery named within ``KNOWN_FOR``."""
+        now: Final = self._clock()
+        return any(key[0] == chute_id and now - state.named_at <= KNOWN_FOR and self._result(state).ok
+                   for key, state in self._states.items())
+
+    def _running(self, chute_id: str) -> bool:
+        return any(key[0] == chute_id and state.task is not None and not state.task.done()
+                   for key, state in self._states.items())
+
+    def settled(self, chute_id: str) -> bool:
+        """Whether waiting longer brings nothing new: an instance is admitted, or an answer has refused them all."""
+        chute: Final = self._chutes.get(chute_id)
+        return self.serves(chute_id) or (
+            chute is not None and chute.answer is not None and not self._running(chute_id)
+            and not any(key[0] == chute_id and state.admission is not None and state.admission.outcome in NOT_THE_EVIDENCE
+                        for key, state in self._states.items()))
+
+    def learning(self, chute_id: str) -> bool:
+        """Whether an evidence call is running or waits for its first turn, or its answer names instances whose key
+        discovery has not named yet."""
+        chute: Final = self._chutes.get(chute_id)
+        if chute is None:
+            return False
+        if not chute.calls or (chute.task is not None and not chute.task.done()):
+            return True
+        if chute.answer is None or self._clock() - chute.answer.asked_at > LEARN_FOR:
+            return False
+        known: Final = {key[1] for key in self._states if key[0] == chute_id}
+        return any(item.row.get("instance_id") not in known for item in chute.answer.rows)
+
+    def next_call_in(self, chute_id: str) -> float:
+        """Seconds until the chute may be asked for evidence again."""
+        chute: Final = self._chutes.get(chute_id)
+        return 0.0 if chute is None else max(0.0, chute.next_at - self._clock())
+
+    async def stop(self) -> None:
+        """End the calls and checks that run on this loop: the process stops."""
+        loop: Final = asyncio.get_running_loop()
+        running: Final = {item.task for item in (*self._chutes.values(), *self._states.values())
+                          if item.task is not None and not item.task.done() and item.task.get_loop() is loop}
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.wait(running, timeout=5.0)
+
+    async def check_many(self, instances: list[Instance], *, wait: bool | float) -> dict[str, Admission]:
         """The admission of each instance key, by instance id.
 
         An instance key that passed is answered from memory, once held to the measurement list in force: its
         evidence is not asked for again. For every other one a check is started where one may start. ``wait``:
-        hold for a measurement list that is due, and, with none admitted, until the first check passes, every
-        started check has ended, or the limit is reached.
+        seconds (True: ``limit``) to hold for a measurement list that is due, and, with none admitted, until the
+        first check passes, every started check has ended, or that time is over.
         """
         self._let_go()
+        loop: Final = asyncio.get_running_loop()
+        limit: Final = self._wait if wait is True else float(wait)
+        deadline: Final = loop.time() + limit
         states: Final = {instance.instance_id: self._state(instance) for instance in instances}
-        await self._hold_to_list(states, wait)
+        await self._hold_to_list(states.values(), limit)
         tasks: set[asyncio.Task[None]] = set()
         for instance in instances:
             state = states[instance.instance_id]
@@ -1362,17 +1426,14 @@ class Admissions:
                 task = self._start(state, instance)
                 if task is not None:
                     tasks.add(task)
-        if wait:
-            loop: Final = asyncio.get_running_loop()
-            deadline: Final = loop.time() + self._wait
-            while tasks and not any(self._result(state).ok for state in states.values()):
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    break
-                _, tasks = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        while limit > 0 and tasks and not any(self._result(state).ok for state in states.values()):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            _, tasks = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
         return {instance_id: self._result(state) for instance_id, state in states.items()}
 
-    async def check(self, instance: Instance, *, wait: bool) -> Admission:
+    async def check(self, instance: Instance, *, wait: bool | float) -> Admission:
         """The admission of one instance key. ``wait``: hold for its check, up to the limit."""
         return (await self.check_many([instance], wait=wait))[instance.instance_id]
 
@@ -1478,6 +1539,8 @@ class Admissions:
             self._calls.discard(asyncio.current_task())  # type: ignore[arg-type]
         if failure.outcome == "evidence_rate_limited":  # no guest was asked: the delay Chutes states, not the floor
             chute.next_at = self._clock() + max(MIN_PAUSE, getattr(failure, "retry_after", RATE_LIMIT_PAUSE))
+        else:
+            chute.next_at = max(chute.next_at, self._clock() + RETRY_FIRST)
         _log.warning("chutes evidence: no answer: chute=%s outcome=%s reason=%s", _text(chute_id, 64), failure.outcome,
                      _text(failure.reason))
         # A new exception: the cause of the one caught may hold the body too.
@@ -1492,6 +1555,8 @@ class Admissions:
         async def counted(raw: bytes) -> Quote:
             nonlocal spent
             spent += 1
+            async with self._turn.get():  # the checks of one answer all start together: other requests run between two
+                await asyncio.sleep(0)
             return await self._verify_quote(raw)
         worst: tuple[int, str, str] | None = None
         for index, row in enumerate(rows):
@@ -1522,7 +1587,10 @@ class Admissions:
             before: Final = state.answered
             state.answered = answer.number
             if answer.failure is not None:
-                raise Rejected(answer.failure.outcome, answer.failure.reason)
+                # The call failed: it says nothing about this instance, and the chute's next call is not delayed by it.
+                state.admission = Admission(False, answer.failure.outcome, answer.failure.reason)
+                record(instance.instance_id, answer.failure.outcome, answer.failure.reason)
+                return
             if not await _sized(answer.size, answer.judges, instance, state.seen_at):
                 return  # it stays pending: the next answer will say
             check = Check(answer.nonce, answer.asked_at)
@@ -1548,7 +1616,9 @@ class Admissions:
             state.admission, state.failures = Admission(True, outcome, f"VM image {version}", passed), 0
             record(instance.instance_id, outcome, state.admission.reason, gpu)
             return
-        if failure.outcome != "evidence_rate_limited":  # which says nothing about the instance
+        if failure.outcome in NOT_THE_EVIDENCE:  # nor the instance: the same answer is looked at again soon
+            state.retry_at = self._clock() + RETRY_FIRST
+        else:
             state.failures += 1
             state.retry_at = self._clock() + (RETRY_SETTLED if failure.outcome in SETTLED else min(
                 RETRY_FIRST * 2 ** min(state.failures - 1, 8), RETRY_MAX))

@@ -58,12 +58,19 @@ fi
 if [ -n "${KUBETEE_PROVIDER_EVIDENCE+set}" ]; then
   /app/.venv/bin/python -c 'import kubetee_provider_evidence; print("kubetee:", kubetee_provider_evidence.assert_from_env())'
 fi
+# The check of NEAR AI's TDX machines before a request (kubetee_near_evidence):
+# a value other than off, record or enforce, an unreadable TCB policy or a
+# missing verification library stops the start.
+if [ -n "${KUBETEE_NEAR_EVIDENCE+set}" ]; then
+  /app/.venv/bin/python -c 'import kubetee_near_evidence; print("kubetee:", kubetee_near_evidence.assert_from_env())'
+fi
 if [ -n "${KUBETEE_SKILL_SCANNER_EASTWEST_HOSTS+set}" ]; then
   /app/.venv/bin/python -c 'from kubetee_skill_scanner_trust import assert_installed as assert_scanner_trust; assert_scanner_trust()'
 fi
 # The Skills Hub download gate is always on; btauth/1 is asserted only when
 # KUBETEE_GAMMA_AUTH_FACTORY is set (its assert_installed is a no-op otherwise).
-# One proxy import checks both, and that the gate sits inside btauth/1. The same
+# One proxy import checks both, that btauth/1 has the function that makes an
+# account's key, and that the gate sits inside btauth/1. The same
 # import checks the video create patch (repeated input_references),
 # the privacy patches (spend-log rows, redaction, callback payloads), the
 # client error text middleware, the public-upstream row guards (RedPill,
@@ -90,10 +97,17 @@ fi
 # still the one it was written for, wrapped where LiteLLM calls it, and refusing in
 # a rehearsal. A function that is gone or has changed stops the start, so the limit
 # is looked at again with the update.
+# With KUBETEE_CHUTES_E2EE=record or enforce it checks that the proxy app checks
+# the Chutes instances ahead of requests (kubetee_chutes_e2ee), and with
+# KUBETEE_NEAR_EVIDENCE=record or enforce NEAR AI's machines
+# (kubetee_near_evidence).
+# kubetee_model_files has no setting and no hook of its own: kubetee_aci_evidence
+# imports it, so a build without it does not start.
 # And it checks that an MCP tool call that was sent does not end with its
-# caller (kubetee_mcp_started_calls), and that LiteLLM's redaction of secrets
+# caller (kubetee_mcp_started_calls), that no tool call leaves with the key its
+# caller authenticated with (kubetee_mcp_caller_key), and that LiteLLM's redaction of secrets
 # uses the patterns of kubetee_redaction, with LiteLLM's own text unchanged.
-/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_mcp_started_calls; kubetee_mcp_started_calls.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_chutes_image; kubetee_chutes_image.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app); import kubetee_token_count; kubetee_token_count.assert_installed(); import kubetee_route_guard; kubetee_route_guard.assert_installed(_app); import kubetee_attestation; kubetee_attestation.assert_installed(); import kubetee_client_e2ee; print("kubetee:", kubetee_client_e2ee.assert_installed(_app)); import kubetee_stream_evidence; print("kubetee:", kubetee_stream_evidence.assert_installed(_app)); import kubetee_request_size; print("kubetee:", kubetee_request_size.assert_installed(_app)); import kubetee_request_entries; print("kubetee:", kubetee_request_entries.assert_installed(_app)); import kubetee_redaction; kubetee_redaction.assert_installed()'
+/app/.venv/bin/python -c 'from litellm.proxy.proxy_server import app as _app; from kubetee_gamma_hotkey_bindings import assert_installed as assert_hotkey_auth; from kubetee_skill_download_gate import assert_installed as assert_download_gate; assert_hotkey_auth(_app); assert_download_gate(_app); import kubetee_videos; kubetee_videos.assert_installed(); import kubetee_mcp_started_calls; kubetee_mcp_started_calls.assert_installed(); import kubetee_mcp_caller_key; kubetee_mcp_caller_key.assert_installed(); import kubetee_privacy; kubetee_privacy.assert_installed(); import kubetee_error_text; kubetee_error_text.assert_installed(_app); import redpill_tee; redpill_tee.assert_installed(); import kubetee_chutes_e2ee; kubetee_chutes_e2ee.assert_checks_ahead(_app); import kubetee_near_evidence; kubetee_near_evidence.assert_checks_ahead(_app); import kubetee_chutes_image; kubetee_chutes_image.assert_installed(); import kubetee_client_tls; kubetee_client_tls.assert_installed(_app); import kubetee_token_count; kubetee_token_count.assert_installed(); import kubetee_route_guard; kubetee_route_guard.assert_installed(_app); import kubetee_attestation; kubetee_attestation.assert_installed(); import kubetee_client_e2ee; print("kubetee:", kubetee_client_e2ee.assert_installed(_app)); import kubetee_stream_evidence; print("kubetee:", kubetee_stream_evidence.assert_installed(_app)); import kubetee_request_size; print("kubetee:", kubetee_request_size.assert_installed(_app)); import kubetee_request_entries; print("kubetee:", kubetee_request_entries.assert_installed(_app)); import kubetee_redaction; kubetee_redaction.assert_installed()'
 # An unreadable KUBETEE_REDPILL_RECEIPTS (off|observe|enforce, default observe),
 # or the removed KUBETEE_REDPILL_RECEIPTS_ENFORCE, stops the start here.
 /app/.venv/bin/python -c 'import kubetee_redpill_receipts; print("kubetee:", kubetee_redpill_receipts.assert_from_env())'

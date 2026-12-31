@@ -51,6 +51,7 @@ class Supplier:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                owner.received.append((body.get("method"), {n.lower(): v for n, v in self.headers.items()}))
                 try:
                     if body.get("method") == "tools/call" and owner.mode == "progress":
                         owner.stream(self, body)
@@ -94,6 +95,7 @@ class Supplier:
         self.gate = threading.Event()
         self.hold_initialize: threading.Event | None = None
         self.initialized = 0
+        self.received: list[tuple[str, dict[str, str]]] = []  # the method and headers of each message
 
     def answer(self) -> None:
         self.gate.set()

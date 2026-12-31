@@ -8,11 +8,11 @@ pinned quote library, from the root of this repository:
 
     docker run --rm -e KUBETEE_API_KEY -v "$PWD/tools/kubetee-litellm-overlay/client_checks:/check:ro" \\
       --entrypoint /app/.venv/bin/python <image of this release> \\
-      /check/check_provider_evidence.py --gateway https://<gateway> --model <a TEE model of Chutes, Phala or RedPill>
+      /check/check_provider_evidence.py --gateway https://<gateway> --model <a TEE model of Chutes, NEAR AI, Phala or RedPill>
 
 ``KUBETEE_API_KEY`` is a key of the gateway; no provider account is used. One run asks Chutes for one chute's
-evidence, which makes each of its instances produce a quote, or Phala's or RedPill's gateway for one quote: run it
-by hand, not in a loop.
+evidence, which makes each of its instances produce a quote, or Phala's or RedPill's gateway for one quote, or NEAR AI
+for one report of the model's machines: run it by hand, not in a loop.
 
 What it checks of every envelope:
 
@@ -40,7 +40,19 @@ Or, of the kind ``aci-receipt/1`` (Phala, RedPill):
 5. that record states that hardware proves the TEE of the upstream and, with ``--upstream-scope``, states this scope
    for it (``model_instance``: the machine that runs the model, and not only a router in front of it).
 
-With ``--stream``, an answer of Phala or RedPill has its evidence in one more chunk right before ``data: [DONE]``
+Or, of the kind ``near-receipt/1`` (NEAR AI):
+
+3. NEAR AI's gateway and the machines of the model, asked now with a nonce made here, pass every check the KubeTEE
+   gateway makes before it sends (``kubetee_near_evidence``): the quotes up to Intel's root, the signed list of what
+   may run, the start file of each machine and its key service (values in that module: NEAR AI's list has neither), and
+   the files each machine runs. The report has to come from the gateway it is about;
+4. for every exchange the envelope lists: the TLS key the KubeTEE gateway reached is the one of the check it states and
+   the one in that gateway's quote, the running files the envelope names are on the signed list, and the receipt is
+   signed by the key of those machines or of that gateway, over the two hashes the envelope states. NEAR AI has more
+   than one gateway: where the report comes from another one than the answer did, this could not be checked
+   (``tls_key_changed``), and a later run can meet the first again.
+
+With ``--stream``, an answer of NEAR AI, Phala or RedPill has its evidence in one more chunk right before ``data: [DONE]``
 (``kubetee_stream_evidence``; Chutes' stays in the headers). Of the raw stream, before points 3 to 5:
 
 - the chunk is there, once, and only ``[DONE]`` follows; its statement is signed by the same key, and names the nonce,
@@ -52,14 +64,25 @@ With ``--stream``, an answer of Phala or RedPill has its evidence in one more ch
 A client that stays on an SDK can read that chunk (``chunk.kubetee_evidence``) and check its signature, the envelope
 and the receipt. The hash of the stream needs the raw bytes.
 
+An envelope lists the attempts at providers of its own kind of evidence. An attempt at a provider of another kind, before
+the one that answered, is not in it.
+
 What it does not check: the SNP report in the ``/v1/attestation`` answer (a client needs that to know that the
 signing key is held by the attested gateway: use the attestation verifier); that the gateway did encrypt to the
 key it names (the gateway's word, worth what its own attestation is worth); the GPUs' evidence; which model and
-weights the instance runs. An instance that has stopped since cannot be checked any more.
+weights the instance runs. For a machine of Phala it prints what the envelope says of the model's files;
+``check_model_files.py`` checks that.
+An instance that has stopped since cannot be checked any more.
 
 For ``aci-receipt/1`` also: that the hashed bytes are this client's request and answer in the form LiteLLM gave them
 (the gateway's word: the client has neither those bytes nor the key that reads the receipt); and the upstream's own
 evidence. Point 5 is what the provider's attested gateway says that it verified.
+
+For ``near-receipt/1``: the same of the hashed bytes. A receipt signed by NEAR AI's gateway, which every stream has,
+says what that gateway sent, not which of the machines wrote it. The machines are the ones of now; it says so where their
+signing key is not the one of the answer any more. Images that a file names without a digest. What a machine ran
+more than about seven days ago: its log has only a part of that. The number of GPUs is what NEAR AI states. The start
+files were read by KubeTEE: read them yourself (the README has the command that gives their values).
 
 Exit status: 0 verified, 1 refused, 2 could not be checked. ``--negative`` also runs changed copies of the same
 response, each of which has to be refused.
@@ -79,7 +102,7 @@ import secrets
 import ssl
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -90,13 +113,16 @@ from cryptography.hazmat.primitives import serialization
 import kubetee_aci_evidence as aci_evidence
 import kubetee_binding
 import kubetee_chutes_evidence as evidence
+import kubetee_near_evidence as near_evidence
 import kubetee_proof
+import kubetee_redpill_evidence as redpill_evidence
 import kubetee_redpill_receipts as receipts
 import kubetee_stream_evidence as stream_evidence
 
 SCHEMA: Final = "kubetee.provider-evidence.v1"
 CHUTES: Final = "chutes-e2ee/1"
 ACI: Final = "aci-receipt/1"
+NEAR: Final = "near-receipt/1"
 EVIDENCE: Final = "x-kubetee-backend-evidence"
 PROOF: Final = "x-kubetee-proof"
 STREAM: Final = "x-kubetee-stream-evidence"
@@ -113,7 +139,7 @@ ACI_NOT_CHECKED: Final = {"attestation_failed", receipts.QUOTE_UNCHECKED, receip
                           receipts.RELEASE_NOT_COMPARED, receipts.SESSION_UNCHECKED}
 # Outcomes with which the gateway says that it could not check a receipt: it has nothing against it.
 GATEWAY_NOT_CHECKED: Final = ACI_NOT_CHECKED | {
-    aci_evidence.NOT_FINISHED, "receipt_fetch_failed", "fetch_queue_full", "verifier_backlog", "verifier_shutdown",
+    aci_evidence.NOT_FINISHED, near_evidence.UNAVAILABLE, "receipt_fetch_failed", "fetch_queue_full", "verifier_backlog", "verifier_shutdown",
     "verifier_error", "keyset_unknown"}
 # Why a stream has a chunk without an envelope: the gateway has nothing against the answer, and nothing for it.
 STREAM_NOT_CHECKED: Final = {aci_evidence.NOT_FINISHED, aci_evidence.CONTINUED, aci_evidence.NOT_WHOLE,
@@ -164,6 +190,15 @@ class AciResult:
     upstream: Mapping[str, Any] | None  # what the provider states, from the public record
 
 
+@dataclass(frozen=True)
+class NearResult:
+    status: int
+    receipt_id: str | None  # None: an error answer, which has no receipt
+    signed_by: str | None
+    checked: near_evidence.Pass  # what NEAR AI's report showed for a nonce of this run
+    same_machines: bool  # whether their signing key is still the one of the check in the envelope
+
+
 @dataclass
 class Outside:
     """The public routes of the providers. One answer is kept per chute, host or session, with the nonce made for it."""
@@ -173,6 +208,7 @@ class Outside:
     answers: dict[str, evidence.Answer] = field(default_factory=dict)
     gateways: dict[str, receipts.GatewayAttestation] = field(default_factory=dict)
     records: dict[str, receipts.SessionCheck] = field(default_factory=dict)
+    near: near_evidence.Checks = field(default_factory=near_evidence.Checks)
 
     async def answer(self, chute_id: str) -> evidence.Answer:
         if chute_id not in self.answers:
@@ -203,6 +239,14 @@ class Outside:
                 raise Unverified(receipts.SESSION_UNCHECKED, f"the session record answered status {status}")
             self.records[session_id] = receipts.check_session(session_id, body)
         return self.records[session_id]
+
+    async def near_machines(self, model: str) -> near_evidence.Pass:
+        """NEAR AI's gateway and the machines of a model, once their report for a nonce of this run passed."""
+        try:
+            await self.near.look(model)  # one check, seen to its end
+            return await self.near.current(model)
+        except near_evidence.Refused as error:
+            raise (Unverified if error.outcome in near_evidence.TEMPORARY else Refused)(error.outcome, error.reason) from error
 
 
 def _aci_failure(outcome: str, reason: str) -> Refused:
@@ -281,7 +325,7 @@ def check_gateway(asked: Asked) -> dict[str, Any]:
     if hashlib.sha256(raw).hexdigest() != signed["backend_evidence_digest"]:
         raise Refused("envelope_digest_mismatch", "the statement signs another envelope")
     envelope: Final = json.loads(raw)
-    if envelope.get("schema") != SCHEMA or envelope.get("kind") not in (CHUTES, ACI) or not envelope.get("exchanges"):
+    if envelope.get("schema") != SCHEMA or envelope.get("kind") not in (CHUTES, ACI, NEAR) or not envelope.get("exchanges"):
         raise Refused("envelope_malformed", "not an envelope of the kind this script reads")
     named: Final = asked.headers.get("x-kubetee-provider", envelope.get("provider"))
     if named != envelope.get("provider"):
@@ -346,7 +390,8 @@ def check_stream(asked: Asked) -> dict[str, Any]:
     if hashlib.sha256(raw).hexdigest() != signed["evidence_sha256"]:
         raise Refused("envelope_digest_mismatch", "the statement signs another envelope")
     envelope: Final = json.loads(raw)
-    if envelope.get("schema") != SCHEMA or envelope.get("kind") != ACI or envelope.get("provider") != signed["provider"]:
+    if (envelope.get("schema") != SCHEMA or envelope.get("kind") not in (ACI, NEAR)
+            or envelope.get("provider") != signed["provider"]):
         raise Refused("envelope_malformed", "not an envelope of the kind this script reads")
     answered: Final = [exchange for exchange in envelope["exchanges"] if exchange["answered"]]
     receipt: Final = answered[0]["receipt"] if len(answered) == 1 else None
@@ -477,14 +522,65 @@ async def check_receipt(exchange: Mapping[str, Any], outside: Outside, *, scope:
     return AciResult(host, status, receipt["receipt_id"], receipt.get("model"), record.upstream)
 
 
-async def check_provider(envelope: Mapping[str, Any], outside: Outside, *,
-                         scope: str | None = None, asked_at: float | None = None) -> list[Result | AciResult]:
+async def check_near(exchange: Mapping[str, Any], checks: Sequence[Mapping[str, Any]], outside: Outside, *,
+                     asked_at: float | None = None) -> NearResult:
+    """One exchange with NEAR AI, against the report of its machines for a nonce of this run."""
+    status: Final = exchange["status"]
+    if status is None:
+        raise Refused("no_answer", "the request may have been sent, and nothing says to which key")
+    if asked_at is not None and exchange["sent_at"] < asked_at - CLOCK_SKEW:
+        raise Refused("older_than_the_request", "the exchange was over before this client sent its request")
+    if exchange["check"] is None:
+        raise Refused("machines_not_checked", "the gateway had no check of the machines when it sent the request")
+    stated: Final = checks[exchange["check"]]
+    if stated["model"] != exchange["model"]:
+        raise Refused("envelope_malformed", "the check is for another model than the request")
+    checked: Final = await outside.near_machines(exchange["model"])
+    if exchange["tls_spki_sha256"] != stated["tls_spki_sha256"]:
+        raise Refused("tls_key_not_attested", "the TLS key the gateway reached is not the one of the check it states")
+    if exchange["tls_spki_sha256"] != checked.gateway.tls_spki_sha256:
+        raise Unverified("tls_key_changed", "NEAR AI's report now comes from a gateway with another TLS key than the one that answered")
+    same: Final = stated["machines"]["signing_address"] == checked.address
+    listed: Final = checked.signed.document["compose_files"]
+    for file in stated["machines"]["files"]:
+        if (listed.get(file["sha256"]) or {}).get("path") != file["path"]:
+            raise Refused("not_listed", f"the running file {file['path']} is not on the signed list")
+    if status != 200:
+        if exchange["outcome"] == near_evidence.OTHER_PROVIDER:
+            raise Refused(near_evidence.OTHER_PROVIDER, "another provider answered, and its answer was not used")
+        return NearResult(status, None, None, checked, same)
+    receipt: Final = exchange["receipt"]
+    if receipt is None:
+        raise (Unverified if exchange["outcome"] in GATEWAY_NOT_CHECKED else Refused)(
+            exchange["outcome"], "the gateway states no receipt that verified")
+    keys: Final = {stated["machines"]["signing_address"]: checked.address, stated["gateway"]["signing_address"]: checked.gateway.address}
+    try:
+        signer: Final = near_evidence.signer_of(receipt["text"], receipt["signature"])
+        if keys.get(signer, signer) != signer:
+            raise Unverified("signing_key_changed", "NEAR AI signs with another key now than when it answered")
+        outcome: Final = near_evidence.read_receipt(receipt, request_sha256=exchange["request_sha256"],
+                                                    answer_sha256=exchange["response_sha256"], admitted=checked)
+    except near_evidence.Refused as error:
+        raise Refused(error.outcome, error.reason) from error
+    except (ValueError, receipts.Rejected, redpill_evidence.Contradiction) as error:
+        raise Refused(near_evidence.MISMATCH, "the receipt has no readable signature") from error
+    if near_evidence.SIGNED_BY[outcome] != receipt["signed_by"]:
+        raise Refused("envelope_differs_from_receipt", "the envelope names another signer than the receipt has")
+    return NearResult(status, receipt["id"], receipt["signed_by"], checked, same)
+
+
+async def check_provider(envelope: Mapping[str, Any], outside: Outside, *, scope: str | None = None,
+                         asked_at: float | None = None) -> list[Result | AciResult | NearResult]:
     """Every exchange the envelope lists; the first that fails raises."""
     if envelope["kind"] == CHUTES:
         return [await check_exchange(exchange, outside) for exchange in envelope["exchanges"]]
     answered: Final = [exchange for exchange in envelope["exchanges"] if exchange["answered"]]
     if [exchange["status"] for exchange in answered] != [200]:
         raise Refused("envelope_malformed", "the envelope does not say which exchange was answered")
+    if envelope["kind"] == NEAR:
+        if envelope["provider"] != "near":
+            raise Refused("provider_mismatch", f"the envelope names {envelope['provider']} and has receipts of NEAR AI")
+        return [await check_near(exchange, envelope["checks"], outside, asked_at=asked_at) for exchange in envelope["exchanges"]]
     if answered[0]["host"] in receipts.HOSTS and aci_evidence.PROVIDERS[answered[0]["host"]] != envelope["provider"]:
         raise Refused("provider_mismatch", f"the envelope names {envelope['provider']} and {answered[0]['host']}")
     return [await check_receipt(exchange, outside, scope=scope, asked_at=asked_at) for exchange in envelope["exchanges"]]
@@ -521,7 +617,7 @@ async def negative_runs(asked: Asked, outside: Outside) -> list[tuple[str, str]]
             results.append((name, "accepted"))
         except Refused as error:
             results.append((name, error.outcome))
-    if envelope["kind"] == ACI:
+    if envelope["kind"] in (ACI, NEAR):
         return results + await _negative_receipts(envelope, outside)
     exchange: Final = envelope["exchanges"][-1]
     key: Final = _changed(exchange["e2e_pubkey"], 100)
@@ -543,7 +639,34 @@ async def negative_runs(asked: Asked, outside: Outside) -> list[tuple[str, str]]
     return results
 
 
+async def _negative_near(envelope: Mapping[str, Any], outside: Outside) -> list[tuple[str, str]]:
+    exchange: Final = next(item for item in envelope["exchanges"] if item["answered"])
+    receipt: Final = exchange["receipt"]
+    stated: Final = envelope["checks"][exchange["check"]]
+    unlisted: Final = {**stated, "machines": {**stated["machines"], "files": [
+        {**file, "sha256": changed_id(file["sha256"])} for file in stated["machines"]["files"]]}}
+    results: list[tuple[str, str]] = []
+    for name, change, check in (
+            ("the hash of another request", {"request_sha256": changed_id(exchange["request_sha256"])}, stated),
+            ("the hash of another answer", {"response_sha256": changed_id(exchange["response_sha256"])}, stated),
+            ("another TLS key", {"tls_spki_sha256": changed_id(exchange["tls_spki_sha256"])}, stated),
+            ("a receipt with another text", {"receipt": {**receipt, "text": f"other:{receipt['text']}"}}, stated),
+            ("a receipt with another signature", {"receipt": {
+                **receipt, "signature": "0x" + changed_id(receipt["signature"].removeprefix("0x"))}}, stated),
+            ("a running file that is not on the list", {}, unlisted)):
+        try:
+            await check_near({**exchange, **change, "check": 0}, [check], outside)
+            results.append((name, "accepted"))
+        except Unverified:
+            raise
+        except Refused as error:
+            results.append((name, error.outcome))
+    return results
+
+
 async def _negative_receipts(envelope: Mapping[str, Any], outside: Outside) -> list[tuple[str, str]]:
+    if envelope["kind"] == NEAR:
+        return await _negative_near(envelope, outside)
     exchange: Final = next(item for item in envelope["exchanges"] if item["answered"])
     receipt: Final = exchange["receipt"]
     record: Final = await outside.record(exchange["host"], exchange["session_id"])
@@ -603,6 +726,39 @@ def _print_receipt(result: AciResult, outside: Outside) -> None:
           + ", ".join(f"{name} {said}" for name, said in result.upstream["claims"].items()))
 
 
+def _print_files(envelope: Mapping[str, Any]) -> None:
+    for exchange in envelope["exchanges"]:
+        if exchange["session_id"] is None:
+            continue
+        stated = exchange.get("model_files") or {"state": "not stated" if "model_files" in exchange else
+                                                 "left out, the header had no room for it"}
+        more = stated.get("repository") or stated.get("reason")
+        print(f"model files behind session {exchange['session_id']}: {stated['state']}{f' ({more})' if more else ''}, as stated "
+              "by the gateway and not checked here (check_model_files.py checks it)")
+
+
+def _print_near(result: NearResult) -> None:
+    checked: Final = result.checked
+    logs: Final = ", ".join(time.strftime("%Y-%m-%d", time.gmtime(at)) for at in checked.logs_from)
+    print(f"NEAR AI's gateway and {checked.machines} machine(s) for {checked.model}: verified with our own nonce: {checked.outcome}")
+    print(f"  running {', '.join(f'{file.path} at {file.commit[:12]}' for file in checked.files)}; told to load "
+          f"{', '.join(checked.weights) or 'weights the file does not name'}; GPUs {list(checked.gpus)}, as stated by NEAR AI and not checked here")
+    if not result.same_machines:
+        print("  the machines checked now have another signing key than those of the answer: what is said above is of the machines of now")
+    if checked.without_digest:
+        print(f"  {checked.without_digest} image(s) in those files are named without a digest: which ones ran is not known")
+    print(f"  the oldest entry of each log is from {logs}; {checked.unlisted_before} start(s) in them, from before the list "
+          "began, are of files that are on no list")
+    for path, digest, service in checked.one_time:
+        print(f"  a task that runs once, from a file that is not on the list: {service} of {path} ({digest[:12]})")
+    for entries, outcome in checked.others:
+        print(f"  not used: {entries} other entries of the report, with another signing key: {outcome}")
+    if result.receipt_id is None:
+        print(f"exchange with status {result.status}: sent to that gateway; an error answer has no receipt")
+        return
+    print(f"receipt {result.receipt_id}: signed by the key of {'those machines' if result.signed_by == 'model' else 'that gateway'}")
+
+
 async def run(arguments: argparse.Namespace) -> int:
     outside: Final = Outside()
     key: Final = os.environ["KUBETEE_API_KEY"]
@@ -633,11 +789,16 @@ async def run(arguments: argparse.Namespace) -> int:
             if isinstance(result, AciResult):
                 _print_receipt(result, outside)
                 continue
+            if isinstance(result, NearResult):
+                _print_near(result)
+                continue
             print(f"instance {result.instance.instance_id}: verified with our own nonce: {result.outcome}, "
                   f"VM image {result.vm_version}, TCB {result.tcb_status}")
         for exchange in envelope["exchanges"] if envelope["kind"] == CHUTES else ():
             if not (exchange.get("check") or {}).get("measurement"):
                 print(f"instance {exchange['instance_id']}: the gateway states no measurement of its own to compare")
+        if envelope["kind"] == ACI:
+            _print_files(envelope)
         failed = 0
         if arguments.negative:
             runs: Final = await negative_runs(asked, outside) if not at_the_end else await negative_stream_runs(
@@ -654,7 +815,7 @@ async def run(arguments: argparse.Namespace) -> int:
     finally:
         await evidence.aclose()
         await receipts.aclose()
-    print("not checked here: the gateway's own SNP report, GPU evidence, the model's weights")
+    print("not checked here: the gateway's own SNP report, GPU evidence, the model's weights (check_model_files.py)")
     return 1 if failed else 0
 
 

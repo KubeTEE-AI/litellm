@@ -237,6 +237,7 @@ async def test_the_envelope_holds_what_the_receipt_and_the_connection_say(fake, 
     receipt, upstream = exchange.pop("receipt"), exchange.pop("upstream")
     sent_at = exchange.pop("sent_at")
     assert abs(sent_at - receipt["served_at"]) <= 2
+    assert exchange.pop("model_files")["state"] == "not_checked"  # test_kubetee_model_files.py has the later answers
     assert exchange == {
         "host": host, "endpoint": "/v1/chat/completions", "status": 200, "answered": True, "verified": True,
         "outcome": receipts.PASSED, "tls_spki_sha256": fake.spki(host), "keyset_digest": fake.keyset_digest,
@@ -277,7 +278,8 @@ async def test_redpills_own_check_and_the_clients_question_share_one_receipt_fet
     before = receipts.outcome_counts().get(receipts.PASSED, 0)
     assert (await evidence_of(await call(REDPILL, request=request))).verified
     await receipts.drain()
-    assert fake.calls[f"{REDPILL} receipts"] == fake.calls[f"{REDPILL} sessions"] == 1
+    assert fake.calls[f"{REDPILL} receipts"] == 1
+    assert fake.calls[f"{REDPILL} sessions"] == 2  # one for what the record states, one for the files it shows
     assert receipts.outcome_counts()[receipts.PASSED] == before + 1
 
 

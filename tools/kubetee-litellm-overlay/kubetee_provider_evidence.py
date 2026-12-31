@@ -19,7 +19,9 @@ checked, and the facts a client needs to check it again, come from the provider'
 
 - ``chutes-e2ee/1``: the Chutes instances the request was encrypted to (``kubetee_chutes_e2ee``);
 - ``aci-receipt/1``: the signed receipts of Phala's or RedPill's attested service, and the upstream each names
-  (``kubetee_aci_evidence``).
+  (``kubetee_aci_evidence``);
+- ``near-receipt/1``: the machines of NEAR AI that were checked before the request, and the signed receipt of the
+  answer (``kubetee_near_evidence``; ``kubetee_aci_evidence`` keeps the exchanges of a call).
 
 The envelope is the gateway's statement. What it says of a provider's hardware is worth what the client checks
 of it against the provider's own evidence.
@@ -46,7 +48,8 @@ RESERVED: Final = frozenset({"schema", "kind", "provider"})
 # ``provider_evidence(call_id, answer) -> ProviderEvidence | None`` (or an awaitable of it) and
 # ``hold_stream(call_id) -> bool``: whether the rest of a stream's call will stay with what its headers say.
 SOURCES: Final[Mapping[str, str]] = {
-    "chutes": "kubetee_chutes_e2ee", "phala": "kubetee_aci_evidence", "redpill": "kubetee_aci_evidence"}
+    "chutes": "kubetee_chutes_e2ee", "near": "kubetee_aci_evidence", "phala": "kubetee_aci_evidence",
+    "redpill": "kubetee_aci_evidence"}
 
 _log: Final = logging.getLogger("kubetee.provider_evidence")
 
@@ -88,6 +91,7 @@ class ProviderEvidence:
     label: str  # what was verified or, where ``verified`` is false, the outcome that says why not
     facts: Mapping[str, Any]
     outcome: str = ""  # the result that decides ``verified``, as one word
+    shorter: ProviderEvidence | None = None  # the same with fewer facts, for a header that has no room for these
 
 
 def envelope(evidence: ProviderEvidence) -> bytes:
@@ -111,12 +115,15 @@ def attested(evidence: ProviderEvidence) -> str:
 def headers(evidence: ProviderEvidence, budget: int) -> dict[str, str]:
     """The response headers of one envelope. ``budget``: the most characters its header may have.
 
-    An envelope over ``budget`` or ``MAX_HEADER_CHARS`` is left out whole and the label says so; it is never cut
-    to a shorter list.
+    An envelope over ``budget`` or ``MAX_HEADER_CHARS`` gives way to its ``shorter`` form, with the label of that form,
+    and one without such a form is left out whole, which the label says. The text is never cut, and no form lists fewer
+    exchanges than there were.
     """
     document: Final = envelope(evidence)
     text: Final = encoded(document)
     if len(text) > min(budget, MAX_HEADER_CHARS):
+        if evidence.shorter is not None:
+            return headers(evidence.shorter, budget)
         why: Final = LEFT_OUT if evidence.verified else f"{evidence.label}; {LEFT_OUT}"
         return {ATTESTED: f"not available (provider: {evidence.provider}; {why})"}
     return {

@@ -107,6 +107,7 @@ def install(app: Any) -> bool:
     if not callable(factory):
         raise TypeError(f"{FACTORY_ENV} must resolve to a callable")
     bindings = _validated_bindings(factory())
+    from kubetee_gamma_account_key import make_key
     from kubetee_gamma_hotkey_auth import GammaHotkeyMiddleware
 
     app.add_middleware(
@@ -114,21 +115,24 @@ def install(app: Any) -> bool:
         **bindings,
         native_credential_headers=_native_credential_headers,
         openapi_source=lambda: app.openapi(),
+        make_key=make_key,
     )
     setattr(app.state, _STATE_FLAG, True)
     return True
 
 
 def assert_installed(app: Any) -> None:
-    """Fail if opt-in btauth/1 was configured but is not attached to this exact application."""
+    """Fail if opt-in btauth/1 was configured but is not attached to this exact application, or cannot make keys."""
     if os.environ.get(FACTORY_ENV) is None:
         return
+    from kubetee_gamma_account_key import make_key
     from kubetee_gamma_hotkey_auth import GammaHotkeyMiddleware
 
-    if getattr(app.state, _STATE_FLAG, False) is not True or not any(
-        middleware.cls is GammaHotkeyMiddleware for middleware in app.user_middleware
-    ):
+    attached = [middleware for middleware in app.user_middleware if middleware.cls is GammaHotkeyMiddleware]
+    if getattr(app.state, _STATE_FLAG, False) is not True or not attached:
         raise RuntimeError("btauth/1 is not installed on this application")
+    if any(middleware.kwargs.get("make_key") is not make_key for middleware in attached):
+        raise RuntimeError("btauth/1 on this application cannot make an account's key")
 
 
 class _InstallAfterImport(importlib.abc.MetaPathFinder):

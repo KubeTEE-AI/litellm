@@ -259,7 +259,8 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "(allowed entries only), cache, set_verbose and json_logs_include_request: false, "
         "custom_prometheus_metadata_labels: [] and disable_requester_ip_address_logging: true, and enables no "
         "content exporter (callback or guardrail outside the allowlist, default team or key settings that name a "
-        "logging integration, legacy guardrails, prompt storage mode, verbose or debug logging, tracing, or "
+        "logging integration, legacy guardrails, prompt storage mode, verbose or debug logging, tracing, new keys "
+        "written to a secret manager (key_management_settings.store_virtual_keys, also refused as a database write), or "
         "LITELLM_OTEL_V2 in any letter case, which turns key and team logging settings into trace destinations).",
     ),
     Invariant(
@@ -1281,7 +1282,7 @@ def install_variable_refusal(module: Any) -> None:
 
 
 def install_config_write_refusal(module: Any) -> None:
-    """Database writes of litellm_settings (/config/update and the settings endpoints)."""
+    """Database writes of litellm_settings and general_settings (/config/update and the settings endpoints)."""
     proxy_config: Final = getattr(module, "ProxyConfig", None)
     if proxy_config is None:
         return
@@ -1296,6 +1297,9 @@ def install_config_write_refusal(module: Any) -> None:
             if violations:
                 first = violations[0]
                 _refuse(first if LOGGING_INTEGRATIONS_REFUSED in first else f"{first} ({LOGGING_INTEGRATIONS_REFUSED})")
+        if section_name == "general_settings" and isinstance(changed_keys, Mapping):
+            if stored_key_violations(changed_keys):
+                _refuse(STORED_KEYS_REFUSED)
         return original(self, section_name=section_name, changed_keys=changed_keys)
 
     proxy_config.reject_config_owned_writes = _marked(reject_config_owned_writes)
@@ -3497,6 +3501,22 @@ _REQUIRED_FALSE_GENERAL_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
+STORED_KEYS_REFUSED: Final = (
+    "general_settings.key_management_settings.store_virtual_keys must not be set: LiteLLM would write the value of "
+    "each new key to a secret manager"
+)
+
+
+def stored_key_violations(general: Mapping[str, object]) -> list[str]:
+    """``store_virtual_keys`` in the config or in a database write; only a literal false passes."""
+    management: Final = general.get("key_management_settings")
+    if management is None or (
+        isinstance(management, Mapping) and management.get("store_virtual_keys") in (None, False)
+    ):
+        return []
+    return [STORED_KEYS_REFUSED]
+
+
 def required_pin_violations(general: Mapping[str, object], settings: Mapping[str, object]) -> list[str]:
     """Settings the config must set to a literal safe value, so the config owns them and the database cannot.
 
@@ -3541,6 +3561,7 @@ def config_violations(config: Mapping[str, object]) -> list[str]:
     if general.get("spend_logs_prompt_storage") is not None:
         violations.append("general_settings.spend_logs_prompt_storage must not be set")
     violations.extend(required_pin_violations(general, settings))
+    violations.extend(stored_key_violations(general))
     alerting = general.get("alerting")
     if alerting is not None:
         if not isinstance(alerting, list):

@@ -1835,13 +1835,14 @@ class EnforcedStream(httpx.AsyncByteStream):
 
 # --- transports -----------------------------------------------------------------------------------------------
 
+# Not "could not be verified": to an error with these words LiteLLM adds advice about encrypted content of the Responses API.
 _FAILED_BODY: Final = json.dumps({"error": {
-    "message": "The upstream provider's signed receipt for this response could not be verified.",
+    "message": "The upstream provider's signed receipt for this response did not pass this gateway's check.",
     "type": "upstream_attestation_error", "code": "upstream_receipt_unverified",
 }}).encode()
 
 _NOT_SENT_BODY: Final = json.dumps({"error": {
-    "message": "The upstream provider's attestation could not be verified. The request was not sent to it.",
+    "message": "The upstream provider's attestation did not pass this gateway's check. The request was not sent to it.",
     "type": "upstream_attestation_error", "code": "upstream_attestation_unverified",
 }}).encode()
 

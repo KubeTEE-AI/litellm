@@ -179,6 +179,10 @@ COPY --chmod=0644 release_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 # kubetee_mcp_started_calls.py: always on; an MCP tool call that was sent to a
 #   priced server runs to its end and its log entry when the caller leaves,
 #   within the server's time limit and fixed limits on how many.
+# kubetee_mcp_caller_key.py: always on; the key a caller authenticates with to
+#   the gateway is in no header of a tool call that leaves it.
+# kubetee_gamma_account_key.py: used by kubetee_gamma_hotkey_auth; the gateway
+#   makes the key of a signed /key/generate with "agent": true itself.
 # kubetee_import_hooks.py: the after-import finder they use.
 # kubetee_videos.py: always on; repeated input_references uploads reach the hosted_vllm (vLLM-Omni)
 #   backend as one file part each, in order, instead of an UploadFile repr.
@@ -216,7 +220,7 @@ COPY --chmod=0644 release_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   keyset the evidence binds. report records only; the entrypoint asserts the
 #   setting and the attachment.
 COPY --chmod=0644 kubetee_backend_pin.py kubetee_tdx_quote.py /app/.venv/lib/python3.13/site-packages/
-COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_mcp_started_calls.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
+COPY --chmod=0644 kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_account_key.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py sitecustomize.py kubetee_mcp_trust.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_mcp_started_calls.py kubetee_mcp_caller_key.py kubetee_import_hooks.py kubetee_mcp_provider_costs.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py /app/.venv/lib/python3.13/site-packages/
 COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 
 # kubetee_chutes_e2ee.py + kubetee_chutes_evidence.py: KUBETEE_CHUTES_E2EE (off unless set to record or
@@ -230,14 +234,24 @@ COPY --chmod=0755 kubetee-entrypoint.sh /app/docker/kubetee-entrypoint.sh
 #   and /v1/images/edits, raw image bytes back as b64_json), registered by sitecustomize right after litellm
 #   is imported; redpill_tee imports it for the Chutes image row contract. Always on, no package added.
 COPY --chmod=0644 kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_image.py /app/.venv/lib/python3.13/site-packages/
+# kubetee_checks_ahead.py: the checks of Chutes' instances and of NEAR AI's machines run beside the requests, from
+#   the start of the proxy app on. Imported by kubetee_chutes_e2ee and kubetee_near_evidence, whose settings turn it on.
+COPY --chmod=0644 kubetee_checks_ahead.py /app/.venv/lib/python3.13/site-packages/
 
 # kubetee_provider_evidence.py: KUBETEE_PROVIDER_EVIDENCE (off unless set to on). A client that asks for a
 #   proof or evidence gets, in the response headers, what the gateway verified of an outside provider's TEE for
 #   that response: the Chutes instances an encrypted request went to (kubetee_chutes_e2ee), or the receipts of
-#   Phala's and RedPill's attested service (kubetee_aci_evidence.py), or, for a stream, those in a last chunk
-#   (kubetee_stream_evidence.py). Always imported, by kubetee_attestation
-#   and redpill_tee. No package is added. client_checks/ is not copied.
-COPY --chmod=0644 kubetee_provider_evidence.py kubetee_aci_evidence.py kubetee_stream_evidence.py /app/.venv/lib/python3.13/site-packages/
+#   Phala's and RedPill's attested service or of NEAR AI (kubetee_aci_evidence.py), or, for a stream, those in a
+#   last chunk (kubetee_stream_evidence.py). kubetee_model_files.py: which model files the machine behind such a
+#   receipt checked at its start. Always imported, by kubetee_attestation and redpill_tee. No package is added.
+#   client_checks/ is not copied.
+COPY --chmod=0644 kubetee_provider_evidence.py kubetee_aci_evidence.py kubetee_model_files.py kubetee_stream_evidence.py /app/.venv/lib/python3.13/site-packages/
+
+# kubetee_near_evidence.py: KUBETEE_NEAR_EVIDENCE (off unless set to record or enforce). NEAR AI's TDX machines are
+#   checked ahead of the requests that are sent to them, and the receipt after the answer. The reference values (NEAR AI's
+#   signed list and the files it names) are fetched from GitHub at run time: they are not in this image. The
+#   Sigstore root that list is verified with is (kubetee_sigstore_trusted_root.json). No package is added.
+COPY --chmod=0644 kubetee_near_evidence.py /app/.venv/lib/python3.13/site-packages/
 # kubetee_served.py: which row served an answer, from the answer itself, for kubetee_attestation and redpill_tee.
 COPY --chmod=0644 kubetee_served.py /app/.venv/lib/python3.13/site-packages/
 

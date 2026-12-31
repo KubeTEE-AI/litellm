@@ -2,7 +2,7 @@
 # Copyright (c) 2026 KubeTEE AI LTD
 """The evidence of a provider's TEE at the end of a streamed chat completion.
 
-Phala and RedPill sign a receipt for an answer once its last byte is out, so a stream's headers cannot carry it.
+Phala, RedPill and NEAR AI sign a receipt for an answer once its last byte is out, so a stream's headers cannot carry it.
 Only with ``KUBETEE_PROVIDER_EVIDENCE=on``, and only for a client that sends ``X-KubeTEE-Stream-Evidence: 1``
 together with ``X-KubeTEE-Proof``: the gateway then sends one more chunk right before ``data: [DONE]``. It has the
 form of the usage chunk (``choices: []``), which clients of the OpenAI API pass on, and one field of its own,
@@ -98,8 +98,9 @@ def follow(provider: str, call_id: object, answer: Mapping[str, str], proof: Map
         return
     asked.answers += 1
     module: Final = kubetee_provider_evidence.SOURCES.get(provider)
-    source: Final = None if module is None else getattr(importlib.import_module(module), "follow_stream", None)
-    if source is None:
+    holder: Final = None if module is None else importlib.import_module(module)
+    source: Final = getattr(holder, "follow_stream", None)
+    if source is None or not holder.follows(provider):
         asked.why = f"provider: {provider}; no evidence of it comes at the end of a stream"
         return
     if "X-KubeTEE-Proof-Signature" not in proof:

@@ -293,9 +293,8 @@ def vm_config() -> dict[str, Any] | None:
         # CCAAcertificateDigest policy claim or report_data binding.
         from kubetee_attestation import TEE_TYPE
 
-        out["runtime_class"] = os.environ.get(
-            "KUBETEE_RUNTIME_CLASS", {"tdx": "kata-qemu-tdx-runtime-rs", "snp": "kata-qemu-snp-runtime-rs"}[TEE_TYPE]
-        )
+        # The name the evidence reports (kubetee_attestation.RUNTIME_CLASS), whichever class name is set.
+        out["runtime_class"] = {"tdx": "kata-qemu-tdx-runtime-rs", "snp": "kata-qemu-snp-runtime-rs"}[TEE_TYPE]
         if TEE_TYPE == "snp":
             text = load_initdata_text()
             if text is None:
