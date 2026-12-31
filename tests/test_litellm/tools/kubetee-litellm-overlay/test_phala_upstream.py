@@ -55,7 +55,7 @@ def test_phala_entry_is_tee_only_with_its_own_host_and_key():
     assert PHALA.api_base == "https://inference.phala.com/v1"
     assert PHALA.origin_tag == "origin=phala"
     assert PHALA.error.startswith("TEE-only Phala deployments require tags ['origin=phala', 'tee']")
-    assert redpill_tee.UPSTREAMS[-1] is PHALA and len(redpill_tee.UPSTREAMS) == 4
+    assert redpill_tee.UPSTREAMS[3] is PHALA
 
 
 def test_redpill_chutes_and_saygm_entries_are_unchanged():

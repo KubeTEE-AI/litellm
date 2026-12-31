@@ -224,11 +224,12 @@ _HOST_SUFFIXES: Final = (
     "redpill.ai",
     "chutes.ai",
     ".phala.com",
+    ".near.ai",
 )
 _URL: Final = re.compile(r"\b(?:https?|wss?|grpcs?)://[^\s'\"`<>)\]]+")
 _HOSTNAME: Final = re.compile(
     r"(?<![\w.@/-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:inference\.kubetee\.ai|svc(?:\.cluster\.local)?|cluster\.local"
-    r"|internal|redpill\.ai|chutes\.ai|phala\.com)(?::\d+)?(?![\w.-])",
+    r"|internal|redpill\.ai|chutes\.ai|phala\.com|near\.ai)(?::\d+)?(?![\w.-])",
     re.I,
 )
 _IPV4: Final = re.compile(r"(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})(:\d{1,5})?(?![\w.])")
@@ -257,6 +258,8 @@ _UPSTREAM_TEXT: Final = re.compile(r"Exception\s+-\s|\bError code:\s*\d{3}\s*-\s
 _ACCOUNT_SETTING: Final = re.compile(r"\b(?:api[ _-]?key|account)(?:['’]s|s)?\s+settings?\b", re.I)
 _PRIVATE_HEADER: Final = re.compile(r"(?<![\w./-])x-[a-z0-9]+(?:-[a-z0-9]+)+(?![\w/-]|\.\w)", re.I)
 _HEADER_WORD: Final = re.compile(r"\bheaders?\b", re.I)
+# The header the gateway adds to a request (redpill_tee.NO_ALIASING): a refusal over it is about the gateway's row.
+_ADDED_HEADER: Final = re.compile(r"(?<![\w-])x-no-aliasing(?![\w-])", re.I)
 _COMMERCIAL: Final = re.compile(
     r"(?<![a-z])(?:discount(?:s|ed)?|pric(?:e|es|ed|ing)|balance|credits?|billing|billed|invoices?|payments?"
     r"|top[ _-]?up)(?![a-z])|\d\s?% off\b",
@@ -693,7 +696,8 @@ def provider_terms(message: str, status: int) -> str | None:
         return None
     text = clean_message(message)[0]
     about_the_request = status in _REQUEST_STATUSES
-    if not (_ACCOUNT_SETTING.search(text) or (_PRIVATE_HEADER.search(text) and _HEADER_WORD.search(text))):
+    if not (_ACCOUNT_SETTING.search(text) or _ADDED_HEADER.search(text)
+            or (_PRIVATE_HEADER.search(text) and _HEADER_WORD.search(text))):
         words = f"{_without_echo(text, ' ')} {_envelope_code(message) or ''}"
         if about_the_request or not _COMMERCIAL.search(words):
             return None

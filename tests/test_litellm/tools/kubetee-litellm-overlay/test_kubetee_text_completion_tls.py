@@ -89,8 +89,8 @@ def servers(monkeypatch, tmp_path):
     rows = [row(OWN, f"https://{OWN_HOST}:{own.port}/v1", KEY)]
     for origin, upstream in OUTSIDE.items():
         monkeypatch.setenv(upstream.key_env, KEY)
-        rows.append(row(origin, upstream.api_base, f"os.environ/{upstream.key_env}",
-                        f"openai/served-model{upstream.tee_suffix or ''}"))
+        served = upstream.models[0] if upstream.models else f"served-model{upstream.tee_suffix or ''}"
+        rows.append(row(origin, upstream.api_base, f"os.environ/{upstream.key_env}", f"openai/{served}"))
     monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=rows, num_retries=0))
     yield {OWN: own, **dict.fromkeys(OUTSIDE, outside)}
     own.close()

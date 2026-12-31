@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Shield-1.0.0
 # Copyright (c) 2026 KubeTEE AI LTD
-"""Public Web-PKI transport for tagged models on third-party upstreams (RedPill, Chutes, sayGM, Phala).
+"""Public Web-PKI transport for tagged models on third-party upstreams (RedPill, Chutes, sayGM, Phala, NEAR AI).
 
 The OpenAI adapter remains LiteLLM's native request/streaming/response path.
 Only admin-declared deployment tags replace its HTTP client. The KBS east-west
@@ -9,7 +9,10 @@ CA and client certificate remain on all other OpenAI clients.
 RedPill and Phala serve TEE models only, so every row of theirs carries 'tee'. Chutes and
 sayGM also serve non-TEE models: a row there carries 'tee' exactly when its
 upstream model is the provider's TEE SKU, which both mark with a name suffix
-that matches their own confidential flag.
+that matches their own confidential flag. NEAR AI lists other providers' models and
+aliases beside its own TEE models, without a mark in the id: a row there names one
+of a fixed list of ids (``NEAR.models``), every request forbids aliases, and a
+request for another model never leaves the client (``pinned_refusal``).
 
 Chutes image chutes are the exception to the OpenAI adapter: each is its own host
 (``https://<slug>.chutes.ai/generate``) served by the ``kubetee_chutes_image``
@@ -27,6 +30,7 @@ import functools
 import hmac
 import importlib
 import inspect
+import json
 import os
 import re
 import ssl
@@ -62,6 +66,7 @@ class PublicUpstream:
     key_env: str
     tee_suffix: str | None
     access_group: str | None
+    models: tuple[str, ...] | None = None  # the only upstream ids a row may name, exactly; None: any id
 
     @property
     def api_base(self) -> str:
@@ -91,7 +96,11 @@ SAYGM: Final = PublicUpstream("sayGM", "saygm", "api.saygm.com", "SAYGM_API_KEY"
 # carry no TEE suffix, so, as on RedPill, every row needs 'tee'. No access group: a RedPill-style group only gates rows
 # for keys and teams that already name it, and a new group would need admin-API writes before any row could serve.
 PHALA: Final = PublicUpstream("Phala", "phala", "inference.phala.com", "PHALA_AI_API_KEY", None, None)
-UPSTREAMS: Final = (REDPILL, CHUTES, SAYGM, PHALA)
+# NEAR AI's Cloud API: GET /v1/models lists its own TEE models beside models other providers serve and aliases, and no id
+# says which it is, so the ids a row may name are listed here, spelled as that list spells them (2026-12-31).
+NEAR: Final = PublicUpstream("NEAR AI", "near", "cloud-api.near.ai", "NEAR_API_KEY", None, None, (
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"))
+UPSTREAMS: Final = (REDPILL, CHUTES, SAYGM, PHALA, NEAR)
 
 TEE_API_BASE: Final = REDPILL.api_base
 ERROR: Final = REDPILL.error
@@ -168,6 +177,92 @@ def _check_tee_label(upstream: PublicUpstream, tags: set[str], model: object) ->
         raise ValueError(f"{upstream.error}; {model!r} is labelled {'tee' if 'tee' in tags else 'non-TEE'}")
 
 
+def _check_model(upstream: PublicUpstream, model: object) -> None:
+    if upstream.models is not None and model not in upstream.models:
+        raise ValueError(
+            f"{upstream.error}; the upstream model must be exactly one of {', '.join(upstream.models)}, not {model!r}: "
+            f"{upstream.name} also lists models that do not run in its own TEE, and aliases that can come to mean another model"
+        )
+
+
+def _routed_model(litellm_params: object) -> str | None:
+    """The row's upstream id, as the router notes it with a call (``deployment``: ``openai/<id>``); None without a
+    router (a health probe, whose row is checked before it). LiteLLM does not pass the model to a client builder."""
+    values: Final = effective_params(litellm_params)
+    for bucket in ("litellm_metadata", "metadata"):
+        metadata = values.get(bucket)
+        noted = metadata.get("deployment") if isinstance(metadata, Mapping) else None
+        if isinstance(noted, str):
+            return noted.removeprefix("openai/")
+    return None
+
+
+# NEAR AI resolves a model id it holds as an alias to another model, unless the request carries this header.
+NO_ALIASING: Final = "x-no-aliasing"
+
+
+def pinned_refusal(request: httpx.Request, upstream: PublicUpstream, row_model: str | None) -> httpx.Response | None:
+    """Prepare a request to an upstream with a list of models, at the last step before it leaves.
+
+    Sets ``x-no-aliasing: true``, whatever the caller or the row put there. None when the body names the row's
+    model, a listed one; else the answer the client library gets instead: the request is not sent.
+    """
+    request.headers[NO_ALIASING] = "true"
+    try:
+        body = json.loads(request.content)
+    except (httpx.RequestNotRead, ValueError):  # a form or a file, or no JSON
+        body = None
+    model: Final = body.get("model") if isinstance(body, dict) else None
+    if isinstance(model, str) and model in (upstream.models or ()) and row_model in (None, model):
+        return None
+    message: Final = "The request was not sent: it names no model, or another model than this one."
+    return httpx.Response(400, headers={"x-should-retry": "false"}, request=request, json={
+        "error": {"message": message, "type": "invalid_request_error", "code": "model_not_pinned"}})
+
+
+class PinnedModelTransport(httpx.AsyncHTTPTransport):
+    """The transport of a row whose upstream has a list of models (``pinned_refusal``)."""
+
+    def __init__(self, *, upstream: PublicUpstream, row_model: str | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pin: Final = (upstream, row_model)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        refused: Final = pinned_refusal(request, *self._pin)
+        return await super().handle_async_request(request) if refused is None else refused
+
+
+class PinnedModelSyncTransport(httpx.HTTPTransport):
+    """``PinnedModelTransport`` for the sync client."""
+
+    def __init__(self, *, upstream: PublicUpstream, row_model: str | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pin: Final = (upstream, row_model)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        refused: Final = pinned_refusal(request, *self._pin)
+        return super().handle_request(request) if refused is None else refused
+
+
+AROUND_THE_CLIENT: Final = ("This endpoint is not available for this model: its requests are sent as chat completions "
+                            "and completions only.")
+
+
+def goes_around_the_client(kwargs: Mapping[str, Any], call_type: object) -> bool:
+    """Whether LiteLLM would send this call to an upstream with a list of models without the client built here.
+
+    The Responses API, where LiteLLM also sends ``/v1/messages``, and most other routes use an HTTP client of
+    LiteLLM's own, which sets no ``x-no-aliasing``. A Responses call on a row with ``use_chat_completions_api``
+    becomes a chat completion and comes through here again as one.
+    """
+    host: Final = _host(kwargs.get("api_base"))
+    if not any(upstream.host == host for upstream in UPSTREAMS if upstream.models is not None):
+        return False
+    name: Final = str(getattr(call_type, "value", call_type))
+    return name not in kubetee_chutes_e2ee.CARRIED_CALL_TYPES and not (
+        name == kubetee_chutes_e2ee.BRIDGED_CALL_TYPE and kwargs.get(kubetee_chutes_e2ee.BRIDGE_FIELD) is True)
+
+
 def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str | None = None,
                                  timeout: Any = 600, max_retries: int = 2,
                                  organization: str | None = None,
@@ -178,6 +273,9 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
     ) is None:
         raise ValueError(upstream.error)
     _check_tee_label(upstream, deployment_tags(litellm_params), model)
+    row_model: Final = model if model is not None else _routed_model(litellm_params)
+    if row_model is not None:
+        _check_model(upstream, row_model)
     context = ssl.create_default_context(cafile=certifi.where())
     if upstream is REDPILL and kubetee_redpill_receipts.mode() != "off":
         # Captures the exact bytes and the x-receipt-id of each covered exchange and verifies its signed
@@ -192,6 +290,10 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
         # captured here and read only when a client asks for the evidence (kubetee_aci_evidence).
         http = httpx.AsyncClient(transport=kubetee_redpill_receipts.ReceiptCapturingTransport(
             verify=context, api_key=api_key, enforce=False, on_demand=True, note=kubetee_aci_evidence.note_exchange))
+    elif upstream.models is not None:
+        pin: Final = {"upstream": upstream, "row_model": row_model, "verify": context}
+        http = (httpx.AsyncClient(transport=PinnedModelTransport(**pin)) if is_async
+                else httpx.Client(transport=PinnedModelSyncTransport(**pin)))
     elif is_async:
         transport = httpx.AsyncHTTPTransport(verify=context)
         http = httpx.AsyncClient(transport=transport)
@@ -303,6 +405,7 @@ def validate_public_upstream_deployment(params: Mapping | Any, model_info: Mappi
         if not isinstance(model, str) or not model.startswith("openai/") or not model.removeprefix("openai/").strip("/"):
             raise ValueError(f"{upstream.error}; internal provider must be native openai/<any-upstream-model>")
         _check_tee_label(upstream, tags, model.removeprefix("openai/"))
+        _check_model(upstream, model.removeprefix("openai/"))
     # The management API persists only os.environ/<KEY_ENV>. LiteLLM's Router
     # resolves that same pointer from the validated environment before passing
     # its deployment to get_litellm_params. Do not treat it as raw admin input:
@@ -754,6 +857,33 @@ def _probe_build_paths() -> None:
                 retire()
 
 
+def assert_models_pinned() -> None:
+    """Fail unless a row of an upstream with a list of models, its client and its call types are held to that list."""
+    for upstream in (candidate for candidate in UPSTREAMS if candidate.models is not None):
+        params = {"model_info": {"tags": [upstream.origin_tag, "tee"]}}
+        listed, other = upstream.models[0], f"{upstream.models[0]}-other"
+        build = functools.partial(build_public_upstream_client, api_base=upstream.api_base, litellm_params=params)
+        for is_async, transport in ((True, PinnedModelTransport), (False, PinnedModelSyncTransport)):
+            client = build(is_async=is_async, model=listed)
+            pinned = isinstance(client._client._transport, transport)
+            asyncio.run(client.close()) if is_async else client.close()
+            if not pinned:
+                raise RuntimeError(f"redpill_tee: the client for {upstream.name} does not hold requests to its list of models")
+            try:
+                build(is_async=is_async, model=other)
+            except ValueError:
+                continue
+            raise RuntimeError(f"redpill_tee: a client for a model {upstream.name} may not serve is not refused")
+        requests = {model: httpx.Request("POST", f"{upstream.api_base}/chat/completions", json={"model": model},
+                                         headers={NO_ALIASING: "false"}) for model in (listed, other)}
+        refused = {model: pinned_refusal(request, upstream, None) is not None for model, request in requests.items()}
+        if refused != {listed: False, other: True} or requests[listed].headers.get_list(NO_ALIASING) != ["true"]:
+            raise RuntimeError(f"redpill_tee: requests to {upstream.name} are not held to its list of models")
+        call = {"api_base": upstream.api_base, **params}
+        if not goes_around_the_client(call, "aresponses") or goes_around_the_client(call, "acompletion"):
+            raise RuntimeError(f"redpill_tee: the call-type rule does not hold for {upstream.name}")
+
+
 def assert_installed() -> None:
     """Fail unless every guard is in place, and the router really refuses a row that breaks the policy.
 
@@ -791,6 +921,7 @@ def assert_installed() -> None:
         raise RuntimeError(f"redpill_tee: guard not installed in pid {os.getpid()}: {', '.join(missing)}")
     _probe_build_paths()
     assert_text_completion_clients()
+    assert_models_pinned()
     kubetee_redpill_receipts.assert_installed(build_public_upstream_client, {
         "model_info": {"tags": [REDPILL.origin_tag, "tee"]},
     })
@@ -1286,8 +1417,8 @@ def assert_decisions_installed() -> None:
 
 class RedPillTee(CustomLogger):
     """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost`` and no cost an
-    upstream reports, removing cache marks from chat completions calls of rows tagged origin=saygm, and forwarding
-    Phala's receipt headers."""
+    upstream reports, removing cache marks from chat completions calls of rows tagged origin=saygm, refusing calls
+    that would reach NEAR AI without its client, and forwarding Phala's receipt headers."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1298,8 +1429,13 @@ class RedPillTee(CustomLogger):
         return without_upstream_cost_fields(response)
 
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
-        """Cache marks removed from a chat completions call of a row tagged origin=saygm."""
+        """Cache marks removed from a chat completions call of a row tagged origin=saygm; a call that would go around
+        the client of an upstream with a list of models is refused (LiteLLM goes on with the group's next order)."""
         kubetee_served.note_attempt(kwargs)
+        if goes_around_the_client(kwargs, call_type):
+            import litellm
+
+            raise litellm.BadRequestError(message=AROUND_THE_CLIENT, model=str(kwargs.get("model") or ""), llm_provider="openai")
         try:
             return saygm_chat_without_cache_marks(kwargs, call_type)
         except Exception:  # noqa: BLE001  # never fail a call over this; it leaves as before
