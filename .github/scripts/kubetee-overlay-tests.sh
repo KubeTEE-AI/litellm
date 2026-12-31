@@ -181,6 +181,9 @@ spec() {
         # Real proxy app, router and decisions handler on the Phala decisions rows; Phala is a mock transport.
         test_phala_decisions.py)
           NET=off ;;
+        # Real proxy app and router on NEAR AI and Phala rows; both providers are stand-ins at the HTTP transport.
+        test_near_upstream.py)
+          NET=off ;;
         # The real guardrail, MCP server manager and router; the decision model is a loopback server.
         test_kubetee_mcp_decision_guard.py)
           NET=off ;;

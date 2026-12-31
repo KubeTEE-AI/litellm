@@ -1622,10 +1622,10 @@ def test_the_text_completion_client_is_the_guarded_one_for_chutes_and_litellms_o
     # A row on Chutes' host that the row guard does not know is refused, not given LiteLLM's own client.
     with pytest.raises(ValueError, match="Chutes"):
         text.build_async_openai_client(api_key="k", api_base="https://llm.chutes.ai/v1", litellm_params={})
-    # Another host, and Chutes while the setting is off, get what LiteLLM builds.
-    for mode, base in (("record", "https://api.example.test/v1"), ("off", "https://llm.chutes.ai/v1")):
+    # A row on another host, and Chutes while the setting is off, get a client without the encrypted route.
+    for mode, base, params in (("record", "https://api.example.test/v1", {}), ("off", "https://llm.chutes.ai/v1", row)):
         monkeypatch.setattr(e2ee, "MODE", mode)
-        plain = text.build_async_openai_client(api_key="k", api_base=base, litellm_params=row)
+        plain = text.build_async_openai_client(api_key="k", api_base=base, litellm_params=params)
         assert not isinstance(plain._client._transport, e2ee.E2EETransport)
 
 
