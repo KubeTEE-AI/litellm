@@ -792,6 +792,19 @@ async def test_waiting_for_a_slot_counts_in_the_time_limit(installed, chat, monk
     assert len(judge.requests) <= 2
 
 
+@pytest.mark.parametrize("delay, answered, asked", [(0.3, 2, 2), (1.3, 1, 1)], ids=["in time", "too late"])
+async def test_a_check_that_gets_its_place_late_asks_nothing(installed, chat, monkeypatch, delay, answered, asked):
+    """A question without the time for an answer only fails, and a failed question sets the row aside for everybody."""
+    monkeypatch.setattr(mcp_guard, "_FIRST_TRY", 0.9)
+    judge = chat()
+    judge.delay = delay
+    load_chat_guardrail(monkeypatch, judge.row(), timeout=2, max_concurrent_decision_calls=1)
+    tools = ToolServer()
+    results = await asyncio.gather(*(tools.call({"query": f"weather {i}"}) for i in range(2)), return_exceptions=True)
+    refused = [r for r in results if getattr(r, "status_code", None) == 502]
+    assert (len(tools.calls), len(refused), len(judge.requests)) == (answered, 2 - answered, asked)
+
+
 async def test_without_a_timeout_in_the_settings_there_is_a_limit_too(installed, chat, monkeypatch):
     monkeypatch.setattr(mcp_guard, "CHAT_SECONDS", 0.5)
     judge = chat()

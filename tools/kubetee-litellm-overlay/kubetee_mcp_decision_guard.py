@@ -110,6 +110,9 @@ SECRET_CHECK: Final = "secret"
 CHAT_SECONDS: Final = 8.0
 # The part of that time the first try may take, so that a row that hangs leaves time for the second.
 _FIRST_TRY: Final = 0.6
+# The part of the time limit that must be left when a check gets its place. With less it asks nothing and the
+# call stops: a question that runs out of time makes LiteLLM set the row aside, for the checks of every caller.
+_LEFT_TO_ASK: Final = 0.5
 # What a row may not have, because LiteLLM would then send the text to another model too.
 _LEADS_ELSEWHERE: Final = ("fallbacks", "context_window_fallback_dict", "silent_model")
 _CHAT_TASK: Final = (
@@ -528,8 +531,11 @@ def _install_guardrail(module: Any) -> None:
             if rows is None:
                 async with places:
                     return await run(self, text, questions, semaphore, auth)
-            until = asyncio.get_running_loop().time() + (self.timeout or CHAT_SECONDS)
+            clock, limit = asyncio.get_running_loop().time, self.timeout or CHAT_SECONDS
+            until = clock() + limit
             async with asyncio.timeout_at(until), places, semaphore:
+                if until - clock() < limit * _LEFT_TO_ASK:
+                    raise TimeoutError
                 return _as_decisions(
                     self.decision_model, await _ask_chat(router, self.decision_model, rows, questions, text, until)
                 )
