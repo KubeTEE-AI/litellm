@@ -1,0 +1,2638 @@
+{
+ "qwen/qwen4-35b-a3b": {
+  "host": "qwen4-35b-a3b.usw10-61.phala.com",
+  "app": {
+   "allowed_envs": [
+    "CERTBOT_EMAIL",
+    "CLOUDFLARE_API_TOKEN",
+    "LOKI_WRITE_PASSWORD",
+    "TOKEN"
+   ],
+   "features": [
+    "kms",
+    "tproxy-net"
+   ],
+   "gateway_enabled": true,
+   "init_script": [],
+   "key_provider": "kms",
+   "key_provider_id": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "kms_enabled": true,
+   "local_key_provider_enabled": false,
+   "manifest_version": "3",
+   "name": "",
+   "no_instance_id": false,
+   "port_policy": {
+    "ports": [
+     {
+      "port": 443,
+      "pp": false
+     },
+     {
+      "port": 8090,
+      "pp": false
+     }
+    ],
+    "restrict_mode": true
+   },
+   "public_logs": false,
+   "public_sysinfo": true,
+   "public_tcbinfo": true,
+   "runner": "docker-compose",
+   "secure_time": true,
+   "storage_fs": "zfs",
+   "tproxy_enabled": true
+  },
+  "compose": {
+   "services": {
+    "dstack-ingress-qwen4-35b-a3b": {
+     "image": "ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086",
+     "container_name": "dstack-ingress-qwen4-35b-a3b",
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": [
+      "haproxy-qwen4-35b-a3b"
+     ],
+     "environment": {
+      "EVIDENCE_SERVER": "false",
+      "DNS_PROVIDER": "cloudflare",
+      "DOMAIN": "qwen4-35b-a3b.usw10-61.phala.com",
+      "CLOUDFLARE_API_TOKEN": "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}",
+      "CERTBOT_EMAIL": "${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}",
+      "GATEWAY_DOMAIN": "gateway.dstack-fast-usw10.phala.network",
+      "SET_CAA": "false",
+      "CLIENT_MAX_BODY_SIZE": "100m",
+      "PROXY_READ_TIMEOUT": "1800s",
+      "PROXY_SEND_TIMEOUT": "1800s",
+      "PROXY_CONNECT_TIMEOUT": "600s",
+      "PORT": "443",
+      "DOMAINS": "qwen-2-5-7b.usw10-61.phala.com\nkev-4b.usw10-61.phala.com\nqwen3-asr-1-7b.usw10-61.phala.com\nqwen3-asr-0-6b.usw10-61.phala.com\nxiaomi-ocr-0.usw10-61.phala.com\novisocr3.usw10-61.phala.com\npaddleocr-vl-1-6.usw10-61.phala.com\nglm-ocr.usw10-61.phala.com\n",
+      "ROUTING_MAP": "qwen4-35b-a3b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:80\nqwen-2-5-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:88\nkev-4b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:81\nqwen3-asr-1-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:82\nqwen3-asr-0-6b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:83\nxiaomi-ocr-0.usw10-61.phala.com=haproxy-qwen4-35b-a3b:84\novisocr3.usw10-61.phala.com=haproxy-qwen4-35b-a3b:85\npaddleocr-vl-1-6.usw10-61.phala.com=haproxy-qwen4-35b-a3b:86\nglm-ocr.usw10-61.phala.com=haproxy-qwen4-35b-a3b:87"
+     },
+     "ports": [
+      "443:443"
+     ],
+     "networks": [
+      "public-ingress"
+     ],
+     "volumes": [
+      "/var/run/tappd.sock:/var/run/tappd.sock",
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt",
+      "evidences-qwen4-35b-a3b:/evidences"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "sglang-qwen4-35b-a3b": {
+     "labels": {
+      "config-sha256-weights-check": "c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc",
+      "config-sha256-weights-qwen4-adapter": "37800393187185b7f0561b610670477e2b1b26e2ffcc1036e755f9c586689707",
+      "config-sha256-weights-qwen4-base": "b8ca1e90cc7068a202e8c09037e12befdccceed3f9a18a856578014fdd36faeb"
+     },
+     "image": "ghcr.io/phala-network/sglang:sglang-v1.0.1-phala-r7@sha256:50d4dbe045ed52d4e2500ac6ac2ed067dd05a7b393d22455ecb4d9967677b7a6",
+     "container_name": "sglang-qwen4-35b-a3b",
+     "restart": "always",
+     "stop_grace_period": "10m",
+     "depends_on": {
+      "prepare-weights-qwen4-adapter": {
+       "condition": "service_completed_successfully"
+      },
+      "prepare-weights-qwen4-base": {
+       "condition": "service_completed_successfully"
+      }
+     },
+     "entrypoint": [
+      "sh",
+      "-ec",
+      "sh /etc/weights/check.sh /etc/weights/qwen4-adapter.sha256 /hub/models--PhalaCloud--Qwen4-35B-A3B-Uncensored-LoRA/snapshots/80ad191424c8842981723b66fe1c789f1946b8a9 && sh /etc/weights/check.sh /etc/weights/qwen4-base.sha256 /hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/b5e5f103d0413640b83981af5b9cb932fd0e6d53 && exec \"$$@\"",
+      "sglang-qwen4-35b-a3b"
+     ],
+     "command": [
+      "sglang",
+      "serve",
+      "--model-path",
+      "/hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/b5e5f103d0413640b83981af5b9cb932fd0e6d53",
+      "--trust-remote-code",
+      "--served-model-name",
+      "qwen/qwen4-35b-a3b",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "30000",
+      "--tp",
+      "1",
+      "--qsa-indexer-dtype",
+      "fp8_e4m3",
+      "--no-ple-offload-embedding",
+      "--kv-cache-dtype",
+      "fp8_e4m3",
+      "--linear-attn-prefill-backend",
+      "flashinfer",
+      "--linear-attn-decode-backend",
+      "flashinfer",
+      "--mamba-ssm-dtype",
+      "bfloat16",
+      "--reasoning-parser",
+      "qwen4",
+      "--tool-call-parser",
+      "qwen4",
+      "--context-length",
+      "1048576",
+      "--weight-loader-prefetch-checkpoints",
+      "--model-loader-extra-config",
+      "{\"enable_multithread_load\": true}",
+      "--image-processor-backend",
+      "pil",
+      "--no-allow-local-media-files",
+      "--no-allow-private-media-hosts",
+      "--schedule-policy",
+      "hrrn",
+      "--enable-strict-thinking",
+      "--stream-response-default-include-usage",
+      "--enable-lora",
+      "--lora-backend",
+      "triton_v2",
+      "--lora-strict-loading",
+      "--max-lora-rank",
+      "1",
+      "--max-device-loras",
+      "2",
+      "--lora-paths",
+      "unc-r3-b718109a=/hub/models--PhalaCloud--Qwen4-35B-A3B-Uncensored-LoRA/snapshots/80ad191424c8842981723b66fe1c789f1946b8a9/unc-r3-b718109a",
+      "--enable-metrics",
+      "--enable-cache-report",
+      "--uvicorn-access-log-exclude-prefixes",
+      "/metrics",
+      "/health",
+      "/ready",
+      "--mem-fraction-static",
+      "0.70",
+      "--max-total-tokens",
+      "5242880"
+     ],
+     "environment": {
+      "NVIDIA_VISIBLE_DEVICES": "all",
+      "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
+      "NVIDIA_DISABLE_REQUIRE": "1",
+      "HF_HOME": "/root/.cache/huggingface",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "PYTHONUNBUFFERED": "1",
+      "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+      "SGLANG_NUMA_BIND_V2": "0",
+      "SGLANG_AUTO_NUMA_BIND": "0",
+      "TRITON_CACHE_DIR": "/root/.cache/triton",
+      "SGLANG_MAX_NEW_TOKENS_LIMIT": "131072",
+      "SGLANG_MAX_THINK_TOKENS": "16384",
+      "SGLANG_ENABLE_LORA_DUAL_GRAPH": "1"
+     },
+     "init": true,
+     "runtime": "nvidia",
+     "privileged": true,
+     "shm_size": "32gb",
+     "ulimits": {
+      "memlock": -1,
+      "stack": 67108864
+     },
+     "networks": [
+      "serving-private",
+      "image-egress"
+     ],
+     "volumes": [
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/root/.cache/huggingface/hub:ro",
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro"
+     ],
+     "configs": [
+      {
+       "source": "weights-check",
+       "target": "/etc/weights/check.sh"
+      },
+      {
+       "source": "weights-qwen4-adapter",
+       "target": "/etc/weights/qwen4-adapter.sha256"
+      },
+      {
+       "source": "weights-qwen4-base",
+       "target": "/etc/weights/qwen4-base.sha256"
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "curl",
+       "--fail",
+       "--silent",
+       "--show-error",
+       "--max-time",
+       "10",
+       "--output",
+       "/dev/null",
+       "http://127.0.0.1:30000/ready"
+      ],
+      "interval": "30s",
+      "timeout": "15s",
+      "retries": 5,
+      "start_period": "90m"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "phala-inference-guard-qwen4-35b-a3b": {
+     "image": "ghcr.io/phala-network/phala-inference-guard:v0.12.42@sha256:cc1fb41034af1e4befe1ca0dea7c516e8b6d3ae5ad1d3b1852c27b579a111260",
+     "container_name": "phala-inference-guard-qwen4-35b-a3b",
+     "restart": "always",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "sglang-qwen4-35b-a3b": {
+       "condition": "service_started"
+      }
+     },
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}",
+      "UPSTREAM": "http://sglang-qwen4-35b-a3b:30000",
+      "PREDICTIVE_RUNNING_LIMIT": "359",
+      "PROXY_TIMEOUT_SECONDS": "7200",
+      "TLS_CERT_PATH": "/evidences/cert-qwen4-35b-a3b.usw10-61.phala.com.pem"
+     },
+     "runtime": "nvidia",
+     "privileged": true,
+     "networks": [
+      "serving-private"
+     ],
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "haproxy-qwen4-35b-a3b": {
+     "image": "haproxy:3.4.4-alpine@sha256:52c5921e1619f39cbd5b25e1b4b5847667917f39745056cf004d9c263fbf11b9",
+     "container_name": "haproxy-qwen4-35b-a3b",
+     "restart": "always",
+     "stop_grace_period": "30s",
+     "depends_on": {
+      "phala-inference-guard-qwen4-35b-a3b": {
+       "condition": "service_started"
+      },
+      "sglang-qwen4-35b-a3b": {
+       "condition": "service_healthy"
+      },
+      "sglang-qwen-2-5-7b": {
+       "condition": "service_healthy"
+      },
+      "kev-4b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-1-7b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-0-6b": {
+       "condition": "service_healthy"
+      },
+      "vllm-xiaomi-ocr-0": {
+       "condition": "service_healthy"
+      },
+      "vllm-ovisocr3": {
+       "condition": "service_healthy"
+      },
+      "vllm-paddleocr-vl-1-6": {
+       "condition": "service_healthy"
+      },
+      "vllm-glm-ocr": {
+       "condition": "service_healthy"
+      }
+     },
+     "command": "sh -c \"crond && haproxy -W -f /usr/local/etc/haproxy/haproxy.cfg\"",
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}"
+     },
+     "networks": [
+      "public-ingress",
+      "serving-private",
+      "default"
+     ],
+     "volumes": [
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt:ro",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "configs": [
+      {
+       "source": "haproxy-config-qwen4-35b-a3b",
+       "target": "/usr/local/etc/haproxy/haproxy.cfg"
+      },
+      {
+       "source": "haproxy-logrotate-qwen4-35b-a3b",
+       "target": "/etc/periodic/daily/haproxy-logrotate",
+       "mode": 755
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "haproxy",
+       "-c",
+       "-f",
+       "/usr/local/etc/haproxy/haproxy.cfg"
+      ],
+      "interval": "10s",
+      "timeout": "6s",
+      "retries": 3,
+      "start_period": "10s"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     },
+     "labels": {
+      "config-sha256-haproxy-config-qwen4-35b-a3b": "dfe3566af781e398c6fca1de020b96279c69a0125d8131df57e1178fd7025b7e",
+      "config-sha256-haproxy-logrotate-qwen4-35b-a3b": "349255afd0c33c1677279c9230b2071033c6ea864d3a46a28805aad884837ad9",
+      "network.phala.haproxy-config-sha256": "e99a446ad26691b3c95c7da1d26b6fb0d4730ad35f8d6e94d50e2f8a5c4259d8"
+     }
+    }
+   },
+   "configs": {
+    "weights-check": {
+     "content": "#!/bin/sh\n# check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\n# MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\n# With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\n# exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\n# each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\n# Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\n# SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\n# the model directory the path names is the boundary every link must stay inside.\nset -eu\nmanifest=$$1\nfail() { echo \"weights check: $$*\" >&2; exit 1; }\n[ -s \"$$manifest\" ] || fail \"empty manifest $$manifest\"\nawk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\n     $$2 ~ /^\\// || $$2 ~ /(^|\\/)\\.\\.?(\\/|$$)/ { bad = 1 } END { exit bad }' \"$$manifest\" ||\n  fail \"malformed line in $$manifest\"\nwant=$$(awk '{ print $$2 }' \"$$manifest\" | LC_ALL=C sort)\n[ -z \"$$(printf '%s\\n' \"$$want\" | uniq -d)\" ] || fail \"duplicate path in $$manifest\"\n[ $$# -ge 2 ] || exit 0\nsnapshot=$$2\n[ ! -L \"$$snapshot\" ] || fail \"$$snapshot must be a directory, not a link\"\ncd \"$$snapshot\" 2>/dev/null || fail \"no directory $$snapshot\"\n[ \"$$(pwd -P)\" = \"$$snapshot\" ] || fail \"$$snapshot must be an absolute path without links\"\nmodel=$$(dirname \"$$(dirname \"$$snapshot\")\")\n[ \"$$(basename \"$$(dirname \"$$snapshot\")\")\" = snapshots ] && case $$(basename \"$$model\") in models--*) true ;; *) false ;; esac ||\n  fail \"$$snapshot is not in a model's snapshots/ directory\"\nblobs=$$model/blobs\n[ -d \"$$blobs\" ] && [ ! -L \"$$blobs\" ] || fail \"$$blobs must be a directory, not a link\"\n[ ! -L \"$$model/refs\" ] || fail \"$$model/refs must not be a link\"\nrevision=$$(basename \"$$snapshot\")\nif [ \"$$#\" -gt 2 ]; then\n  [ \"$$#\" -eq 3 ] && [ \"$$3\" = --structure-only ] || fail \"expected --structure-only\"\n  # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\n  revision=$${revision#.new-}\nfi\nprintf '%s' \"$$revision\" | grep -Eq '^[0-9a-f]{40}$$' || fail \"expected a revision in $$snapshot\"\nref=$$model/refs/$$revision\n[ -f \"$$ref\" ] && [ ! -L \"$$ref\" ] || fail \"$$snapshot has no refs/$$revision\"\nprintf '%s' \"$$revision\" | cmp -s - \"$$ref\" || fail \"refs/$$revision does not name $$revision\"\nentries=$$(find . ! -type d) || fail \"cannot list $$snapshot\"\nhave=$$(printf '%s\\n' \"$$entries\" | sed 's|^\\./||' | LC_ALL=C sort)\n[ \"$$have\" = \"$$want\" ] || fail \"$$snapshot does not hold exactly the files in $$manifest\"\nset -f\nfor entry in $$want; do\n  [ -L \"$$entry\" ] || fail \"$$snapshot/$$entry is not a link into $$blobs\"\n  target=$$(readlink -f \"$$entry\") || fail \"$$snapshot/$$entry is a broken link\"\n  case \"$$target\" in\n    \"$$blobs\"/*/*) fail \"$$snapshot/$$entry points below $$blobs\" ;;\n    \"$$blobs\"/*) ;;\n    *) fail \"$$snapshot/$$entry points outside $$blobs\" ;;\n  esac\n  [ -f \"$$target\" ] || fail \"$$snapshot/$$entry does not point to a regular file\"\ndone\n[ \"$${3-}\" = --structure-only ] && exit 0\n# Pass each line literally as one argument, including any quotes or backslashes in the path.\nxargs -d '\\n' -n 1 -P 8 sh -c 'printf \"%s\\n\" \"$$1\" | sha256sum --strict --quiet --check -' sh <\"$$manifest\" ||\n  fail \"a file in $$snapshot does not match $$manifest\"\n"
+    },
+    "weights-qwen4-adapter": {
+     "content": "c7aaf73f0674748983e1dc0ef9497a3fd6888b2f9b1066e6c2d7b5657d1b7e59  unc-r3-b718109a/adapter_config.json\nb718109ad43856802c8c5768fb02f45d3da4c204e9df915af6430082533bbff6  unc-r3-b718109a/adapter_model.safetensors\n"
+    },
+    "weights-qwen4-base": {
+     "content": "dfc94114fc56ea4ef0908cb478a76c44f17085aa10d480dc54bb3b5657e2fdf9  .gitattributes\nbbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a  LICENSE\n2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75  README-tokenizer.md\nd0d5ea8db615468f501e86ffd82161b54f0aa2dbccf68913ab9e245abe8bb969  README.md\na8ef46632c62dbc4a69372d806da844df0a7add1da899a8c9d4b973666f684e7  config.json\n8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa  configuration.json\n65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7  encoding_qwen4.py\nfd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc  generation_config.json\ndacf3dea8f63a9bc102a4b87368266b19af6a5d1a15284921ce8e1f2902fe228  hf_quant_config.json\n566336d97ebfd9aeb83093cf024d40a73240790201dc6c4010e3aa442f189f63  model-00001-of-00011.safetensors\n8cb0444328c504137fca8ade50c3b4a9f6220cdd94c4a41e25a0bd77d30d5ab5  model-00002-of-00011.safetensors\naf172e98b6e71431dcaf0ce3c54c418af3b5771703d15d6bb11c19e52de9d35a  model-00003-of-00011.safetensors\n082608a9178ef1ef898637e4efcdf538db94a22257f704cc9d359254e13950f3  model-00004-of-00011.safetensors\n8fbb9547980711d6650a4711561d72df9495c657912726d5c567cf24070a970b  model-00005-of-00011.safetensors\nffb28872f4e6b7ded5d607543b3efe7a2e4227997cd6688b8d3a22da18c4899f  model-00006-of-00011.safetensors\na9c6ee89bdf9226257a667c6dde66d8a9ae981f1ae8282a8c8937439642b5bd3  model-00007-of-00011.safetensors\n44312db528b88f06f84f33a2b18a5c8635ecbfa9d56fbfb10ab4474d2564239d  model-00008-of-00011.safetensors\n268bd47f06b70c160ecd70a151e2ed5cc18c30af3c3b3f939b7841445fc8a307  model-00009-of-00011.safetensors\n090252248c2837f16c172572f091256ec74f6af20f6911c111b66f9273f3168e  model-00010-of-00011.safetensors\n367f88bb517355a26207ba4414cec3eca215340f5c0816bf7f2e21a9f29dade5  model-00011-of-00011.safetensors\nd9a3a102b669ec1be69fb9fd532e4f8dab63a6505240c677ae3a276ab215294c  model.safetensors.index.json\n87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b  preprocessor_config.json\n8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8  processing_qwen4.py\n7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af  processor_config.json\nc2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05  qwen4_detector.py\n6c02c514b97a609ed7274b633ec3bd6cf05460b8c5cad89e68c29768af879426  test_compat_tool_order.py\nc9d7e9943b01edd2540d3bf4fe5e0bab5a19913845ee8bee9ead916b2a9adb44  test_tokenization_qwen4.py\n0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315  tiktoken.model\nce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18  tokenization_qwen4.py\n33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0  tokenizer-compat/chat_template.jinja\nc816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd  tokenizer-compat/merges.txt\nacfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  tokenizer-compat/tokenizer.json\n316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9  tokenizer-compat/tokenizer_config.json\naf00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42  tokenizer-compat/vocab.json\n905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15  tokenizer_config.json\nc84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a  video_preprocessor_config.json\n"
+    },
+    "haproxy-config-qwen4-35b-a3b": {
+     "content": "global\n    log stdout local0\n    maxconn 4096\n    log-tag haproxy-qwen4-35b-a3b\n\ndefaults\n    log     global\n    mode    http\n    option  dontlognull\n    option  http-keep-alive\n    option  http-no-delay\n    option  forwardfor except 127.0.0.0/8\n    option  redispatch\n    retries 2\n    timeout queue 600s\n    timeout connect 60s\n    timeout client  1800s\n    timeout server  1800s\n    timeout http-request 600s\n    timeout http-keep-alive 60s\n    maxconn 4096\n    log-format \"%ci:%cp [%t] %ft %b/%s %Tq/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq\"\n\nresolvers docker\n    nameserver dns 127.0.0.11:53\n    resolve_retries 3\n    timeout resolve 1s\n    timeout retry 1s\n    hold valid 10s\n\nfrontend qwen4_frontend\n    bind *:80\n    mode http\n    acl is_stats path_beg /haproxy-stats\n    acl is_metrics_root path /metrics\n    acl is_server_info path /server_info\n    acl is_loads path /v1/loads\n    acl is_health path /health\n    acl is_get method GET\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized || is_health is_get\n    # Transition: control and edge still send the two-value vocabulary; map it to PIG's three tiers.\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -m str -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -m str -i basic }\n    http-request set-path /v1/metrics if is_metrics_root\n    use_backend stats_backend if is_stats\n    use_backend sglang_management_backend if is_server_info or is_loads\n    default_backend pig_backend\n\nbackend pig_backend\n    mode http\n    option httpchk GET /healthz\n    option http-keep-alive\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    http-request set-header X-Real-IP %[src]\n    http-request add-header X-Forwarded-For %[src]\n    server pig phala-inference-guard-qwen4-35b-a3b:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend sglang_management_backend\n    mode http\n    # /ready, not /health: /health runs a 1-token generate and always ends in abort_request, which inflates the\n    # engine's abort counter on every check.\n    option httpchk GET /ready\n    option http-keep-alive\n    http-reuse safe\n    server sglang sglang-qwen4-35b-a3b:30000 check maxconn 64 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend stats_backend\n    stats enable\n    stats uri /haproxy-stats\n    stats refresh 30s\n    stats show-legends\n    stats show-node\n    stats hide-version\n\nfrontend qwen25_frontend\n    bind *:88\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/completions\n    acl allow_2 path /v1/responses\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /v1/metrics\n    acl allow_6 path /pig/metrics\n    acl allow_7 path /admin/v1/predictive-policy\n    acl allow_8 path /healthz\n    acl allow_9 path /readyz\n    acl allow_10 path /health\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or allow_6 or allow_7 or allow_8 or allow_9 or allow_10\n    default_backend qwen25_backend\n\nbackend qwen25_backend\n    mode http\n    timeout server 7200s\n    server upstream phala-inference-guard-qwen-2-5-7b:8000 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend kev_frontend\n    bind *:81\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/systemone\n    acl allow_1 path /v1/systemone/permute\n    acl allow_2 path /v1/systemone/separate\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /health\n    acl is_metrics path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or is_metrics\n    http-request set-path /pig/metrics if is_metrics\n    default_backend kev_backend\n\nbackend kev_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-kev-4b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr17_frontend\n    bind *:82\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr17_backend\n\nbackend asr17_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-1-7b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr06_frontend\n    bind *:83\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr06_backend\n\nbackend asr06_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-0-6b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend xiaomi_frontend\n    bind *:84\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend xiaomi_backend\n\nbackend xiaomi_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-xiaomi-ocr-0:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend ovis_frontend\n    bind *:85\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend ovis_backend\n\nbackend ovis_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-ovisocr3:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend paddle_frontend\n    bind *:86\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend paddle_backend\n\nbackend paddle_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-paddleocr-vl-1-6:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend glm_frontend\n    bind *:87\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend glm_backend\n\nbackend glm_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-glm-ocr:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n"
+    },
+    "haproxy-logrotate-qwen4-35b-a3b": {
+     "content": "#!/bin/sh\nfind /var/log -name 'haproxy*.log' -mtime +7 -delete 2>/dev/null\nif [ -f /var/run/haproxy.pid ]; then\n  kill -USR1 $(cat /var/run/haproxy.pid) 2>/dev/null || true\nfi\n"
+    }
+   }
+  }
+ },
+ "kev-latest": {
+  "host": "kev-4b.usw10-61.phala.com",
+  "app": {
+   "allowed_envs": [
+    "CERTBOT_EMAIL",
+    "CLOUDFLARE_API_TOKEN",
+    "LOKI_WRITE_PASSWORD",
+    "TOKEN"
+   ],
+   "features": [
+    "kms",
+    "tproxy-net"
+   ],
+   "gateway_enabled": true,
+   "init_script": [],
+   "key_provider": "kms",
+   "key_provider_id": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "kms_enabled": true,
+   "local_key_provider_enabled": false,
+   "manifest_version": "3",
+   "name": "",
+   "no_instance_id": false,
+   "port_policy": {
+    "ports": [
+     {
+      "port": 443,
+      "pp": false
+     },
+     {
+      "port": 8090,
+      "pp": false
+     }
+    ],
+    "restrict_mode": true
+   },
+   "public_logs": false,
+   "public_sysinfo": true,
+   "public_tcbinfo": true,
+   "runner": "docker-compose",
+   "secure_time": true,
+   "storage_fs": "zfs",
+   "tproxy_enabled": true
+  },
+  "compose": {
+   "services": {
+    "kev-4b": {
+     "image": "ghcr.io/phala-network/kev:v0.1.2@sha256:eb2c281b14a40774da5268db58eed7d520dac40871ced0e3a7f6951be8615835",
+     "container_name": "kev-4b",
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "sglang-qwen-2-5-7b": {
+       "condition": "service_healthy"
+      },
+      "prepare-weights-kev-4b": {
+       "condition": "service_completed_successfully"
+      },
+      "prepare-weights-kev-base": {
+       "condition": "service_completed_successfully"
+      }
+     },
+     "entrypoint": [
+      "sh",
+      "-ec",
+      "sh /etc/weights/check.sh /etc/weights/kev-4b.sha256 /hub/models--jaredpalmer--kev-4b/snapshots/6cfce5c2fa4b4bd64026336ab649c5ca78857d52 && sh /etc/weights/check.sh /etc/weights/kev-base.sha256 /hub/models--Qwen--Qwen3.5-4B-Base/snapshots/1001bb4d826a52d1f399e183466143f4da7b741b && exec \"$$@\"",
+      "kev-4b"
+     ],
+     "command": [
+      "python",
+      "-m",
+      "kev.serve",
+      "--run",
+      "/hub/models--jaredpalmer--kev-4b/snapshots/6cfce5c2fa4b4bd64026336ab649c5ca78857d52",
+      "--fallback",
+      "/hub/models--jaredpalmer--kev-4b/snapshots/6cfce5c2fa4b4bd64026336ab649c5ca78857d52",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "8008"
+     ],
+     "environment": {
+      "KEV_API_KEY": "${TOKEN:?Node-specific TOKEN is required}",
+      "HF_HOME": "/root/.cache/huggingface",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "KEV_PREFIX_CACHE": "1",
+      "KEV_PREFIX_MAX_TOKENS": "8192",
+      "CUDA_VISIBLE_DEVICES": "0",
+      "TRITON_CACHE_DIR": "/runtime-cache/triton",
+      "TORCHINDUCTOR_CACHE_DIR": "/runtime-cache/torchinductor"
+     },
+     "runtime": "nvidia",
+     "init": true,
+     "shm_size": "8gb",
+     "volumes": [
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/root/.cache/huggingface/hub:ro",
+      "/var/volatile/dstack/persistent/runtime-cache/kev-4b:/runtime-cache",
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro"
+     ],
+     "configs": [
+      {
+       "source": "weights-check",
+       "target": "/etc/weights/check.sh"
+      },
+      {
+       "source": "weights-kev-4b",
+       "target": "/etc/weights/kev-4b.sha256"
+      },
+      {
+       "source": "weights-kev-base",
+       "target": "/etc/weights/kev-base.sha256"
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "curl",
+       "--fail",
+       "--silent",
+       "--show-error",
+       "--max-time",
+       "5",
+       "--output",
+       "/dev/null",
+       "http://127.0.0.1:8008/openapi.json"
+      ],
+      "interval": "15s",
+      "timeout": "10s",
+      "retries": 12,
+      "start_period": "30m"
+     },
+     "labels": {
+      "config-sha256-weights-check": "c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc",
+      "config-sha256-weights-kev-4b": "acced24ac36fddf8754a998c5518e894ea57da0a7ef313d6b14910739e594c13",
+      "config-sha256-weights-kev-base": "384af631c82146a2f13ad4ccb01dbd71604ef68c0da418fa558ff4b22acadb36"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "tail-kev-4b": {
+     "image": "ghcr.io/phala-network/pig-tail:v0.1.7@sha256:0b45729bc58ed533cdea5a940d93d8cdead9fa65f791eb0eff9a0dad955ef372",
+     "container_name": "tail-kev-4b",
+     "restart": "unless-stopped",
+     "stop_grace_period": "30s",
+     "depends_on": [
+      "kev-4b"
+     ],
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}",
+      "UPSTREAM": "http://kev-4b:8008",
+      "LISTEN": "0.0.0.0:31081",
+      "DSTACK_ENDPOINT": "/var/run/dstack.sock",
+      "TLS_CERT_PATH": "/evidences/cert-kev-4b.usw10-61.phala.com.pem",
+      "NVIDIA_VISIBLE_DEVICES": "all",
+      "NVIDIA_DRIVER_CAPABILITIES": "utility"
+     },
+     "runtime": "nvidia",
+     "read_only": true,
+     "tmpfs": [
+      "/tmp:size=64m"
+     ],
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock:ro",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "/phala-tail",
+       "healthcheck"
+      ],
+      "interval": "10s",
+      "timeout": "6s",
+      "retries": 3
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "dstack-ingress-qwen4-35b-a3b": {
+     "image": "ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086",
+     "container_name": "dstack-ingress-qwen4-35b-a3b",
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": [
+      "haproxy-qwen4-35b-a3b"
+     ],
+     "environment": {
+      "EVIDENCE_SERVER": "false",
+      "DNS_PROVIDER": "cloudflare",
+      "DOMAIN": "qwen4-35b-a3b.usw10-61.phala.com",
+      "CLOUDFLARE_API_TOKEN": "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}",
+      "CERTBOT_EMAIL": "${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}",
+      "GATEWAY_DOMAIN": "gateway.dstack-fast-usw10.phala.network",
+      "SET_CAA": "false",
+      "CLIENT_MAX_BODY_SIZE": "100m",
+      "PROXY_READ_TIMEOUT": "1800s",
+      "PROXY_SEND_TIMEOUT": "1800s",
+      "PROXY_CONNECT_TIMEOUT": "600s",
+      "PORT": "443",
+      "DOMAINS": "qwen-2-5-7b.usw10-61.phala.com\nkev-4b.usw10-61.phala.com\nqwen3-asr-1-7b.usw10-61.phala.com\nqwen3-asr-0-6b.usw10-61.phala.com\nxiaomi-ocr-0.usw10-61.phala.com\novisocr3.usw10-61.phala.com\npaddleocr-vl-1-6.usw10-61.phala.com\nglm-ocr.usw10-61.phala.com\n",
+      "ROUTING_MAP": "qwen4-35b-a3b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:80\nqwen-2-5-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:88\nkev-4b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:81\nqwen3-asr-1-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:82\nqwen3-asr-0-6b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:83\nxiaomi-ocr-0.usw10-61.phala.com=haproxy-qwen4-35b-a3b:84\novisocr3.usw10-61.phala.com=haproxy-qwen4-35b-a3b:85\npaddleocr-vl-1-6.usw10-61.phala.com=haproxy-qwen4-35b-a3b:86\nglm-ocr.usw10-61.phala.com=haproxy-qwen4-35b-a3b:87"
+     },
+     "ports": [
+      "443:443"
+     ],
+     "networks": [
+      "public-ingress"
+     ],
+     "volumes": [
+      "/var/run/tappd.sock:/var/run/tappd.sock",
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt",
+      "evidences-qwen4-35b-a3b:/evidences"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "haproxy-qwen4-35b-a3b": {
+     "image": "haproxy:3.4.4-alpine@sha256:52c5921e1619f39cbd5b25e1b4b5847667917f39745056cf004d9c263fbf11b9",
+     "container_name": "haproxy-qwen4-35b-a3b",
+     "restart": "always",
+     "stop_grace_period": "30s",
+     "depends_on": {
+      "phala-inference-guard-qwen4-35b-a3b": {
+       "condition": "service_started"
+      },
+      "sglang-qwen4-35b-a3b": {
+       "condition": "service_healthy"
+      },
+      "sglang-qwen-2-5-7b": {
+       "condition": "service_healthy"
+      },
+      "kev-4b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-1-7b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-0-6b": {
+       "condition": "service_healthy"
+      },
+      "vllm-xiaomi-ocr-0": {
+       "condition": "service_healthy"
+      },
+      "vllm-ovisocr3": {
+       "condition": "service_healthy"
+      },
+      "vllm-paddleocr-vl-1-6": {
+       "condition": "service_healthy"
+      },
+      "vllm-glm-ocr": {
+       "condition": "service_healthy"
+      }
+     },
+     "command": "sh -c \"crond && haproxy -W -f /usr/local/etc/haproxy/haproxy.cfg\"",
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}"
+     },
+     "networks": [
+      "public-ingress",
+      "serving-private",
+      "default"
+     ],
+     "volumes": [
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt:ro",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "configs": [
+      {
+       "source": "haproxy-config-qwen4-35b-a3b",
+       "target": "/usr/local/etc/haproxy/haproxy.cfg"
+      },
+      {
+       "source": "haproxy-logrotate-qwen4-35b-a3b",
+       "target": "/etc/periodic/daily/haproxy-logrotate",
+       "mode": 755
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "haproxy",
+       "-c",
+       "-f",
+       "/usr/local/etc/haproxy/haproxy.cfg"
+      ],
+      "interval": "10s",
+      "timeout": "6s",
+      "retries": 3,
+      "start_period": "10s"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     },
+     "labels": {
+      "config-sha256-haproxy-config-qwen4-35b-a3b": "dfe3566af781e398c6fca1de020b96279c69a0125d8131df57e1178fd7025b7e",
+      "config-sha256-haproxy-logrotate-qwen4-35b-a3b": "349255afd0c33c1677279c9230b2071033c6ea864d3a46a28805aad884837ad9",
+      "network.phala.haproxy-config-sha256": "e99a446ad26691b3c95c7da1d26b6fb0d4730ad35f8d6e94d50e2f8a5c4259d8"
+     }
+    }
+   },
+   "configs": {
+    "weights-check": {
+     "content": "#!/bin/sh\n# check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\n# MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\n# With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\n# exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\n# each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\n# Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\n# SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\n# the model directory the path names is the boundary every link must stay inside.\nset -eu\nmanifest=$$1\nfail() { echo \"weights check: $$*\" >&2; exit 1; }\n[ -s \"$$manifest\" ] || fail \"empty manifest $$manifest\"\nawk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\n     $$2 ~ /^\\// || $$2 ~ /(^|\\/)\\.\\.?(\\/|$$)/ { bad = 1 } END { exit bad }' \"$$manifest\" ||\n  fail \"malformed line in $$manifest\"\nwant=$$(awk '{ print $$2 }' \"$$manifest\" | LC_ALL=C sort)\n[ -z \"$$(printf '%s\\n' \"$$want\" | uniq -d)\" ] || fail \"duplicate path in $$manifest\"\n[ $$# -ge 2 ] || exit 0\nsnapshot=$$2\n[ ! -L \"$$snapshot\" ] || fail \"$$snapshot must be a directory, not a link\"\ncd \"$$snapshot\" 2>/dev/null || fail \"no directory $$snapshot\"\n[ \"$$(pwd -P)\" = \"$$snapshot\" ] || fail \"$$snapshot must be an absolute path without links\"\nmodel=$$(dirname \"$$(dirname \"$$snapshot\")\")\n[ \"$$(basename \"$$(dirname \"$$snapshot\")\")\" = snapshots ] && case $$(basename \"$$model\") in models--*) true ;; *) false ;; esac ||\n  fail \"$$snapshot is not in a model's snapshots/ directory\"\nblobs=$$model/blobs\n[ -d \"$$blobs\" ] && [ ! -L \"$$blobs\" ] || fail \"$$blobs must be a directory, not a link\"\n[ ! -L \"$$model/refs\" ] || fail \"$$model/refs must not be a link\"\nrevision=$$(basename \"$$snapshot\")\nif [ \"$$#\" -gt 2 ]; then\n  [ \"$$#\" -eq 3 ] && [ \"$$3\" = --structure-only ] || fail \"expected --structure-only\"\n  # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\n  revision=$${revision#.new-}\nfi\nprintf '%s' \"$$revision\" | grep -Eq '^[0-9a-f]{40}$$' || fail \"expected a revision in $$snapshot\"\nref=$$model/refs/$$revision\n[ -f \"$$ref\" ] && [ ! -L \"$$ref\" ] || fail \"$$snapshot has no refs/$$revision\"\nprintf '%s' \"$$revision\" | cmp -s - \"$$ref\" || fail \"refs/$$revision does not name $$revision\"\nentries=$$(find . ! -type d) || fail \"cannot list $$snapshot\"\nhave=$$(printf '%s\\n' \"$$entries\" | sed 's|^\\./||' | LC_ALL=C sort)\n[ \"$$have\" = \"$$want\" ] || fail \"$$snapshot does not hold exactly the files in $$manifest\"\nset -f\nfor entry in $$want; do\n  [ -L \"$$entry\" ] || fail \"$$snapshot/$$entry is not a link into $$blobs\"\n  target=$$(readlink -f \"$$entry\") || fail \"$$snapshot/$$entry is a broken link\"\n  case \"$$target\" in\n    \"$$blobs\"/*/*) fail \"$$snapshot/$$entry points below $$blobs\" ;;\n    \"$$blobs\"/*) ;;\n    *) fail \"$$snapshot/$$entry points outside $$blobs\" ;;\n  esac\n  [ -f \"$$target\" ] || fail \"$$snapshot/$$entry does not point to a regular file\"\ndone\n[ \"$${3-}\" = --structure-only ] && exit 0\n# Pass each line literally as one argument, including any quotes or backslashes in the path.\nxargs -d '\\n' -n 1 -P 8 sh -c 'printf \"%s\\n\" \"$$1\" | sha256sum --strict --quiet --check -' sh <\"$$manifest\" ||\n  fail \"a file in $$snapshot does not match $$manifest\"\n"
+    },
+    "weights-kev-4b": {
+     "content": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930  .gitattributes\ne423ce0e3caf0a1e6ff996a58522946a97711e0439c5fea332a8861b02498435  README.md\n8a05dfd6c5e7f61a62e6db5d8de8093a8dbbd105aa7ee7b5e7b73f6249f45617  adapter_config.json\n90e817356246e7f18bfa7ca3d31794cd4fbeb3332a66a84cb51d9ceae925f2b2  adapter_model.safetensors\nc0284b582e14987fbd3d5a2cb2bd139084371ed9acbae488829a1c900833c680  added_tokens.json\ndd633435998ecc751ac538717a3742e32149500fabf7d7276287dbf0693f347c  head.pt\n8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5  merges.txt\n7aa999a629f25d93713950d6fb39d0b4c37fe8a9f43d2673a79c4c455d42b26a  provenance.json\nc28c365684ebc739d93c51d7ee881e3c589e2633deb3b42f4818b149b4c43ab2  result.json\n6676f091c8bc4d1b50146427cfde92073402866b87b6e39223227931b70083e9  special_tokens_map.json\n06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523  tokenizer.json\n8671bed7c852ce9e661be94f179a7b4ffd091c2a65aea0363e5501c20318ee45  tokenizer_config.json\n28fa8dd2d35401e811cceaab1be831d365dbeefc635ed1b51ddf578813b16126  train.log\n005f939bef00274f49f15282dfa60543f5f82e781268f3c12d8ceeacb9f61f30  training_config.json\na75fa00aa5b365b042c16d7b164b14b667d06183a6c6b4c14e8a81b017b57729  training_metrics.json\nca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  vocab.json\n"
+    },
+    "weights-kev-base": {
+     "content": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930  .gitattributes\n50cbab8a892c5f2993b8c7351a99182507472def3b1374558308605d99b86b32  LICENSE\n76ead24ea3de5a52610c755ffa0b6e7cb51e3c413f124a3776bc6f16b694474e  README.md\nddc63e1c717afa86c865bb5e01313d89d72bb53b97ad4a8a03ba8510c0621670  config.json\na9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d  merges.txt\ndf547074dce70532a0493e5433152bd17a65efb89088cfabc2e7e2371a93d712  model.safetensors-00001-of-00002.safetensors\n590fbaac095dd31db886c322d9d2f7df47777966391acf306ddddc3e4e3a15ef  model.safetensors-00002-of-00002.safetensors\neae340074abb0a5f31a6621f7ae8e8248a7c1790df04a722c4e4b70c2a6d1dbb  model.safetensors.index.json\n27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516  preprocessor_config.json\nfe000e3ed39ed12b8d2481d527d44f93c65d37e87645d2dcc80d1bf9d50d2927  tokenizer.json\n3891e840d7dc5fca0af33d3a25083a735e36fe06214e3f707024820cb6b9f89c  tokenizer_config.json\nd039cd7d88b3502a99edd455496b75b44ecf7dd3b3669748bafac37e6cecc085  video_preprocessor_config.json\nce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003  vocab.json\n"
+    },
+    "haproxy-config-qwen4-35b-a3b": {
+     "content": "global\n    log stdout local0\n    maxconn 4096\n    log-tag haproxy-qwen4-35b-a3b\n\ndefaults\n    log     global\n    mode    http\n    option  dontlognull\n    option  http-keep-alive\n    option  http-no-delay\n    option  forwardfor except 127.0.0.0/8\n    option  redispatch\n    retries 2\n    timeout queue 600s\n    timeout connect 60s\n    timeout client  1800s\n    timeout server  1800s\n    timeout http-request 600s\n    timeout http-keep-alive 60s\n    maxconn 4096\n    log-format \"%ci:%cp [%t] %ft %b/%s %Tq/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq\"\n\nresolvers docker\n    nameserver dns 127.0.0.11:53\n    resolve_retries 3\n    timeout resolve 1s\n    timeout retry 1s\n    hold valid 10s\n\nfrontend qwen4_frontend\n    bind *:80\n    mode http\n    acl is_stats path_beg /haproxy-stats\n    acl is_metrics_root path /metrics\n    acl is_server_info path /server_info\n    acl is_loads path /v1/loads\n    acl is_health path /health\n    acl is_get method GET\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized || is_health is_get\n    # Transition: control and edge still send the two-value vocabulary; map it to PIG's three tiers.\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -m str -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -m str -i basic }\n    http-request set-path /v1/metrics if is_metrics_root\n    use_backend stats_backend if is_stats\n    use_backend sglang_management_backend if is_server_info or is_loads\n    default_backend pig_backend\n\nbackend pig_backend\n    mode http\n    option httpchk GET /healthz\n    option http-keep-alive\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    http-request set-header X-Real-IP %[src]\n    http-request add-header X-Forwarded-For %[src]\n    server pig phala-inference-guard-qwen4-35b-a3b:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend sglang_management_backend\n    mode http\n    # /ready, not /health: /health runs a 1-token generate and always ends in abort_request, which inflates the\n    # engine's abort counter on every check.\n    option httpchk GET /ready\n    option http-keep-alive\n    http-reuse safe\n    server sglang sglang-qwen4-35b-a3b:30000 check maxconn 64 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend stats_backend\n    stats enable\n    stats uri /haproxy-stats\n    stats refresh 30s\n    stats show-legends\n    stats show-node\n    stats hide-version\n\nfrontend qwen25_frontend\n    bind *:88\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/completions\n    acl allow_2 path /v1/responses\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /v1/metrics\n    acl allow_6 path /pig/metrics\n    acl allow_7 path /admin/v1/predictive-policy\n    acl allow_8 path /healthz\n    acl allow_9 path /readyz\n    acl allow_10 path /health\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or allow_6 or allow_7 or allow_8 or allow_9 or allow_10\n    default_backend qwen25_backend\n\nbackend qwen25_backend\n    mode http\n    timeout server 7200s\n    server upstream phala-inference-guard-qwen-2-5-7b:8000 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend kev_frontend\n    bind *:81\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/systemone\n    acl allow_1 path /v1/systemone/permute\n    acl allow_2 path /v1/systemone/separate\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /health\n    acl is_metrics path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or is_metrics\n    http-request set-path /pig/metrics if is_metrics\n    default_backend kev_backend\n\nbackend kev_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-kev-4b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr17_frontend\n    bind *:82\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr17_backend\n\nbackend asr17_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-1-7b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr06_frontend\n    bind *:83\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr06_backend\n\nbackend asr06_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-0-6b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend xiaomi_frontend\n    bind *:84\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend xiaomi_backend\n\nbackend xiaomi_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-xiaomi-ocr-0:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend ovis_frontend\n    bind *:85\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend ovis_backend\n\nbackend ovis_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-ovisocr3:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend paddle_frontend\n    bind *:86\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend paddle_backend\n\nbackend paddle_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-paddleocr-vl-1-6:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend glm_frontend\n    bind *:87\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend glm_backend\n\nbackend glm_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-glm-ocr:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n"
+    },
+    "haproxy-logrotate-qwen4-35b-a3b": {
+     "content": "#!/bin/sh\nfind /var/log -name 'haproxy*.log' -mtime +7 -delete 2>/dev/null\nif [ -f /var/run/haproxy.pid ]; then\n  kill -USR1 $(cat /var/run/haproxy.pid) 2>/dev/null || true\nfi\n"
+    }
+   }
+  }
+ },
+ "google/gemma-4-31b-it": {
+  "host": "gemma-4-31b-it.usw10-fast.phala.com",
+  "app": {
+   "allowed_envs": [
+    "CERTBOT_EMAIL",
+    "CLOUDFLARE_API_TOKEN",
+    "LOKI_WRITE_PASSWORD",
+    "TOKEN"
+   ],
+   "features": [
+    "kms",
+    "tproxy-net"
+   ],
+   "gateway_enabled": true,
+   "init_script": [],
+   "key_provider": "kms",
+   "key_provider_id": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "kms_enabled": true,
+   "local_key_provider_enabled": false,
+   "manifest_version": "3",
+   "name": "",
+   "no_instance_id": false,
+   "port_policy": {
+    "ports": [
+     {
+      "port": 443,
+      "pp": false
+     },
+     {
+      "port": 8090,
+      "pp": false
+     }
+    ],
+    "restrict_mode": true
+   },
+   "public_logs": false,
+   "public_sysinfo": true,
+   "public_tcbinfo": true,
+   "runner": "docker-compose",
+   "secure_time": true,
+   "storage_fs": "zfs",
+   "tproxy_enabled": true
+  },
+  "compose": {
+   "services": {
+    "sglang-gemma-4-31b-it": {
+     "image": "ghcr.io/phala-network/sglang:sglang-v1.0.1-phala-r6@sha256:2022954dd3d578a0f52fbe086f28a05c2bc2dddc52891884233c2e0b10f7a2f5",
+     "container_name": "sglang-gemma-4-31b-it",
+     "restart": "always",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "prepare-weights-gemma31b": {
+       "condition": "service_completed_successfully"
+      },
+      "sglang-gemma-4-26b-a4b-uncensored": {
+       "condition": "service_healthy"
+      },
+      "sglang-qwen3-embedding-8b": {
+       "condition": "service_healthy"
+      }
+     },
+     "entrypoint": [
+      "sh",
+      "-ec",
+      "nested=$$(find /hub/models--nvidia--Gemma-4-31B-IT-NVFP4/snapshots/4135a98a9b728a548947683219633b25682223ac -mindepth 1 -maxdepth 1 -type d -print -quit)\nif [ -n \"$$nested\" ]; then\n  echo \"unexpected directory in the NVFP4 snapshot: $$nested\" >&2\n  exit 1\nfi\nsh /etc/weights/check.sh /etc/weights/gemma31b.sha256 /hub/models--nvidia--Gemma-4-31B-IT-NVFP4/snapshots/4135a98a9b728a548947683219633b25682223ac && exec sglang serve \"$$@\"\n",
+      "sglang-gemma-4-31b-it"
+     ],
+     "command": [
+      "--model-path",
+      "/hub/models--nvidia--Gemma-4-31B-IT-NVFP4/snapshots/4135a98a9b728a548947683219633b25682223ac",
+      "--served-model-name",
+      "google/gemma-4-31b-it",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "30000",
+      "--quantization",
+      "modelopt_fp4",
+      "--context-length",
+      "262144",
+      "--kv-cache-dtype",
+      "fp8_e4m3",
+      "--mem-fraction-static",
+      "0.80",
+      "--max-total-tokens",
+      "1048576",
+      "--max-running-requests",
+      "16",
+      "--chunked-prefill-size",
+      "8192",
+      "--max-prefill-tokens",
+      "16384",
+      "--page-size",
+      "64",
+      "--swa-full-tokens-ratio",
+      "0.125",
+      "--prefill-attention-backend",
+      "trtllm_mha",
+      "--decode-attention-backend",
+      "trtllm_mha",
+      "--cuda-graph-max-bs-decode",
+      "16",
+      "--cuda-graph-backend-prefill",
+      "disabled",
+      "--reasoning-parser",
+      "gemma4",
+      "--tool-call-parser",
+      "gemma4",
+      "--grammar-backend",
+      "llguidance",
+      "--constrained-json-disable-any-whitespace",
+      "--schedule-policy",
+      "hrrn",
+      "--no-allow-local-media-files",
+      "--no-allow-private-media-hosts",
+      "--enable-metrics",
+      "--enable-cache-report",
+      "--uvicorn-access-log-exclude-prefixes",
+      "/metrics",
+      "/health",
+      "/ready"
+     ],
+     "environment": {
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "SGLANG_LOGGING_CONFIG_PATH": "/etc/sglang/gemma-logging.json"
+     },
+     "init": true,
+     "runtime": "nvidia",
+     "ipc": "host",
+     "shm_size": "32gb",
+     "networks": [
+      "serving-private"
+     ],
+     "volumes": [
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro"
+     ],
+     "labels": {
+      "config-sha256-weights-gemma31b": "c20cf946945dd9f3594c62a0cb213433ccf75fd34836e493ea0bc1bf6c5aa96c",
+      "config-sha256-weights-check": "c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc",
+      "config-sha256-gemma-logging": "a9a9540c5921459fef98b32907c6600c5edd2d96191ee1024e8f0745df969663"
+     },
+     "configs": [
+      {
+       "source": "gemma-logging",
+       "target": "/etc/sglang/gemma-logging.json"
+      },
+      {
+       "source": "weights-gemma31b",
+       "target": "/etc/weights/gemma31b.sha256"
+      },
+      {
+       "source": "weights-check",
+       "target": "/etc/weights/check.sh"
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "curl",
+       "--fail",
+       "--silent",
+       "--show-error",
+       "--max-time",
+       "5",
+       "--output",
+       "/dev/null",
+       "http://127.0.0.1:30000/health"
+      ],
+      "interval": "15s",
+      "timeout": "10s",
+      "retries": 12,
+      "start_period": "30m"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "dstack-ingress": {
+     "image": "ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086",
+     "container_name": "dstack-ingress",
+     "networks": [
+      "public-ingress"
+     ],
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "haproxy": {
+       "condition": "service_started"
+      }
+     },
+     "environment": {
+      "EVIDENCE_SERVER": "false",
+      "DOMAIN": "gemma-4-26b-a4b-uncensored.usw10-fast.phala.com",
+      "DOMAINS": "qwen3-embedding-8b.usw10-fast.phala.com,gemma-4-31b-it.usw10-fast.phala.com",
+      "ROUTING_MAP": "gemma-4-26b-a4b-uncensored.usw10-fast.phala.com=haproxy:80\nqwen3-embedding-8b.usw10-fast.phala.com=haproxy:81\ngemma-4-31b-it.usw10-fast.phala.com=haproxy:82\n",
+      "DNS_PROVIDER": "cloudflare",
+      "CLOUDFLARE_API_TOKEN": "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}",
+      "CERTBOT_EMAIL": "${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}",
+      "GATEWAY_DOMAIN": "gateway.dstack-fast-usw10.phala.network",
+      "SET_CAA": "false",
+      "TIMEOUT_CONNECT": "600s",
+      "TIMEOUT_CLIENT": "7200s",
+      "TIMEOUT_SERVER": "7200s"
+     },
+     "ports": [
+      "443:443"
+     ],
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "cert-data:/etc/letsencrypt",
+      "evidences:/evidences"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "phala-inference-guard-gemma-4-31b-it": {
+     "image": "ghcr.io/phala-network/phala-inference-guard:v0.12.43@sha256:33ea0682663b42a1a7d1f09f6fff1f9b23239d9aac272af8a9d88fcb05213b00",
+     "container_name": "phala-inference-guard-gemma-4-31b-it",
+     "networks": [
+      "serving-private"
+     ],
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "sglang-gemma-4-31b-it": {
+       "condition": "service_healthy"
+      }
+     },
+     "environment": {
+      "TOKEN": "${TOKEN:?TOKEN is required}",
+      "UPSTREAM": "http://sglang-gemma-4-31b-it:30000",
+      "PREDICTIVE_TPS_REFERENCE": "20",
+      "PROXY_TIMEOUT_SECONDS": "7200",
+      "TLS_CERT_PATH": "/evidences/cert-gemma-4-31b-it.usw10-fast.phala.com.pem"
+     },
+     "runtime": "nvidia",
+     "privileged": true,
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "evidences:/evidences:ro"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "haproxy": {
+     "image": "haproxy:3.4.8-alpine@sha256:8aa6458a9d22a8364a2d2ee9ce93de0cc4a2789e3cf63f0b44adc972863724d7",
+     "container_name": "haproxy",
+     "networks": [
+      "public-ingress",
+      "serving-private"
+     ],
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "command": [
+      "haproxy",
+      "-f",
+      "/usr/local/etc/haproxy/haproxy.cfg"
+     ],
+     "environment": {
+      "TOKEN": "${TOKEN:?TOKEN is required}"
+     },
+     "labels": {
+      "config-sha256-haproxy-config": "5984fe6caea4888dba3350303068ca71cf50919c69dd869593679c5ff796c7e2"
+     },
+     "configs": [
+      {
+       "source": "haproxy-config",
+       "target": "/usr/local/etc/haproxy/haproxy.cfg",
+       "mode": 292
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "haproxy",
+       "-c",
+       "-f",
+       "/usr/local/etc/haproxy/haproxy.cfg"
+      ],
+      "interval": "30s",
+      "timeout": "10s",
+      "retries": 3
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    }
+   },
+   "configs": {
+    "gemma-logging": {
+     "content": "{\n  \"version\": 1,\n  \"disable_existing_loggers\": false,\n  \"formatters\": {\n    \"engine\": {\"format\": \"[%(asctime)s PID%(process)d] %(message)s\", \"datefmt\": \"%Y-%m-%d %H:%M:%S\"}\n  },\n  \"handlers\": {\n    \"console\": {\"class\": \"logging.StreamHandler\", \"formatter\": \"engine\"},\n    \"discard\": {\"class\": \"logging.NullHandler\"}\n  },\n  \"root\": {\"level\": \"INFO\", \"handlers\": [\"console\"]},\n  \"loggers\": {\n    \"sglang.srt.function_call.gemma4_detector\": {\"handlers\": [\"discard\"], \"propagate\": false},\n    \"httpx\": {\"level\": \"WARNING\"},\n    \"httpcore\": {\"level\": \"WARNING\"},\n    \"huggingface_hub.utils._http\": {\"level\": \"ERROR\"},\n    \"flashinfer\": {\"level\": \"ERROR\"}\n  }\n}\n"
+    },
+    "weights-gemma31b": {
+     "content": "94899c0f917d93f6fe81c95744d1e8ddab2d21d39228d2e4aec1fb2a25bff413  chat_template.jinja\naa03a6a490fb743b8186f09c60ec39a30fdbaf7c3a18dfef8e52a62c2beb9ae4  config.json\nd4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de  generation_config.json\n7295b239347a50abc3888c4a8208b8644eb0bd3d92810117bdea1768e5f21129  hf_quant_config.json\n4d955de1f740f16dcf3e9206a42082102cbf2d1b0c42adf1fc39190e186e3ae8  model-00001-of-00004.safetensors\nf8418783fa27ab2a3a92baaebe6c65c762bfe236fe0f7ec1e3c05b5617a1e6e4  model-00002-of-00004.safetensors\n5cfe8ee0f73c48536a21680d87257e5d7d93fc6706a236dc6a909f86e0ec578a  model-00003-of-00004.safetensors\n4dbb1ed31e5954cd9722a4789087f797417de40fc66a90ed5b46bfecfb7d3091  model-00004-of-00004.safetensors\naff5569bed013db014afe23db3986434729bb33d9f817017cc0617cd479212b9  model.safetensors.index.json\n32bdf45d2ad4cc29a0822ddd157a182de76644f0419a6228d151495256e9813c  processor_config.json\ncc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f  tokenizer.json\ne467669cfe172dfb0c4e7de7bfbe7553c42bfa5de95acd71f423f58a434d80de  tokenizer_config.json\n"
+    },
+    "weights-check": {
+     "content": "#!/bin/sh\n# check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\n# MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\n# With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\n# exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\n# each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\n# Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\n# SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\n# the model directory the path names is the boundary every link must stay inside.\nset -eu\nmanifest=$$1\nfail() { echo \"weights check: $$*\" >&2; exit 1; }\n[ -s \"$$manifest\" ] || fail \"empty manifest $$manifest\"\nawk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\n     $$2 ~ /^\\// || $$2 ~ /(^|\\/)\\.\\.?(\\/|$$)/ { bad = 1 } END { exit bad }' \"$$manifest\" ||\n  fail \"malformed line in $$manifest\"\nwant=$$(awk '{ print $$2 }' \"$$manifest\" | LC_ALL=C sort)\n[ -z \"$$(printf '%s\\n' \"$$want\" | uniq -d)\" ] || fail \"duplicate path in $$manifest\"\n[ $$# -ge 2 ] || exit 0\nsnapshot=$$2\n[ ! -L \"$$snapshot\" ] || fail \"$$snapshot must be a directory, not a link\"\ncd \"$$snapshot\" 2>/dev/null || fail \"no directory $$snapshot\"\n[ \"$$(pwd -P)\" = \"$$snapshot\" ] || fail \"$$snapshot must be an absolute path without links\"\nmodel=$$(dirname \"$$(dirname \"$$snapshot\")\")\n[ \"$$(basename \"$$(dirname \"$$snapshot\")\")\" = snapshots ] && case $$(basename \"$$model\") in models--*) true ;; *) false ;; esac ||\n  fail \"$$snapshot is not in a model's snapshots/ directory\"\nblobs=$$model/blobs\n[ -d \"$$blobs\" ] && [ ! -L \"$$blobs\" ] || fail \"$$blobs must be a directory, not a link\"\n[ ! -L \"$$model/refs\" ] || fail \"$$model/refs must not be a link\"\nrevision=$$(basename \"$$snapshot\")\nif [ \"$$#\" -gt 2 ]; then\n  [ \"$$#\" -eq 3 ] && [ \"$$3\" = --structure-only ] || fail \"expected --structure-only\"\n  # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\n  revision=$${revision#.new-}\nfi\nprintf '%s' \"$$revision\" | grep -Eq '^[0-9a-f]{40}$$' || fail \"expected a revision in $$snapshot\"\nref=$$model/refs/$$revision\n[ -f \"$$ref\" ] && [ ! -L \"$$ref\" ] || fail \"$$snapshot has no refs/$$revision\"\nprintf '%s' \"$$revision\" | cmp -s - \"$$ref\" || fail \"refs/$$revision does not name $$revision\"\nentries=$$(find . ! -type d) || fail \"cannot list $$snapshot\"\nhave=$$(printf '%s\\n' \"$$entries\" | sed 's|^\\./||' | LC_ALL=C sort)\n[ \"$$have\" = \"$$want\" ] || fail \"$$snapshot does not hold exactly the files in $$manifest\"\nset -f\nfor entry in $$want; do\n  [ -L \"$$entry\" ] || fail \"$$snapshot/$$entry is not a link into $$blobs\"\n  target=$$(readlink -f \"$$entry\") || fail \"$$snapshot/$$entry is a broken link\"\n  case \"$$target\" in\n    \"$$blobs\"/*/*) fail \"$$snapshot/$$entry points below $$blobs\" ;;\n    \"$$blobs\"/*) ;;\n    *) fail \"$$snapshot/$$entry points outside $$blobs\" ;;\n  esac\n  [ -f \"$$target\" ] || fail \"$$snapshot/$$entry does not point to a regular file\"\ndone\n[ \"$${3-}\" = --structure-only ] && exit 0\n# Pass each line literally as one argument, including any quotes or backslashes in the path.\nxargs -d '\\n' -n 1 -P 8 sh -c 'printf \"%s\\n\" \"$$1\" | sha256sum --strict --quiet --check -' sh <\"$$manifest\" ||\n  fail \"a file in $$snapshot does not match $$manifest\"\n"
+    },
+    "haproxy-config": {
+     "content": "global\n    log stdout local0\n    maxconn 4096\ndefaults\n    log global\n    mode http\n    option dontlognull\n    option http-keep-alive\n    timeout connect 60s\n    timeout client 7200s\n    timeout server 7200s\n    timeout http-request 600s\n    timeout http-keep-alive 60s\nresolvers docker\n    nameserver dns 127.0.0.11:53\n    timeout resolve 1s\n    timeout retry 1s\n    hold valid 10s\nfrontend gemma_frontend\n    bind *:80\n    acl public_health path /health\n    acl public_health_get method GET\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma26b_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma_backend) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_backend) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_backend) lt 1 }\n    http-request return status 200 content-type text/plain string \"ready\" if public_health public_health_get\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -i basic }\n    default_backend gemma_backend\nbackend gemma_backend\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    server pig phala-inference-guard-gemma-4-26b-a4b-uncensored:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\nfrontend embedding_frontend\n    bind *:81\n    maxconn 64\n    timeout client 120s\n    timeout http-request 30s\n    acl public_health path /health\n    acl public_health_get method GET\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_backend) lt 1 }\n    http-request return status 200 content-type text/plain string \"ready\" if public_health public_health_get\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl embedding_post path /v1/embeddings\n    acl embedding_read path /v1/models /v1/attestation/report /v1/metrics /pig/metrics /healthz\n    acl is_post method POST\n    acl is_get method GET\n    http-request deny deny_status 404 if !embedding_post !embedding_read\n    http-request deny deny_status 405 if embedding_post !is_post\n    http-request deny deny_status 405 if embedding_read !is_get\n    acl is_attestation path /v1/attestation/report\n    use_backend embedding_attestation_backend if is_attestation\n    default_backend embedding_backend\nbackend embedding_backend\n    timeout queue 1s\n    timeout server 600s\n    http-reuse safe\n    server tail_embedding tail-qwen3-embedding-8b:31081 check maxconn 2 maxqueue 4 resolvers docker resolve-prefer ipv4 init-addr libc,none\nbackend embedding_attestation_backend\n    timeout queue 60s\n    timeout server 120s\n    server tail_embedding tail-qwen3-embedding-8b:31081 check maxconn 16 resolvers docker resolve-prefer ipv4 init-addr libc,none\nfrontend gemma31b_frontend\n    bind *:82\n    acl public_health path /health\n    acl public_health_get method GET\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_backend) lt 1 }\n    http-request return status 200 content-type text/plain string \"ready\" if public_health public_health_get\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -i basic }\n    default_backend gemma31b_backend\nbackend gemma31b_backend\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    server pig phala-inference-guard-gemma-4-31b-it:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\n# These checks reach each SGLang engine directly; PIG and TAIL liveness alone cannot prove model readiness.\nbackend gemma26b_ready\n    option httpchk GET /health\n    timeout check 5s\n    http-check expect status 200\n    server engine sglang-gemma-4-26b-a4b-uncensored:30000 check inter 15s rise 1 fall 1 init-state fully-down resolvers docker resolve-prefer ipv4 init-addr libc,none\nbackend embedding_ready\n    option httpchk GET /health\n    timeout check 5s\n    http-check expect status 200\n    server engine sglang-qwen3-embedding-8b:30000 check inter 15s rise 1 fall 1 init-state fully-down resolvers docker resolve-prefer ipv4 init-addr libc,none\nbackend gemma31b_ready\n    option httpchk GET /health\n    timeout check 5s\n    http-check expect status 200\n    server engine sglang-gemma-4-31b-it:30000 check inter 15s rise 1 fall 1 init-state fully-down resolvers docker resolve-prefer ipv4 init-addr libc,none\n"
+    }
+   }
+  }
+ },
+ "qwen/qwen3-embedding-8b": {
+  "host": "qwen3-embedding-8b.usw10-fast.phala.com",
+  "app": {
+   "allowed_envs": [
+    "CERTBOT_EMAIL",
+    "CLOUDFLARE_API_TOKEN",
+    "LOKI_WRITE_PASSWORD",
+    "TOKEN"
+   ],
+   "features": [
+    "kms",
+    "tproxy-net"
+   ],
+   "gateway_enabled": true,
+   "init_script": [],
+   "key_provider": "kms",
+   "key_provider_id": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "kms_enabled": true,
+   "local_key_provider_enabled": false,
+   "manifest_version": "3",
+   "name": "",
+   "no_instance_id": false,
+   "port_policy": {
+    "ports": [
+     {
+      "port": 443,
+      "pp": false
+     },
+     {
+      "port": 8090,
+      "pp": false
+     }
+    ],
+    "restrict_mode": true
+   },
+   "public_logs": false,
+   "public_sysinfo": true,
+   "public_tcbinfo": true,
+   "runner": "docker-compose",
+   "secure_time": true,
+   "storage_fs": "zfs",
+   "tproxy_enabled": true
+  },
+  "compose": {
+   "services": {
+    "sglang-qwen3-embedding-8b": {
+     "image": "ghcr.io/phala-network/sglang:sglang-v1.0.1-phala-r6@sha256:2022954dd3d578a0f52fbe086f28a05c2bc2dddc52891884233c2e0b10f7a2f5",
+     "container_name": "sglang-qwen3-embedding-8b",
+     "restart": "always",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "prepare-weights-embedding": {
+       "condition": "service_completed_successfully"
+      },
+      "sglang-gemma-4-26b-a4b-uncensored": {
+       "condition": "service_healthy"
+      }
+     },
+     "entrypoint": [
+      "sh",
+      "-ec",
+      "sh /etc/weights/check.sh /etc/weights/embedding.sha256 /hub/models--Qwen--Qwen3-Embedding-8B/snapshots/1d8ad4ca9b3dd8059ad90a75d4983776a23d44af && exec sglang serve \"$$@\"",
+      "sglang-qwen3-embedding-8b"
+     ],
+     "command": [
+      "--model-path",
+      "/hub/models--Qwen--Qwen3-Embedding-8B/snapshots/1d8ad4ca9b3dd8059ad90a75d4983776a23d44af",
+      "--served-model-name",
+      "qwen/qwen3-embedding-8b",
+      "--is-embedding",
+      "--json-model-override-args",
+      "{\"is_matryoshka\":true}",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "30000",
+      "--dtype",
+      "bfloat16",
+      "--context-length",
+      "40960",
+      "--kv-cache-dtype",
+      "fp8_e4m3",
+      "--mem-fraction-static",
+      "0.90",
+      "--max-total-tokens",
+      "81920",
+      "--max-running-requests",
+      "16",
+      "--max-queued-requests",
+      "32",
+      "--chunked-prefill-size",
+      "8192",
+      "--max-prefill-tokens",
+      "16384",
+      "--page-size",
+      "64",
+      "--attention-backend",
+      "flashinfer",
+      "--disable-radix-cache",
+      "--cuda-graph-backend-prefill",
+      "disabled",
+      "--cuda-graph-backend-decode",
+      "disabled",
+      "--schedule-policy",
+      "hrrn",
+      "--no-allow-local-media-files",
+      "--no-allow-private-media-hosts",
+      "--enable-metrics",
+      "--enable-cache-report",
+      "--uvicorn-access-log-exclude-prefixes",
+      "/metrics",
+      "/health",
+      "/ready"
+     ],
+     "environment": {
+      "TOKEN": "${TOKEN:?TOKEN is required}",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "SGLANG_CACHE_DIR": "/runtime-cache/sglang",
+      "TRITON_CACHE_DIR": "/runtime-cache/triton"
+     },
+     "init": true,
+     "runtime": "nvidia",
+     "ipc": "host",
+     "shm_size": "16gb",
+     "networks": [
+      "serving-private"
+     ],
+     "volumes": [
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro",
+      "jit-cache-qwen3-embedding-8b:/runtime-cache"
+     ],
+     "labels": {
+      "config-sha256-weights-embedding": "9911aaf5a30b2f4cf461e3a646f8e3449f5ded258c9c8804f43d0b51b2f5858a",
+      "config-sha256-weights-check": "c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc"
+     },
+     "configs": [
+      {
+       "source": "weights-embedding",
+       "target": "/etc/weights/embedding.sha256"
+      },
+      {
+       "source": "weights-check",
+       "target": "/etc/weights/check.sh"
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "curl",
+       "--fail",
+       "--silent",
+       "--show-error",
+       "--max-time",
+       "5",
+       "--output",
+       "/dev/null",
+       "http://127.0.0.1:30000/health"
+      ],
+      "interval": "15s",
+      "timeout": "10s",
+      "retries": 12,
+      "start_period": "30m"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "dstack-ingress": {
+     "image": "ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086",
+     "container_name": "dstack-ingress",
+     "networks": [
+      "public-ingress"
+     ],
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "haproxy": {
+       "condition": "service_started"
+      }
+     },
+     "environment": {
+      "EVIDENCE_SERVER": "false",
+      "DOMAIN": "gemma-4-26b-a4b-uncensored.usw10-fast.phala.com",
+      "DOMAINS": "qwen3-embedding-8b.usw10-fast.phala.com,gemma-4-31b-it.usw10-fast.phala.com",
+      "ROUTING_MAP": "gemma-4-26b-a4b-uncensored.usw10-fast.phala.com=haproxy:80\nqwen3-embedding-8b.usw10-fast.phala.com=haproxy:81\ngemma-4-31b-it.usw10-fast.phala.com=haproxy:82\n",
+      "DNS_PROVIDER": "cloudflare",
+      "CLOUDFLARE_API_TOKEN": "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}",
+      "CERTBOT_EMAIL": "${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}",
+      "GATEWAY_DOMAIN": "gateway.dstack-fast-usw10.phala.network",
+      "SET_CAA": "false",
+      "TIMEOUT_CONNECT": "600s",
+      "TIMEOUT_CLIENT": "7200s",
+      "TIMEOUT_SERVER": "7200s"
+     },
+     "ports": [
+      "443:443"
+     ],
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "cert-data:/etc/letsencrypt",
+      "evidences:/evidences"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "tail-qwen3-embedding-8b": {
+     "image": "ghcr.io/phala-network/pig-tail:v0.1.7@sha256:0b45729bc58ed533cdea5a940d93d8cdead9fa65f791eb0eff9a0dad955ef372",
+     "container_name": "tail-qwen3-embedding-8b",
+     "networks": [
+      "serving-private"
+     ],
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "sglang-qwen3-embedding-8b": {
+       "condition": "service_healthy"
+      }
+     },
+     "environment": {
+      "TOKEN": "${TOKEN:?TOKEN is required}",
+      "LISTEN": "0.0.0.0:31081",
+      "UPSTREAM": "http://sglang-qwen3-embedding-8b:30000",
+      "TLS_CERT_PATH": "/evidences/cert-qwen3-embedding-8b.usw10-fast.phala.com.pem",
+      "DSTACK_ENDPOINT": "/var/run/dstack.sock",
+      "NVIDIA_VISIBLE_DEVICES": "all",
+      "NVIDIA_DRIVER_CAPABILITIES": "utility"
+     },
+     "runtime": "nvidia",
+     "read_only": true,
+     "tmpfs": [
+      "/tmp:size=16m,mode=1777"
+     ],
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock:ro",
+      "evidences:/evidences:ro"
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "/phala-tail",
+       "healthcheck"
+      ],
+      "interval": "15s",
+      "timeout": "10s",
+      "retries": 3,
+      "start_period": "20s"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "haproxy": {
+     "image": "haproxy:3.4.8-alpine@sha256:8aa6458a9d22a8364a2d2ee9ce93de0cc4a2789e3cf63f0b44adc972863724d7",
+     "container_name": "haproxy",
+     "networks": [
+      "public-ingress",
+      "serving-private"
+     ],
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "command": [
+      "haproxy",
+      "-f",
+      "/usr/local/etc/haproxy/haproxy.cfg"
+     ],
+     "environment": {
+      "TOKEN": "${TOKEN:?TOKEN is required}"
+     },
+     "labels": {
+      "config-sha256-haproxy-config": "5984fe6caea4888dba3350303068ca71cf50919c69dd869593679c5ff796c7e2"
+     },
+     "configs": [
+      {
+       "source": "haproxy-config",
+       "target": "/usr/local/etc/haproxy/haproxy.cfg",
+       "mode": 292
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "haproxy",
+       "-c",
+       "-f",
+       "/usr/local/etc/haproxy/haproxy.cfg"
+      ],
+      "interval": "30s",
+      "timeout": "10s",
+      "retries": 3
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    }
+   },
+   "configs": {
+    "weights-embedding": {
+     "content": "2e1da26b3fd65cf7e370d2fabf28a8c59efa7edb525d1b8b50be8e5ca1048ea6  1_Pooling/config.json\ndcccf7c7890c8debc4af8dace8d6acd8dd50bd56d50d4d8b60529381ba3de3d7  config.json\n10667c72ddb772627bf1780cb7f86af8e2ae0032b8c243c731172064105c6961  config_sentence_transformers.json\n28396d421a2108acce96383f6a7de78008f7f1b17f807958f3c14c51dbfb65fb  generation_config.json\n8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5  merges.txt\n99b343597fe840706146144699a8b9188dd3387e43eb61faf0231b70b249d451  model-00001-of-00004.safetensors\ndff635b0f6dbbaad2a2d633ef037ec0a39bc165cc1806c712fbd6fcbcb4526c0  model-00002-of-00004.safetensors\n30b1d4c53d84eb018f642cad7b373f0aabf79699872d8702c1f38577c0a59a2f  model-00003-of-00004.safetensors\n36cbc9c60375693629f25743c1e77ebb1724af58e671b2376463193c7fd21ef6  model-00004-of-00004.safetensors\nceaf1429bfa18eecc75d079737e8d1fe8dc0627f5ec7e6a985514626d1ac6a77  model.safetensors.index.json\n84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf  modules.json\n83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d  tokenizer.json\n2f58f4bbd7bbce15d683f525954ef3a92cd82f5e06415a9c513859bf8ab72436  tokenizer_config.json\nca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  vocab.json\n"
+    },
+    "weights-check": {
+     "content": "#!/bin/sh\n# check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\n# MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\n# With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\n# exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\n# each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\n# Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\n# SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\n# the model directory the path names is the boundary every link must stay inside.\nset -eu\nmanifest=$$1\nfail() { echo \"weights check: $$*\" >&2; exit 1; }\n[ -s \"$$manifest\" ] || fail \"empty manifest $$manifest\"\nawk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\n     $$2 ~ /^\\// || $$2 ~ /(^|\\/)\\.\\.?(\\/|$$)/ { bad = 1 } END { exit bad }' \"$$manifest\" ||\n  fail \"malformed line in $$manifest\"\nwant=$$(awk '{ print $$2 }' \"$$manifest\" | LC_ALL=C sort)\n[ -z \"$$(printf '%s\\n' \"$$want\" | uniq -d)\" ] || fail \"duplicate path in $$manifest\"\n[ $$# -ge 2 ] || exit 0\nsnapshot=$$2\n[ ! -L \"$$snapshot\" ] || fail \"$$snapshot must be a directory, not a link\"\ncd \"$$snapshot\" 2>/dev/null || fail \"no directory $$snapshot\"\n[ \"$$(pwd -P)\" = \"$$snapshot\" ] || fail \"$$snapshot must be an absolute path without links\"\nmodel=$$(dirname \"$$(dirname \"$$snapshot\")\")\n[ \"$$(basename \"$$(dirname \"$$snapshot\")\")\" = snapshots ] && case $$(basename \"$$model\") in models--*) true ;; *) false ;; esac ||\n  fail \"$$snapshot is not in a model's snapshots/ directory\"\nblobs=$$model/blobs\n[ -d \"$$blobs\" ] && [ ! -L \"$$blobs\" ] || fail \"$$blobs must be a directory, not a link\"\n[ ! -L \"$$model/refs\" ] || fail \"$$model/refs must not be a link\"\nrevision=$$(basename \"$$snapshot\")\nif [ \"$$#\" -gt 2 ]; then\n  [ \"$$#\" -eq 3 ] && [ \"$$3\" = --structure-only ] || fail \"expected --structure-only\"\n  # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\n  revision=$${revision#.new-}\nfi\nprintf '%s' \"$$revision\" | grep -Eq '^[0-9a-f]{40}$$' || fail \"expected a revision in $$snapshot\"\nref=$$model/refs/$$revision\n[ -f \"$$ref\" ] && [ ! -L \"$$ref\" ] || fail \"$$snapshot has no refs/$$revision\"\nprintf '%s' \"$$revision\" | cmp -s - \"$$ref\" || fail \"refs/$$revision does not name $$revision\"\nentries=$$(find . ! -type d) || fail \"cannot list $$snapshot\"\nhave=$$(printf '%s\\n' \"$$entries\" | sed 's|^\\./||' | LC_ALL=C sort)\n[ \"$$have\" = \"$$want\" ] || fail \"$$snapshot does not hold exactly the files in $$manifest\"\nset -f\nfor entry in $$want; do\n  [ -L \"$$entry\" ] || fail \"$$snapshot/$$entry is not a link into $$blobs\"\n  target=$$(readlink -f \"$$entry\") || fail \"$$snapshot/$$entry is a broken link\"\n  case \"$$target\" in\n    \"$$blobs\"/*/*) fail \"$$snapshot/$$entry points below $$blobs\" ;;\n    \"$$blobs\"/*) ;;\n    *) fail \"$$snapshot/$$entry points outside $$blobs\" ;;\n  esac\n  [ -f \"$$target\" ] || fail \"$$snapshot/$$entry does not point to a regular file\"\ndone\n[ \"$${3-}\" = --structure-only ] && exit 0\n# Pass each line literally as one argument, including any quotes or backslashes in the path.\nxargs -d '\\n' -n 1 -P 8 sh -c 'printf \"%s\\n\" \"$$1\" | sha256sum --strict --quiet --check -' sh <\"$$manifest\" ||\n  fail \"a file in $$snapshot does not match $$manifest\"\n"
+    },
+    "haproxy-config": {
+     "content": "global\n    log stdout local0\n    maxconn 4096\ndefaults\n    log global\n    mode http\n    option dontlognull\n    option http-keep-alive\n    timeout connect 60s\n    timeout client 7200s\n    timeout server 7200s\n    timeout http-request 600s\n    timeout http-keep-alive 60s\nresolvers docker\n    nameserver dns 127.0.0.11:53\n    timeout resolve 1s\n    timeout retry 1s\n    hold valid 10s\nfrontend gemma_frontend\n    bind *:80\n    acl public_health path /health\n    acl public_health_get method GET\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma26b_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma_backend) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_backend) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_backend) lt 1 }\n    http-request return status 200 content-type text/plain string \"ready\" if public_health public_health_get\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -i basic }\n    default_backend gemma_backend\nbackend gemma_backend\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    server pig phala-inference-guard-gemma-4-26b-a4b-uncensored:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\nfrontend embedding_frontend\n    bind *:81\n    maxconn 64\n    timeout client 120s\n    timeout http-request 30s\n    acl public_health path /health\n    acl public_health_get method GET\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(embedding_backend) lt 1 }\n    http-request return status 200 content-type text/plain string \"ready\" if public_health public_health_get\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl embedding_post path /v1/embeddings\n    acl embedding_read path /v1/models /v1/attestation/report /v1/metrics /pig/metrics /healthz\n    acl is_post method POST\n    acl is_get method GET\n    http-request deny deny_status 404 if !embedding_post !embedding_read\n    http-request deny deny_status 405 if embedding_post !is_post\n    http-request deny deny_status 405 if embedding_read !is_get\n    acl is_attestation path /v1/attestation/report\n    use_backend embedding_attestation_backend if is_attestation\n    default_backend embedding_backend\nbackend embedding_backend\n    timeout queue 1s\n    timeout server 600s\n    http-reuse safe\n    server tail_embedding tail-qwen3-embedding-8b:31081 check maxconn 2 maxqueue 4 resolvers docker resolve-prefer ipv4 init-addr libc,none\nbackend embedding_attestation_backend\n    timeout queue 60s\n    timeout server 120s\n    server tail_embedding tail-qwen3-embedding-8b:31081 check maxconn 16 resolvers docker resolve-prefer ipv4 init-addr libc,none\nfrontend gemma31b_frontend\n    bind *:82\n    acl public_health path /health\n    acl public_health_get method GET\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_ready) lt 1 }\n    http-request return status 503 content-type text/plain string \"not ready\" if public_health public_health_get { nbsrv(gemma31b_backend) lt 1 }\n    http-request return status 200 content-type text/plain string \"ready\" if public_health public_health_get\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -i basic }\n    default_backend gemma31b_backend\nbackend gemma31b_backend\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    server pig phala-inference-guard-gemma-4-31b-it:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\n# These checks reach each SGLang engine directly; PIG and TAIL liveness alone cannot prove model readiness.\nbackend gemma26b_ready\n    option httpchk GET /health\n    timeout check 5s\n    http-check expect status 200\n    server engine sglang-gemma-4-26b-a4b-uncensored:30000 check inter 15s rise 1 fall 1 init-state fully-down resolvers docker resolve-prefer ipv4 init-addr libc,none\nbackend embedding_ready\n    option httpchk GET /health\n    timeout check 5s\n    http-check expect status 200\n    server engine sglang-qwen3-embedding-8b:30000 check inter 15s rise 1 fall 1 init-state fully-down resolvers docker resolve-prefer ipv4 init-addr libc,none\nbackend gemma31b_ready\n    option httpchk GET /health\n    timeout check 5s\n    http-check expect status 200\n    server engine sglang-gemma-4-31b-it:30000 check inter 15s rise 1 fall 1 init-state fully-down resolvers docker resolve-prefer ipv4 init-addr libc,none\n"
+    }
+   }
+  }
+ },
+ "deepseek/deepseek-v4.1-flash-1214": {
+  "host": "deepseek-v4-1-flash-1214-b.usw16-fast.phala.com",
+  "app": {
+   "allowed_envs": [
+    "CERTBOT_EMAIL",
+    "CLOUDFLARE_API_TOKEN",
+    "LOKI_WRITE_PASSWORD",
+    "TOKEN"
+   ],
+   "features": [
+    "kms",
+    "tproxy-net"
+   ],
+   "gateway_enabled": true,
+   "init_script": [
+    "# Phala Cloud signed user_config verification v1\nif ! python3 - <<'__PHALA_VERIFY_USER_CONFIG__' 2>/dev/null\nimport base64\nimport json\nimport subprocess\nimport tempfile\nfrom pathlib import Path\n\nsource = Path(\"/dstack/.host-shared/.user-config\")\nif not source.exists():\n    raise SystemExit(0)\n\nkeys = {'ucfg-2026-12': '-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAJBbbKy7I19G75pmP3HWpuccPGsJMD0HD4kwinlcyc1o=\\n-----END PUBLIC KEY-----\\n'}\nenvelope = json.loads(source.read_bytes())[\"_phala_signature\"]\nkey = keys[envelope[\"kid\"]]\npayload = base64.b64decode(envelope[\"payload\"], validate=True)\nsignature = base64.b64decode(envelope[\"signature\"], validate=True)\n\nwith open(\"/run/log/dstack/runtime_events.log\") as events:\n    event = next(e for e in map(json.loads, events) if e[\"event\"] == \"app-id\")\napp_id = base64.b64decode(event[\"payload\"], validate=True)\nif len(app_id) != 20:\n    raise ValueError(\"invalid measured app id\")\n\nwith tempfile.TemporaryDirectory(dir=\"/run\") as directory:\n    root = Path(directory)\n    (root / \"key.pem\").write_text(key)\n    (root / \"message\").write_bytes(b\"phala-cloud:user-config:v1\\x00\" + app_id + payload)\n    (root / \"signature\").write_bytes(signature)\n    subprocess.run([\n        \"openssl\", \"pkeyutl\", \"-verify\", \"-rawin\", \"-pubin\",\n        \"-inkey\", \"key.pem\", \"-sigfile\", \"signature\", \"-in\", \"message\",\n    ], cwd=root, check=True, stdout=subprocess.DEVNULL)\nsource.write_bytes(payload)\n__PHALA_VERIFY_USER_CONFIG__\nthen\n    printf '{}' > /dstack/.host-shared/.user-config\n    echo \"Phala Cloud: user_config verification failed; replaced it with {}\" >&2\nfi\n"
+   ],
+   "key_provider": "kms",
+   "key_provider_id": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "kms_enabled": true,
+   "local_key_provider_enabled": false,
+   "manifest_version": "3",
+   "name": "",
+   "no_instance_id": false,
+   "port_policy": {
+    "ports": [
+     {
+      "port": 443,
+      "pp": false
+     },
+     {
+      "port": 8090,
+      "pp": false
+     }
+    ],
+    "restrict_mode": true
+   },
+   "public_logs": false,
+   "public_sysinfo": true,
+   "public_tcbinfo": true,
+   "runner": "docker-compose",
+   "secure_time": true,
+   "storage_fs": "ext4",
+   "tproxy_enabled": true
+  },
+  "compose": {
+   "services": {
+    "sglang-dsv41": {
+     "image": "ghcr.io/phala-network/sglang:sglang-v1.0.1-phala-r6@sha256:2022954dd3d578a0f52fbe086f28a05c2bc2dddc52891884233c2e0b10f7a2f5",
+     "container_name": "sglang-dsv41",
+     "restart": "always",
+     "stop_grace_period": "10m",
+     "depends_on": {
+      "prepare-weights-base": {
+       "condition": "service_completed_successfully"
+      },
+      "prepare-weights-unc": {
+       "condition": "service_completed_successfully"
+      }
+     },
+     "labels": {
+      "config-sha256-weights-base": "571c234211baaad4d308ba1e1311c58c751c49b84cfd037345b08c0b6642f641",
+      "config-sha256-weights-unc": "e91e420108ef418ce055458a199add3f439d1968f5e7cfd88b0212ef737eeb19",
+      "config-sha256-weights-check": "c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc"
+     },
+     "entrypoint": [
+      "sh",
+      "-ec",
+      "sh /etc/weights/check.sh /etc/weights/base.sha256 /hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522 && sh /etc/weights/check.sh /etc/weights/unc.sha256 /hub/models--PhalaCloud--DeepSeek-V4.1-Flash-Uncensored-LoRA/snapshots/1ae3dff723bf5278a86beeb759591671cb8d9a1a && exec sglang serve \"$$@\"",
+      "sglang-dsv41"
+     ],
+     "command": [
+      "--model-path",
+      "/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522",
+      "--trust-remote-code",
+      "--served-model-name",
+      "deepseek/deepseek-v4.1-flash-1214",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "30000",
+      "--tp-size",
+      "2",
+      "--ep-size",
+      "2",
+      "--boundary-reduction",
+      "rs+rsv",
+      "--engram-config",
+      "{\"placement\":\"cpu_private\"}",
+      "--model-loader-extra-config",
+      "{\"enable_multithread_load\":true,\"num_threads\":12}",
+      "--no-enable-decoder-swa-bounded-replay",
+      "--mem-fraction-static",
+      "0.85",
+      "--context-length",
+      "1048576",
+      "--schedule-policy",
+      "shortest-prefill-first",
+      "--prefill-decode-interval",
+      "4",
+      "--chunked-prefill-size",
+      "32768",
+      "--max-prefill-tokens",
+      "32768",
+      "--max-running-requests",
+      "64",
+      "--swa-prefix-tails",
+      "4096",
+      "--cuda-graph-backend-decode",
+      "full",
+      "--cuda-graph-backend-prefill",
+      "breakable",
+      "--cuda-graph-max-bs-prefill",
+      "8192",
+      "--cuda-graph-max-bs-decode",
+      "64",
+      "--cuda-graph-bs-decode",
+      "1",
+      "4",
+      "8",
+      "16",
+      "32",
+      "64",
+      "--speculative-algorithm",
+      "DSPARK",
+      "--speculative-dspark-block-size",
+      "5",
+      "--tokenizer-backend",
+      "fastokens",
+      "--tokenizer-worker-num",
+      "4",
+      "--enable-dynamic-batch-tokenizer",
+      "--reasoning-parser",
+      "auto",
+      "--tool-call-parser",
+      "auto",
+      "--default-chat-template-kwargs",
+      "{\"thinking\": true}",
+      "--enable-strict-thinking",
+      "--stream-response-default-include-usage",
+      "--limit-mm-data-per-request",
+      "{\"image\": 512}",
+      "--mm-preprocess-cache-size-mb",
+      "32768",
+      "--no-allow-local-media-files",
+      "--media-url-max-file-size-mb",
+      "32",
+      "--enable-lora",
+      "--lora-backend",
+      "triton_v2",
+      "--lora-paths",
+      "unc=/hub/models--PhalaCloud--DeepSeek-V4.1-Flash-Uncensored-LoRA/snapshots/1ae3dff723bf5278a86beeb759591671cb8d9a1a",
+      "--max-lora-rank",
+      "45",
+      "--max-loras-per-batch",
+      "2",
+      "--enable-metrics",
+      "--enable-cache-report",
+      "--uvicorn-access-log-exclude-prefixes",
+      "/metrics",
+      "/health",
+      "/ready"
+     ],
+     "environment": {
+      "NVIDIA_VISIBLE_DEVICES": "all",
+      "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
+      "NVIDIA_DISABLE_REQUIRE": "1",
+      "HF_HOME": "/root/.cache/huggingface",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "PYTHONUNBUFFERED": "1",
+      "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+      "SGLANG_JIT_DEEPGEMM_FAST_WARMUP": "true",
+      "SGLANG_MAX_NEW_TOKENS_LIMIT": "262144",
+      "SGLANG_ENABLE_RANK_CONSENSUS_CHECKER": "1",
+      "SGLANG_LOG_PREFILL_GRAPH_TIMING": "0",
+      "SGLANG_ENABLE_SM103_MHC_MIX": "1",
+      "SGLANG_ENABLE_FP8_SMALL_M_W8A16": "1",
+      "SGLANG_OPT_USE_EARLY_PDL_MHC_POST": "1",
+      "SGLANG_ENABLE_LORA_DUAL_GRAPH": "1",
+      "SGLANG_DSPARK_ENABLE_ASYNC_D2H": "1",
+      "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS": "1",
+      "SGLANG_ENGRAM_DROP_PAGE_CACHE": "auto",
+      "SGLANG_OPT_ENGRAM_PRIVATE_NATIVE_STAGING": "1",
+      "SGLANG_ENGRAM_PREFAULT_THREADS": "4",
+      "SGLANG_OPT_DSV41_REUSE_PREFILL_COMBINED_INDICES": "0",
+      "SGLANG_OPT_DSV41_SINGLE_PREFILL_CANDIDATE_BUILD": "0",
+      "SGLANG_OPT_DSV41_PREFILL_GRAPH_ATTENTION_MAX_TOKENS": "0",
+      "SGLANG_OPT_DSV41_PREFILL_GRAPH_SOURCE_PROJECTIONS": "0",
+      "SGLANG_OPT_ENGRAM_PRIVATE_PIPELINED_STAGING": "0",
+      "SGLANG_OPT_H2D_INTS_BY_KERNEL": "0",
+      "SGLANG_OPT_PREFILL_IDS_SIDE_STREAM": "0",
+      "SGLANG_OPT_ENGRAM_HASH_IN_LOOKUP": "0",
+      "SGLANG_OPT_DSV41_BLOCKWISE_REJECTION": "0",
+      "SGLANG_DSPARK_ENABLE_PACKED_ACCEPT_SNAPSHOT": "0",
+      "SGLANG_ENABLE_SPEC_RELAY_FUSED_GATHER": "0",
+      "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE": "0",
+      "SGLANG_OPT_DSV41_DSPARK_MID_FOLD": "0",
+      "SGLANG_OPT_DSV41_DSPARK_POST_FOLD": "0",
+      "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH": "0",
+      "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH": "0",
+      "SGLANG_OPT_SCHEDULER_SHM_SYNC": "0",
+      "REQUEST_TIMEOUT": "10",
+      "SGLANG_NUMA_BIND_V2": "0",
+      "SGLANG_AUTO_NUMA_BIND": "0",
+      "TRITON_CACHE_DIR": "/root/.cache/triton",
+      "TORCHINDUCTOR_CACHE_DIR": "/root/.cache/torchinductor"
+     },
+     "init": true,
+     "runtime": "nvidia",
+     "privileged": true,
+     "shm_size": "64gb",
+     "ulimits": {
+      "memlock": -1,
+      "stack": 67108864
+     },
+     "networks": [
+      "serving-private",
+      "image-egress"
+     ],
+     "volumes": [
+      "/var/volatile/dstack/persistent/.cache:/root/.cache",
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/root/.cache/huggingface/hub:ro",
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro"
+     ],
+     "configs": [
+      {
+       "source": "weights-base",
+       "target": "/etc/weights/base.sha256"
+      },
+      {
+       "source": "weights-unc",
+       "target": "/etc/weights/unc.sha256"
+      },
+      {
+       "source": "weights-check",
+       "target": "/etc/weights/check.sh"
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "curl",
+       "--fail",
+       "--silent",
+       "--show-error",
+       "--max-time",
+       "10",
+       "--output",
+       "/dev/null",
+       "http://127.0.0.1:30000/ready"
+      ],
+      "interval": "30s",
+      "timeout": "15s",
+      "retries": 5,
+      "start_period": "90m"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "phala-inference-guard-dsv41": {
+     "image": "ghcr.io/phala-network/phala-inference-guard:v0.12.42@sha256:cc1fb41034af1e4befe1ca0dea7c516e8b6d3ae5ad1d3b1852c27b579a111260",
+     "container_name": "phala-inference-guard-dsv41",
+     "restart": "always",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "sglang-dsv41": {
+       "condition": "service_started"
+      }
+     },
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}",
+      "UPSTREAM": "http://sglang-dsv41:30000",
+      "PROXY_TIMEOUT_SECONDS": "7200",
+      "TLS_CERT_PATH": "/evidences/cert-deepseek-v4-1-flash-1214-b.usw16-fast.phala.com.pem"
+     },
+     "runtime": "nvidia",
+     "privileged": true,
+     "networks": [
+      "serving-private"
+     ],
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "evidences-dsv41:/evidences:ro"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "haproxy-dsv41": {
+     "image": "haproxy:3.4.4-alpine@sha256:52c5921e1619f39cbd5b25e1b4b5847667917f39745056cf004d9c263fbf11b9",
+     "container_name": "haproxy-dsv41",
+     "restart": "always",
+     "stop_grace_period": "30s",
+     "depends_on": {
+      "phala-inference-guard-dsv41": {
+       "condition": "service_started"
+      }
+     },
+     "command": "sh -c \"crond && haproxy -W -f /usr/local/etc/haproxy/haproxy.cfg\"",
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}"
+     },
+     "networks": [
+      "public-ingress",
+      "serving-private"
+     ],
+     "volumes": [
+      "cert-data-dsv41:/etc/letsencrypt:ro",
+      "evidences-dsv41:/evidences:ro"
+     ],
+     "labels": {
+      "config-sha256-haproxy-config-dsv41": "d2233d3212d5e18be48c4eace09920d6f27dfa2e8e9e1db0fb5d0d1e7191ecc5",
+      "config-sha256-haproxy-logrotate-dsv41": "349255afd0c33c1677279c9230b2071033c6ea864d3a46a28805aad884837ad9"
+     },
+     "configs": [
+      {
+       "source": "haproxy-config-dsv41",
+       "target": "/usr/local/etc/haproxy/haproxy.cfg"
+      },
+      {
+       "source": "haproxy-logrotate-dsv41",
+       "target": "/etc/periodic/daily/haproxy-logrotate",
+       "mode": 493
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "haproxy",
+       "-c",
+       "-f",
+       "/usr/local/etc/haproxy/haproxy.cfg"
+      ],
+      "interval": "10s",
+      "timeout": "6s",
+      "retries": 3,
+      "start_period": "10s"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "dstack-ingress-dsv41": {
+     "image": "ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086",
+     "container_name": "dstack-ingress-dsv41",
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": [
+      "haproxy-dsv41"
+     ],
+     "environment": {
+      "EVIDENCE_SERVER": "false",
+      "DNS_PROVIDER": "cloudflare",
+      "DOMAIN": "deepseek-v4-1-flash-1214-b.usw16-fast.phala.com",
+      "TARGET_ENDPOINT": "http://haproxy-dsv41:80",
+      "CLOUDFLARE_API_TOKEN": "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}",
+      "CERTBOT_EMAIL": "${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}",
+      "GATEWAY_DOMAIN": "gateway.dstack-fast-usw16.phala.network",
+      "SET_CAA": "false",
+      "CLIENT_MAX_BODY_SIZE": "100m",
+      "PROXY_READ_TIMEOUT": "1800s",
+      "PROXY_SEND_TIMEOUT": "1800s",
+      "PROXY_CONNECT_TIMEOUT": "600s"
+     },
+     "ports": [
+      "443:443"
+     ],
+     "networks": [
+      "public-ingress"
+     ],
+     "volumes": [
+      "/var/run/tappd.sock:/var/run/tappd.sock",
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "cert-data-dsv41:/etc/letsencrypt",
+      "evidences-dsv41:/evidences"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    }
+   },
+   "configs": {
+    "weights-base": {
+     "content": "54069b819281ccc79645e6ae7c49d9ccb5f34aa44710a33ecb2fdfe094c433b8  .gitattributes\nf2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040  LICENSE\n7bbd2351cfab0b658fa449b00d7a8c6b776484cf4dcd7cafc08924a972945263  README.md\n53ec0bf0ac208bce6575d0964900487cd1896142415c289e7e12776f5a57d258  assets/dsv41_pareto.png\nfdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910  chat_template.jinja\n8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879  config.json\nf1d7b98f9968bccf38f8c97237eec4c10a3a8f9ad2592063b8db14cd6e26e4ed  encoding/README.md\nbd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f  encoding/encoding.py\ndf2ac146c17a2fcab17143a3fa7b756a4b272f3b6eb9f6d92ca2a4d9252c2058  encoding/test_encoding.py\n6a5a86694e47169c8f0c9243a7e24cc5db05447be0d3d3a9891034e913c518de  encoding/tests/test_input_1.json\nfd985cda88e8640b8e2404d8e659f7006cad204eb41f73c9e6662b1f218c01aa  encoding/tests/test_input_2.json\n4207613f15c79b95ad92074bdb8b2b81c5ce9cfdf15b7a67f58ded6bb3ec4fa5  encoding/tests/test_input_3.json\n4c3890a7bc042ec6396d98d024a39a73cdcffbe1d0253e852da0c35e65296f3e  encoding/tests/test_input_4.json\n88289b0aac8d650aa55c4ffeb392818fff3a0ac83c2293ddfd90546804d5e5c4  encoding/tests/test_input_5.json\n91f79aa955717b414a82aabfb38bcd83ab5a998bd47db89d2a26338e8d3de550  encoding/tests/test_output_1.txt\n9fa162587b73ab9b315be5c88d433f9e0e681b4b36926952f289099ed9bc1dab  encoding/tests/test_output_2.txt\ncf2b801d0738c88abb691bf4a096000c0e0737faab8a54a4ba5243c5513a3711  encoding/tests/test_output_3.txt\n94433b68370dcc69fa61efc5011b5d0e28685e4716fee1ee77fbbfc0c9935b54  encoding/tests/test_output_4.txt\n4d673091746553d1cb2e40a3fc01dc09a7c53c40627096a3e49c97a269a81f64  encoding/tests/test_output_5.txt\n2834402823199ee24e9a42bdf36a0fc6daf94448f444cb062c042a057a798f1c  inference/README.md\n2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809  inference/config.json\n035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76  inference/convert.py\n11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897  inference/engram.py\n8456a2f1d5a15b7aa1f697567e34f79af0522fb694df7ac789dae9853fff165d  inference/examples/example.txt\n44ae84a3cbd360b1b8d303ed4006756afb77e5d014c4abb7c61ff9b9a094f6ea  inference/examples/example_harmony.json\n5df896a4a07e127281c60fc957f8b3d73f4735b3258a0bf762b4383557f8fa9a  inference/examples/images/carrots.jpeg\n251fe7ad58f44db139a6af5ed489e027eca93ae60878b83f3e709c7d6f0112a1  inference/examples/images/corn.jpeg\n6ebc1484a2d5506255d1111687b7f1c27a3ff8434319d074be4dc1ece3088a80  inference/generate.py\na7879f4e2459d35f23f6aa61d6eaa8d287e8a7c501bfe304864237b18ed2efe6  inference/image_processor.py\n1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455  inference/kernel.py\ne5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d  inference/model.py\nbe82bcd5775ccf8361ddd22cac53ef7b3b83434697fc3c61c75870450fb9437e  inference/requirements.txt\n91eddd7895f9fcd9bace53c21128c506e741e770f3c1a02464eff51f60401dfb  inference/run.sh\n5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c  inference/vision.py\n17a6baca72a616b1de7f0764b0a28795d8478f4e87542b98a3255916963afab5  model-00001-of-00048.safetensors\nc388fc7b24d9ebb91ce7867ddb3209aa3f198313b0db24f9f393ede6f1b9ada6  model-00002-of-00048.safetensors\nd21bd1bb0ff01b653ff96d485b87cde9ad04d1d79dd9b601deb4a8c6ab3e9eab  model-00003-of-00048.safetensors\ndf9647aaa1024f208a66fd2cbdab56988667a95570400642f5d89a79d5adc941  model-00004-of-00048.safetensors\na9e7c1cb22dbd26e8445bbd0eca09fcfc3aa7b18da6ec61a12f7ff27fa7dd1d9  model-00005-of-00048.safetensors\n49d6fa14c06071d4cddd2968172b786c748f803ea0077e60123c257552153111  model-00006-of-00048.safetensors\n35b724ce3b1b892b623b4f12905d82a0334d823db60c631ff8473d574fe32d7b  model-00007-of-00048.safetensors\nd48a9f1e7bcbf5e3ea84cdfa5aea50f294dce0b940d4c886045db6edebee2854  model-00008-of-00048.safetensors\n3abbfa827334ceff204f34b96068d67f0495a08e0b9f3262229d90d9b9dc2ab7  model-00009-of-00048.safetensors\ndc7810691df8e6e93b3a64da50ca5d97ad4319b3bb846871a6dae1d487e3e7fa  model-00010-of-00048.safetensors\n38b50133df308b1d4d2a77f85d3ee26daf5fff2f1249eaa3dbe3ba364d2cfb5f  model-00011-of-00048.safetensors\n1b27622a7f1740771435df52274a57f3d7226b47c0b85966254457001064057c  model-00012-of-00048.safetensors\n035360a9e75f801a36cdc8d058a8fc50c4ac6fee870d00abb15c5d6b71bbf95b  model-00013-of-00048.safetensors\n902a296d88fcfd3ff2045ccaf4f6b4079383288ccd5f73d472771cde330fe79d  model-00014-of-00048.safetensors\ncb6b96588fc0d1d69c70522dd264fe7b82bf9815446c241a7cfd58355f5918c8  model-00015-of-00048.safetensors\na3a0be365f5b8e2789fff0915aebbb3d091c26a25cfce172b9065650dd0ac7d4  model-00016-of-00048.safetensors\nc425b56d0f3fc631689c87df2d3bc2698f570cfa8da4b61106bdbb5d32fc4e05  model-00017-of-00048.safetensors\nebc86dbca50f58b4913008f7c3c3b3069c98464c539e60c0d3bcb185852ef426  model-00018-of-00048.safetensors\nd4d69bff568a4a2c1d3381fabd6f6b473c5d942d53500fe6639e05ec2e5b4f20  model-00019-of-00048.safetensors\nf1d8459d40f458730329d52b1a2453c999129439e2f4716a267096f805f61503  model-00020-of-00048.safetensors\nebb3febc8a9b83c6fd2a84d7374fc8657b48ef246e27c1aa009bbd6e408eba71  model-00021-of-00048.safetensors\n9cc069f5cbacfa90873483c0094f99e0f66a69b9d87c6065e9ff9c0e7135f528  model-00022-of-00048.safetensors\ne41cbabe3a0e796035d06a56a25800e7d1695f99ac23a46f651493b61fb0638f  model-00023-of-00048.safetensors\n93bee8dc4c173c30dd9088c07ec045e000d3db6b67b2085b6096917d26d2f174  model-00024-of-00048.safetensors\nae6b2c82e2767ab5358c6f1d89bb18e1759a378c6ecf069131841d3a67949ba2  model-00025-of-00048.safetensors\n3d976961df8dea1e120b0b16954560e65e29075bd7ad2b9dcf604b4191292d44  model-00026-of-00048.safetensors\n37f8a31b4028620c4d13ba8456b06b7991e0b50f139a5d7373bfd68193d7a21c  model-00027-of-00048.safetensors\nd69164c929011de01fd056e00085aa2ebf0084306e150ced1bbcfd41c8bb1de8  model-00028-of-00048.safetensors\n71511f688a5cfa15a658c81b0f0df0edf53d3ae8ac3c54e83e4f3d874a913472  model-00029-of-00048.safetensors\n73831510b67f22b373741becaa685ee8080db9fadfac703704349601cbae7fc6  model-00030-of-00048.safetensors\n8f9680c45c0e87def7de7468b28d343b77af7a0ada07e10d1ade1dcfc88f1606  model-00031-of-00048.safetensors\na13ade4ee9a7b4c6baa8d4a7bc204ed5b914fedbf6a7e45703f3fee4d319477d  model-00032-of-00048.safetensors\na5211d61171414008446586a32192e49a1bd0f36e79e91ea549401c3e96ea241  model-00033-of-00048.safetensors\n979583c805734a65876758e27746b424d7f9c70c7809d50d20c853968d3aa72b  model-00034-of-00048.safetensors\n7049e2aa8f5794c49594f8bb701ed3411c11756927414afc4f666d4afd1b0089  model-00035-of-00048.safetensors\ncb01af9751c156588ccd9f0898ff361595e185cd9663b071a10037c5c752f133  model-00036-of-00048.safetensors\ne95b4431c7ea5829119b98d8d68426046106cad4b2ad5a493402f3c386624ee0  model-00037-of-00048.safetensors\n1edf55fee4499cff6fef73c341526c4bc6b76cf2ee20942f35bfa76734913bf6  model-00038-of-00048.safetensors\n53bd0e3ede2b51a2699ec143dd871fe3c6bd565c063585ab363cb2b2308036ab  model-00039-of-00048.safetensors\n376d9b32f3cd9de363dd0e66fb62b9cb4c6c1e3c0a7241cd7b5eeecbff66fb3e  model-00040-of-00048.safetensors\n71d18457aaf48c60dd75b32baf6f550530edc30f0d7505e2311d44cc8480708a  model-00041-of-00048.safetensors\n85330b69167dabf8e01c94210f2eec692a97c78709f5435610bc99b552c8e880  model-00042-of-00048.safetensors\ne9de22078362651dfacdf0ecebff2699c33653983446eef678b522227479dedc  model-00043-of-00048.safetensors\nbcd15715bae3ddf00fd24d85e3291785a61de8bedaf987edc0ee44c7ca70baf1  model-00044-of-00048.safetensors\n03776448a589f3c54040c13992d6861c9a97863c06f9e3e1e6594bc789b51d6e  model-00045-of-00048.safetensors\n2e165d944b2cbec1792e8187f938c2e14fdb4e8e38c6361b989050702e1914d1  model-00046-of-00048.safetensors\nd2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf  model-00047-of-00048.safetensors\n56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead  model-00048-of-00048.safetensors\ndefec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e  model.safetensors.index.json\nc90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b  tokenizer.json\n6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547  tokenizer_config.json\n"
+    },
+    "weights-unc": {
+     "content": "81510a84f62ceec2c97652068323d1287a503e19c5ca76f3df249e121044899b  adapter_config.json\n15775504c66d9f9759936953c2b9c8655af0222e6e7f7eb15fdc89cdd8a69638  adapter_model.safetensors\n"
+    },
+    "weights-check": {
+     "content": "#!/bin/sh\n# check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\n# MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\n# With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\n# exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\n# each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\n# Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\n# SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\n# the model directory the path names is the boundary every link must stay inside.\nset -eu\nmanifest=$$1\nfail() { echo \"weights check: $$*\" >&2; exit 1; }\n[ -s \"$$manifest\" ] || fail \"empty manifest $$manifest\"\nawk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\n     $$2 ~ /^\\// || $$2 ~ /(^|\\/)\\.\\.?(\\/|$$)/ { bad = 1 } END { exit bad }' \"$$manifest\" ||\n  fail \"malformed line in $$manifest\"\nwant=$$(awk '{ print $$2 }' \"$$manifest\" | LC_ALL=C sort)\n[ -z \"$$(printf '%s\\n' \"$$want\" | uniq -d)\" ] || fail \"duplicate path in $$manifest\"\n[ $$# -ge 2 ] || exit 0\nsnapshot=$$2\n[ ! -L \"$$snapshot\" ] || fail \"$$snapshot must be a directory, not a link\"\ncd \"$$snapshot\" 2>/dev/null || fail \"no directory $$snapshot\"\n[ \"$$(pwd -P)\" = \"$$snapshot\" ] || fail \"$$snapshot must be an absolute path without links\"\nmodel=$$(dirname \"$$(dirname \"$$snapshot\")\")\n[ \"$$(basename \"$$(dirname \"$$snapshot\")\")\" = snapshots ] && case $$(basename \"$$model\") in models--*) true ;; *) false ;; esac ||\n  fail \"$$snapshot is not in a model's snapshots/ directory\"\nblobs=$$model/blobs\n[ -d \"$$blobs\" ] && [ ! -L \"$$blobs\" ] || fail \"$$blobs must be a directory, not a link\"\n[ ! -L \"$$model/refs\" ] || fail \"$$model/refs must not be a link\"\nrevision=$$(basename \"$$snapshot\")\nif [ \"$$#\" -gt 2 ]; then\n  [ \"$$#\" -eq 3 ] && [ \"$$3\" = --structure-only ] || fail \"expected --structure-only\"\n  # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\n  revision=$${revision#.new-}\nfi\nprintf '%s' \"$$revision\" | grep -Eq '^[0-9a-f]{40}$$' || fail \"expected a revision in $$snapshot\"\nref=$$model/refs/$$revision\n[ -f \"$$ref\" ] && [ ! -L \"$$ref\" ] || fail \"$$snapshot has no refs/$$revision\"\nprintf '%s' \"$$revision\" | cmp -s - \"$$ref\" || fail \"refs/$$revision does not name $$revision\"\nentries=$$(find . ! -type d) || fail \"cannot list $$snapshot\"\nhave=$$(printf '%s\\n' \"$$entries\" | sed 's|^\\./||' | LC_ALL=C sort)\n[ \"$$have\" = \"$$want\" ] || fail \"$$snapshot does not hold exactly the files in $$manifest\"\nset -f\nfor entry in $$want; do\n  [ -L \"$$entry\" ] || fail \"$$snapshot/$$entry is not a link into $$blobs\"\n  target=$$(readlink -f \"$$entry\") || fail \"$$snapshot/$$entry is a broken link\"\n  case \"$$target\" in\n    \"$$blobs\"/*/*) fail \"$$snapshot/$$entry points below $$blobs\" ;;\n    \"$$blobs\"/*) ;;\n    *) fail \"$$snapshot/$$entry points outside $$blobs\" ;;\n  esac\n  [ -f \"$$target\" ] || fail \"$$snapshot/$$entry does not point to a regular file\"\ndone\n[ \"$${3-}\" = --structure-only ] && exit 0\n# Pass each line literally as one argument, including any quotes or backslashes in the path.\nxargs -d '\\n' -n 1 -P 8 sh -c 'printf \"%s\\n\" \"$$1\" | sha256sum --strict --quiet --check -' sh <\"$$manifest\" ||\n  fail \"a file in $$snapshot does not match $$manifest\"\n"
+    },
+    "haproxy-config-dsv41": {
+     "content": "global\n    log stdout local0\n    maxconn 4096\n    log-tag haproxy-dsv41\n    set-var-fmt proc.node_bearer \"Bearer %[env(TOKEN)]\"\n\ndefaults\n    log     global\n    mode    http\n    option  dontlognull\n    option  http-keep-alive\n    option  http-no-delay\n    option  forwardfor except 127.0.0.0/8\n    option  redispatch\n    retries 2\n    timeout queue 600s\n    timeout connect 60s\n    timeout client  1800s\n    timeout server  1800s\n    timeout http-request 600s\n    timeout http-keep-alive 60s\n    maxconn 4096\n    log-format \"%ci:%cp [%t] %ft %b/%s %Tq/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq\"\n\nresolvers docker\n    nameserver dns 127.0.0.11:53\n    resolve_retries 3\n    timeout resolve 1s\n    timeout retry 1s\n    hold valid 10s\n\nfrontend http_frontend\n    bind *:80\n    mode http\n    acl is_pig_admin path_beg /admin/\n    acl is_stats path_beg /haproxy-stats\n    acl is_metrics_root path /metrics\n    acl is_server_info path /server_info\n    acl is_loads path /v1/loads\n    acl is_health path /health\n    acl is_get method GET\n    acl is_authorized req.hdr(Authorization),secure_memcmp(proc.node_bearer) -m bool\n    http-request deny deny_status 401 unless { req.hdr_cnt(Authorization) eq 1 } is_authorized || is_health is_get\n    # Transition: control and edge still send the two-value vocabulary; map it to PIG's three tiers.\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -m str -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -m str -i basic }\n    http-request set-path /v1/metrics if is_metrics_root\n    # PIG authenticates GET/PATCH /admin/v1/predictive-policy with the forwarded node bearer.\n    use_backend pig_backend if is_pig_admin\n    use_backend stats_backend if is_stats\n    use_backend sglang_management_backend if is_server_info or is_loads\n    default_backend pig_backend\n\nbackend pig_backend\n    mode http\n    option httpchk GET /healthz\n    option http-keep-alive\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    http-request set-header X-Real-IP %[src]\n    http-request add-header X-Forwarded-For %[src]\n    server pig phala-inference-guard-dsv41:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend sglang_management_backend\n    mode http\n    option httpchk GET /health\n    option http-keep-alive\n    http-reuse safe\n    server sglang sglang-dsv41:30000 check maxconn 64 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend stats_backend\n    stats enable\n    stats uri /haproxy-stats\n    stats refresh 30s\n    stats show-legends\n    stats show-node\n    stats hide-version\n"
+    },
+    "haproxy-logrotate-dsv41": {
+     "content": "#!/bin/sh\nfind /var/log -name 'haproxy*.log' -mtime +7 -delete 2>/dev/null\nif [ -f /var/run/haproxy.pid ]; then\n  kill -USR1 $(cat /var/run/haproxy.pid) 2>/dev/null || true\nfi\n"
+    }
+   }
+  }
+ },
+ "ath-maas/ovisocr3": {
+  "host": "ovisocr3.usw10-61.phala.com",
+  "app": {
+   "allowed_envs": [
+    "CERTBOT_EMAIL",
+    "CLOUDFLARE_API_TOKEN",
+    "LOKI_WRITE_PASSWORD",
+    "TOKEN"
+   ],
+   "features": [
+    "kms",
+    "tproxy-net"
+   ],
+   "gateway_enabled": true,
+   "init_script": [],
+   "key_provider": "kms",
+   "key_provider_id": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "kms_enabled": true,
+   "local_key_provider_enabled": false,
+   "manifest_version": "3",
+   "name": "",
+   "no_instance_id": false,
+   "port_policy": {
+    "ports": [
+     {
+      "port": 443,
+      "pp": false
+     },
+     {
+      "port": 8090,
+      "pp": false
+     }
+    ],
+    "restrict_mode": true
+   },
+   "public_logs": false,
+   "public_sysinfo": true,
+   "public_tcbinfo": true,
+   "runner": "docker-compose",
+   "secure_time": true,
+   "storage_fs": "zfs",
+   "tproxy_enabled": true
+  },
+  "compose": {
+   "services": {
+    "vllm-ovisocr3": {
+     "image": "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1",
+     "container_name": "vllm-ovisocr3",
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "vllm-xiaomi-ocr-0": {
+       "condition": "service_healthy",
+       "required": false
+      },
+      "prepare-weights-ovisocr3": {
+       "condition": "service_completed_successfully"
+      }
+     },
+     "entrypoint": [
+      "sh",
+      "-ec",
+      "sh /etc/weights/check.sh /etc/weights/ovisocr3.sha256 /hub/models--ATH-MaaS--OvisOCR3/snapshots/5b252386ba615bd464a5a26597560eaba87dae5c && exec vllm serve \"$$@\"",
+      "vllm-ovisocr3"
+     ],
+     "command": [
+      "/hub/models--ATH-MaaS--OvisOCR3/snapshots/5b252386ba615bd464a5a26597560eaba87dae5c",
+      "--served-model-name",
+      "ath-maas/ovisocr3",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "8000",
+      "--max-model-len",
+      "8192",
+      "--max-num-seqs",
+      "2",
+      "--max-num-batched-tokens",
+      "8192",
+      "--limit-mm-per-prompt",
+      "{\"image\":1,\"video\":0}",
+      "--mm-processor-kwargs",
+      "{\"images_kwargs\":{\"size\":{\"longest_edge\":4194304,\"shortest_edge\":200704}}}",
+      "--gpu-memory-utilization",
+      "0.04",
+      "--kv-cache-memory-bytes",
+      "1610612736",
+      "--gdn-prefill-backend",
+      "triton"
+     ],
+     "environment": {
+      "VLLM_API_KEY": "${TOKEN:?Node-specific TOKEN is required}",
+      "HF_HOME": "/root/.cache/huggingface",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "VLLM_CACHE_ROOT": "/runtime-cache"
+     },
+     "runtime": "nvidia",
+     "init": true,
+     "ipc": "host",
+     "volumes": [
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/root/.cache/huggingface/hub:ro",
+      "/var/volatile/dstack/persistent/runtime-cache/ovisocr3:/runtime-cache",
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro"
+     ],
+     "configs": [
+      {
+       "source": "weights-check",
+       "target": "/etc/weights/check.sh"
+      },
+      {
+       "source": "weights-ovisocr3",
+       "target": "/etc/weights/ovisocr3.sha256"
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "curl",
+       "--fail",
+       "--silent",
+       "--show-error",
+       "--max-time",
+       "5",
+       "--output",
+       "/dev/null",
+       "http://127.0.0.1:8000/health"
+      ],
+      "interval": "15s",
+      "timeout": "10s",
+      "retries": 12,
+      "start_period": "30m"
+     },
+     "labels": {
+      "config-sha256-weights-check": "c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc",
+      "config-sha256-weights-ovisocr3": "9d4b5bcee22086e4638d6871d627078d98967f1bad0836bcfa0941e37a8ffa64"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "tail-ovisocr3": {
+     "image": "ghcr.io/phala-network/pig-tail:v0.1.7@sha256:0b45729bc58ed533cdea5a940d93d8cdead9fa65f791eb0eff9a0dad955ef372",
+     "container_name": "tail-ovisocr3",
+     "restart": "unless-stopped",
+     "stop_grace_period": "30s",
+     "depends_on": {
+      "vllm-ovisocr3": {
+       "condition": "service_healthy",
+       "required": false
+      }
+     },
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}",
+      "UPSTREAM": "http://vllm-ovisocr3:8000",
+      "LISTEN": "0.0.0.0:31081",
+      "DSTACK_ENDPOINT": "/var/run/dstack.sock",
+      "TLS_CERT_PATH": "/evidences/cert-ovisocr3.usw10-61.phala.com.pem",
+      "NVIDIA_VISIBLE_DEVICES": "all",
+      "NVIDIA_DRIVER_CAPABILITIES": "utility"
+     },
+     "runtime": "nvidia",
+     "read_only": true,
+     "tmpfs": [
+      "/tmp:size=64m"
+     ],
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock:ro",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "/phala-tail",
+       "healthcheck"
+      ],
+      "interval": "10s",
+      "timeout": "6s",
+      "retries": 3
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "dstack-ingress-qwen4-35b-a3b": {
+     "image": "ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086",
+     "container_name": "dstack-ingress-qwen4-35b-a3b",
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": [
+      "haproxy-qwen4-35b-a3b"
+     ],
+     "environment": {
+      "EVIDENCE_SERVER": "false",
+      "DNS_PROVIDER": "cloudflare",
+      "DOMAIN": "qwen4-35b-a3b.usw10-61.phala.com",
+      "CLOUDFLARE_API_TOKEN": "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}",
+      "CERTBOT_EMAIL": "${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}",
+      "GATEWAY_DOMAIN": "gateway.dstack-fast-usw10.phala.network",
+      "SET_CAA": "false",
+      "CLIENT_MAX_BODY_SIZE": "100m",
+      "PROXY_READ_TIMEOUT": "1800s",
+      "PROXY_SEND_TIMEOUT": "1800s",
+      "PROXY_CONNECT_TIMEOUT": "600s",
+      "PORT": "443",
+      "DOMAINS": "qwen-2-5-7b.usw10-61.phala.com\nkev-4b.usw10-61.phala.com\nqwen3-asr-1-7b.usw10-61.phala.com\nqwen3-asr-0-6b.usw10-61.phala.com\nxiaomi-ocr-0.usw10-61.phala.com\novisocr3.usw10-61.phala.com\npaddleocr-vl-1-6.usw10-61.phala.com\nglm-ocr.usw10-61.phala.com\n",
+      "ROUTING_MAP": "qwen4-35b-a3b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:80\nqwen-2-5-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:88\nkev-4b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:81\nqwen3-asr-1-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:82\nqwen3-asr-0-6b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:83\nxiaomi-ocr-0.usw10-61.phala.com=haproxy-qwen4-35b-a3b:84\novisocr3.usw10-61.phala.com=haproxy-qwen4-35b-a3b:85\npaddleocr-vl-1-6.usw10-61.phala.com=haproxy-qwen4-35b-a3b:86\nglm-ocr.usw10-61.phala.com=haproxy-qwen4-35b-a3b:87"
+     },
+     "ports": [
+      "443:443"
+     ],
+     "networks": [
+      "public-ingress"
+     ],
+     "volumes": [
+      "/var/run/tappd.sock:/var/run/tappd.sock",
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt",
+      "evidences-qwen4-35b-a3b:/evidences"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "haproxy-qwen4-35b-a3b": {
+     "image": "haproxy:3.4.4-alpine@sha256:52c5921e1619f39cbd5b25e1b4b5847667917f39745056cf004d9c263fbf11b9",
+     "container_name": "haproxy-qwen4-35b-a3b",
+     "restart": "always",
+     "stop_grace_period": "30s",
+     "depends_on": {
+      "phala-inference-guard-qwen4-35b-a3b": {
+       "condition": "service_started"
+      },
+      "sglang-qwen4-35b-a3b": {
+       "condition": "service_healthy"
+      },
+      "sglang-qwen-2-5-7b": {
+       "condition": "service_healthy"
+      },
+      "kev-4b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-1-7b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-0-6b": {
+       "condition": "service_healthy"
+      },
+      "vllm-xiaomi-ocr-0": {
+       "condition": "service_healthy"
+      },
+      "vllm-ovisocr3": {
+       "condition": "service_healthy"
+      },
+      "vllm-paddleocr-vl-1-6": {
+       "condition": "service_healthy"
+      },
+      "vllm-glm-ocr": {
+       "condition": "service_healthy"
+      }
+     },
+     "command": "sh -c \"crond && haproxy -W -f /usr/local/etc/haproxy/haproxy.cfg\"",
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}"
+     },
+     "networks": [
+      "public-ingress",
+      "serving-private",
+      "default"
+     ],
+     "volumes": [
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt:ro",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "configs": [
+      {
+       "source": "haproxy-config-qwen4-35b-a3b",
+       "target": "/usr/local/etc/haproxy/haproxy.cfg"
+      },
+      {
+       "source": "haproxy-logrotate-qwen4-35b-a3b",
+       "target": "/etc/periodic/daily/haproxy-logrotate",
+       "mode": 755
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "haproxy",
+       "-c",
+       "-f",
+       "/usr/local/etc/haproxy/haproxy.cfg"
+      ],
+      "interval": "10s",
+      "timeout": "6s",
+      "retries": 3,
+      "start_period": "10s"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     },
+     "labels": {
+      "config-sha256-haproxy-config-qwen4-35b-a3b": "dfe3566af781e398c6fca1de020b96279c69a0125d8131df57e1178fd7025b7e",
+      "config-sha256-haproxy-logrotate-qwen4-35b-a3b": "349255afd0c33c1677279c9230b2071033c6ea864d3a46a28805aad884837ad9",
+      "network.phala.haproxy-config-sha256": "e99a446ad26691b3c95c7da1d26b6fb0d4730ad35f8d6e94d50e2f8a5c4259d8"
+     }
+    }
+   },
+   "configs": {
+    "weights-check": {
+     "content": "#!/bin/sh\n# check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\n# MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\n# With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\n# exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\n# each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\n# Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\n# SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\n# the model directory the path names is the boundary every link must stay inside.\nset -eu\nmanifest=$$1\nfail() { echo \"weights check: $$*\" >&2; exit 1; }\n[ -s \"$$manifest\" ] || fail \"empty manifest $$manifest\"\nawk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\n     $$2 ~ /^\\// || $$2 ~ /(^|\\/)\\.\\.?(\\/|$$)/ { bad = 1 } END { exit bad }' \"$$manifest\" ||\n  fail \"malformed line in $$manifest\"\nwant=$$(awk '{ print $$2 }' \"$$manifest\" | LC_ALL=C sort)\n[ -z \"$$(printf '%s\\n' \"$$want\" | uniq -d)\" ] || fail \"duplicate path in $$manifest\"\n[ $$# -ge 2 ] || exit 0\nsnapshot=$$2\n[ ! -L \"$$snapshot\" ] || fail \"$$snapshot must be a directory, not a link\"\ncd \"$$snapshot\" 2>/dev/null || fail \"no directory $$snapshot\"\n[ \"$$(pwd -P)\" = \"$$snapshot\" ] || fail \"$$snapshot must be an absolute path without links\"\nmodel=$$(dirname \"$$(dirname \"$$snapshot\")\")\n[ \"$$(basename \"$$(dirname \"$$snapshot\")\")\" = snapshots ] && case $$(basename \"$$model\") in models--*) true ;; *) false ;; esac ||\n  fail \"$$snapshot is not in a model's snapshots/ directory\"\nblobs=$$model/blobs\n[ -d \"$$blobs\" ] && [ ! -L \"$$blobs\" ] || fail \"$$blobs must be a directory, not a link\"\n[ ! -L \"$$model/refs\" ] || fail \"$$model/refs must not be a link\"\nrevision=$$(basename \"$$snapshot\")\nif [ \"$$#\" -gt 2 ]; then\n  [ \"$$#\" -eq 3 ] && [ \"$$3\" = --structure-only ] || fail \"expected --structure-only\"\n  # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\n  revision=$${revision#.new-}\nfi\nprintf '%s' \"$$revision\" | grep -Eq '^[0-9a-f]{40}$$' || fail \"expected a revision in $$snapshot\"\nref=$$model/refs/$$revision\n[ -f \"$$ref\" ] && [ ! -L \"$$ref\" ] || fail \"$$snapshot has no refs/$$revision\"\nprintf '%s' \"$$revision\" | cmp -s - \"$$ref\" || fail \"refs/$$revision does not name $$revision\"\nentries=$$(find . ! -type d) || fail \"cannot list $$snapshot\"\nhave=$$(printf '%s\\n' \"$$entries\" | sed 's|^\\./||' | LC_ALL=C sort)\n[ \"$$have\" = \"$$want\" ] || fail \"$$snapshot does not hold exactly the files in $$manifest\"\nset -f\nfor entry in $$want; do\n  [ -L \"$$entry\" ] || fail \"$$snapshot/$$entry is not a link into $$blobs\"\n  target=$$(readlink -f \"$$entry\") || fail \"$$snapshot/$$entry is a broken link\"\n  case \"$$target\" in\n    \"$$blobs\"/*/*) fail \"$$snapshot/$$entry points below $$blobs\" ;;\n    \"$$blobs\"/*) ;;\n    *) fail \"$$snapshot/$$entry points outside $$blobs\" ;;\n  esac\n  [ -f \"$$target\" ] || fail \"$$snapshot/$$entry does not point to a regular file\"\ndone\n[ \"$${3-}\" = --structure-only ] && exit 0\n# Pass each line literally as one argument, including any quotes or backslashes in the path.\nxargs -d '\\n' -n 1 -P 8 sh -c 'printf \"%s\\n\" \"$$1\" | sha256sum --strict --quiet --check -' sh <\"$$manifest\" ||\n  fail \"a file in $$snapshot does not match $$manifest\"\n"
+    },
+    "weights-ovisocr3": {
+     "content": "ce3c7d769924c8cbaa6a8e3aa21f884e51c803dce39cdc9bca911f9ae70ca861  .eval_results/mdpbench.yaml\n13d60cbbe7c35994990710da33232cb1166ace3e1dff395c80678f4fff0bb3b9  .eval_results/real5_omnidocbench.yaml\n09301c3294a613c46ed654a168816603dbbb2caae718abaaf41d1d5f8af89410  .gitattributes\nbbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a  LICENSE\n43dd8104e1c78fe851f3b2954378dd8e3b6448bd2e8b02b0754611aca9a7e6b8  README.md\n1a5beede5c098bfdcb091790c3d5ec36c0e2ce50827eb0ae9b92325d60db1afe  assets/crosspage_recursive.png\na4354ff94fd868aea0cc6eaaa79a57fda0588646fc46ee3700a349ee0a11cbe6  assets/mathjax.js\ndc3715147ca9591d7b235f81847a8bbe70c3947e4d0b82f75d198cc747464ecd  assets/ovisocr3_performance_overview.png\n273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80  chat_template.jinja\n37674e15aefced4df9aa8123f6634b7201d72756685e2e1b591d8f7d8d3b69bc  config.json\n3c5d4ded915fee1e27c4b662b37f11f231f0b5fb9b8a12e60a3586a53272e2ad  document_crosspage.py\nc3ff3171724248f377efaf37197cce6f7bf1f4918a1ed3f31ef2ce53be91ecc1  generation_config.json\na9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d  merges.txt\naa2311c6b22b07cf3afe9aac6e8bcb02a2b19dd8671b2a91d0b144071577e600  model.safetensors\n27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516  preprocessor_config.json\nbb933216bdad5a81a3eca59e770bdb7d4b936ab85f97a2af6de5dd0890371f38  prompts/chart_parsing.txt\nb5f38187df651d83bb46b6756d1b9386d04120cb6b299cfd1e93f9e0dec564d1  prompts/crosspage_table.txt\n89bcc73c7340ff9fd83673c1aee2354c2cc735c6eded0ce2aa4501f28b914361  prompts/document_layout.txt\ndbf31d5899a86047ce0cd4d0d12cdc5616df1bea5d9a600b823098442c32997c  prompts/document_markdown.txt\n1b6139ec72888e087c8af75f2e2dfb78b425e15ae1c1529940b96137613d1db1  prompts/document_structured.txt\n944bb410dbe17aa1cbe65f6acb14585053473e8a988b120f98c95d97a7e844de  prompts/figure_captioning.txt\nb07b4c70a7585ddc2b4db33a1fff19bcacb1faf57b6db8ae2ebdb1035eeeb5b4  prompts/formula_recognition.txt\nb6136303c28ef0b486dc6c7e2c5aafa3cb7192a00ae5d3d4c4a71e546a828307  prompts/image_classification.txt\n14d6098b2c7a5d31a328676fd5706d1385228e3e6d4fc2f27cd0f4c8bb3ec6ad  prompts/kie_fields.txt\n76276d075a455aa795a58c128b6c1640d424accb1bd18d9d7b1ffd7edf760dad  prompts/kie_open.txt\ne4cef2aec8d0e0b4a91b1c2af46a7af5048279e70fe5b152d039cf9454c245e5  prompts/kie_schema.txt\ne037cf0013a757e19eae6d4d701f3b90848449fbebe44d1f8fa7d8ca4a5af9a7  prompts/plain_ocr.txt\n33338234f4ce8ae14269302280f06a191c0526bc30eff9443c1e0acd5d8d3ac9  prompts/position_aware_vqa.txt\n9e9304cbd800c997f612634811b43159bcb17bbec5bf93809c03cd716794662a  prompts/reference_grounding.txt\n0b7d7f40b2dffc744e7e93007bea8f8bc5039da65b92c37465a11159a7c88dfc  prompts/region_ocr.txt\n82d6fecdacebd20f864e43c4d5d024b4dba03801118a83b48c5943b1c8b38dd7  prompts/text_translation.txt\n910753f062284aeb81a4b02e7233ba838dc34b427e245801713381cd3e60c2d9  prompts/visual_question_answering.txt\n7fb246da0a3b37529562e71e2fc685ac43fcf0266d22a443855fac70cc768a77  prompts/word_spotting.txt\n5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42  tokenizer.json\n49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c  tokenizer_config.json\n7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13  video_preprocessor_config.json\nce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003  vocab.json\n"
+    },
+    "haproxy-config-qwen4-35b-a3b": {
+     "content": "global\n    log stdout local0\n    maxconn 4096\n    log-tag haproxy-qwen4-35b-a3b\n\ndefaults\n    log     global\n    mode    http\n    option  dontlognull\n    option  http-keep-alive\n    option  http-no-delay\n    option  forwardfor except 127.0.0.0/8\n    option  redispatch\n    retries 2\n    timeout queue 600s\n    timeout connect 60s\n    timeout client  1800s\n    timeout server  1800s\n    timeout http-request 600s\n    timeout http-keep-alive 60s\n    maxconn 4096\n    log-format \"%ci:%cp [%t] %ft %b/%s %Tq/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq\"\n\nresolvers docker\n    nameserver dns 127.0.0.11:53\n    resolve_retries 3\n    timeout resolve 1s\n    timeout retry 1s\n    hold valid 10s\n\nfrontend qwen4_frontend\n    bind *:80\n    mode http\n    acl is_stats path_beg /haproxy-stats\n    acl is_metrics_root path /metrics\n    acl is_server_info path /server_info\n    acl is_loads path /v1/loads\n    acl is_health path /health\n    acl is_get method GET\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized || is_health is_get\n    # Transition: control and edge still send the two-value vocabulary; map it to PIG's three tiers.\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -m str -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -m str -i basic }\n    http-request set-path /v1/metrics if is_metrics_root\n    use_backend stats_backend if is_stats\n    use_backend sglang_management_backend if is_server_info or is_loads\n    default_backend pig_backend\n\nbackend pig_backend\n    mode http\n    option httpchk GET /healthz\n    option http-keep-alive\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    http-request set-header X-Real-IP %[src]\n    http-request add-header X-Forwarded-For %[src]\n    server pig phala-inference-guard-qwen4-35b-a3b:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend sglang_management_backend\n    mode http\n    # /ready, not /health: /health runs a 1-token generate and always ends in abort_request, which inflates the\n    # engine's abort counter on every check.\n    option httpchk GET /ready\n    option http-keep-alive\n    http-reuse safe\n    server sglang sglang-qwen4-35b-a3b:30000 check maxconn 64 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend stats_backend\n    stats enable\n    stats uri /haproxy-stats\n    stats refresh 30s\n    stats show-legends\n    stats show-node\n    stats hide-version\n\nfrontend qwen25_frontend\n    bind *:88\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/completions\n    acl allow_2 path /v1/responses\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /v1/metrics\n    acl allow_6 path /pig/metrics\n    acl allow_7 path /admin/v1/predictive-policy\n    acl allow_8 path /healthz\n    acl allow_9 path /readyz\n    acl allow_10 path /health\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or allow_6 or allow_7 or allow_8 or allow_9 or allow_10\n    default_backend qwen25_backend\n\nbackend qwen25_backend\n    mode http\n    timeout server 7200s\n    server upstream phala-inference-guard-qwen-2-5-7b:8000 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend kev_frontend\n    bind *:81\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/systemone\n    acl allow_1 path /v1/systemone/permute\n    acl allow_2 path /v1/systemone/separate\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /health\n    acl is_metrics path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or is_metrics\n    http-request set-path /pig/metrics if is_metrics\n    default_backend kev_backend\n\nbackend kev_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-kev-4b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr17_frontend\n    bind *:82\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr17_backend\n\nbackend asr17_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-1-7b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr06_frontend\n    bind *:83\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr06_backend\n\nbackend asr06_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-0-6b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend xiaomi_frontend\n    bind *:84\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend xiaomi_backend\n\nbackend xiaomi_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-xiaomi-ocr-0:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend ovis_frontend\n    bind *:85\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend ovis_backend\n\nbackend ovis_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-ovisocr3:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend paddle_frontend\n    bind *:86\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend paddle_backend\n\nbackend paddle_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-paddleocr-vl-1-6:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend glm_frontend\n    bind *:87\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend glm_backend\n\nbackend glm_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-glm-ocr:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n"
+    },
+    "haproxy-logrotate-qwen4-35b-a3b": {
+     "content": "#!/bin/sh\nfind /var/log -name 'haproxy*.log' -mtime +7 -delete 2>/dev/null\nif [ -f /var/run/haproxy.pid ]; then\n  kill -USR1 $(cat /var/run/haproxy.pid) 2>/dev/null || true\nfi\n"
+    }
+   }
+  }
+ },
+ "qwen/qwen-2.5-7b-instruct": {
+  "host": "qwen-2-5-7b.usw10-61.phala.com",
+  "app": {
+   "allowed_envs": [
+    "CERTBOT_EMAIL",
+    "CLOUDFLARE_API_TOKEN",
+    "LOKI_WRITE_PASSWORD",
+    "TOKEN"
+   ],
+   "features": [
+    "kms",
+    "tproxy-net"
+   ],
+   "gateway_enabled": true,
+   "init_script": [],
+   "key_provider": "kms",
+   "key_provider_id": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "kms_enabled": true,
+   "local_key_provider_enabled": false,
+   "manifest_version": "3",
+   "name": "",
+   "no_instance_id": false,
+   "port_policy": {
+    "ports": [
+     {
+      "port": 443,
+      "pp": false
+     },
+     {
+      "port": 8090,
+      "pp": false
+     }
+    ],
+    "restrict_mode": true
+   },
+   "public_logs": false,
+   "public_sysinfo": true,
+   "public_tcbinfo": true,
+   "runner": "docker-compose",
+   "secure_time": true,
+   "storage_fs": "zfs",
+   "tproxy_enabled": true
+  },
+  "compose": {
+   "services": {
+    "sglang-qwen-2-5-7b": {
+     "image": "ghcr.io/phala-network/sglang:sglang-v1.0.1-phala-r7@sha256:50d4dbe045ed52d4e2500ac6ac2ed067dd05a7b393d22455ecb4d9967677b7a6",
+     "container_name": "sglang-qwen-2-5-7b",
+     "restart": "always",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "sglang-qwen4-35b-a3b": {
+       "condition": "service_healthy"
+      },
+      "prepare-weights-qwen2-5-7b": {
+       "condition": "service_completed_successfully"
+      }
+     },
+     "entrypoint": [
+      "sh",
+      "-ec",
+      "sh /etc/weights/check.sh /etc/weights/qwen2-5-7b.sha256 /hub/models--RedHatAI--Qwen2.5-7B-Instruct-FP8-dynamic/snapshots/a4f1d5442ea284bc8e5a3b3e1a4d528f7d6caacb && exec \"$$@\"",
+      "sglang-qwen-2-5-7b"
+     ],
+     "command": [
+      "sglang",
+      "serve",
+      "--model-path",
+      "/hub/models--RedHatAI--Qwen2.5-7B-Instruct-FP8-dynamic/snapshots/a4f1d5442ea284bc8e5a3b3e1a4d528f7d6caacb",
+      "--served-model-name",
+      "qwen/qwen-2.5-7b-instruct",
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "30000",
+      "--context-length",
+      "32768",
+      "--kv-cache-dtype",
+      "auto",
+      "--mem-fraction-static",
+      "0.28",
+      "--max-total-tokens",
+      "65536",
+      "--max-running-requests",
+      "4",
+      "--sampling-backend",
+      "flashinfer",
+      "--chunked-prefill-size",
+      "1024",
+      "--max-prefill-tokens",
+      "8192",
+      "--tool-call-parser",
+      "qwen",
+      "--no-allow-local-media-files",
+      "--no-allow-private-media-hosts",
+      "--grammar-backend",
+      "xgrammar",
+      "--constrained-json-disable-any-whitespace",
+      "--enable-priority-scheduling",
+      "--schedule-low-priority-values-first",
+      "--default-priority-value",
+      "0",
+      "--enable-metrics",
+      "--enable-cache-report",
+      "--uvicorn-access-log-exclude-prefixes",
+      "/metrics",
+      "/health",
+      "/ready",
+      "--cuda-graph-backend-decode",
+      "full",
+      "--cuda-graph-max-bs-decode",
+      "4",
+      "--disable-prefill-cuda-graph"
+     ],
+     "environment": {
+      "HF_HOME": "/root/.cache/huggingface",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "PYTHONUNBUFFERED": "1",
+      "SGLANG_CACHE_DIR": "/runtime-cache/sglang",
+      "SGLANG_JIT_CACHE_DIR": "/runtime-cache/sglang-jit",
+      "TRITON_CACHE_DIR": "/runtime-cache/triton",
+      "TORCHINDUCTOR_CACHE_DIR": "/runtime-cache/torchinductor"
+     },
+     "init": true,
+     "runtime": "nvidia",
+     "ipc": "host",
+     "shm_size": "64gb",
+     "volumes": [
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/root/.cache/huggingface/hub:ro",
+      "/var/volatile/dstack/persistent/runtime-cache/qwen-2-5-7b:/runtime-cache",
+      "/var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro"
+     ],
+     "configs": [
+      {
+       "source": "weights-check",
+       "target": "/etc/weights/check.sh"
+      },
+      {
+       "source": "weights-qwen2-5-7b",
+       "target": "/etc/weights/qwen2-5-7b.sha256"
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "curl",
+       "--fail",
+       "--silent",
+       "--show-error",
+       "--max-time",
+       "5",
+       "--output",
+       "/dev/null",
+       "http://127.0.0.1:30000/ready"
+      ],
+      "interval": "15s",
+      "timeout": "10s",
+      "retries": 12,
+      "start_period": "30m"
+     },
+     "labels": {
+      "config-sha256-weights-check": "c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc",
+      "config-sha256-weights-qwen2-5-7b": "2c3a5abb36ce3793d6c78c69eaefda1730590a08cb4d72e17257b07df6fccb46"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "phala-inference-guard-qwen-2-5-7b": {
+     "image": "ghcr.io/phala-network/phala-inference-guard:v0.12.42@sha256:cc1fb41034af1e4befe1ca0dea7c516e8b6d3ae5ad1d3b1852c27b579a111260",
+     "container_name": "phala-inference-guard-qwen-2-5-7b",
+     "restart": "always",
+     "stop_grace_period": "2m",
+     "depends_on": {
+      "sglang-qwen-2-5-7b": {
+       "condition": "service_healthy"
+      }
+     },
+     "environment": {
+      "BACKEND_READINESS_TIMEOUT_SECONDS": "5",
+      "BACKEND_READINESS_PATH": "/ready",
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}",
+      "UPSTREAM": "http://sglang-qwen-2-5-7b:30000",
+      "PREDICTIVE_TPS_REFERENCE": "1",
+      "PREDICTIVE_WINDOW_CONCURRENCY": "4",
+      "PREDICTIVE_RUNNING_LIMIT": "4",
+      "PROXY_TIMEOUT_SECONDS": "7200",
+      "TLS_CERT_PATH": "/evidences/cert-qwen-2-5-7b.usw10-61.phala.com.pem"
+     },
+     "runtime": "nvidia",
+     "privileged": true,
+     "volumes": [
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "dstack-ingress-qwen4-35b-a3b": {
+     "image": "ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086",
+     "container_name": "dstack-ingress-qwen4-35b-a3b",
+     "restart": "unless-stopped",
+     "stop_grace_period": "2m",
+     "depends_on": [
+      "haproxy-qwen4-35b-a3b"
+     ],
+     "environment": {
+      "EVIDENCE_SERVER": "false",
+      "DNS_PROVIDER": "cloudflare",
+      "DOMAIN": "qwen4-35b-a3b.usw10-61.phala.com",
+      "CLOUDFLARE_API_TOKEN": "${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}",
+      "CERTBOT_EMAIL": "${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}",
+      "GATEWAY_DOMAIN": "gateway.dstack-fast-usw10.phala.network",
+      "SET_CAA": "false",
+      "CLIENT_MAX_BODY_SIZE": "100m",
+      "PROXY_READ_TIMEOUT": "1800s",
+      "PROXY_SEND_TIMEOUT": "1800s",
+      "PROXY_CONNECT_TIMEOUT": "600s",
+      "PORT": "443",
+      "DOMAINS": "qwen-2-5-7b.usw10-61.phala.com\nkev-4b.usw10-61.phala.com\nqwen3-asr-1-7b.usw10-61.phala.com\nqwen3-asr-0-6b.usw10-61.phala.com\nxiaomi-ocr-0.usw10-61.phala.com\novisocr3.usw10-61.phala.com\npaddleocr-vl-1-6.usw10-61.phala.com\nglm-ocr.usw10-61.phala.com\n",
+      "ROUTING_MAP": "qwen4-35b-a3b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:80\nqwen-2-5-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:88\nkev-4b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:81\nqwen3-asr-1-7b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:82\nqwen3-asr-0-6b.usw10-61.phala.com=haproxy-qwen4-35b-a3b:83\nxiaomi-ocr-0.usw10-61.phala.com=haproxy-qwen4-35b-a3b:84\novisocr3.usw10-61.phala.com=haproxy-qwen4-35b-a3b:85\npaddleocr-vl-1-6.usw10-61.phala.com=haproxy-qwen4-35b-a3b:86\nglm-ocr.usw10-61.phala.com=haproxy-qwen4-35b-a3b:87"
+     },
+     "ports": [
+      "443:443"
+     ],
+     "networks": [
+      "public-ingress"
+     ],
+     "volumes": [
+      "/var/run/tappd.sock:/var/run/tappd.sock",
+      "/var/run/dstack.sock:/var/run/dstack.sock",
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt",
+      "evidences-qwen4-35b-a3b:/evidences"
+     ],
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     }
+    },
+    "haproxy-qwen4-35b-a3b": {
+     "image": "haproxy:3.4.4-alpine@sha256:52c5921e1619f39cbd5b25e1b4b5847667917f39745056cf004d9c263fbf11b9",
+     "container_name": "haproxy-qwen4-35b-a3b",
+     "restart": "always",
+     "stop_grace_period": "30s",
+     "depends_on": {
+      "phala-inference-guard-qwen4-35b-a3b": {
+       "condition": "service_started"
+      },
+      "sglang-qwen4-35b-a3b": {
+       "condition": "service_healthy"
+      },
+      "sglang-qwen-2-5-7b": {
+       "condition": "service_healthy"
+      },
+      "kev-4b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-1-7b": {
+       "condition": "service_healthy"
+      },
+      "vllm-qwen3-asr-0-6b": {
+       "condition": "service_healthy"
+      },
+      "vllm-xiaomi-ocr-0": {
+       "condition": "service_healthy"
+      },
+      "vllm-ovisocr3": {
+       "condition": "service_healthy"
+      },
+      "vllm-paddleocr-vl-1-6": {
+       "condition": "service_healthy"
+      },
+      "vllm-glm-ocr": {
+       "condition": "service_healthy"
+      }
+     },
+     "command": "sh -c \"crond && haproxy -W -f /usr/local/etc/haproxy/haproxy.cfg\"",
+     "environment": {
+      "TOKEN": "${TOKEN:?Node-specific TOKEN is required}"
+     },
+     "networks": [
+      "public-ingress",
+      "serving-private",
+      "default"
+     ],
+     "volumes": [
+      "cert-data-qwen4-35b-a3b:/etc/letsencrypt:ro",
+      "evidences-qwen4-35b-a3b:/evidences:ro"
+     ],
+     "configs": [
+      {
+       "source": "haproxy-config-qwen4-35b-a3b",
+       "target": "/usr/local/etc/haproxy/haproxy.cfg"
+      },
+      {
+       "source": "haproxy-logrotate-qwen4-35b-a3b",
+       "target": "/etc/periodic/daily/haproxy-logrotate",
+       "mode": 755
+      }
+     ],
+     "healthcheck": {
+      "test": [
+       "CMD",
+       "haproxy",
+       "-c",
+       "-f",
+       "/usr/local/etc/haproxy/haproxy.cfg"
+      ],
+      "interval": "10s",
+      "timeout": "6s",
+      "retries": 3,
+      "start_period": "10s"
+     },
+     "logging": {
+      "driver": "journald",
+      "options": {
+       "tag": "{{.Name}}",
+       "mode": "non-blocking",
+       "max-buffer-size": "8m",
+       "cache-disabled": "false",
+       "cache-max-size": "10m",
+       "cache-max-file": "3",
+       "cache-compress": "true"
+      }
+     },
+     "labels": {
+      "config-sha256-haproxy-config-qwen4-35b-a3b": "dfe3566af781e398c6fca1de020b96279c69a0125d8131df57e1178fd7025b7e",
+      "config-sha256-haproxy-logrotate-qwen4-35b-a3b": "349255afd0c33c1677279c9230b2071033c6ea864d3a46a28805aad884837ad9",
+      "network.phala.haproxy-config-sha256": "e99a446ad26691b3c95c7da1d26b6fb0d4730ad35f8d6e94d50e2f8a5c4259d8"
+     }
+    }
+   },
+   "configs": {
+    "weights-check": {
+     "content": "#!/bin/sh\n# check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\n# MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\n# With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\n# exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\n# each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\n# Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\n# SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\n# the model directory the path names is the boundary every link must stay inside.\nset -eu\nmanifest=$$1\nfail() { echo \"weights check: $$*\" >&2; exit 1; }\n[ -s \"$$manifest\" ] || fail \"empty manifest $$manifest\"\nawk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\n     $$2 ~ /^\\// || $$2 ~ /(^|\\/)\\.\\.?(\\/|$$)/ { bad = 1 } END { exit bad }' \"$$manifest\" ||\n  fail \"malformed line in $$manifest\"\nwant=$$(awk '{ print $$2 }' \"$$manifest\" | LC_ALL=C sort)\n[ -z \"$$(printf '%s\\n' \"$$want\" | uniq -d)\" ] || fail \"duplicate path in $$manifest\"\n[ $$# -ge 2 ] || exit 0\nsnapshot=$$2\n[ ! -L \"$$snapshot\" ] || fail \"$$snapshot must be a directory, not a link\"\ncd \"$$snapshot\" 2>/dev/null || fail \"no directory $$snapshot\"\n[ \"$$(pwd -P)\" = \"$$snapshot\" ] || fail \"$$snapshot must be an absolute path without links\"\nmodel=$$(dirname \"$$(dirname \"$$snapshot\")\")\n[ \"$$(basename \"$$(dirname \"$$snapshot\")\")\" = snapshots ] && case $$(basename \"$$model\") in models--*) true ;; *) false ;; esac ||\n  fail \"$$snapshot is not in a model's snapshots/ directory\"\nblobs=$$model/blobs\n[ -d \"$$blobs\" ] && [ ! -L \"$$blobs\" ] || fail \"$$blobs must be a directory, not a link\"\n[ ! -L \"$$model/refs\" ] || fail \"$$model/refs must not be a link\"\nrevision=$$(basename \"$$snapshot\")\nif [ \"$$#\" -gt 2 ]; then\n  [ \"$$#\" -eq 3 ] && [ \"$$3\" = --structure-only ] || fail \"expected --structure-only\"\n  # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\n  revision=$${revision#.new-}\nfi\nprintf '%s' \"$$revision\" | grep -Eq '^[0-9a-f]{40}$$' || fail \"expected a revision in $$snapshot\"\nref=$$model/refs/$$revision\n[ -f \"$$ref\" ] && [ ! -L \"$$ref\" ] || fail \"$$snapshot has no refs/$$revision\"\nprintf '%s' \"$$revision\" | cmp -s - \"$$ref\" || fail \"refs/$$revision does not name $$revision\"\nentries=$$(find . ! -type d) || fail \"cannot list $$snapshot\"\nhave=$$(printf '%s\\n' \"$$entries\" | sed 's|^\\./||' | LC_ALL=C sort)\n[ \"$$have\" = \"$$want\" ] || fail \"$$snapshot does not hold exactly the files in $$manifest\"\nset -f\nfor entry in $$want; do\n  [ -L \"$$entry\" ] || fail \"$$snapshot/$$entry is not a link into $$blobs\"\n  target=$$(readlink -f \"$$entry\") || fail \"$$snapshot/$$entry is a broken link\"\n  case \"$$target\" in\n    \"$$blobs\"/*/*) fail \"$$snapshot/$$entry points below $$blobs\" ;;\n    \"$$blobs\"/*) ;;\n    *) fail \"$$snapshot/$$entry points outside $$blobs\" ;;\n  esac\n  [ -f \"$$target\" ] || fail \"$$snapshot/$$entry does not point to a regular file\"\ndone\n[ \"$${3-}\" = --structure-only ] && exit 0\n# Pass each line literally as one argument, including any quotes or backslashes in the path.\nxargs -d '\\n' -n 1 -P 8 sh -c 'printf \"%s\\n\" \"$$1\" | sha256sum --strict --quiet --check -' sh <\"$$manifest\" ||\n  fail \"a file in $$snapshot does not match $$manifest\"\n"
+    },
+    "weights-qwen2-5-7b": {
+     "content": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930  .gitattributes\nebd2e2b0c5357172f35aafa6570f7222975681d00984575b22f9f4a937a072fb  README.md\n58b54bbe36fc752f79a24a271ef66a0a0830054b4dfad94bde757d851968060b  added_tokens.json\n3a42c4959e22c96c47903eaceda50dd2a30a37963df50995e2b9aa24f81ac37c  config.json\n1b4b70ca0d6e528351e4abe72578045f01e098ee4de3790ff377136fb6dceb4d  generation_config.json\n8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5  merges.txt\na1be54a350343ad3bf0ca6143e2a2d829780a782a377403b3dbcc093c86d3e21  model-00001-of-00002.safetensors\n9b94b337a5bb736dbd3a519257a66026bb6d002ca90c3f87ff62c8c6ebf7dc4f  model-00002-of-00002.safetensors\n9032d296d5fdc3b749bdd1d5e5353e4d6545b908376d2e40c6f0c7081d786329  model.safetensors.index.json\n75e333af59f16155175766349969bd1e7489d84dcbf6ebdd331493edef107acd  recipe.yaml\n76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd  special_tokens_map.json\n913950e4971737031da511cdd1b410daae4566f62eb845b3975bca5a102323d8  tokenizer.json\n7e88129d9769a0b14b1587a7d5e829fe93ac0e1511636471fdfc0811951418e6  tokenizer_config.json\nca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  vocab.json\n"
+    },
+    "haproxy-config-qwen4-35b-a3b": {
+     "content": "global\n    log stdout local0\n    maxconn 4096\n    log-tag haproxy-qwen4-35b-a3b\n\ndefaults\n    log     global\n    mode    http\n    option  dontlognull\n    option  http-keep-alive\n    option  http-no-delay\n    option  forwardfor except 127.0.0.0/8\n    option  redispatch\n    retries 2\n    timeout queue 600s\n    timeout connect 60s\n    timeout client  1800s\n    timeout server  1800s\n    timeout http-request 600s\n    timeout http-keep-alive 60s\n    maxconn 4096\n    log-format \"%ci:%cp [%t] %ft %b/%s %Tq/%Tw/%Tc/%Tr/%Ta %ST %B %CC %CS %tsc %ac/%fc/%bc/%sc/%rc %sq/%bq\"\n\nresolvers docker\n    nameserver dns 127.0.0.11:53\n    resolve_retries 3\n    timeout resolve 1s\n    timeout retry 1s\n    hold valid 10s\n\nfrontend qwen4_frontend\n    bind *:80\n    mode http\n    acl is_stats path_beg /haproxy-stats\n    acl is_metrics_root path /metrics\n    acl is_server_info path /server_info\n    acl is_loads path /v1/loads\n    acl is_health path /health\n    acl is_get method GET\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized || is_health is_get\n    # Transition: control and edge still send the two-value vocabulary; map it to PIG's three tiers.\n    http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -m str -i premium }\n    http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -m str -i basic }\n    http-request set-path /v1/metrics if is_metrics_root\n    use_backend stats_backend if is_stats\n    use_backend sglang_management_backend if is_server_info or is_loads\n    default_backend pig_backend\n\nbackend pig_backend\n    mode http\n    option httpchk GET /healthz\n    option http-keep-alive\n    http-reuse safe\n    http-response set-header X-Accel-Buffering no\n    http-request set-header X-Real-IP %[src]\n    http-request add-header X-Forwarded-For %[src]\n    server pig phala-inference-guard-qwen4-35b-a3b:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend sglang_management_backend\n    mode http\n    # /ready, not /health: /health runs a 1-token generate and always ends in abort_request, which inflates the\n    # engine's abort counter on every check.\n    option httpchk GET /ready\n    option http-keep-alive\n    http-reuse safe\n    server sglang sglang-qwen4-35b-a3b:30000 check maxconn 64 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nbackend stats_backend\n    stats enable\n    stats uri /haproxy-stats\n    stats refresh 30s\n    stats show-legends\n    stats show-node\n    stats hide-version\n\nfrontend qwen25_frontend\n    bind *:88\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/completions\n    acl allow_2 path /v1/responses\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /v1/metrics\n    acl allow_6 path /pig/metrics\n    acl allow_7 path /admin/v1/predictive-policy\n    acl allow_8 path /healthz\n    acl allow_9 path /readyz\n    acl allow_10 path /health\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or allow_6 or allow_7 or allow_8 or allow_9 or allow_10\n    default_backend qwen25_backend\n\nbackend qwen25_backend\n    mode http\n    timeout server 7200s\n    server upstream phala-inference-guard-qwen-2-5-7b:8000 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend kev_frontend\n    bind *:81\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/systemone\n    acl allow_1 path /v1/systemone/permute\n    acl allow_2 path /v1/systemone/separate\n    acl allow_3 path /v1/models\n    acl allow_4 path /v1/attestation/report\n    acl allow_5 path /health\n    acl is_metrics path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3 or allow_4 or allow_5 or is_metrics\n    http-request set-path /pig/metrics if is_metrics\n    default_backend kev_backend\n\nbackend kev_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-kev-4b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr17_frontend\n    bind *:82\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr17_backend\n\nbackend asr17_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-1-7b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend asr06_frontend\n    bind *:83\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/audio/transcriptions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend asr06_backend\n\nbackend asr06_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-qwen3-asr-0-6b:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend xiaomi_frontend\n    bind *:84\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend xiaomi_backend\n\nbackend xiaomi_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-xiaomi-ocr-0:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend ovis_frontend\n    bind *:85\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend ovis_backend\n\nbackend ovis_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-ovisocr3:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend paddle_frontend\n    bind *:86\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend paddle_backend\n\nbackend paddle_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-paddleocr-vl-1-6:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n\nfrontend glm_frontend\n    bind *:87\n    mode http\n    acl is_authorized hdr(Authorization) -m str \"Bearer ${TOKEN:?Node-specific TOKEN is required}\"\n    http-request deny deny_status 401 unless is_authorized\n    acl allow_0 path /v1/chat/completions\n    acl allow_1 path /v1/models\n    acl allow_2 path /v1/attestation/report\n    acl allow_3 path /v1/metrics\n    http-request deny deny_status 404 unless allow_0 or allow_1 or allow_2 or allow_3\n    default_backend glm_backend\n\nbackend glm_backend\n    mode http\n    timeout server 7200s\n    server upstream tail-glm-ocr:31081 check maxconn 128 resolvers docker resolve-prefer ipv4 init-addr libc,none\n"
+    },
+    "haproxy-logrotate-qwen4-35b-a3b": {
+     "content": "#!/bin/sh\nfind /var/log -name 'haproxy*.log' -mtime +7 -delete 2>/dev/null\nif [ -f /var/run/haproxy.pid ]; then\n  kill -USR1 $(cat /var/run/haproxy.pid) 2>/dev/null || true\nfi\n"
+    }
+   }
+  }
+ }
+}

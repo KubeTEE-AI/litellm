@@ -1433,9 +1433,8 @@ async def test_a_list_that_cannot_be_fetched_admits_no_instance_and_asks_none_fo
     failing = Source(PUBLISHED)
     failing.failure = httpx.ConnectError("no route")
     admissions = admissions_for(source, clock, listed=evidence.PublishedList(fetch=failing, clock=clock))
-    for instance in source.instances:
-        admission = await admit(admissions, instance)
-        assert (admission.ok, admission.outcome) == (False, "measurements_unavailable")
+    results = await admissions.check_many([who(instance) for instance in source.instances], wait=True)
+    assert {(result.ok, result.outcome) for result in results.values()} == {(False, "measurements_unavailable")}
     assert source.asked == [] and failing.calls == 1
     # Once the list answers, the instances are checked after their retry delay. No guest had been asked, so the
     # floor between two evidence calls does not hold them back.
@@ -1445,22 +1444,35 @@ async def test_a_list_that_cannot_be_fetched_admits_no_instance_and_asks_none_fo
     assert len(source.asked) == 1 and failing.calls == 2
 
 
-async def test_a_failed_check_is_repeated_later_with_a_growing_delay(chute):
+async def repeats(chute: Any, outcome_name: str) -> list[float]:
+    """The delays between six evidence calls of steady use, each with this outcome."""
     source, clock, admissions = chute
-    source.failure = evidence.Rejected("evidence_fetch_failed", "evidence fetch status 502")
     delays = []
     for _ in range(6):
-        assert (await admit(admissions, source.instances[0])).outcome == "evidence_fetch_failed"
+        assert (await admit(admissions, source.instances[0])).outcome == outcome_name
         asked = len(source.asked)
         waited = 0.0
         while len(source.asked) == asked:
             clock.advance(15)
             waited += 15
-            assert (await admit(admissions, source.instances[0])).outcome == "evidence_fetch_failed"
+            assert (await admit(admissions, source.instances[0])).outcome == outcome_name
         delays.append(waited)
-    assert delays == [FLOOR, 120.0, 240.0, 480.0, 900.0, 900.0]  # doubling from a minute to fifteen, above the floor
+    return delays
+
+
+async def test_a_failed_check_is_repeated_later_with_a_growing_delay(chute):
+    source, *_ = chute
+    source.changes["instance-0"] = {"workload": None}
+    # Doubling from a minute to fifteen, above the floor.
+    assert await repeats(chute, "workload_missing") == [FLOOR, 120.0, 240.0, 480.0, 900.0, 900.0]
+
+
+async def test_a_failed_call_is_repeated_at_the_floor_and_not_held_against_the_instance(chute):
+    source, clock, admissions = chute
+    source.failure = evidence.Rejected("evidence_fetch_failed", "evidence fetch status 502")
+    assert await repeats(chute, "evidence_fetch_failed") == [FLOOR] * 6
     source.failure = None
-    clock.advance(evidence.RETRY_MAX + 1)
+    clock.advance(FLOOR)
     assert (await admit(admissions, source.instances[0])).ok
     clock.advance(1)
     source.failure = evidence.Rejected("evidence_fetch_failed", "evidence fetch status 502")
@@ -1556,13 +1568,13 @@ async def test_evidence_calls_are_bounded_per_minute_and_in_flight_over_all_chut
     busy = Evidence(instances=1)
     busy.gate = asyncio.Event()
     admissions = admissions_for(busy, per_minute=100, wait=0.05)
-    for index in range(8):
+    for index in range(12):
         assert (await admit(admissions, busy.instances[0], wait=False, chute_id=chute_number(index))).outcome == "evidence_pending"
     await asyncio.sleep(0.01)
-    assert busy.running == evidence.EVIDENCE_CONCURRENCY == 4
+    assert busy.running == evidence.EVIDENCE_CONCURRENCY == 8
     busy.gate.set()
     await settle(admissions)
-    assert busy.most_running == 4
+    assert busy.most_running == 8
 
 
 async def test_the_answers_held_are_bounded_in_number_and_age(chute, monkeypatch):

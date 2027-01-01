@@ -31,6 +31,7 @@ OVERLAY = Path(__file__).resolve().parents[4] / "tools/kubetee-litellm-overlay"
 if str(OVERLAY) not in sys.path:
     sys.path.insert(0, str(OVERLAY))
 
+import kubetee_model_files  # noqa: E402
 import kubetee_redpill_receipts as receipts  # noqa: E402
 
 PHALA, REDPILL = "inference.phala.com", "tee.redpill.ai"
@@ -243,6 +244,7 @@ def forget() -> None:
         receipts.attestations(host).clear()
         receipts.attestations(host)._lock = None  # it belongs to the event loop of the test before
         receipts.sessions(host).clear()
+        kubetee_model_files.records(host).clear()
 
 
 def install(monkeypatch: Any) -> FakeAci:

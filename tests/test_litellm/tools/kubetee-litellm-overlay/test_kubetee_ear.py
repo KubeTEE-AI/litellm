@@ -138,6 +138,8 @@ def test_snp_vm_config_hashes_the_measured_initdata(tmp_path, monkeypatch):
     monkeypatch.setattr(ke, "INITDATA_TOML_PATH", str(path))
     monkeypatch.delenv(ke.INITDATA_B64_ENV, raising=False)
     monkeypatch.setitem(sys.modules, "kubetee_attestation", types.SimpleNamespace(TEE_TYPE="snp"))
+    # The evidence keeps one name for both runtime classes.
+    monkeypatch.setenv("KUBETEE_RUNTIME_CLASS", "kata-qemu-snp-runtime-rs-guest-pull")
 
     config = ke.vm_config()
     assert config is not None

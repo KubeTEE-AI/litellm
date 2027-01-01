@@ -416,6 +416,18 @@ def _write_fake_proxy_module(tmp_path, monkeypatch):
     return name
 
 
+def test_assert_installed_rejects_auth_that_cannot_make_an_accounts_key(monkeypatch):
+    app = FastAPI()
+    _configure_factory(monkeypatch, _valid_provider_bindings(), [])
+    _fake_native_header_modules(monkeypatch)
+    hotkey_bindings.install(app)
+    hotkey_bindings.assert_installed(app)
+    (installed,) = [item for item in app.user_middleware if item.cls is GammaHotkeyMiddleware]
+    installed.kwargs["make_key"] = None
+    with pytest.raises(RuntimeError, match="cannot make an account's key"):
+        hotkey_bindings.assert_installed(app)
+
+
 def test_install_on_import_attaches_right_after_the_proxy_module_is_imported(monkeypatch, tmp_path):
     name = _write_fake_proxy_module(tmp_path, monkeypatch)
     factory_calls = []
@@ -429,7 +441,10 @@ def test_install_on_import_attaches_right_after_the_proxy_module_is_imported(mon
     assert sum(isinstance(finder, hotkey_bindings._InstallAfterImport) for finder in sys.meta_path) == 1
     module = importlib.import_module(name)
     assert len(factory_calls) == 1
-    assert any(middleware.cls is GammaHotkeyMiddleware for middleware in module.app.user_middleware)
+    (installed,) = [item for item in module.app.user_middleware if item.cls is GammaHotkeyMiddleware]
+    from kubetee_gamma_account_key import make_key
+
+    assert installed.kwargs["make_key"] is make_key
     assert not any(isinstance(finder, hotkey_bindings._InstallAfterImport) for finder in sys.meta_path)
     hotkey_bindings.assert_installed(module.app)
 
@@ -489,6 +504,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_metrics_auth",
         "kubetee_mcp_decision_guard",
         "kubetee_mcp_started_calls",
+        "kubetee_mcp_caller_key",
         "kubetee_client_tls",
         "kubetee_videos",
         "kubetee_chutes_image",
@@ -525,6 +541,7 @@ def test_sitecustomize_without_the_factory_registers_nothing(monkeypatch):
         "kubetee_metrics_auth",
         "kubetee_mcp_decision_guard",
         "kubetee_mcp_started_calls",
+        "kubetee_mcp_caller_key",
         "kubetee_client_tls",
         "kubetee_videos",
         "kubetee_chutes_image",

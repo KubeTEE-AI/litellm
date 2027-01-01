@@ -68,7 +68,7 @@ def chutes(monkeypatch):
     monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(verify_quote=support.shell_quote_verifier))
     monkeypatch.setattr(e2ee, "CHUTE_IDS", e2ee.ChuteIds())
     monkeypatch.setattr(e2ee, "DISCOVERY", e2ee.Discovery())
-    for counter in (e2ee._counts, e2ee._labels, evidence._counts, evidence._gpu_counts):
+    for counter in (e2ee._counts, e2ee._labels, e2ee._waited, evidence._counts, evidence._gpu_counts):
         counter.clear()
     return fake
 
@@ -402,7 +402,12 @@ async def test_a_nonce_is_only_used_with_the_key_its_own_discovery_answer_named(
     class OnlyTheSecondKey:
         """Stands for the evidence check: the instance's evidence binds the second key and nothing else."""
 
-        async def check_many(self, instances: list[evidence.Instance], *, wait: bool) -> Any:
+        limit = 45.0
+
+        def serves(self, _: str) -> bool:
+            return False
+
+        async def check_many(self, instances: list[evidence.Instance], *, wait: bool | float) -> Any:
             assert all(instance.chute_id == CHUTE_ID for instance in instances)
             return {instance.instance_id: evidence.Admission(
                 instance.e2e_pubkey == checked.e2e_pubkey,
@@ -629,7 +634,10 @@ async def test_the_chute_id_comes_from_the_public_model_list_and_is_kept(chutes)
     listing = next(item for item in chutes.requests if item.url.path == "/v1/models")
     assert "authorization" not in listing.headers  # the public list needs no key
     assert all(item.headers["x-chute-id"] == CHUTE_ID for item in chutes.requests if item.url.path == "/e2e/invoke")
+    # A list that is due is fetched beside the request, which goes on with the id already known.
     clock.advance(e2ee.MODELS_TTL + 1)
+    await send(link)
+    await asyncio.wait({ids._task})
     await send(link)
     assert chutes.calls["models"] == 2
 
@@ -908,7 +916,8 @@ async def test_an_instance_that_restarts_with_a_new_key_is_checked_as_new_and_se
     response, data = await send(link)
     # The answer held is the old guest's: it says nothing about the new key, and the chute was asked a minute ago.
     assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
-    assert chutes.calls["evidence"] == 1 and chutes.calls["discovery"] == 2 and chutes.calls["invoke"] == 1
+    # Discovery was asked for the instance known as admitted, MAX_TURNS times at the most.
+    assert chutes.calls["evidence"] == 1 and chutes.calls["discovery"] == 1 + e2ee.MAX_TURNS and chutes.calls["invoke"] == 1
     clock.advance(evidence.EVIDENCE_FLOOR)
     response, _ = await send(link)
     assert response.status_code == 200 and chutes.calls["evidence"] == 2 and chutes.calls["instance_evidence"] == 0
@@ -1255,12 +1264,13 @@ async def test_enforce_stops_using_an_instance_whose_measurement_chutes_withdraw
     monkeypatch.setattr(evidence, "ADMISSIONS", admissions)
     chutes.evidence_rows = {"instance-2": {"registers": support.registers(PUBLISHED[7])}}  # another 1.6.0 host class
     link = transport(e2ee.ENFORCE, discovery=e2ee.Discovery(clock=clock))
+    assert (await send(link))[0].status_code == 200
+    await checked()
     turns = itertools.count()
     with monkeypatch.context() as draw:  # each instance in turn: 12 random draws miss one of the three in 2 runs of 100
         draw.setattr(e2ee.secrets, "randbelow", lambda size: next(turns) % size)
-        for _ in range(12):
+        for _ in range(11):
             assert (await send(link))[0].status_code == 200
-    await checked()
     assert set(chutes.invoked) == {"instance-0", "instance-1", "instance-2"} and chutes.calls["measurements"] == 1
     # Chutes withdraws the image two of the three run. Once the list has been read again, at the latest one age
     # limit later, those two get no request: they were dropped and their new evidence matches nothing.
@@ -1324,6 +1334,7 @@ async def test_enforce_never_encrypts_to_a_key_that_is_not_the_one_in_the_quote(
     link = transport(e2ee.ENFORCE)
     for _ in range(20):
         assert (await send(link))[0].status_code == 200
+        await checked()
     assert set(chutes.invoked) == {"instance-0", "instance-2"}
     assert evidence.outcome_counts()["report_data_binding_mismatch"] == 1
     # When discovery names only that instance, the request fails.
@@ -1427,9 +1438,9 @@ async def test_enforce_skips_an_instance_the_evidence_does_not_name(chutes):
     for _ in range(10):
         assert (await send(link))[0].status_code == 200
     assert set(chutes.invoked) == {"instance-2"}
-    response, data = await send(link)  # its ten nonces are used; discovery is asked once more, then the request fails
-    assert chutes.calls["discovery"] == 1  # (the pool is younger than the wait before a second discovery)
-    assert (response.status_code, error_code(data)) == (503, "chutes_e2ee_no_admitted_instance")
+    # Its ten nonces are used and those left are of the two others: discovery is asked at once and brings new ones.
+    assert (await send(link))[0].status_code == 200 and chutes.invoked[-1] == "instance-2"
+    assert chutes.calls["discovery"] == 2 and chutes.calls["evidence"] == 1
 
 
 # --- the setting, the client the guard builds, and the response header ---------------------------------------
@@ -2041,6 +2052,28 @@ async def test_a_request_enforce_refuses_goes_to_the_next_provider_and_never_to_
     assert len(other) == 1 and chutes.calls["invoke"] == 0 and chutes.calls["plain"] == 0
     assert e2ee.outcome_counts() == {"no_admitted_instance": 1}  # tried once: the row asks for no retry
     assert state_of(response) is None and e2ee.response_headers(response) == {}  # not marked as encrypted to Chutes
+
+
+async def test_a_request_with_a_next_provider_waits_the_short_limit_only(two_providers, chutes, monkeypatch):
+    """The router's own rows say whether another provider follows."""
+    both, other = two_providers
+    monkeypatch.setattr(e2ee, "MODE", "enforce")
+    monkeypatch.setattr(e2ee, "ROUTE_AWAY_WAIT", 0.05)
+    monkeypatch.setattr(evidence, "ADMISSIONS", evidence.Admissions(verify_quote=support.shell_quote_verifier, wait=1.0))
+    chutes.evidence_gate = asyncio.Event()  # the evidence route does not answer
+    now = asyncio.get_running_loop().time
+    waits = []
+    for known in (True, False):
+        proxy = types.SimpleNamespace(llm_router=both if known else None)
+        monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy)
+        began = now()
+        assert served_by(await ask_both(both)) == "other-row"
+        waits.append(now() - began)
+    assert waits[0] < 0.9 and waits[1] >= 1.0 and len(other) == 2
+    assert e2ee.wait_counts() == {MODEL: 2} and chutes.calls["invoke"] == 0
+    chutes.evidence_gate.set()
+    await checked()
+    assert served_by(await ask_both(both)) == "chutes-row" and e2ee.wait_counts() == {MODEL: 2}
 
 
 FAILURES = {

@@ -33,6 +33,7 @@ import chutes_e2ee_support as support  # noqa: E402
 import kubetee_attestation as att  # noqa: E402
 import kubetee_chutes_image  # noqa: E402
 import kubetee_error_text as error_text  # noqa: E402
+import kubetee_near_evidence  # noqa: E402
 import kubetee_provider_evidence  # noqa: E402
 import redpill_tee  # noqa: E402
 
@@ -604,7 +605,7 @@ async def test_an_answer_says_that_no_evidence_is_available_for_this_provider(ne
     assert response.headers["x-kubetee-provider"] == "near"
     assert response.headers["x-kubetee-backend-attested"] == "not available (provider: near)"
     assert not [name for name in response.headers if name.startswith("x-kubetee-backend-evidence")]
-    assert "near" not in kubetee_provider_evidence.SOURCES
+    assert kubetee_provider_evidence.SOURCES["near"] == "kubetee_aci_evidence" and kubetee_near_evidence.MODE == "off"
 
 
 # --- error text -------------------------------------------------------------------------------------------------

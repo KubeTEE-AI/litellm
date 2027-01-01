@@ -164,13 +164,16 @@ spec() {
         test_kubetee_videos.py)
           NET=off ;;
         # Wire vectors, a local fake instance and relay, evidence fixtures; the real router with the network replaced.
-        test_kubetee_chutes_e2ee.py|test_kubetee_chutes_evidence.py)
+        test_kubetee_chutes_e2ee.py|test_kubetee_chutes_evidence.py|test_kubetee_chutes_ahead.py)
           NET=off ;;
         # The real proxy app over the same stand-in for Chutes; the client's check script over loopback TLS.
         test_kubetee_provider_evidence.py | test_kubetee_served_row.py)
           NET=off ;;
         # The same for Phala's and RedPill's service: a stand-in for both hosts behind the real client.
         test_kubetee_aci_evidence.py | test_kubetee_aci_evidence_proxy.py | test_kubetee_stream_evidence.py)
+          NET=off ;;
+        # Real session records and start files as fixtures; quotes verified against committed Intel collateral.
+        test_kubetee_model_files.py)
           NET=off ;;
         # The real image dispatch and router; every Chutes answer comes from a mock transport.
         test_kubetee_chutes_image.py)
@@ -184,11 +187,14 @@ spec() {
         # Real proxy app and router on NEAR AI and Phala rows; both providers are stand-ins at the HTTP transport.
         test_near_upstream.py)
           NET=off ;;
+        # The checks of NEAR AI's machines: its saved report, list and collateral, a stand-in for it, a local TLS server.
+        test_kubetee_near_evidence.py | test_kubetee_near_evidence_proxy.py | test_kubetee_near_ahead.py)
+          NET=off ;;
         # The real guardrail, MCP server manager and router; the decision model is a loopback server.
         test_kubetee_mcp_decision_guard.py)
           NET=off ;;
         # The real proxy app under uvicorn on loopback; the tool server and the model are loopback servers.
-        test_kubetee_mcp_started_calls.py)
+        test_kubetee_mcp_started_calls.py|test_kubetee_mcp_caller_key.py|test_kubetee_gamma_account_key.py)
           NET=off ;;
         # Imports the real logging, spend-log and proxy modules with the sitecustomize hook.
         test_kubetee_privacy.py)

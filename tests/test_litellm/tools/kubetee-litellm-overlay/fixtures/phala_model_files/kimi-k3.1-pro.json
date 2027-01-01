@@ -1,0 +1,352 @@
+{
+ "api_version": "aci/1",
+ "channel_binding": [
+  {
+   "origin": "https://kimi-k3-1-pro.usw27-fast.phala.com",
+   "spki_sha256": "7f6d6684e4bde45d17debad809bbd23c1dd1adde4d2cbaba5653b0634719232e",
+   "type": "tls_spki_sha256"
+  }
+ ],
+ "claims": {
+  "extra": {
+   "app_id": "66234c2bf04d72f4ad1213436db3753822e7e662",
+   "attestation_version": 2,
+   "canonical_model_id": "moonshotai/kimi-k3.1-pro",
+   "compose_hash": "28fcd1caf2c3288c055dcf495122e65b0250f133d694b71d86bbf258c62bedd3",
+   "compose_hash_verified": true,
+   "evidence_scope": "model_instance",
+   "gpu_boot_attestation": {
+    "cc_mode": "on",
+    "dbgstat": "disabled",
+    "devices": 8,
+    "devtools": false,
+    "evidence_sha256": "c38894072a613946fc3a695aa77995ea7afbf8dc8598c0ff40b862f8e3e277de",
+    "secboot": true
+   },
+   "hotplug_off": true,
+   "kms_root_ca_public_key": "3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e",
+   "num_gpus": 8,
+   "num_nvswitches": 0,
+   "os_image_hash": "e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5",
+   "os_image_is_dev": false,
+   "os_image_version": "0.6.7",
+   "production_os_image": true,
+   "report_data_nonce_matched": true,
+   "session_material_version": "phala-direct/1",
+   "signing_address": "0xfd0b369f62a9882b4139739127fa3d4c7ba63217",
+   "tcb_status": "UpToDate",
+   "tdx_debug_mode": false,
+   "tdx_report": {
+    "mr_config_id": "031f5f72c23af73d83ae16a9d2c938753d66147f435cdce5b6fcee1d784ced9799000000000000000000000000000000",
+    "mr_owner": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "mr_owner_config": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "mr_seam": "eddfa0c1750b39ba6c9b039c579a5039baea307f8290fc5e3636d70e6001749dc95a368b9d8a9c50c84d1c22b5642d3c",
+    "mr_signer_seam": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "mr_td": "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97",
+    "report_format": "td10",
+    "rt_mr0": "ef283f84da4b4cc85e9a87a028acbb28a61d3fb36d226aac560771dc6f6c5b822fd620776e40863fc6250fcdd6bf9a9c",
+    "rt_mr1": "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+    "rt_mr2": "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+    "rt_mr3": "3f90fd5e619e2e641b22f27d357692b3306d8c6675bb1de9e061947c09243bb8d37a674f331712bfa1e7c8cc8ba4de08",
+    "seam_attributes": "0000000000000000",
+    "td_attributes": "0000001000000000",
+    "tee_tcb_svn": "09030800000000000000000000000000",
+    "xfam": "e702060000000000"
+   },
+   "tdx_report_sha256": "sha256:0c5aeb292bab286f2ad93b09acb117388a0cc420f98f66c16871405b0abc6ada",
+   "tls_spki_from_report_data": true,
+   "trust_boundary": "phala-dstack-cvm"
+  },
+  "model_weights_provenance": {
+   "status": "unknown"
+  },
+  "no_unattested_accelerators": {
+   "reason": "dstack OS attested all 8 NVIDIA GPU(s) at boot in confidential-computing mode, measured into RTMR3 before system-ready; the attested boot configuration has num_nvswitches 0 and hotplug off",
+   "source": "hardware_proven",
+   "status": "asserted"
+  },
+  "os_known_good": {
+   "reason": "attested OS image resolves to a known production image",
+   "source": "verifier_derived",
+   "status": "asserted"
+  },
+  "serving_software_known_good": {
+   "status": "unknown"
+  },
+  "tcb_up_to_date": {
+   "reason": "platform TCB status UpToDate",
+   "source": "hardware_proven",
+   "status": "asserted"
+  },
+  "tee_attested": {
+   "reason": "private-ai-verifier/phala-direct/v1 verified the TEE quote and bound the request channel",
+   "source": "hardware_proven",
+   "status": "asserted"
+  }
+ },
+ "endpoint": "https://kimi-k3-1-pro.usw27-fast.phala.com",
+ "established_at": 1798736479,
+ "evidence": {
+  "version": 2,
+  "signing_algo": "ecdsa",
+  "signing_address": "0xfd0b369f62a9882b4139739127fa3d4c7ba63217",
+  "signing_public_key": "3e0bdcc59634905617ed4c1e88cf9552daecd60bdf1985278310eff6b9c77af4915a525a0231642f94d457c6fed7f0c2d92cbdf734b395b0ca1e34b24b2215a1",
+  "request_nonce": "084fa367825b52bb75c285da96378972aa1917b3878c1d5c509dcb4ce6c8ae4d",
+  "tls_cert_fingerprint": "7f6d6684e4bde45d17debad809bbd23c1dd1adde4d2cbaba5653b0634719232e",
+  "intel_quote": "040002008100000000000000939a7233f79c4ca9940a0db3957f0607172de54f2c82f59cfe28f3503452e2820000000009030800000000000000000000000000eddfa0c1750b39ba6c9b039c579a5039baea307f8290fc5e3636d70e6001749dc95a368b9d8a9c50c84d1c22b5642d3c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000e70206000000000083baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97031f5f72c23af73d83ae16a9d2c938753d66147f435cdce5b6fcee1d784ced9799000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ef283f84da4b4cc85e9a87a028acbb28a61d3fb36d226aac560771dc6f6c5b822fd620776e40863fc6250fcdd6bf9a9c21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33ad234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a63f90fd5e619e2e641b22f27d357692b3306d8c6675bb1de9e061947c09243bb8d37a674f331712bfa1e7c8cc8ba4de080a1cd7029143f5f7553e7799b22d945468218aeb2417fb1dccd227f88e003fa6084fa367825b52bb75c285da96378972aa1917b3878c1d5c509dcb4ce6c8ae4dcc10000036b04089d0bdd95468409911511f6d138b22f41350ae5b0b6b82187529f6b86a1cf1d085a0485b53cce33e2ab7ee9aa68fd4cdc14fba0b6b7bb061819f92c9f04ab162f44592dd323d5bc520a48650fcdc644aca7756f0009f124c5b392f2f815e44733778fc1d69227c6fcdb6b43ffc555fd6590947581fa5fc10ada546309506004610000008080b0b07ff0002000000000000000000000000000000000000000000000000000000000000000000000000000000001500000000000000e700000000000000e5a3a7b5d830c2953b98534c6c59a3a34fdc34e933f7f5898f0a85cf08846bca0000000000000000000000000000000000000000000000000000000000000000dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000020006000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001746208f841931b96245d3659fe98ce768e19fd1b7b0184cf86708db5c1ed6a4000000000000000000000000000000000000000000000000000000000000000089a599c38eb417b1751dda2ca523ee52326ca5fe88373358e9d3682a6ec6291955e5b32faaeb9e1ab015623d30e3d0b2bba3ebc883b5d7b94ac56477dee526762000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f05005e0e00002d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d494945377a4343424a61674177494241674955526267542b7378456d4934664d635a33314136305a6370726d584d77436759494b6f5a497a6a3045417749770a634445694d434147413155454177775a535735305a577767553064594946424453794251624746305a6d397962534244515445614d42674741315545436777520a535735305a577767513239796347397959585270623234784644415342674e564241634d43314e68626e526849454e7359584a684d51737743515944565151490a44414a445154454c4d416b474131554542684d4356564d774868634e4d6a59784d6a49324d4441304e5445795768634e4d7a4d784d6a49324d4441304e5445790a576a42774d534977494159445651514444426c4a626e526c624342545231676755454e4c49454e6c636e52705a6d6c6a5958526c4d526f77474159445651514b0a4442464a626e526c6243424462334a7762334a6864476c76626a45554d424947413155454277774c553246756447456751327868636d4578437a414a42674e560a4241674d416b4e424d517377435159445651514745774a56557a425a4d424d4742797147534d34394167454743437147534d34394177454841304941425038780a6d796c4c327142716535666c4266527a726d4d66616233475a52584a68476a57312f2f76495756652b354b723241356532735a37472f524e66594675534f30730a3465515a514d674f7037665538434b556253696a67674d4d4d4949444344416642674e5648534d4547444157674253566231334e765276683655424a796454300a4d383442567776655644427242674e56485238455a4442694d47436758714263686c706f64485277637a6f764c32467761533530636e567a6447566b633256790a646d6c6a5a584d75615735305a577775593239744c334e6e6543396a5a584a3061575a7059324630615739754c3359304c33426a61324e796244396a595431770a624746305a6d397962535a6c626d4e765a476c755a7a316b5a584977485159445652304f42425945464d52446c5248705a7063484c355648564748374c6c54470a376c30524d41344741315564447745422f775145417749477744414d42674e5648524d4241663845416a41414d4949434f51594a4b6f5a496876684e415130420a424949434b6a4343416959774867594b4b6f5a496876684e41513042415151514a71776453786f3359774869305933456a794c6d757a434341574d47436971470a534962345451454e41514977676746544d42414743797147534962345451454e41514942416745494d42414743797147534962345451454e41514943416745490a4d42414743797147534962345451454e41514944416745434d42414743797147534962345451454e41514945416745434d42414743797147534962345451454e0a41514946416745484d42414743797147534962345451454e41514947416745424d42414743797147534962345451454e41514948416745414d424147437971470a534962345451454e41514949416745434d42414743797147534962345451454e4151494a416745414d42414743797147534962345451454e4151494b416745410a4d42414743797147534962345451454e4151494c416745414d42414743797147534962345451454e4151494d416745414d42414743797147534962345451454e0a4151494e416745414d42414743797147534962345451454e4151494f416745414d42414743797147534962345451454e41514950416745414d424147437971470a534962345451454e41514951416745414d42414743797147534962345451454e415149524167454e4d42384743797147534962345451454e41514953424241490a43414943427745414167414141414141414141414d42414743697147534962345451454e41514d45416741414d42514743697147534962345451454e415151450a42674367625167414144415042676f71686b69472b45304244514546436745424d42344743697147534962345451454e41515945454c526d594a4644376d52390a364c6238473168396e6445775241594b4b6f5a496876684e41513042427a41324d42414743797147534962345451454e415163424151482f4d424147437971470a534962345451454e415163434151482f4d42414743797147534962345451454e415163444151482f4d416f4743437147534d343942414d43413063414d4551430a49476a5474572f6a7861587a757850723249733355534a695154636951746b6c324b6b663775382b5062783441694149616f6d4564616f4d514f6c77734d46560a3550766277615a74696a31454b32624d334e5331766c567771673d3d0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d4949436c6a4343416a32674177494241674956414a567658633239472b487051456e4a3150517a7a674658433935554d416f4743437147534d343942414d430a4d476778476a415942674e5642414d4d45556c756447567349464e48574342536232393049454e424d526f77474159445651514b4442464a626e526c624342440a62334a7762334a6864476c76626a45554d424947413155454277774c553246756447456751327868636d4578437a414a42674e564241674d416b4e424d5173770a435159445651514745774a56557a4165467730784f4441314d6a45784d4455774d5442614677307a4d7a41314d6a45784d4455774d5442614d484178496a41670a42674e5642414d4d47556c756447567349464e4857434251513073675547786864475a76636d306751304578476a415942674e5642416f4d45556c75644756730a49454e76636e4276636d4630615739754d5251774567594456515148444174545957353059534244624746795954454c4d416b474131554543417743513045780a437a414a42674e5642415954416c56544d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a304441516344516741454e53422f377432316c58534f0a3243757a7078773734654a423732457944476757357258437478327456544c7136684b6b367a2b5569525a436e71523770734f766771466553786c6d546c4a6c0a65546d693257597a33714f42757a43427544416642674e5648534d4547444157674251695a517a575770303069664f44744a5653763141624f536347724442530a42674e5648523845537a424a4d45656752614244686b466f64485277637a6f764c324e6c636e52705a6d6c6a5958526c63793530636e567a6447566b633256790a646d6c6a5a584d75615735305a577775593239744c306c756447567355306459556d397664454e424c6d526c636a416442674e5648513445466751556c5739640a7a62306234656c4153636e553944504f4156634c336c517744675944565230504151482f42415144416745474d42494741315564457745422f7751494d4159420a4166384341514177436759494b6f5a497a6a30454177494452774177524149675873566b6930772b6936565947573355462f32327561586530594a446a3155650a6e412b546a44316169356343494359623153416d4435786b66545670766f34556f79695359787244574c6d5552344349394e4b7966504e2b0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a4d4949436a7a4343416a53674177494241674955496d554d316c71644e496e7a6737535655723951477a6b6e42717777436759494b6f5a497a6a3045417749770a614445614d4267474131554541777752535735305a5777675530645949464a766233516751304578476a415942674e5642416f4d45556c756447567349454e760a636e4276636d4630615739754d5251774567594456515148444174545957353059534244624746795954454c4d416b47413155454341774351304578437a414a0a42674e5642415954416c56544d423458445445344d4455794d5445774e4455784d466f58445451354d54497a4d54497a4e546b314f566f77614445614d4267470a4131554541777752535735305a5777675530645949464a766233516751304578476a415942674e5642416f4d45556c756447567349454e76636e4276636d46300a615739754d5251774567594456515148444174545957353059534244624746795954454c4d416b47413155454341774351304578437a414a42674e56424159540a416c56544d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a3044415163445167414543366e45774d4449595a4f6a2f69505773437a61454b69370a314f694f534c52466857476a626e42564a66566e6b59347533496a6b4459594c304d784f346d717379596a6c42616c54565978465032734a424b357a6c4b4f420a757a43427544416642674e5648534d4547444157674251695a517a575770303069664f44744a5653763141624f5363477244425342674e5648523845537a424a0a4d45656752614244686b466f64485277637a6f764c324e6c636e52705a6d6c6a5958526c63793530636e567a6447566b63325679646d6c6a5a584d75615735300a5a577775593239744c306c756447567355306459556d397664454e424c6d526c636a416442674e564851344546675155496d554d316c71644e496e7a673753560a55723951477a6b6e4271777744675944565230504151482f42415144416745474d42494741315564457745422f7751494d4159424166384341514577436759490a4b6f5a497a6a3045417749445351417752674968414f572f35516b522b533943695344634e6f6f774c7550524c735747662f59693747535839344267775477670a41694541344a306c72486f4d732b586f356f2f7358364f39515778485241765a55474f6452513763767152586171493d0a2d2d2d2d2d454e442043455254494649434154452d2d2d2d2d0a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "vm_config": "{\"os_image_hash\":\"e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5\",\"cpu_count\":192,\"memory_size\":1649267441664,\"qemu_version\":\"10.2.1\",\"pci_hole64_size\":8796093022208,\"hugepages\":false,\"num_gpus\":8,\"num_nvswitches\":0,\"hotplug_off\":true,\"image\":\"dstack-0.6.7\",\"host_share_mode\":\"9p\",\"ovmf_variant\":\"pre202505\",\"tdx_attestation_variant\":\"lite\",\"tdx_measurement\":{\"checksum_file\":\"Y2E5ZjFhYzJmZjI1MDk2ZjAzNjNmODU0NTBkYzdkYjU4YzJkYzI3MGMyNzE5OGQ3OTBjMGUzMGVhYmQwMWM4YyAgb3ZtZi5mZAo3YWEyZThhOWUwNTFmZWVjMTczYTE0Y2QxNTQzYmY3NDRiMmQxYzMzM2QxZDcyNWExZDkzODE3ZDJjY2ZkODFlICBiekltYWdlCmRjNDJiNmM4MDkzYzViNTVhODk3NmUzZjAxMTBiNDgzYjdmNjlhNDIxMjQzZjE3NjVlYTc5YzdkZTcwOGJlYjggIGluaXRyYW1mcy5jcGlvLmd6CjAwOTQ2MjU4YmExZmY3NDkyZjQwNzg1ODVhMDhhOThmNDRjYzY1OWZmNWJkOTEzMzY3NTU1NGI1MTgxNDM0MjUgIG1ldGFkYXRhLmpzb24KM2FiYzc4ZTdlM2IxOWFkZDRiY2Q3MjM2Nzg1YWJhYzAyNGU2ODAzOTgxOGI0OGQ2YmUwYzJhYzVhOGU5OWFkNyAgbWVhc3VyZW1lbnQudGR4LmNib3IKMGFiMzdlOWFhNDQwNGI0OTAxOThiMTlkYzM5YzM4YzgwYmY2YjAyOTQ2NGFjZGRjOTNkZTA5NTY5ODUxNTJiOSAgbWVhc3VyZW1lbnQuc25wLmNib3IKZmVkODdkNjY0ZTNiZWNlNTUyNGE2MDA3NDJmOWMxM2RjM2U4YzQ2NjRmMzJiMDdiY2M1Zjc1ZTNiODYxYjE4MCAgbWVhc3VyZW1lbnQuZ2NwLmNib3IKMjU4ZmNjNDE2NDAxMzE0OGIxZmExMWEzZWNiY2NjZGFmMGMzMmE2Njk0OTE5YTc0MDA1MWRmMTJlYmNmMWViNyAgbWVhc3VyZW1lbnQuYXdzLmNib3IKZWNlNDA2YTFiYjBjNDQ0YWE5OTIyYjk5YTdmNWIyZGU5ZDhkNmM1NTM5NTNjYmE4NmE1NjllMDMyYmEyMjg2NCAgbWVhc3VyZW1lbnQuYXdzLnJlcGxheS5qc29uCg==\",\"measurement\":\"o2d2ZXJzaW9uBGVpbWFnZaRnY21kbGluZXkBQ2NvbnNvbGU9dHR5UzAgaW5pdD0vaW5pdCBwYW5pYz0xIG5ldC5pZm5hbWVzPTAgYmlvc2Rldm5hbWU9MCBtY2U9b2ZmIG9vcHM9cGFuaWMgcGNpPW5vZWFybHkgcmFuZG9tLnRydXN0X2NwdT15IHJhbmRvbS50cnVzdF9ib290bG9hZGVyPW4gdHNjPXJlbGlhYmxlIG5vLWt2bWNsb2NrIHN5c3RlbWQuZ3B0X2F1dG89MCBzeXN0ZW1kLmltcG9ydF9jcmVkZW50aWFscz1ubyBkc3RhY2sucm9vdGZzX2hhc2g9MGFiMmFjNDEzY2Y1MDZlZjQyZTY1ZDI2MzBjMzBjZjEwOTIxYzMzOTlkOTYyNDc0ZTZlNGVlZjNkMmZjYmUxYSBkc3RhY2sucm9vdGZzX3NpemU9NjQzMjkzMTg0c2tlcm5lbF9hdXRoZW50aWNvZGVYMDcOOqEbv5yUm4xjo1iD1oDGUl8MWpfPrThFPSz64+IAG1h1Gc1QXTQowU24cR0FhHgYa2VybmVsX2hlYWRlcl9ub3JtYWxpemVk9W1pbml0cmRfc2hhMzg0WDAEx5DDQWPzUB697vVWukLPHOgbI9t0YDgoqEGyJRUY+TFqot6wGN5ifIVJIGTEZ4dkdGR2ZqNkb3ZtZmlwcmUyMDI1MDVkbXJ0ZKJrc2luZ2xlX3Bhc3NYMIO68ASgbIP2Nx1NnhnIux6tc0unaW5W1rUicQETlKbyTv7MJ687XB2kFZTb+nBul2h0d29fcGFzc1gwKmdDJ8UCGNuogAZrNJuNVZ10ntaNzjP9ZRwYSod9CEsHqeWDdnp61doT7ZHe7CtwZnRkX2hvYkyAEAkEAAYJAgsCEBA=\"},\"spec_version\":1}",
+  "info": {
+   "tcb_info": {
+    "app_compose": "{\"allowed_envs\":[\"CERTBOT_EMAIL\",\"CLOUDFLARE_API_TOKEN\",\"LOKI_WRITE_PASSWORD\",\"TOKEN\"],\"docker_compose_file\":\"# Kimi K3.1 Pro on a single confidential CVM with eight B300 GPUs.\\n# moonshotai/kimi-k3.1-pro:unc selects the verified LoRA adapter.\\nx-domain: &domain \\\"kimi-k3-1-pro.usw27-fast.phala.com\\\"\\nx-cert-path: &cert-path /evidences/cert-kimi-k3-1-pro.usw27-fast.phala.com.pem\\nx-sglang-image: &sglang-image ghcr.io/phala-network/sglang:sglang-v1.0.1-phala-r6@sha256:2022954dd3d578a0f52fbe086f28a05c2bc2dddc52891884233c2e0b10f7a2f5\\nx-weights-image: &weights-image ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1@sha256:65757d88b73e0a897d63716e4069116e90789b3dd7524dab420133f175e3718f\\nx-pig-image: &pig-image ghcr.io/phala-network/phala-inference-guard:v0.12.43@sha256:33ea0682663b42a1a7d1f09f6fff1f9b23239d9aac272af8a9d88fcb05213b00\\nx-ingress-image: &ingress-image ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086\\nx-haproxy-image: &haproxy-image haproxy:3.4.9-alpine@sha256:20cfe19cceb8d042d967bdfa7f77f51909beb319da5056d8594572620f0a2ceb\\nx-alloy-image: &alloy-image grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189\\nx-collector-image: &collector-image ghcr.io/phala-network/cvm-log-collector:v0.1.1@sha256:c8f4dd2db4c71bbebbd31f5add0034ad1d5533838bb1e97569b431b722d3dcf0\\n\\nx-logging: &logging\\n  driver: journald\\n  options:\\n    tag: \\\"{{.Name}}\\\"\\n    mode: non-blocking\\n    max-buffer-size: 8m\\n    cache-disabled: \\\"false\\\"\\n    cache-max-size: 10m\\n    cache-max-file: \\\"3\\\"\\n\\nservices:\\n  prepare-weights-base:\\n    image: *weights-image\\n    restart: \\\"no\\\"\\n    labels:\\n      config-sha256-weights-base: \\\"f7984d1864d685441351adef32ea6e586ef2a925b9d2e432443409d63387eadc\\\"\\n      config-sha256-weights-check: \\\"c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc\\\"\\n      config-sha256-weights-prepare: \\\"4fe7886f286b6f97701f1714204f8f592490a74d984600287e15cf28eef40ef5\\\"\\n    entrypoint: [sh, /etc/weights/prepare.sh, base, \\\"moonshotai/Kimi-K3.1-Pro\\\", \\\"6d0a0202956796543364d666ab19c6ad1a494ee1\\\", /etc/weights/base.sha256]\\n    networks: [weights-egress]\\n    volumes:\\n      - /var/volatile/dstack/persistent/.cache/huggingface/hub:/hub\\n    configs:\\n      - source: weights-base\\n        target: /etc/weights/base.sha256\\n      - source: weights-check\\n        target: /etc/weights/check.sh\\n      - source: weights-prepare\\n        target: /etc/weights/prepare.sh\\n    logging: *logging\\n\\n  prepare-weights-draft:\\n    image: *weights-image\\n    restart: \\\"no\\\"\\n    labels:\\n      config-sha256-weights-draft: \\\"68c274bf39867b97dd5002a4f6e5d844543316412d755b05313916fb81222252\\\"\\n      config-sha256-weights-check: \\\"c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc\\\"\\n      config-sha256-weights-prepare: \\\"4fe7886f286b6f97701f1714204f8f592490a74d984600287e15cf28eef40ef5\\\"\\n    entrypoint: [sh, /etc/weights/prepare.sh, draft, \\\"RadixArk/Kimi-K3.1-Dflash2-Preview\\\", \\\"d0d8bc2e3c6d0a195d2e00a49017e71ca8d881f1\\\", /etc/weights/draft.sha256]\\n    networks: [weights-egress]\\n    volumes:\\n      - /var/volatile/dstack/persistent/.cache/huggingface/hub:/hub\\n    configs:\\n      - source: weights-draft\\n        target: /etc/weights/draft.sha256\\n      - source: weights-check\\n        target: /etc/weights/check.sh\\n      - source: weights-prepare\\n        target: /etc/weights/prepare.sh\\n    logging: *logging\\n\\n  prepare-weights-unc:\\n    image: *weights-image\\n    restart: \\\"no\\\"\\n    labels:\\n      config-sha256-weights-unc: \\\"0507c64e04f6df8640902279c5f71f6916bb1b16f76ab5cbf79d5f4ed29f5e2b\\\"\\n      config-sha256-weights-check: \\\"c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc\\\"\\n      config-sha256-weights-prepare: \\\"4fe7886f286b6f97701f1714204f8f592490a74d984600287e15cf28eef40ef5\\\"\\n    entrypoint: [sh, /etc/weights/prepare.sh, unc, \\\"PhalaCloud/Kimi-K3.1-Pro-Uncensored-LoRA\\\", \\\"c9f08ed0af722db3d997163932aaf0c9cc19cdb0\\\", /etc/weights/unc.sha256]\\n    networks: [weights-egress]\\n    volumes:\\n      - /var/volatile/dstack/persistent/.cache/huggingface/hub:/hub\\n    configs:\\n      - source: weights-unc\\n        target: /etc/weights/unc.sha256\\n      - source: weights-check\\n        target: /etc/weights/check.sh\\n      - source: weights-prepare\\n        target: /etc/weights/prepare.sh\\n    logging: *logging\\n\\n  sglang:\\n    image: *sglang-image\\n    restart: always\\n    init: true\\n    stop_grace_period: 10m\\n    runtime: nvidia\\n    shm_size: 64gb\\n    ulimits:\\n      memlock: -1\\n      stack: 67108864\\n    deploy:\\n      resources:\\n        reservations:\\n          devices:\\n            - driver: nvidia\\n              count: all\\n              capabilities: [gpu]\\n    depends_on:\\n      prepare-weights-base:\\n        condition: service_completed_successfully\\n      prepare-weights-draft:\\n        condition: service_completed_successfully\\n      prepare-weights-unc:\\n        condition: service_completed_successfully\\n    labels:\\n      config-sha256-weights-base: \\\"f7984d1864d685441351adef32ea6e586ef2a925b9d2e432443409d63387eadc\\\"\\n      config-sha256-weights-draft: \\\"68c274bf39867b97dd5002a4f6e5d844543316412d755b05313916fb81222252\\\"\\n      config-sha256-weights-unc: \\\"0507c64e04f6df8640902279c5f71f6916bb1b16f76ab5cbf79d5f4ed29f5e2b\\\"\\n      config-sha256-weights-check: \\\"c647d9e56908e6aa31a963a3310b41ab3c7cd7cd0a2258ab7b25f872e6ab52bc\\\"\\n    entrypoint:\\n      - sh\\n      - -ec\\n      - sh /etc/weights/check.sh /etc/weights/base.sha256 /hub/models--moonshotai--Kimi-K3.1-Pro/snapshots/6d0a0202956796543364d666ab19c6ad1a494ee1 && sh /etc/weights/check.sh /etc/weights/draft.sha256 /hub/models--RadixArk--Kimi-K3.1-Dflash2-Preview/snapshots/d0d8bc2e3c6d0a195d2e00a49017e71ca8d881f1 && sh /etc/weights/check.sh /etc/weights/unc.sha256 /hub/models--PhalaCloud--Kimi-K3.1-Pro-Uncensored-LoRA/snapshots/c9f08ed0af722db3d997163932aaf0c9cc19cdb0 && exec sglang serve \\\"$$@\\\"\\n      - kimi-k3-1-pro\\n    command:\\n      - --model-path\\n      - \\\"/hub/models--moonshotai--Kimi-K3.1-Pro/snapshots/6d0a0202956796543364d666ab19c6ad1a494ee1\\\"\\n      - --trust-remote-code\\n      - --no-allow-local-media-files\\n      - --served-model-name\\n      - moonshotai/kimi-k3.1-pro\\n      - --enable-lora\\n      - --lora-paths\\n      - \\\"unc=/hub/models--PhalaCloud--Kimi-K3.1-Pro-Uncensored-LoRA/snapshots/c9f08ed0af722db3d997163932aaf0c9cc19cdb0\\\"\\n      - --max-loras-per-batch\\n      - \\\"2\\\"\\n      - --enable-hierarchical-cache\\n      - --hicache-host-memory-mode\\n      - cache\\n      - --hicache-ratio\\n      - \\\"2.0\\\"\\n      - --hicache-mem-layout\\n      - layer_first\\n      - --hicache-io-backend\\n      - direct\\n      - --hicache-write-policy\\n      - write_through_selective\\n      - --host\\n      - 0.0.0.0\\n      - --port\\n      - \\\"30000\\\"\\n      - --tp-size\\n      - \\\"8\\\"\\n      - --dcp-size\\n      - \\\"1\\\"\\n      - --context-length\\n      - \\\"1048576\\\"\\n      - --stream-response-default-include-usage\\n      - --max-running-requests\\n      - \\\"16\\\"\\n      - --schedule-policy\\n      - shortest-prefill-first\\n      - --prefill-decode-interval\\n      - \\\"4\\\"\\n      - --mem-fraction-static\\n      - \\\"0.90\\\"\\n      - --dsa-prefill-backend\\n      - flashmla_kv\\n      - --dsa-decode-backend\\n      - flashmla_kv\\n      - --kv-cache-dtype\\n      - fp8_e4m3\\n      - --page-size\\n      - \\\"64\\\"\\n      - --mamba-full-memory-ratio\\n      - \\\"0.20\\\"\\n      - --mamba-ssm-dtype\\n      - float32\\n      - --mamba-radix-cache-strategy\\n      - extra_buffer\\n      - --chunked-prefill-size\\n      - \\\"8192\\\"\\n      - --max-prefill-tokens\\n      - \\\"8192\\\"\\n      - --cuda-graph-max-bs-decode\\n      - \\\"16\\\"\\n      - --cuda-graph-max-bs-prefill\\n      - \\\"8192\\\"\\n      - --cuda-graph-backend-prefill\\n      - breakable\\n      - --speculative-algorithm\\n      - DFLASH\\n      - --speculative-draft-model-path\\n      - \\\"/hub/models--RadixArk--Kimi-K3.1-Dflash2-Preview/snapshots/d0d8bc2e3c6d0a195d2e00a49017e71ca8d881f1\\\"\\n      - --speculative-dflash-block-size\\n      - \\\"4\\\"\\n      - --speculative-draft-kv-cache-dtype\\n      - fp8_e4m3\\n      - --speculative-draft-attention-backend\\n      - cutedsl_mla\\n      - --enable-linear-replayssm-spec\\n      - --linear-replayssm-cache-len\\n      - \\\"16\\\"\\n      - --linear-attn-decode-backend\\n      - triton\\n      - --linear-attn-verify-backend\\n      - nv_cutedsl\\n      - --enable-multimodal\\n      - --image-processor-backend\\n      - pil\\n      - --reasoning-parser\\n      - kimi_k3\\n      - --tool-call-parser\\n      - kimi_k3\\n      - --load-format\\n      - safetensors\\n      - --model-loader-extra-config\\n      - '{\\\"enable_multithread_load\\\":true}'\\n      - --enable-metrics\\n      - --enable-cache-report\\n      - --uvicorn-access-log-exclude-prefixes\\n      - /metrics\\n      - /health\\n      - /ready\\n      - --dist-timeout\\n      - \\\"1800\\\"\\n      - --watchdog-timeout\\n      - \\\"3600\\\"\\n    environment:\\n      HF_HUB_CACHE: /hub\\n      HF_HUB_OFFLINE: \\\"1\\\"\\n      TRANSFORMERS_OFFLINE: \\\"1\\\"\\n      HF_MODULES_CACHE: /jit/huggingface/modules\\n      HF_HUB_DISABLE_TELEMETRY: \\\"1\\\"\\n      PYTHONUNBUFFERED: \\\"1\\\"\\n      OMP_NUM_THREADS: \\\"4\\\"\\n      SGLANG_NUMA_BIND_V2: \\\"0\\\"\\n      SGLANG_AUTO_NUMA_BIND: \\\"0\\\"\\n      SGLANG_K3_AR_FUSION: \\\"0\\\"\\n      SGLANG_RAGGED_VERIFY_MODE: static\\n      SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND: \\\"1\\\"\\n      SGLANG_HICACHE_CUDA_HOST_ALLOC: \\\"1\\\"\\n      SGLANG_HICACHE_MIN_PREFIX_TOKENS: \\\"20000\\\"\\n      SGLANG_ENABLE_MLP_SYNC_METADATA_FILL: \\\"1\\\"\\n      # Keep the v1.0.0 paths for the first v1.0.1 rollout.\\n      SGLANG_ENABLE_DFLASH_DRAFT_KV_RING: \\\"0\\\"\\n      SGLANG_ENABLE_FP8_SMALL_M_W8A16: \\\"0\\\"\\n      SGLANG_DISABLE_DFLASH2_FUSED_SELECT: \\\"1\\\"\\n      SGLANG_DISABLE_DFLASH_AUX_GRAPH: \\\"1\\\"\\n      FLASHINFER_WORKSPACE_BASE: /jit/flashinfer\\n      SGLANG_CACHE_DIR: /jit/sglang\\n      SGLANG_JIT_CACHE_DIR: /jit/sglang-jit\\n      CUDA_CACHE_PATH: /jit/cuda\\n      TORCHINDUCTOR_CACHE_DIR: /jit/torchinductor\\n      TORCH_EXTENSIONS_DIR: /jit/torch-extensions\\n      TRITON_CACHE_DIR: /jit/triton\\n      XDG_CACHE_HOME: /jit/xdg\\n    networks: [serving-private, image-egress]\\n    volumes:\\n      - /var/volatile/dstack/persistent/.cache/huggingface/hub:/hub:ro\\n      - jit:/jit\\n    configs:\\n      - source: weights-base\\n        target: /etc/weights/base.sha256\\n      - source: weights-draft\\n        target: /etc/weights/draft.sha256\\n      - source: weights-unc\\n        target: /etc/weights/unc.sha256\\n      - source: weights-check\\n        target: /etc/weights/check.sh\\n    healthcheck:\\n      test: [CMD, curl, --fail, --silent, --max-time, \\\"10\\\", http://127.0.0.1:30000/ready]\\n      interval: 30s\\n      timeout: 15s\\n      retries: 5\\n      start_period: 120m\\n    logging: *logging\\n\\n  phala-inference-guard:\\n    image: *pig-image\\n    restart: always\\n    stop_grace_period: 2m\\n    depends_on:\\n      sglang:\\n        condition: service_started\\n    environment:\\n      TOKEN: ${TOKEN:?Node-specific TOKEN is required}\\n      UPSTREAM: http://sglang:30000\\n      PROXY_TIMEOUT_SECONDS: \\\"7200\\\"\\n      TLS_CERT_PATH: *cert-path\\n    runtime: nvidia\\n    privileged: true\\n    networks: [serving-private]\\n    volumes:\\n      - /var/run/dstack.sock:/var/run/dstack.sock\\n      - evidences:/evidences:ro\\n    logging: *logging\\n\\n  haproxy:\\n    image: *haproxy-image\\n    restart: always\\n    stop_grace_period: 30s\\n    depends_on:\\n      phala-inference-guard:\\n        condition: service_started\\n    environment:\\n      TOKEN: ${TOKEN:?Node-specific TOKEN is required}\\n    labels:\\n      config-sha256-haproxy-config: \\\"56a0f2372ea7582b9c44e882f6633cc846e08a5beeaf1b3adad798229c5c425e\\\"\\n    configs:\\n      - source: haproxy-config\\n        target: /usr/local/etc/haproxy/haproxy.cfg\\n    networks: [public-ingress, serving-private]\\n    healthcheck:\\n      test: [CMD, haproxy, -c, -f, /usr/local/etc/haproxy/haproxy.cfg]\\n      interval: 10s\\n      timeout: 6s\\n      retries: 3\\n      start_period: 10s\\n    logging: *logging\\n\\n  dstack-ingress:\\n    image: *ingress-image\\n    restart: unless-stopped\\n    depends_on: [haproxy]\\n    environment:\\n      EVIDENCE_SERVER: \\\"false\\\"\\n      DNS_PROVIDER: cloudflare\\n      DOMAIN: *domain\\n      TARGET_ENDPOINT: http://haproxy:80\\n      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}\\n      CERTBOT_EMAIL: ${CERTBOT_EMAIL:?CERTBOT_EMAIL is required}\\n      GATEWAY_DOMAIN: gateway.dstack-fast-usw27.phala.network\\n      SET_CAA: \\\"false\\\"\\n      CLIENT_MAX_BODY_SIZE: 100m\\n      PROXY_READ_TIMEOUT: 1800s\\n      PROXY_SEND_TIMEOUT: 1800s\\n      PROXY_CONNECT_TIMEOUT: 600s\\n    ports: [\\\"443:443\\\"]\\n    networks: [public-ingress]\\n    volumes:\\n      - /var/run/tappd.sock:/var/run/tappd.sock\\n      - /var/run/dstack.sock:/var/run/dstack.sock\\n      - cert-data:/etc/letsencrypt\\n      - evidences:/evidences\\n    logging: *logging\\n\\n  alloy-cvm-runtime:\\n    image: *alloy-image\\n    restart: unless-stopped\\n    stop_grace_period: 30s\\n    command: [run, --storage.path=/var/lib/phala-alloy, --server.http.listen-addr=127.0.0.1:12345, --disable-reporting, /etc/alloy/config.alloy]\\n    environment:\\n      LOKI_WRITE_PASSWORD: ${LOKI_WRITE_PASSWORD:?LOKI_WRITE_PASSWORD is required}\\n    user: \\\"0:0\\\"\\n    cap_drop: [ALL]\\n    security_opt: [no-new-privileges:true]\\n    mem_limit: 384m\\n    cpus: \\\"0.5\\\"\\n    pids_limit: 96\\n    networks: [monitoring-egress]\\n    volumes:\\n      - alloy-state:/var/lib/phala-alloy\\n    labels:\\n      config-sha256-alloy-config: \\\"2c75d24959543f1fa001865c019b837e675c621e9a40aee185a94dbcd34a4fee\\\"\\n    configs:\\n      - source: alloy-config\\n        target: /etc/alloy/config.alloy\\n    logging: *logging\\n\\n  cvm-log-collector:\\n    image: *collector-image\\n    restart: unless-stopped\\n    stop_grace_period: 30s\\n    depends_on: [alloy-cvm-runtime]\\n    environment:\\n      CVM_UUID: \\\"\\\"\\n      CVM_REGION: node\\n    user: \\\"0:0\\\"\\n    read_only: true\\n    cap_drop: [ALL]\\n    cap_add: [SYSLOG]\\n    security_opt: [no-new-privileges:true]\\n    mem_limit: 512m\\n    cpus: \\\"0.75\\\"\\n    pids_limit: 48\\n    network_mode: service:alloy-cvm-runtime\\n    devices:\\n      - /dev/kmsg:/dev/kmsg:r\\n    tmpfs:\\n      - /run/collector:rw,noexec,nosuid,size=80m,mode=0700\\n    volumes:\\n      - collector-state:/var/lib/cvm-log-collector\\n      - /run/log/journal:/run/log/journal:ro\\n      - /etc/machine-id:/etc/machine-id:ro\\n    labels:\\n      network.phala.loki-config-sha256: \\\"2c75d24959543f1fa001865c019b837e675c621e9a40aee185a94dbcd34a4fee\\\"\\n    logging: *logging\\n\\nvolumes:\\n  jit: {}\\n  cert-data: {}\\n  evidences: {}\\n  alloy-state: {}\\n  collector-state: {}\\n\\nnetworks:\\n  weights-egress: {}\\n  serving-private:\\n    internal: true\\n  image-egress: {}\\n  public-ingress: {}\\n  monitoring-egress: {}\\n\\nconfigs:\\n  weights-base:\\n    content: |\\n      d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202  config.json\\n      7156d9489ee9bf14ac4c5e9410bfa0f9679f5831a26bf6d007296f14e90ab329  configuration_kimi_k3.py\\n      e52c0427af2c2f263b56b3a94683acae3a1f634f96e516e473370b563b175bf1  encoding_k3.py\\n      c6648c25e9705af7fba8847e243840d21b5cc63ddeb6297f750a7ddbb6a02836  generation_config.json\\n      ec9f7e86d2ab0eee07a8e7e7c037046e77ac3c25a710ad1298ec13be3b585b54  kimi_k3_processor.py\\n      d122b30bfd3a51a6f05d4bfcfda1e657827322b1353f7caefeebc2835d7736b5  kimi_k3_vision_processing.py\\n      78403540328f9847d6b7ebc5c44eb2e6a752863de0afb7d0710728bb161dc60d  media_utils.py\\n      7f60e41909fb16712100c311ca4402cc4e66ecc9dff9dad4ebc06f05106c58a1  model-00001-of-000096.safetensors\\n      3896d0f0d987abeb75f90ff0c047b9fb7faf3ff39a6e31cbd49a1358f48b7ffa  model-00002-of-000096.safetensors\\n      8db356979d0b5e4fdf16f13d56edee900261cc59d81395e498a52847518abf4c  model-00003-of-000096.safetensors\\n      01ca3a36220afc36a9f2891045c8c9d0e64fc2cd08fffe1b3851e24bd2a93a40  model-00004-of-000096.safetensors\\n      596fc235fe92c9656cbbd63eb719cd46f68b19e22d792224ef307c156f699682  model-00005-of-000096.safetensors\\n      a9f6a9d6682b2f5177553b9986bdc0774fe84a2181b76a6b7d7482de0ecf049b  model-00006-of-000096.safetensors\\n      ea268a3cb5978f50079ffd111d78d785bdd313fb9c7dafda8df0d841daeba4ab  model-00007-of-000096.safetensors\\n      e514e45c4a17a187657fbcd1d4f9eb6a0c33bcdbbe54049da391ed54ce57f60f  model-00008-of-000096.safetensors\\n      c5f9adff3d853bcf1e14c27bca0f1a74de985e7afb3149acd00eb2de3732ca12  model-00009-of-000096.safetensors\\n      ee9b1762da09dad17d6f8a22732645b070149266c40c3ae1e8ee90f48fec6742  model-00010-of-000096.safetensors\\n      0bb52ff6b774c289888854203726e0cd955fc650dda2f5cf9e4f825037f4af72  model-00011-of-000096.safetensors\\n      2c2c9be2d6b722d75bec065e545826a88a8839b8100766442e7f476143e7ba44  model-00012-of-000096.safetensors\\n      bbf5db5833f4607cd201156229aa7f05183f70f2ffd2cf0ca8a6d781ee7f139c  model-00013-of-000096.safetensors\\n      5f412b94c799903bc4b3694e662e6ef342bcc3712a3108a63b157bef16ec59df  model-00014-of-000096.safetensors\\n      28e678ecfc2286eb86aa6dfe20df03bd7c8873b34d96f0b230d1aab64365a889  model-00015-of-000096.safetensors\\n      896fd658f4cddad15eaca16ed54471ad265ad73d48d291bb4bb792767dc4d617  model-00016-of-000096.safetensors\\n      4b82b33835679910ad9f87ec4662e38f8dc111421fb2a56f538cec5be6c55b74  model-00017-of-000096.safetensors\\n      db91d8251d9bc0f47e31fc18955e8428a6a1fa25460a5e54578e4b261660e3ef  model-00018-of-000096.safetensors\\n      281ef055e54eff0c8ffacdf886e983ff27de43d002abf9aa97b663e9a3ae9ee7  model-00019-of-000096.safetensors\\n      783cbb7d6056c0ad3f32b8f1c10c20e6b2d7e5356e0cfd6ce6123f43d3648e60  model-00020-of-000096.safetensors\\n      9774e732cae20192427c8777f79bd9a9fb7c9ef3bc71c2784a2f72e891e1b51e  model-00021-of-000096.safetensors\\n      5e3f0905780d988b0fcb974479731e751f8bed319e22224f5f9d0ec76b1b755e  model-00022-of-000096.safetensors\\n      69940e5bde762834f2731401194a8fb2c2784274890bd6d23e0c0aca91383451  model-00023-of-000096.safetensors\\n      f48efe6ad27d75b51564a3de48ab312ee7c06969db35d7b2b764d9515c00b0a7  model-00024-of-000096.safetensors\\n      833a0f761b2944cde386def5bdb7dabbfdf30f2927dd26304d0f7723b4ff018c  model-00025-of-000096.safetensors\\n      02bff688e36ec90942dcb3ece1bfc7f102fd3c78bffdabba79fd4ec4bedb9230  model-00026-of-000096.safetensors\\n      4fe3e6f06b9c341d06eee45c0add2c7f8aff48a4c48bdcd97130c48c91b93202  model-00027-of-000096.safetensors\\n      832b28d66ea0c9bca4b42c8b206463b3f8fa8cafd13d4118911604351c27dc22  model-00028-of-000096.safetensors\\n      bf8f4f4f10a3cbf72d95851232c17d20c58d44f024a8c4e421b344cb0f871659  model-00029-of-000096.safetensors\\n      a974612d9f6300e9a86eb882e2c6dbad2446d491e15289b576acd015f1f69928  model-00030-of-000096.safetensors\\n      aa227f8eddaf25975915e8a161446fb042e1db7bb176aafd29d4953f01a4e2dd  model-00031-of-000096.safetensors\\n      4520a3321b8fd7e3f7da7c29afc084802af2f1498f8c96e5103fe4476b204957  model-00032-of-000096.safetensors\\n      32a8f004afb58539f28fe5333fef3e1604c60f2113bbe2e173c99502a0f0cd89  model-00033-of-000096.safetensors\\n      4310c7808e7bf72506168fc1e521852ee95da94c6ee2f6ee6b8fa6b800c559c8  model-00034-of-000096.safetensors\\n      5ba50bc47a6b48c057208b7e2ea5aaccb6e8ce27041402e469cbb18661858ce2  model-00035-of-000096.safetensors\\n      5a64e3f0e0988dda1e568fcbf37d4f0a03493e536daff572a8d8378442ef26ec  model-00036-of-000096.safetensors\\n      43ab18d28759e45ba316e03423b2c0d447ebc7f8ffea7972c4634a7630349262  model-00037-of-000096.safetensors\\n      a518377eff993b5b0b0337296072bb32a3ed249776b0c1459aaef20f9749fcf1  model-00038-of-000096.safetensors\\n      0c693043cdf7910af15e649039a7bfd8e924b923f7224cc1222e0d56edd36358  model-00039-of-000096.safetensors\\n      c5e62f355ede896136b7c425fc1c81e6ac0047ed61c50f121f360ed9959e74bb  model-00040-of-000096.safetensors\\n      5467de4bf7800406a595c87836ffedf5035f1246ec7ec09baeea481135221e6e  model-00041-of-000096.safetensors\\n      f96acc33583215194c99f25af1bcbeef8256b5ad99eb825c049030812917a5a7  model-00042-of-000096.safetensors\\n      c6b75c7c909f2cf34ebb1c094052ebc771575b79a2a6f2c3e1cf064c387603d5  model-00043-of-000096.safetensors\\n      f403f8bcca8b30839407515134c16b0e6d0605ad5a1b45cb586206f36271c14c  model-00044-of-000096.safetensors\\n      f9be878defe6cd66660d7299a98aece70f224b17444dd513475a9d438d4db452  model-00045-of-000096.safetensors\\n      a242c8b90256e28453138e1693f5f8aca76303ca2416a7370d3314ffbb010069  model-00046-of-000096.safetensors\\n      6efb69aea07a4d81f4c7173051b0dfe65f6b936e905787663d4234329594b54c  model-00047-of-000096.safetensors\\n      a70396c45aa464926b8cc99a415fee1c5fb07b0df070541e9d9eca994a4922ea  model-00048-of-000096.safetensors\\n      0fff54860869ed29793a7c7398e914f70babdddf5c9994c1b57012245169d896  model-00049-of-000096.safetensors\\n      19181ab15f63e6debe603b5bb7b40cc7cbe7367ccfc0adecc13cdb9837b3784f  model-00050-of-000096.safetensors\\n      e2ec567c0ae313944b0cd4058f8139630600138013cc109c61c9739b856ed7e3  model-00051-of-000096.safetensors\\n      82fc278ee0ecb69f0a5954121f1446509d403f4c172e6346c4e16449893fb001  model-00052-of-000096.safetensors\\n      7c0d0e9c42b7533504908ee4d5d2f3cd7bfa4b692872413ebca1196376fd49cb  model-00053-of-000096.safetensors\\n      19891780a0207b6697ea10a093a36ccc488b1ed409975c69c9a0f06c155d2841  model-00054-of-000096.safetensors\\n      6bf65a7ee82eb936ccda65e3ba5615b02ad821ad49123195443a8fab99cc395a  model-00055-of-000096.safetensors\\n      64b4d82603dc6d65dc3cbed3189edf0b78e3470092dde3f600c3f23694c4a775  model-00056-of-000096.safetensors\\n      9e41e4f36fa0008bca9b73f1d3b6411347a3dd69cc4e0a51f7f808f132dfc8bb  model-00057-of-000096.safetensors\\n      e202865cdb609ab0c5ab61d49daaca7c3f5c70f278bbf9fb589d878fa6e5ffca  model-00058-of-000096.safetensors\\n      66d4329257b993f12bb42d16239c147821d21c02a9e0025811310c05bc78ee69  model-00059-of-000096.safetensors\\n      72705dacad50ab2cd28298bf4272087f5c828d32a1ce6d87989fdb98dfb2cdbd  model-00060-of-000096.safetensors\\n      a3f6edaeed6f49019b2942c5caec31700f663e25d1de024b15e65849caa68242  model-00061-of-000096.safetensors\\n      5eae04b19e582871edcba0a8cb9f2a50a443e1e85132c009b7c61f1d3d6f464c  model-00062-of-000096.safetensors\\n      7c51d0b570a95c0e4287f80d0d6592e887c24fc3b6f3382e8071176e5322d735  model-00063-of-000096.safetensors\\n      63df5a5ae8e5b3317b8e7d0c52775409728713873b8007ae2b11587e44a23528  model-00064-of-000096.safetensors\\n      8d29eb4cca4358b93880b397c8a1494134132c28cb6c3a827faa35e58cc7e08c  model-00065-of-000096.safetensors\\n      629020d4d37304b6fdd5a136fc4c5115bc456fa41f1b78e6c6d90cce0eb23fe9  model-00066-of-000096.safetensors\\n      ae2677403c72c3f652f3d19e14c11bb30bb746fbb41a366f60bceb609e73f25e  model-00067-of-000096.safetensors\\n      9ec02c5185a53562df29cf834664969e18f87dd7967b627f95b44580d3e489a1  model-00068-of-000096.safetensors\\n      7cdce5d9fc6dfd773eb1c29194a3c4c1948361a225a9c2f35f35d1bb9504ff8b  model-00069-of-000096.safetensors\\n      7dd0afce2993bdfaeebe951b416e2994e413da054e7706850a800eef3d61aedf  model-00070-of-000096.safetensors\\n      3a6f30324f53f3644233dd6a43f3e96b9facdab22c84af0a5ebf76c6a4e62adc  model-00071-of-000096.safetensors\\n      0289cad8c61fb91965a29292b1391de5c663a262e59a5716d1e207af57c26fe4  model-00072-of-000096.safetensors\\n      562795ffd08c35c9a7e1e1da1457b933f5e52a9934cc0238a3ce47a5df81a0a1  model-00073-of-000096.safetensors\\n      da51f95cad8edd2321b799ff4f0e888211ea86eb32b4c8ef12a8501af3223687  model-00074-of-000096.safetensors\\n      5cb481011c961484cdff4b0847ea4969ee6692f714d83c0ec8fb1e8eff64069b  model-00075-of-000096.safetensors\\n      5c3c1fa5945498c4e7a6c95ccc88a0e40286d020faae8d9dfe1f8aebf14bdcc7  model-00076-of-000096.safetensors\\n      31c1560d0dbd53f551e54895789bac84203990ce5d6e390385b85c63debd159a  model-00077-of-000096.safetensors\\n      30d527befe028d04c27c437818fb234977a9fac39475b710291bb0cb35e0fb58  model-00078-of-000096.safetensors\\n      7362738c78d986de925b876e4d3090168102a58c287e50f917e427609d9b910f  model-00079-of-000096.safetensors\\n      5e72acc23724a2d1a053cda24c20e31c583a5ae5ae895d5ff615097184abf417  model-00080-of-000096.safetensors\\n      7e6db01ab5c5df86d40ab57c5283d744b8223b1ba4d936d7743addd072cae23d  model-00081-of-000096.safetensors\\n      cd92e1e29b094b9e763813d7afc34bafe1246619098c23823b6dff448f239211  model-00082-of-000096.safetensors\\n      837cd4a41384987924a17b7afe3033cb38073f14ed9e22cc90d17e2be5950fb3  model-00083-of-000096.safetensors\\n      b023f4665c819bc1af02222a5fcd1a825d096e25c26d34f47a20a33e9299e205  model-00084-of-000096.safetensors\\n      1ddd479ac40f7e78a2c118d9c456c8e3f22e716f483b294ae45071f6a19f0a74  model-00085-of-000096.safetensors\\n      e39c007056d09ffbd7040df96981831254bac17f7120a7bb28ce1e5cb0350b7b  model-00086-of-000096.safetensors\\n      64b8ea577c64d7686f054b7286901df6874c5eb73d2157980c3f50b0408a86fc  model-00087-of-000096.safetensors\\n      c460a0083000f4239934d744a8c8cfb7ba77c2fc557fa73ae711ec72a0be7293  model-00088-of-000096.safetensors\\n      e8978e7faf4137773f58ccd25b4f8f8f72e316984f9a297bb34a25d6a413bd0b  model-00089-of-000096.safetensors\\n      cec0b73dcd7921ad1a1274757df6da0cca06f62307533ab1189992475925ca87  model-00090-of-000096.safetensors\\n      ac71f812fcf256077f457f12b1f92aabdc8dfd1e6be46fa42ffb6140d79cf019  model-00091-of-000096.safetensors\\n      c526679aff4000da35704ebdc5e5356e8035520bf0b4ef7a5f0b543aed9a2481  model-00092-of-000096.safetensors\\n      84e7d061fe22d29110c72d8f892681d4dbcc8a4fa4295844c98543f5707233a6  model-00093-of-000096.safetensors\\n      f60884ddcd7dc3d2c95640cf14626ae17702fa489d2612849433d7290c4358ff  model-00094-of-000096.safetensors\\n      db95f23534af1cb3b09d321d632b87f2103865fda2e96734c83379d80c114cfe  model-00095-of-000096.safetensors\\n      1912e9c59d01fe3962cab478be9c7546482b35ce2c19bea63dc990ee0fdcd4c2  model-00096-of-000096.safetensors\\n      6500b553254ae3955e19bbf93d8cf3eee17101df4430493b33ce44d8ea1e2925  model.safetensors.index.json\\n      4be333605990c53a816e586dee9d5dd545afb7a59947c17f8f7ef26b4782668e  preprocessor_config.json\\n      b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103  tiktoken.model\\n      204ee39fbf13a6d6608b0d3ca1b4b04a14ac5f0a062a7fdee02e61f5d936f9c6  tokenization_kimi.py\\n      9fc322181b8ec44236e148916aea4b6c2467b66ded7bfaff0efe623ad750b852  tokenizer_config.json\\n  weights-draft:\\n    content: |\\n      b59ceb231cbec61f287968de7ecdb8520c786f0a813088b7636753fd423e537a  config.json\\n      1e07d2352fc44ea3967862309abeaa670faa3cf386c37adc35b8c97396f27b3f  model.safetensors\\n  weights-unc:\\n    content: |\\n      fcfc7cdddfb568a0b137664bb0bc6a25a02fa61c1dcb373f40a1f32a09d8249e  SHA256SUMS\\n      49451fb10b8d23fd429afd6d34cdd18948bb7abf7bba24b0ea4eb44d60047ecf  adapter_config.json\\n      963fb48f9b8ac6cbef581963cef797c576812f23c20683c4b3958a4e6340f3bd  adapter_model.safetensors\\n  weights-check:\\n    content: |\\n      #!/bin/sh\\n      # check-weights.sh MANIFEST [SNAPSHOT [--structure-only]]\\n      # MANIFEST: lines of 64 lowercase hex, two spaces, and a relative path without whitespace or . or .. components.\\n      # With SNAPSHOT, a Hugging Face cache snapshot (<cache>/models--<owner>--<name>/snapshots/<revision>): it holds\\n      # exactly the paths MANIFEST lists, each a link to a regular file directly in that model's blobs/ directory, and\\n      # each file has its listed SHA-256. A serving snapshot's rendered path ends in the declared revision.\\n      # Its ref must contain those exact bytes. Prepare uses --structure-only for both existing and staged snapshots.\\n      # SNAPSHOT must be an absolute path with no link anywhere in it, and the model's blobs/ and refs/ must not be links:\\n      # the model directory the path names is the boundary every link must stay inside.\\n      set -eu\\n      manifest=$$1\\n      fail() { echo \\\"weights check: $$*\\\" >&2; exit 1; }\\n      [ -s \\\"$$manifest\\\" ] || fail \\\"empty manifest $$manifest\\\"\\n      awk 'NF != 2 || length($$1) != 64 || $$1 !~ /^[0-9a-f]+$$/ || length($$0) != 66 + length($$2) ||\\n           $$2 ~ /^\\\\// || $$2 ~ /(^|\\\\/)\\\\.\\\\.?(\\\\/|$$)/ { bad = 1 } END { exit bad }' \\\"$$manifest\\\" ||\\n        fail \\\"malformed line in $$manifest\\\"\\n      want=$$(awk '{ print $$2 }' \\\"$$manifest\\\" | LC_ALL=C sort)\\n      [ -z \\\"$$(printf '%s\\\\n' \\\"$$want\\\" | uniq -d)\\\" ] || fail \\\"duplicate path in $$manifest\\\"\\n      [ $$# -ge 2 ] || exit 0\\n      snapshot=$$2\\n      [ ! -L \\\"$$snapshot\\\" ] || fail \\\"$$snapshot must be a directory, not a link\\\"\\n      cd \\\"$$snapshot\\\" 2>/dev/null || fail \\\"no directory $$snapshot\\\"\\n      [ \\\"$$(pwd -P)\\\" = \\\"$$snapshot\\\" ] || fail \\\"$$snapshot must be an absolute path without links\\\"\\n      model=$$(dirname \\\"$$(dirname \\\"$$snapshot\\\")\\\")\\n      [ \\\"$$(basename \\\"$$(dirname \\\"$$snapshot\\\")\\\")\\\" = snapshots ] && case $$(basename \\\"$$model\\\") in models--*) true ;; *) false ;; esac ||\\n        fail \\\"$$snapshot is not in a model's snapshots/ directory\\\"\\n      blobs=$$model/blobs\\n      [ -d \\\"$$blobs\\\" ] && [ ! -L \\\"$$blobs\\\" ] || fail \\\"$$blobs must be a directory, not a link\\\"\\n      [ ! -L \\\"$$model/refs\\\" ] || fail \\\"$$model/refs must not be a link\\\"\\n      revision=$$(basename \\\"$$snapshot\\\")\\n      if [ \\\"$$#\\\" -gt 2 ]; then\\n        [ \\\"$$#\\\" -eq 3 ] && [ \\\"$$3\\\" = --structure-only ] || fail \\\"expected --structure-only\\\"\\n        # Prepare builds .new-<revision> beside the published snapshot. Both use the same ref.\\n        revision=$${revision#.new-}\\n      fi\\n      printf '%s' \\\"$$revision\\\" | grep -Eq '^[0-9a-f]{40}$$' || fail \\\"expected a revision in $$snapshot\\\"\\n      ref=$$model/refs/$$revision\\n      [ -f \\\"$$ref\\\" ] && [ ! -L \\\"$$ref\\\" ] || fail \\\"$$snapshot has no refs/$$revision\\\"\\n      printf '%s' \\\"$$revision\\\" | cmp -s - \\\"$$ref\\\" || fail \\\"refs/$$revision does not name $$revision\\\"\\n      entries=$$(find . ! -type d) || fail \\\"cannot list $$snapshot\\\"\\n      have=$$(printf '%s\\\\n' \\\"$$entries\\\" | sed 's|^\\\\./||' | LC_ALL=C sort)\\n      [ \\\"$$have\\\" = \\\"$$want\\\" ] || fail \\\"$$snapshot does not hold exactly the files in $$manifest\\\"\\n      set -f\\n      for entry in $$want; do\\n        [ -L \\\"$$entry\\\" ] || fail \\\"$$snapshot/$$entry is not a link into $$blobs\\\"\\n        target=$$(readlink -f \\\"$$entry\\\") || fail \\\"$$snapshot/$$entry is a broken link\\\"\\n        case \\\"$$target\\\" in\\n          \\\"$$blobs\\\"/*/*) fail \\\"$$snapshot/$$entry points below $$blobs\\\" ;;\\n          \\\"$$blobs\\\"/*) ;;\\n          *) fail \\\"$$snapshot/$$entry points outside $$blobs\\\" ;;\\n        esac\\n        [ -f \\\"$$target\\\" ] || fail \\\"$$snapshot/$$entry does not point to a regular file\\\"\\n      done\\n      [ \\\"$${3-}\\\" = --structure-only ] && exit 0\\n      # Pass each line literally as one argument, including any quotes or backslashes in the path.\\n      xargs -d '\\\\n' -n 1 -P 8 sh -c 'printf \\\"%s\\\\n\\\" \\\"$$1\\\" | sha256sum --strict --quiet --check -' sh <\\\"$$manifest\\\" ||\\n        fail \\\"a file in $$snapshot does not match $$manifest\\\"\\n  weights-prepare:\\n    content: |\\n      #!/bin/sh\\n      # prepare-weights.sh NAME REPOSITORY REVISION MANIFEST\\n      # Assemble the manifest's paths in the Hugging Face cache and bind its ref to REVISION.\\n      # Reuse existing blobs and verify each download before publishing it; missing blobs are downloaded up to\\n      # FETCHES at a time. The engine checks the contents of the entire snapshot on every start, including when prepare\\n      # found a complete cache.\\n      set -eu\\n      FETCHES=8\\n      if [ \\\"$${1-}\\\" = --fetch ]; then\\n        # One download, run by xargs below: REPOSITORY REVISION MODEL WORK MANIFEST \\\"SHA256 PATH\\\".\\n        repository=$$2 revision=$$3 model=$$4 work=$$5 manifest=$$6 sum=$${7%% *} file=$${7#* }\\n        tmp=$$(mktemp \\\"$$work/fetch.XXXXXXXX\\\")\\n        curl -fsS --retry 30 --retry-all-errors --retry-delay 5 --connect-timeout 30 \\\\\\n          --speed-limit 1048576 --speed-time 120 --proto =https --proto-redir =https -L -o \\\"$$tmp\\\" \\\\\\n          \\\"https://huggingface.co/$$repository/resolve/$$revision/$$file\\\" ||\\n          { echo \\\"weights prepare: downloading $$file from $$repository@$$revision failed\\\" >&2; exit 1; }\\n        printf '%s  %s\\\\n' \\\"$$sum\\\" \\\"$$tmp\\\" | sha256sum --status --check - ||\\n          { echo \\\"weights prepare: $$file from $$repository@$$revision does not have the SHA-256 in $$manifest\\\" >&2; exit 1; }\\n        mv -Tf \\\"$$tmp\\\" \\\"$$model/blobs/$$sum\\\"\\n        exit 0\\n      fi\\n      name=$$1\\n      repository=$$2\\n      revision=$$3\\n      manifest=$$4\\n      hub=/hub\\n      check=/etc/weights/check.sh\\n      fail() { echo \\\"weights prepare: $$*\\\" >&2; exit 1; }\\n      printf '%s' \\\"$$revision\\\" | grep -Eq '^[0-9a-f]{40}$$' || fail \\\"revision $$revision is not a 40-hex commit\\\"\\n      # Refuse a malformed manifest before writing anything.\\n      sh \\\"$$check\\\" \\\"$$manifest\\\"\\n      model=$$hub/models--$$(printf '%s' \\\"$$repository\\\" | sed 's|/|--|g')\\n      snapshot=$$model/snapshots/$$revision\\n      digest=$$(sha256sum \\\"$$manifest\\\" | cut -d' ' -f1)\\n      # Write only inside this model's own directory: refuse a link on the way to it or in it before writing anything.\\n      [ \\\"$$(cd \\\"$$hub\\\" 2>/dev/null && pwd -P)\\\" = \\\"$$hub\\\" ] || fail \\\"$$hub must be a directory reached without links\\\"\\n      for directory in \\\"$$model\\\" \\\"$$model/blobs\\\" \\\"$$model/snapshots\\\" \\\"$$model/refs\\\"; do\\n        [ ! -L \\\"$$directory\\\" ] || fail \\\"$$directory must not be a link\\\"\\n        [ -d \\\"$$directory\\\" ] || mkdir -p \\\"$$directory\\\"\\n      done\\n      # A repo's revisions share blobs. Serialize its writers, including retries after a CVM restart.\\n      exec 9<\\\"$$model\\\"\\n      flock -x 9\\n      work=$$model/.prepare-$$revision\\n      new=$$model/snapshots/.new-$$revision\\n      old=$$model/snapshots/.old-$$revision\\n      rm -rf \\\"$$work\\\" \\\"$$new\\\"\\n      if [ -e \\\"$$old\\\" ] || [ -L \\\"$$old\\\" ]; then\\n        if [ -e \\\"$$snapshot\\\" ] || [ -L \\\"$$snapshot\\\" ]; then\\n          rm -rf \\\"$$old\\\"\\n        else\\n          mv -T \\\"$$old\\\" \\\"$$snapshot\\\"\\n        fi\\n      fi\\n      mkdir \\\"$$work\\\"\\n      trap 'rm -rf \\\"$$work\\\" \\\"$$new\\\"' EXIT\\n      printf '%s' \\\"$$revision\\\" > \\\"$$work/ref\\\"\\n      mv -Tf \\\"$$work/ref\\\" \\\"$$model/refs/$$revision\\\"\\n      if [ -d \\\"$$snapshot\\\" ] && sh \\\"$$check\\\" \\\"$$manifest\\\" \\\"$$snapshot\\\" --structure-only; then\\n        echo \\\"weights ready group=$$name manifest=$$digest\\\"\\n        exit 0\\n      fi\\n      mkdir \\\"$$new\\\"\\n      set -f\\n      : > \\\"$$work/fetch\\\"\\n      while read -r sum file; do\\n        blob=$$model/blobs/$$sum\\n        if [ ! -f \\\"$$blob\\\" ] || [ -L \\\"$$blob\\\" ]; then\\n          printf '%s %s\\\\n' \\\"$$sum\\\" \\\"$$file\\\" >> \\\"$$work/fetch\\\"\\n        fi\\n      done < \\\"$$manifest\\\"\\n      # A blob shared by two paths is fetched once.\\n      LC_ALL=C sort -u -k1,1 \\\"$$work/fetch\\\" | xargs -r -d '\\\\n' -n 1 -P \\\"$$FETCHES\\\" sh \\\"$$0\\\" --fetch \\\"$$repository\\\" \\\"$$revision\\\" \\\\\\n        \\\"$$model\\\" \\\"$$work\\\" \\\"$$manifest\\\" || fail \\\"a download failed; the snapshot is unchanged\\\"\\n      while read -r sum file; do\\n        mkdir -p \\\"$$new/$$(dirname \\\"$$file\\\")\\\"\\n        up=$$(printf '%s' \\\"$$file\\\" | awk -F/ '{ for (i = 1; i < NF + 2; i++) printf \\\"../\\\" }')\\n        ln -s \\\"$${up}blobs/$$sum\\\" \\\"$$new/$$file\\\"\\n      done < \\\"$$manifest\\\"\\n      # The links resolve the same here as at the final name: check the new snapshot before it replaces anything.\\n      sh \\\"$$check\\\" \\\"$$manifest\\\" \\\"$$new\\\" --structure-only || fail \\\"invalid replacement snapshot for $$repository@$$revision\\\"\\n      if [ -e \\\"$$snapshot\\\" ] || [ -L \\\"$$snapshot\\\" ]; then\\n        mv \\\"$$snapshot\\\" \\\"$$old\\\"\\n        mv \\\"$$new\\\" \\\"$$snapshot\\\"\\n        rm -rf \\\"$$old\\\"\\n      else\\n        mv \\\"$$new\\\" \\\"$$snapshot\\\"\\n      fi\\n      echo \\\"weights published group=$$name manifest=$$digest\\\"\\n  haproxy-config:\\n    content: |\\n      global\\n          log stdout local0\\n          maxconn 4096\\n          set-var-fmt proc.node_bearer \\\"Bearer %[env(TOKEN)]\\\"\\n\\n      defaults\\n          log global\\n          mode http\\n          option dontlognull\\n          option http-keep-alive\\n          option http-no-delay\\n          timeout queue 600s\\n          timeout connect 60s\\n          timeout client 1800s\\n          timeout server 1800s\\n          timeout http-request 600s\\n          timeout http-keep-alive 60s\\n\\n      resolvers docker\\n          nameserver dns 127.0.0.11:53\\n          resolve_retries 3\\n          timeout resolve 1s\\n          timeout retry 1s\\n          hold valid 10s\\n\\n      frontend http_frontend\\n          bind *:80\\n          acl is_health path /health\\n          acl is_get method GET\\n          acl is_authorized req.hdr(Authorization),secure_memcmp(proc.node_bearer) -m bool\\n          http-request deny deny_status 401 unless { req.hdr_cnt(Authorization) eq 1 } is_authorized || is_health is_get\\n          http-request set-header X-User-Tier priority if { req.hdr(X-User-Tier) -m str -i premium }\\n          http-request set-header X-User-Tier default if { req.hdr(X-User-Tier) -m str -i basic }\\n          http-request set-path /v1/metrics if { path /metrics }\\n          use_backend sglang_management if { path /server_info /v1/loads }\\n          default_backend pig\\n\\n      backend pig\\n          option httpchk GET /healthz\\n          http-reuse safe\\n          http-response set-header X-Accel-Buffering no\\n          server pig phala-inference-guard:8000 check maxconn 512 resolvers docker resolve-prefer ipv4 init-addr libc,none\\n\\n      backend sglang_management\\n          option httpchk GET /health\\n          http-reuse safe\\n          server sglang sglang:30000 check maxconn 32 resolvers docker resolve-prefer ipv4 init-addr libc,none\\n  alloy-config:\\n    content: |\\n      logging {\\n        level = \\\"info\\\"\\n        format = \\\"logfmt\\\"\\n      }\\n      loki.source.api \\\"complete_cvm\\\" {\\n        http {\\n          listen_address = \\\"127.0.0.1\\\"\\n          listen_port = 15140\\n        }\\n        grpc {\\n          listen_address = \\\"127.0.0.1\\\"\\n          listen_port = 15141\\n        }\\n        use_incoming_timestamp = true\\n        max_send_message_size = \\\"1MiB\\\"\\n        forward_to = [loki.relabel.component.receiver]\\n      }\\n      loki.relabel \\\"component\\\" {\\n        forward_to = [loki.write.cpu04.receiver]\\n        rule {\\n          source_labels = [\\\"service\\\"]\\n          target_label = \\\"component\\\"\\n        }\\n      }\\n      loki.write \\\"cpu04\\\" {\\n        external_labels = {cvm_name = \\\"kimi-k3-1-pro-usw27-fast\\\", timezone = \\\"UTC\\\"}\\n        endpoint {\\n          url = \\\"https://grafana.phala.network/loki-onboard/push/fa57183c995ae4389c2f559298aabfc9/loki/api/v1/push\\\"\\n          basic_auth {\\n            username = \\\"fa57183c995ae4389c2f559298aabfc9\\\"\\n            password = sys.env(\\\"LOKI_WRITE_PASSWORD\\\")\\n          }\\n          follow_redirects = false\\n          remote_timeout = \\\"10s\\\"\\n          batch_size = \\\"256KiB\\\"\\n          batch_wait = \\\"200ms\\\"\\n          min_backoff_period = \\\"1s\\\"\\n          max_backoff_period = \\\"30s\\\"\\n          max_backoff_retries = 0\\n          retry_on_http_429 = true\\n        }\\n      }\\n\",\"features\":[\"kms\",\"tproxy-net\"],\"gateway_enabled\":true,\"init_script\":[],\"key_provider\":\"kms\",\"key_provider_id\":\"3059301306072a8648ce3d020106082a8648ce3d03010703420004ea1c6e8bc884ba04d64ca8ffe6ceb7d9e23d8e85fb261f31e31dd60bde7a28181ce327c6989d3263a2ca9abbe81dfa218dd7027df22eab479176396b0f4c637e\",\"kms_enabled\":true,\"local_key_provider_enabled\":false,\"manifest_version\":\"3\",\"name\":\"\",\"no_instance_id\":false,\"port_policy\":{\"ports\":[{\"port\":443,\"pp\":false},{\"port\":8090,\"pp\":false}],\"restrict_mode\":true},\"public_logs\":false,\"public_sysinfo\":true,\"public_tcbinfo\":true,\"runner\":\"docker-compose\",\"secure_time\":true,\"storage_fs\":\"ext4\",\"tproxy_enabled\":true}",
+    "compose_hash": "28fcd1caf2c3288c055dcf495122e65b0250f133d694b71d86bbf258c62bedd3",
+    "device_id": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "event_log": [
+     {
+      "digest": "7c2fa5a5c6537afaddb7ff268b37ecf2cc6da5735d789051f0d9e53e98c1e19ffeee0c86159f65b1a1ec7b4fb05ba53c",
+      "event": "",
+      "event_payload": "095464785461626c65000100000000000000af96bb93f2b9b84e9462e0ba745642360090800000000000",
+      "event_type": 2147483659,
+      "imr": 0
+     },
+     {
+      "digest": "344bc51c980ba621aaa00da3ed7436f7d6e549197dfe699515dfa2c6583d95e6412af21c097d473155875ffd561d6790",
+      "event": "",
+      "event_payload": "2946762858585858585858582d585858582d585858582d585858582d58585858585858585858585829000000c0ff000000000040080000000000",
+      "event_type": 2147483658,
+      "imr": 0
+     },
+     {
+      "digest": "9dc3a1f80bcec915391dcda5ffbb15e7419f77eab462bbf72b42166fb70d50325e37b36f93537a863769bcf9bedae6fb",
+      "event": "",
+      "event_payload": "61dfe48bca93d211aa0d00e098032b8c0a00000000000000000000000000000053006500630075007200650042006f006f007400",
+      "event_type": 2147483649,
+      "imr": 0
+     },
+     {
+      "digest": "6f2e3cbc14f9def86980f5f66fd85e99d63e69a73014ed8a5633ce56eca5b64b692108c56110e22acadcef58c3250f1b",
+      "event": "",
+      "event_payload": "61dfe48bca93d211aa0d00e098032b8c0200000000000000000000000000000050004b00",
+      "event_type": 2147483649,
+      "imr": 0
+     },
+     {
+      "digest": "d607c0efb41c0d757d69bca0615c3a9ac0b1db06c557d992e906c6b7dee40e0e031640c7bfd7bcd35844ef9edeadc6f9",
+      "event": "",
+      "event_payload": "61dfe48bca93d211aa0d00e098032b8c030000000000000000000000000000004b0045004b00",
+      "event_type": 2147483649,
+      "imr": 0
+     },
+     {
+      "digest": "08a74f8963b337acb6c93682f934496373679dd26af1089cb4eaf0c30cf260a12e814856385ab8843e56a9acea19e127",
+      "event": "",
+      "event_payload": "cbb219d73a3d9645a3bcdad00e67656f0200000000000000000000000000000064006200",
+      "event_type": 2147483649,
+      "imr": 0
+     },
+     {
+      "digest": "18cc6e01f0c6ea99aa23f8a280423e94ad81d96d0aeb5180504fc0f7a40cb3619dd39bd6a95ec1680a86ed6ab0f9828d",
+      "event": "",
+      "event_payload": "cbb219d73a3d9645a3bcdad00e67656f03000000000000000000000000000000640062007800",
+      "event_type": 2147483649,
+      "imr": 0
+     },
+     {
+      "digest": "394341b7182cd227c5c6b07ef8000cdfd86136c4292b8e576573ad7ed9ae41019f5818b4b971c9effc60e1ad9f1289f0",
+      "event": "",
+      "event_payload": "00000000",
+      "event_type": 4,
+      "imr": 0
+     },
+     {
+      "digest": "03901563cf7b47708e518f67b42b8ed47bb387551926a5a1300f0c2f00e968ac5b963f6386636c272afcce6ab718ae5a",
+      "event": "acpi-loader",
+      "event_payload": "414350492044415441",
+      "event_type": 10,
+      "imr": 0
+     },
+     {
+      "digest": "cfdf2a55b53fe2ec70d3cf4c7cf002b11a2fe02e84929108809ea0c3b62a57c474b22befe7b661d50663d58683d42167",
+      "event": "acpi-rsdp",
+      "event_payload": "414350492044415441",
+      "event_type": 10,
+      "imr": 0
+     },
+     {
+      "digest": "c481316aa84e2ad74ba9273b75c6fb3bdd9077bf4c3f0192a410f8bd08bd53ac78c8c8dd3197deae2273dbd0afec44cf",
+      "event": "acpi-tables",
+      "event_payload": "414350492044415441",
+      "event_type": 10,
+      "imr": 0
+     },
+     {
+      "digest": "370e3aa11bbf9c949b8c63a35883d680c6525f0c5a97cfad38453d2cfae3e2001b587519cd505d3428c14db8711d0584",
+      "event": "",
+      "event_payload": "18d07c7a000000000042d0000000000000000000000000002a000000000000000403140072f728144ab61e44b8c39ebdd7f893c7040412006b00650072006e0065006c0000007fff0400",
+      "event_type": 2147483651,
+      "imr": 1
+     },
+     {
+      "digest": "1dd6f7b457ad880d840d41c961283bab688e94e4b59359ea45686581e90feccea3c624b1226113f824f315eb60ae0a7c",
+      "event": "",
+      "event_payload": "61dfe48bca93d211aa0d00e098032b8c0900000000000000020000000000000042006f006f0074004f0072006400650072000000",
+      "event_type": 2147483650,
+      "imr": 0
+     },
+     {
+      "digest": "23ada07f5261f12f34a0bd8e46760962d6b4d576a416f1fea1c64bc656b1d28eacf7047ae6e967c58fd2a98bfa74c298",
+      "event": "",
+      "event_payload": "61dfe48bca93d211aa0d00e098032b8c08000000000000003e0000000000000042006f006f0074003000300030003000090100002c0055006900410070007000000004071400c9bdb87cebf8344faaea3ee4af6516a10406140021aa2c4614760345836e8ab6f46623317fff0400",
+      "event_type": 2147483650,
+      "imr": 0
+     },
+     {
+      "digest": "77a0dab2312b4e1e57a84d865a21e5b2ee8d677a21012ada819d0a98988078d3d740f6346bfe0abaa938ca20439a8d71",
+      "event": "",
+      "event_payload": "43616c6c696e6720454649204170706c69636174696f6e2066726f6d20426f6f74204f7074696f6e",
+      "event_type": 2147483655,
+      "imr": 1
+     },
+     {
+      "digest": "394341b7182cd227c5c6b07ef8000cdfd86136c4292b8e576573ad7ed9ae41019f5818b4b971c9effc60e1ad9f1289f0",
+      "event": "",
+      "event_payload": "00000000",
+      "event_type": 4,
+      "imr": 1
+     },
+     {
+      "digest": "564a45a3ce711a0f8011d0ec9faf1cbd780bd1e9e3a87029070a9b2ea96f4a199e2c60b7fde583e91469347b828a72c8",
+      "event": "",
+      "event_payload": "ed223b8f1a0000004c4f414445445f494d4147453a3a4c6f61644f7074696f6e7300",
+      "event_type": 6,
+      "imr": 2
+     },
+     {
+      "digest": "04c790c34163f3501ebdeef556ba42cf1ce81b23db74603828a841b2251518f9316aa2deb018de627c85492064c46787",
+      "event": "",
+      "event_payload": "ec223b8f0d0000004c696e757820696e6974726400",
+      "event_type": 6,
+      "imr": 2
+     },
+     {
+      "digest": "214b0bef1379756011344877743fdc2a5382bac6e70362d624ccf3f654407c1b4badf7d8f9295dd3dabdef65b27677e0",
+      "event": "",
+      "event_payload": "4578697420426f6f7420536572766963657320496e766f636174696f6e",
+      "event_type": 2147483655,
+      "imr": 1
+     },
+     {
+      "digest": "0a2e01c85deae718a530ad8c6d20a84009babe6c8989269e950d8cf440c6e997695e64d455c4174a652cd080f6230b74",
+      "event": "",
+      "event_payload": "4578697420426f6f742053657276696365732052657475726e656420776974682053756363657373",
+      "event_type": 2147483655,
+      "imr": 1
+     },
+     {
+      "digest": "f9974020ef507068183313d0ca808e0d1ca9b2d1ad0c61f5784e7157c362c06536f5ddacdad4451693f48fcc72fff624",
+      "event": "system-preparing",
+      "event_payload": "",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "e55c69fc4368915cbe2284441ffd79f85a3fd6d5fa38a7c4aa7660a8a9e98428cbba2e4441242ac8ef07875c7cc2ab96",
+      "event": "app-id",
+      "event_payload": "66234c2bf04d72f4ad1213436db3753822e7e662",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "515c369c369256994856059960e8cbb5b107ff68d88e7a24064ddcea13a3dcdb0ea4495aed2261b6bd9a5c72d4da5b82",
+      "event": "compose-hash",
+      "event_payload": "28fcd1caf2c3288c055dcf495122e65b0250f133d694b71d86bbf258c62bedd3",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "aa25b837d81098d56e726cdfd4664eae9a1269362479753d04bdfd239a45388a056f245841910931ea09ff8278b9d482",
+      "event": "gpu-policy-hash",
+      "event_payload": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "6871632c781396b13516acd5a8cd895594b00ed03c4fe7fe7494b1375d3130798a7ef18acc45ce5c86fd7c37606d7052",
+      "event": "instance-id",
+      "event_payload": "d5bdeee179a9fd416be1cd22658839fbf3f9fb65",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "98bd7e6bd3952720b65027fd494834045d06b4a714bf737a06b874638b3ea00ff402f7f583e3e3b05e921c8570433ac6",
+      "event": "boot-mr-done",
+      "event_payload": "",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "48a59e8f14f14fd48863d0225805bbf7956f078c7ebab069aa35bca620080aa67445f93a6bd635933e470e13507f65e1",
+      "event": "os-image-hash",
+      "event_payload": "e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "1d3b7d31cf1006533bd0d985b54b679a27d863b52010f60911789c75cecce006b67e2cf33a4d6a6afe879ed8ae0533dc",
+      "event": "gpu-attestation",
+      "event_payload": "7b2276657273696f6e223a332c2270726f7669646572223a226e7669646961222c2264657669636573223a382c2263635f6d6f6465223a226f6e222c22646576746f6f6c73223a66616c73652c2264626773746174223a2264697361626c6564222c22736563626f6f74223a747275652c2265766964656e63655f736861323536223a2263333838393430373261363133393436666333613639356161373739393565613761666266386463383539386330666634306238363266386533653237376465227d",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "2401fd50f5201213d6c78cdddad270ebbd3131891b624da2a31a34b27f4a0f88f6c511aea5778aaffc1b32e5c26cc478",
+      "event": "key-provider",
+      "event_payload": "7b226e616d65223a226b6d73222c226964223a223330353933303133303630373261383634386365336430323031303630383261383634386365336430333031303730333432303030346561316336653862633838346261303464363463613866666536636562376439653233643865383566623236316633316533316464363062646537613238313831636533323763363938396433323633613263613961626265383164666132313864643730323764663232656162343739313736333936623066346336333765227d",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "5034da6a8893b1d1ffb1ef187c44ade3a278f676e8dd7d07dcd459de9b603e1edeb0a862eeeb71f6fb997dbe01025a4a",
+      "event": "app-epoch",
+      "event_payload": "00000000",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "94eb1c817c35f570ca895b48b46e656e696d1a126581e70022f6f93a8c64d026ece224c6bffbe3bfdfe00bb3447adcd0",
+      "event": "storage-fs",
+      "event_payload": "65787434",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "3b1e7da22d75034156e6e6b01e33651b3cbd38ed875ab01da05f033e0b4b043004c0b6692abbef7e2dc366fffb0e5e5e",
+      "event": "storage-encrypted",
+      "event_payload": "31",
+      "event_type": 134217729,
+      "imr": 3
+     },
+     {
+      "digest": "1a76b2a80a0be71eae59f80945d876351a7a3fb8e9fd1ff1cede5734aa84ea11fd72b4edfbb6f04e5a85edd114c751bd",
+      "event": "system-ready",
+      "event_payload": "",
+      "event_type": 134217729,
+      "imr": 3
+     }
+    ],
+    "mr_aggregated": "e4d4ae00bf2788e709edb4d7fe22dba5077723a73b5d528aafd86f36b90ac9bd",
+    "mrtd": "83baf004a06c83f6371d4d9e19c8bb1ead734ba7696e56d6b52271011394a6f24efecc27af3b5c1da41594dbfa706e97",
+    "os_image_hash": "e6cd2f2dad00b90830f6e4b647d98056e580590adbf70b3449830c6e69de7ca5",
+    "rtmr0": "ef283f84da4b4cc85e9a87a028acbb28a61d3fb36d226aac560771dc6f6c5b822fd620776e40863fc6250fcdd6bf9a9c",
+    "rtmr1": "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+    "rtmr2": "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+    "rtmr3": "3f90fd5e619e2e641b22f27d357692b3306d8c6675bb1de9e061947c09243bb8d37a674f331712bfa1e7c8cc8ba4de08"
+   }
+  }
+ },
+ "expires_at": 1798740079,
+ "identity": {
+  "signing_address": "0xfd0b369f62a9882b4139739127fa3d4c7ba63217"
+ },
+ "upstream_name": "phala-450",
+ "verifier_id": "private-ai-verifier/phala-direct/v1"
+}

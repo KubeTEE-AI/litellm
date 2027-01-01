@@ -32,7 +32,8 @@ pytestmark = pytest.mark.kubetee_isolated_protocol_fixture
 
 def load():
     for name in ("kubetee_backend_mrconfigid", "kubetee_binding", "kubetee_ea", "kubetee_ear", "kubetee_proof", "kubetee_ephemeral",
-                 "kubetee_provider_evidence", "kubetee_stream_evidence", "kubetee_redpill_receipts", "kubetee_aci_evidence",
+                 "kubetee_provider_evidence", "kubetee_stream_evidence", "kubetee_redpill_receipts",
+                 "kubetee_redpill_evidence", "kubetee_model_files", "kubetee_aci_evidence",
                  "kubetee_served"):
         spec = importlib.util.spec_from_file_location(name, OVERLAY / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
@@ -150,6 +151,33 @@ def test_stock_coco_json_and_gm_miner_binding_are_preserved(gateway, evidence):
     assert response["key_possession"]["input"] == "quote_report_data"
     assert "tls_possession" not in response  # legacy serving-key proof is retired
     assert response["keyset"]["tls_public_keys"]
+
+
+@pytest.mark.parametrize("name", [None, "kata-qemu-snp-runtime-rs", "kata-qemu-snp-runtime-rs-guest-pull"])
+def test_both_snp_runtime_classes_start_and_report_one_name(monkeypatch, name):
+    monkeypatch.setenv("KUBETEE_TEE", "snp")
+    if name is None:
+        monkeypatch.delenv("KUBETEE_RUNTIME_CLASS", raising=False)
+    else:
+        monkeypatch.setenv("KUBETEE_RUNTIME_CLASS", name)
+    assert load().RUNTIME_CLASS == "kata-qemu-snp-runtime-rs"
+
+
+@pytest.mark.parametrize(
+    ("tee", "name"),
+    [
+        ("snp", "kata-qemu-tdx-runtime-rs"),
+        ("snp", "kata-qemu-snp"),
+        ("snp", "kata-qemu-snp-runtime-rs-guest-pull-2"),
+        ("snp", ""),
+        ("tdx", "kata-qemu-snp-runtime-rs-guest-pull"),
+    ],
+)
+def test_any_other_runtime_class_stops_the_start(monkeypatch, tee, name):
+    monkeypatch.setenv("KUBETEE_TEE", tee)
+    monkeypatch.setenv("KUBETEE_RUNTIME_CLASS", name)
+    with pytest.raises(Exception, match="conflicts with selected"):
+        load()
 
 
 @pytest.mark.parametrize("legacy", ["sev", "sev-es"])

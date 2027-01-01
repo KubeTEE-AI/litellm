@@ -369,7 +369,7 @@ jobs:
       - name: Verify overlay modules are present and non-trivial
         run: |
           cd tools/kubetee-litellm-overlay
-          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_mcp_started_calls.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_chutes_image.py kubetee_client_e2ee.py kubetee_aci_evidence.py kubetee_provider_evidence.py kubetee_stream_evidence.py kubetee_served.py kubetee_request_size.py kubetee_request_entries.py kubetee_redaction.py Dockerfile; do
+          for f in kubetee_skill_download_gate.py kubetee_skill_scanner_trust.py kubetee_route_guard.py kubetee_acme.py kubetee_attestation.py kubetee_backend_mrconfigid.py kubetee_backend_pin.py kubetee_tdx_quote.py kubetee_binding.py kubetee_ear.py kubetee_eastwest.py kubetee_bootstrap.py kubetee_ephemeral.py kubetee_firecrawl_self_hosted.py kubetee_ea.py kubetee_gamma_account_key.py kubetee_gamma_gateway.py kubetee_gamma_hotkey_auth.py kubetee_gamma_hotkey_bindings.py kubetee-entrypoint.sh sitecustomize.py kubetee_mcp_trust.py kubetee_mcp_provider_costs.py kubetee_health_latest.py kubetee_proof.py redpill_tee.py kubetee_redpill_receipts.py kubetee_redpill_evidence.py kubetee_redpill_release.py kubetee_sigstore_trusted_root.json kubetee_code_guard.py kubetee_metrics_auth.py kubetee_mcp_decision_guard.py kubetee_mcp_started_calls.py kubetee_mcp_caller_key.py kubetee_import_hooks.py kubetee_videos.py kubetee_privacy.py kubetee_error_text.py kubetee_client_tls.py kubetee_checks_ahead.py kubetee_chutes_e2ee.py kubetee_chutes_evidence.py kubetee_chutes_image.py kubetee_client_e2ee.py kubetee_aci_evidence.py kubetee_model_files.py kubetee_provider_evidence.py kubetee_stream_evidence.py kubetee_near_evidence.py kubetee_served.py kubetee_request_size.py kubetee_request_entries.py kubetee_redaction.py Dockerfile; do
             test -s "$f" || { echo "MISSING $f"; exit 1; }
           done
           test ! -e kubetee_pricing.py
@@ -385,6 +385,7 @@ jobs:
           kubetee_backend_pin.py
           kubetee_binding.py
           kubetee_bootstrap.py
+          kubetee_checks_ahead.py
           kubetee_chutes_e2ee.py
           kubetee_chutes_evidence.py
           kubetee_chutes_image.py
@@ -398,16 +399,20 @@ jobs:
           kubetee_error_text.py
           kubetee_evidence_format.py
           kubetee_firecrawl_self_hosted.py
+          kubetee_gamma_account_key.py
           kubetee_gamma_gateway.py
           kubetee_gamma_hotkey_auth.py
           kubetee_gamma_hotkey_bindings.py
           kubetee_health_latest.py
           kubetee_import_hooks.py
+          kubetee_mcp_caller_key.py
           kubetee_mcp_decision_guard.py
           kubetee_mcp_provider_costs.py
           kubetee_mcp_started_calls.py
           kubetee_mcp_trust.py
           kubetee_metrics_auth.py
+          kubetee_model_files.py
+          kubetee_near_evidence.py
           kubetee_privacy.py
           kubetee_proof.py
           kubetee_provider_evidence.py
@@ -459,6 +464,11 @@ jobs:
           grep -q 'COPY.*kubetee_mcp_started_calls' Dockerfile
           grep -q '^kubetee_mcp_started_calls.install_on_import()$' sitecustomize.py
           grep -qF 'kubetee_mcp_started_calls.assert_installed()' kubetee-entrypoint.sh
+          # No tool call leaves with the key its caller authenticated with: copied, installed and asserted.
+          grep -q 'COPY.*kubetee_mcp_caller_key' Dockerfile
+          grep -q '^kubetee_mcp_caller_key.install_on_import()$' sitecustomize.py
+          grep -qF 'kubetee_mcp_caller_key.assert_installed()' kubetee-entrypoint.sh
+          grep -q 'COPY.*kubetee_gamma_account_key' Dockerfile
           # Token counts are computed on the gateway: copied, installed and asserted.
           grep -q 'COPY.*kubetee_token_count' Dockerfile
           grep -q '^kubetee_token_count.install_on_import()$' sitecustomize.py
@@ -580,6 +590,7 @@ jobs:
           # entrypoint checks the setting. The client's check script stays out of the image.
           grep -q 'COPY.*kubetee_provider_evidence.py' Dockerfile
           grep -q 'COPY.*kubetee_aci_evidence.py' Dockerfile
+          grep -q 'COPY.*kubetee_model_files.py' Dockerfile
           grep -qF 'kubetee_aci_evidence.assert_installed(build_public_upstream_client)' redpill_tee.py
           grep -q 'COPY.*kubetee_served.py' Dockerfile
           # The evidence chunk of a stream (same setting): registered after client encryption, asserted innermost.
@@ -587,7 +598,19 @@ jobs:
           grep -q '^    from kubetee_stream_evidence import install_on_import' sitecustomize.py
           grep -qF 'kubetee_stream_evidence.assert_installed(_app)' kubetee-entrypoint.sh
           grep -qF 'kubetee_provider_evidence.assert_from_env()' kubetee-entrypoint.sh
+          # NEAR AI's machines (KUBETEE_NEAR_EVIDENCE, off by default): copied, the entrypoint checks the setting,
+          # and redpill_tee asserts that the clients of its rows match it.
+          grep -q 'COPY.*kubetee_near_evidence.py' Dockerfile
+          grep -qF 'kubetee_near_evidence.assert_from_env()' kubetee-entrypoint.sh
+          grep -qF 'kubetee_near_evidence.assert_installed(' redpill_tee.py
+          # The checks beside the requests of both providers: copied, started with the proxy app, asserted there.
+          grep -q 'COPY.*kubetee_checks_ahead.py' Dockerfile
+          grep -q '^if os.environ.get("KUBETEE_CHUTES_E2EE") is not None:$' sitecustomize.py
+          grep -q '^if os.environ.get("KUBETEE_NEAR_EVIDENCE") is not None:$' sitecustomize.py
+          grep -qF 'kubetee_chutes_e2ee.assert_checks_ahead(_app)' kubetee-entrypoint.sh
+          grep -qF 'kubetee_near_evidence.assert_checks_ahead(_app)' kubetee-entrypoint.sh
           test -s client_checks/check_provider_evidence.py
+          test -s client_checks/check_model_files.py
           ! grep -q '^COPY.*client_checks' Dockerfile
           # Client-to-gateway encryption (KUBETEE_CLIENT_E2EE, off by default): the module is copied,
           # registered only when the setting is present, and the entrypoint makes the pod key before the
@@ -721,6 +744,9 @@ jobs:
           # sitecustomize (imported above) lets a tool call that was sent outlive its caller.
           import kubetee_mcp_started_calls
           kubetee_mcp_started_calls.assert_installed()
+          # sitecustomize (imported above) keeps the caller's key out of the headers of a tool call.
+          import kubetee_mcp_caller_key
+          kubetee_mcp_caller_key.assert_installed()
           # sitecustomize (imported above) computes token counts on the gateway.
           import kubetee_token_count
           kubetee_token_count.assert_installed()
@@ -989,7 +1015,7 @@ jobs:
           # Modules land in the venv site-packages the proxy runs with.
           docker run --rm --entrypoint /app/.venv/bin/python \
             ${REGISTRY}/${IMAGE_NAME}:${TAG} \
-            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_backend_pin, kubetee_tdx_quote, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_mcp_started_calls, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_redpill_evidence, kubetee_redpill_release, kubetee_videos, kubetee_privacy, kubetee_error_text, kubetee_client_tls, kubetee_client_e2ee, kubetee_aci_evidence, kubetee_provider_evidence, kubetee_stream_evidence, kubetee_served, kubetee_request_size, kubetee_request_entries, kubetee_redaction; assert kubetee_provider_evidence.MODE == 'off'; print('verify: import OK')"
+            -c "import kubetee_skill_download_gate, kubetee_skill_scanner_trust, kubetee_route_guard, kubetee_attestation, kubetee_backend_mrconfigid, kubetee_backend_pin, kubetee_tdx_quote, kubetee_binding, kubetee_ear, kubetee_eastwest, kubetee_bootstrap, kubetee_ephemeral, kubetee_acme, kubetee_firecrawl_self_hosted, sitecustomize, kubetee_mcp_trust, kubetee_mcp_provider_costs, kubetee_mcp_started_calls, kubetee_mcp_caller_key, kubetee_health_latest, kubetee_proof, redpill_tee, kubetee_redpill_receipts, kubetee_redpill_evidence, kubetee_redpill_release, kubetee_videos, kubetee_privacy, kubetee_error_text, kubetee_client_tls, kubetee_client_e2ee, kubetee_aci_evidence, kubetee_model_files, kubetee_provider_evidence, kubetee_stream_evidence, kubetee_checks_ahead, kubetee_chutes_e2ee, kubetee_chutes_evidence, kubetee_near_evidence, kubetee_served, kubetee_request_size, kubetee_request_entries, kubetee_redaction; assert kubetee_provider_evidence.MODE == 'off' and kubetee_near_evidence.MODE == 'off'; print('verify: import OK')"
           # The SDK .pth is global at interpreter startup and must follow base
           # site-packages. Adapter import remains packaging proof, not factory wiring.
           docker run --rm --entrypoint /app/.venv/bin/python \
@@ -1118,7 +1144,7 @@ jobs:
             -c "
           from pathlib import Path
           p = Path('/app/.venv/lib/python3.13/site-packages')
-          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_mcp_started_calls.py', 'kubetee_proof.py', 'kubetee_redpill_receipts.py', 'kubetee_redpill_evidence.py', 'kubetee_redpill_release.py', 'kubetee_sigstore_trusted_root.json', 'kubetee_videos.py', 'kubetee_privacy.py', 'kubetee_error_text.py', 'kubetee_client_tls.py', 'kubetee_client_e2ee.py', 'kubetee_aci_evidence.py', 'kubetee_provider_evidence.py', 'kubetee_stream_evidence.py', 'kubetee_served.py', 'kubetee_request_size.py', 'kubetee_request_entries.py', 'kubetee_redaction.py'):
+          for m in ('kubetee_skill_download_gate.py', 'kubetee_skill_scanner_trust.py', 'kubetee_route_guard.py', 'kubetee_attestation.py', 'kubetee_binding.py', 'kubetee_ear.py', 'kubetee_eastwest.py', 'kubetee_bootstrap.py', 'kubetee_ephemeral.py', 'kubetee_acme.py', 'kubetee_firecrawl_self_hosted.py', 'kubetee_gamma_account_key.py', 'kubetee_gamma_gateway.py', 'kubetee_gamma_hotkey_auth.py', 'kubetee_gamma_hotkey_bindings.py', 'sitecustomize.py', 'kubetee_mcp_trust.py', 'kubetee_health_latest.py', 'kubetee_mcp_provider_costs.py', 'kubetee_mcp_started_calls.py', 'kubetee_mcp_caller_key.py', 'kubetee_proof.py', 'kubetee_redpill_receipts.py', 'kubetee_redpill_evidence.py', 'kubetee_redpill_release.py', 'kubetee_sigstore_trusted_root.json', 'kubetee_videos.py', 'kubetee_privacy.py', 'kubetee_error_text.py', 'kubetee_client_tls.py', 'kubetee_client_e2ee.py', 'kubetee_aci_evidence.py', 'kubetee_model_files.py', 'kubetee_provider_evidence.py', 'kubetee_stream_evidence.py', 'kubetee_checks_ahead.py', 'kubetee_chutes_e2ee.py', 'kubetee_chutes_evidence.py', 'kubetee_near_evidence.py', 'kubetee_served.py', 'kubetee_request_size.py', 'kubetee_request_entries.py', 'kubetee_redaction.py'):
               f = p / m
               assert f.is_file(), f'MISSING {m}'
               print(m, f.stat().st_size, 'bytes')

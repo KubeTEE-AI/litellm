@@ -74,6 +74,13 @@ import kubetee_mcp_started_calls  # noqa: E402
 
 kubetee_mcp_started_calls.install_on_import()
 
+# Always on: the key a caller authenticates with to the gateway is in no header
+# of a tool call that leaves it, whatever headers the MCP server's row passes on
+# (kubetee_mcp_caller_key). kubetee-entrypoint.sh asserts it.
+import kubetee_mcp_caller_key  # noqa: E402
+
+kubetee_mcp_caller_key.install_on_import()
+
 # Always on: a request that carries a connection setting (ssl_verify, a client
 # object, the other TLS setting names) is refused with a 400 at the start of
 # authentication, before a deployment is chosen or a connection is opened; so
@@ -140,6 +147,32 @@ kubetee_videos.install_on_import()
 import kubetee_chutes_image  # noqa: E402
 
 kubetee_chutes_image.install_on_import()
+
+
+# Opt-in (KUBETEE_CHUTES_E2EE=record or enforce): the instances of the Chutes chat
+# rows are checked in the background from the proxy's start on, before a request
+# needs one (kubetee_chutes_e2ee). Registered before kubetee_privacy, whose serving
+# signal stays the outermost startup step. kubetee-entrypoint.sh asserts it.
+def _check_chutes_ahead(module):
+    import kubetee_chutes_e2ee
+
+    kubetee_chutes_e2ee.install_checks_ahead(module)
+
+
+if os.environ.get("KUBETEE_CHUTES_E2EE") is not None:
+    _after_import("litellm.proxy.proxy_server", _check_chutes_ahead)
+
+
+# Opt-in (KUBETEE_NEAR_EVIDENCE=record or enforce): the same for the machines of
+# the NEAR AI chat rows (kubetee_near_evidence).
+def _check_near_ahead(module):
+    import kubetee_near_evidence
+
+    kubetee_near_evidence.install_checks_ahead(module)
+
+
+if os.environ.get("KUBETEE_NEAR_EVIDENCE") is not None:
+    _after_import("litellm.proxy.proxy_server", _check_near_ahead)
 
 # Always on: no request or response content in spend-log rows or logging
 # callbacks, whatever the config, database, key, team or request says

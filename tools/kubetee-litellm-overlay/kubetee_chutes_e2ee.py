@@ -7,7 +7,7 @@ One setting, ``KUBETEE_CHUTES_E2EE``, three states:
 - ``off`` (default, also when unset): the Chutes client is built exactly as before and no request is changed.
   What this module still does, all of it without a request to any host: importing it (and
   ``kubetee_chutes_evidence``) builds one TLS context from the CA bundle and registers three Prometheus counter
-  families, which stay at zero; the entrypoint's start check (``assert_installed``) builds one async and one
+  families and a histogram, which stay at zero; the entrypoint's start check (``assert_installed``) builds one async and one
   sync Chutes client, reads their transport classes and closes them; the row guard asks ``http_client`` once
   per Chutes client it builds and ``response_headers`` once per response, and both answer with nothing. No
   guard of this module is installed.
@@ -16,6 +16,15 @@ One setting, ``KUBETEE_CHUTES_E2EE``, three states:
   (``kubetee_chutes_evidence``) is counted and logged and does not decide anything.
 - ``enforce``: the same, and a request is only ever encrypted to an instance key whose evidence check passed.
   With no such key the request fails.
+
+**No request waits for evidence while an instance that passed is known.** In ``record`` and ``enforce`` the proxy
+app checks the instances of its Chutes chat rows from its start on, beside the requests (``Ahead``,
+``install_checks_ahead``); in ``enforce`` it is ready after the first checks, or ``START_LIMIT``. A request in
+``enforce`` takes an admitted instance at once: where the nonces at hand are all of other instances, discovery is
+asked again, ``MAX_TURNS`` times at the most, and no check of another instance is waited for. Only with no
+admitted instance of the chute known, or where those answers name none of them, does it wait for a check: up to
+``ROUTE_AWAY_WAIT`` where a row of another provider comes after this one, else up to ``EVIDENCE_WAIT``.
+``record`` never waits.
 
 The evidence check has three settings of its own, read in ``record`` and ``enforce`` and checked at start
 (``kubetee_chutes_evidence`` says what each one means):
@@ -69,7 +78,7 @@ The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/route
 ``entrypoint/run.py``, chutes-e2ee-transport ``crypto.py`` and ``transport.py``):
 
 1. Chute id: the row's upstream model name, looked up in ``GET https://llm.chutes.ai/v1/models`` (``id`` ->
-   ``chute_id``; public; kept ``MODELS_TTL`` seconds).
+   ``chute_id``; public; kept ``MODELS_TTL`` seconds, then fetched again beside the requests).
 2. Discovery: ``GET https://api.chutes.ai/e2e/instances/{chute_id}`` with the row's key answers up to five
    instances, each with its ML-KEM-768 public key (``e2e_pubkey``, base64 of 1184 bytes), its launch config
    (``config_id``), the chute version it runs (``version``) and ten single-use nonces bound to that instance,
@@ -77,7 +86,8 @@ The protocol, as Chutes' API and client implement it (chutes-api ``api/e2e/route
    ``nonce_expires_at`` is not read: it is the same lifetime as a time on Chutes' clock, so using it would only
    add a dependency on the two clocks agreeing; Chutes' own clients read ``nonce_expires_in`` too. Instances
    and nonces are kept until they expire; a nonce is taken from the pool when it is chosen and never used
-   twice. Discovery is called again only when no usable nonce is left. The evidence check needs evidence for
+   twice. Discovery is called again when no usable nonce is left, in ``enforce`` also when none of an admitted
+   instance is, and by the looks beside the requests (``LOOK_EVERY``). The evidence check needs evidence for
    each (instance, key) once and keeps the result for as long as its measurement is on Chutes' list: an
    instance that comes back with another key is checked as new.
 3. Request: the JSON body as the OpenAI client wrote it, plus ``e2e_response_pk`` (base64 of a fresh ML-KEM-768
@@ -103,7 +113,8 @@ ML-KEM-768, HKDF-SHA256 and ChaCha20-Poly1305 all come from ``cryptography`` (th
 already locks; ML-KEM since 47.0.0, backed by OpenSSL). Nothing here implements a primitive.
 
 Counters: ``kubetee_chutes_e2ee_requests_total{model,state,outcome}``, one count per attempt, with the model
-label capped. Log lines for refusals hold the model, the state, the outcome and a fixed reason. Never a
+label capped, and ``kubetee_chutes_e2ee_check_wait_seconds{model}``, a histogram of the requests that waited for a
+check. Log lines for refusals hold the model, the state, the outcome and a fixed reason. Never a
 prompt, an answer or a key.
 """
 from __future__ import annotations
@@ -111,6 +122,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import contextvars
 import datetime
 import gzip
@@ -125,7 +137,7 @@ import time
 import weakref
 import zlib
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -135,6 +147,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+import kubetee_checks_ahead
 import kubetee_chutes_evidence as evidence
 import kubetee_provider_evidence
 import kubetee_served
@@ -202,10 +215,22 @@ NONCE_MARGIN: Final = 5.0  # a nonce is not used in its last seconds
 MAX_NONCE_LIFETIME: Final = 75.0  # the longest Chutes keeps a nonce
 MAX_POOL: Final = 512  # nonces kept per chute
 REDISCOVER_AFTER: Final = 5.0  # a forced second discovery of a request needs the pool to be at least this old
+# Discovery names up to five instances drawn by chance, so an answer may name none of the admitted ones.
+MAX_TURNS: Final = 5  # times one request in enforce looks for an admitted instance with a nonce, a discovery call each
+MAX_BARREN: Final = 5  # answers in a row without an admitted instance, all requests together, before each next call
+BARREN_PAUSE: Final = 1.0  # waits this long after the last one
+# How long a request waits for an evidence check when a row of another provider can take it. Within this time an
+# answer already held is judged (1 to 2 seconds, Intel's collateral and the published lists included). A new evidence
+# call takes far longer (17 seconds and more), so waiting on for it would only delay the other provider's answer.
+ROUTE_AWAY_WAIT: Final = 3.0
 DISCOVERY_BACKOFF: Final = 5.0  # after a rate-limited discovery, when the answer names no delay
 DISCOVERY_FAILURE_BACKOFF: Final = 1.0
 MAX_BACKOFF: Final = 60.0
 MAX_ATTEMPTS: Final = 3  # instances one request is offered to
+# The checks ahead of requests (``Ahead``).
+LOOK_EVERY: Final = 45.0  # seconds between two looks at a model; shorter than a nonce's use, so one is always at hand
+LEARN_EVERY: Final = 10.0  # the same while an evidence call runs or its answer names instances not named here yet
+START_LIMIT: Final = 120.0  # the longest a start is held: one call turned away for a minute, then one answered
 MAX_ANSWER_BYTES: Final = 64 * 1024 * 1024
 MAX_PLAIN_BYTES: Final = 64 * 1024 * 1024
 MAX_EVENT_BYTES: Final = 8 * 1024 * 1024
@@ -269,6 +294,7 @@ OUTCOMES: Final = (
 _log: Final = logging.getLogger("kubetee.chutes_e2ee")
 _counts: Final[Counter[str]] = Counter()
 _labels: Final[set[str]] = set()
+_waited: Final[Counter[str]] = Counter()  # by model: requests that waited for an evidence check
 
 
 class Refused(Exception):
@@ -309,17 +335,48 @@ def _prometheus_counter() -> Any:
 _prometheus: Final = _prometheus_counter()
 
 
+def _prometheus_waits() -> Any:
+    try:
+        from prometheus_client import REGISTRY, Histogram
+    except ImportError:
+        return None
+    name = "kubetee_chutes_e2ee_check_wait_seconds"
+    existing = getattr(REGISTRY, "_names_to_collectors", {}).get(name)
+    if existing is not None:
+        return existing
+    return Histogram(name, "Time requests waited for an evidence check in enforce: only those that met no admitted instance.",
+                     ("model",), buckets=(1, 3, 10, 30, 60))
+
+
+_waits: Final = _prometheus_waits()
+
+
+def _model_label(model: str | None) -> str:
+    label: Final = model if isinstance(model, str) and MODEL_LABEL.fullmatch(model) else "unknown"
+    if label not in _labels:
+        if len(_labels) >= MAX_MODEL_LABELS:
+            return "other"
+        _labels.add(label)
+    return label
+
+
+def record_wait(model: str, seconds: float) -> None:
+    """One request met no admitted instance and waited this long for a check."""
+    label: Final = _model_label(model)
+    _waited[label] += 1
+    if _waits is not None:
+        try:
+            _waits.labels(model=label).observe(seconds)
+        except Exception:  # noqa: BLE001 -- a metrics failure must not reach the request
+            pass
+
+
 def record(model: str | None, state: str, outcome: str, reason: str) -> None:
     """Count the outcome; write one line for anything but a served request."""
     if outcome not in OUTCOMES:
         outcome, reason = "transport_error", "unknown outcome"
     _counts[outcome] += 1
-    label = model if isinstance(model, str) and MODEL_LABEL.fullmatch(model) else "unknown"
-    if label not in _labels:
-        if len(_labels) >= MAX_MODEL_LABELS:
-            label = "other"
-        else:
-            _labels.add(label)
+    label = _model_label(model)
     if _prometheus is not None:
         try:
             _prometheus.labels(model=label, state=state, outcome=outcome).inc()
@@ -331,6 +388,10 @@ def record(model: str | None, state: str, outcome: str, reason: str) -> None:
 
 def outcome_counts() -> dict[str, int]:
     return dict(_counts)
+
+
+def wait_counts() -> dict[str, int]:
+    return dict(_waited)
 
 
 # --- the wire format ------------------------------------------------------------------------------------------
@@ -572,7 +633,7 @@ async def fetch_models() -> dict[str, str]:
         raise Refused("chute_unresolved", 502, "the model list does not parse") from error
 
 
-_LoopLock = evidence.LoopLock  # an asyncio lock per running loop
+_LoopLock = kubetee_checks_ahead.LoopLock  # an asyncio lock per running loop
 
 
 class ChuteIds:
@@ -586,27 +647,43 @@ class ChuteIds:
         self._fetched_at = 0.0
         self._retry_at = 0.0
         self._lock: Final = _LoopLock()
+        self._task: asyncio.Task[None] | None = None
 
     def clear(self) -> None:
         self._ids = None
         self._retry_at = 0.0
 
+    @property
+    def held(self) -> bool:
+        """Whether a list is held: a model it does not name is then not on Chutes' list."""
+        return self._ids is not None
+
+    async def _load(self) -> None:
+        now: Final = self._clock()
+        self._retry_at = now + MODELS_RETRY
+        try:
+            self._ids, self._fetched_at = await self._fetch(), now
+        except Refused:
+            if self._ids is None:
+                raise
+            # A chute id does not change: the list already held stays in use until the next try.
+
+    def _refresh(self) -> None:
+        """Fetch a list that is due beside the requests: the ids it holds stay in use meanwhile."""
+        if self._clock() < self._retry_at or (self._task is not None and not self._task.done()
+                                              and not self._task.get_loop().is_closed()):
+            return
+        self._task = asyncio.get_running_loop().create_task(self._load())
+
     async def resolve(self, model: str) -> str:
         known: Final = self._ids
-        if known is not None and model in known and self._clock() - self._fetched_at < MODELS_TTL:
-            return known[model]  # the usual case: no lock, no wait behind another model's refresh
+        if known is not None and model in known:
+            if self._clock() - self._fetched_at >= MODELS_TTL:
+                self._refresh()
+            return known[model]  # the usual case: no lock, no wait for a fetch
         async with self._lock.get():
-            now: Final = self._clock()
-            stale: Final = self._ids is None or now - self._fetched_at >= MODELS_TTL
-            missing: Final = self._ids is not None and model not in self._ids
-            if (stale or missing) and now >= self._retry_at:
-                self._retry_at = now + MODELS_RETRY
-                try:
-                    self._ids, self._fetched_at = await self._fetch(), now
-                except Refused:
-                    if self._ids is None:
-                        raise
-                    # A chute id does not change: the list already held stays in use until the next try.
+            if (self._ids is None or model not in self._ids) and self._clock() >= self._retry_at:
+                await self._load()
             chute_id: Final = (self._ids or {}).get(model)
         if chute_id is None:
             raise Refused("chute_unresolved", 502, "the upstream model list does not name this model")
@@ -624,6 +701,10 @@ class Ticket:
     expires_at: float
     config_id: str | None = None  # the launch config discovery lists for the instance
     version: str | None = None  # the chute version discovery lists for the instance
+
+
+def _instance(chute_id: str, ticket: Ticket) -> evidence.Instance:
+    return evidence.Instance(chute_id, ticket.instance_id, ticket.e2e_pubkey, ticket.config_id, ticket.version)
 
 
 def _listed_id(value: object) -> str | None:
@@ -695,6 +776,8 @@ async def fetch_instances(chute_id: str, api_key: str) -> bytes:
 class _Pool:
     tickets: list[Ticket] = field(default_factory=list)
     filled_at: float = float("-inf")
+    named: dict[str, evidence.Instance] = field(default_factory=dict)  # the instances of the last answer
+    barren: int = 0  # answers in a row that named no admitted instance
     blocked_until: float = 0.0
     blocked_by: Refused | None = None
     lock: _LoopLock = field(default_factory=_LoopLock)  # one discovery call at a time, for this chute and key
@@ -718,50 +801,82 @@ class Discovery:
             self._pools.pop(next(iter(self._pools)))
         return self._pools.setdefault(key, _Pool())
 
-    async def instances(self, chute_id: str, api_key: str, *, again: bool = False) -> dict[str, evidence.Instance]:
+    def _usable(self, pool: _Pool, chute_id: str) -> dict[str, evidence.Instance]:
+        now: Final = self._clock()
+        pool.tickets = [ticket for ticket in pool.tickets if ticket.expires_at > now]
+        return {ticket.instance_id: _instance(chute_id, ticket)
+                for ticket in pool.tickets}  # the newest answer's statement of an instance wins
+
+    async def _fill(self, pool: _Pool, chute_id: str, api_key: str,
+                    admitted: Callable[[evidence.Instance], bool] | None = None) -> None:
+        """One discovery call, under the pool's lock. Raises ``Refused`` and holds the next call off."""
+        try:
+            fresh = parse_discovery(await self._fetch(chute_id, api_key), self._clock())
+        except Refused as error:
+            wait = getattr(error, "retry_after", DISCOVERY_FAILURE_BACKOFF)
+            pool.blocked_until, pool.blocked_by = self._clock() + wait, error
+            raise
+        # A nonce is only good for the key its own answer named: where a new answer names another
+        # key for an instance, that instance's earlier nonces are dropped.
+        keys: Final = {ticket.instance_id: ticket.e2e_pubkey for ticket in fresh}
+        kept: Final = [ticket for ticket in pool.tickets
+                       if keys.get(ticket.instance_id, ticket.e2e_pubkey) == ticket.e2e_pubkey]
+        pool.tickets = (kept + fresh)[-MAX_POOL:]
+        pool.filled_at = self._clock()
+        pool.named = {ticket.instance_id: _instance(chute_id, ticket) for ticket in fresh}
+        pool.barren = 0 if admitted is None or any(map(admitted, pool.named.values())) else pool.barren + 1
+
+    async def instances(self, chute_id: str, api_key: str, *, again: bool = False,
+                        admitted: Callable[[evidence.Instance], bool] | None = None,
+                        without: Collection[str] = ()) -> dict[str, evidence.Instance]:
         """Every instance with a usable nonce, by id, as discovery lists it; one discovery call when there is none.
 
         ``again`` asks for one more call although nonces are left (no instance among them was usable).
+        ``admitted``: only an instance this accepts is of use to the caller, and one is known. Then the call is
+        also made when the nonces left are all of other instances, and its failure is raised. ``without``: the
+        instances that turned the request away.
         """
         pool: Final = self._pool(chute_id, api_key)
 
-        def usable() -> dict[str, evidence.Instance]:
-            now: Final = self._clock()
-            pool.tickets = [ticket for ticket in pool.tickets if ticket.expires_at > now]
-            return {ticket.instance_id: evidence.Instance(chute_id, ticket.instance_id, ticket.e2e_pubkey,
-                                                          ticket.config_id, ticket.version)
-                    for ticket in pool.tickets}  # the newest answer's statement of an instance wins
+        def wanted(listed: Mapping[str, evidence.Instance]) -> bool:
+            if not listed:
+                return True
+            due: Final = again and self._clock() - pool.filled_at >= REDISCOVER_AFTER
+            if admitted is None:
+                return due
+            good: Final = {instance_id for instance_id, instance in {**pool.named, **listed}.items() if admitted(instance)}
+            if any(instance_id in listed and instance_id not in without for instance_id in good):
+                return False
+            if any(instance_id not in without for instance_id in good):
+                return True  # their nonces are used up, and a new answer brings ten for each
+            return due or (not good and (pool.barren < MAX_BARREN or self._clock() - pool.filled_at >= BARREN_PAUSE))
 
-        def wanted() -> bool:
-            return not pool.tickets or (again and self._clock() - pool.filled_at >= REDISCOVER_AFTER)
-
-        listed = usable()
-        if not wanted():
+        listed = self._usable(pool, chute_id)
+        if not wanted(listed):
             return listed  # nonces are left: no lock, no wait behind a discovery call
         async with pool.lock.get():  # this chute and key only: another chute's discovery does not wait here
-            listed = usable()
-            if not wanted():
+            listed = self._usable(pool, chute_id)
+            if not wanted(listed):
                 return listed  # the call this one waited behind filled the pool
+            required: Final = not listed or (admitted is not None and not without)
             if self._clock() < pool.blocked_until:
-                if not pool.tickets and pool.blocked_by is not None:
+                if required and pool.blocked_by is not None:
                     raise Refused(pool.blocked_by.outcome, pool.blocked_by.status, pool.blocked_by.reason)
                 return listed
             try:
-                fresh = parse_discovery(await self._fetch(chute_id, api_key), self._clock())
-            except Refused as error:
-                wait = getattr(error, "retry_after", DISCOVERY_FAILURE_BACKOFF)
-                pool.blocked_until, pool.blocked_by = self._clock() + wait, error
-                if not pool.tickets:
+                await self._fill(pool, chute_id, api_key, admitted)
+            except Refused:
+                if required:
                     raise
-            else:
-                # A nonce is only good for the key its own answer named: where a new answer names another
-                # key for an instance, that instance's earlier nonces are dropped.
-                keys: Final = {ticket.instance_id: ticket.e2e_pubkey for ticket in fresh}
-                kept: Final = [ticket for ticket in pool.tickets
-                               if keys.get(ticket.instance_id, ticket.e2e_pubkey) == ticket.e2e_pubkey]
-                pool.tickets = (kept + fresh)[-MAX_POOL:]
-                pool.filled_at = self._clock()
-            return usable()
+            return self._usable(pool, chute_id)
+
+    async def look(self, chute_id: str, api_key: str, age: float) -> dict[str, evidence.Instance]:
+        """The instances with a usable nonce, after a discovery call where the last answer is ``age`` seconds old."""
+        pool: Final = self._pool(chute_id, api_key)
+        async with pool.lock.get():
+            if self._clock() - pool.filled_at >= age and self._clock() >= pool.blocked_until:
+                await self._fill(pool, chute_id, api_key)
+            return self._usable(pool, chute_id)
 
     def take(self, chute_id: str, api_key: str, instance_id: str, e2e_pubkey: str) -> Ticket | None:
         """Remove and return one unexpired nonce of this instance that was issued with this key.
@@ -947,6 +1062,34 @@ class DecryptedStream(httpx.AsyncByteStream):
         await self._upstream.aclose()
 
 
+OTHER_PROVIDER: Final = kubetee_checks_ahead.OTHER_PROVIDER  # set for each provider call by ``install_guards``
+
+
+class Patience:
+    """How long one request may still wait for evidence checks, and how long it did."""
+
+    def __init__(self, seconds: float) -> None:
+        self._now: Final = asyncio.get_running_loop().time
+        self._until = self._now() + seconds
+        self.waited: float | None = None  # None: it never met a lack of an admitted instance
+
+    def end(self) -> None:
+        self._until = float("-inf")
+
+    @property
+    def over(self) -> bool:
+        return self._now() >= self._until
+
+    @contextlib.contextmanager
+    def waiting(self) -> Iterator[float]:
+        """The seconds left, for one wait."""
+        began: Final = self._now()
+        try:
+            yield max(0.0, self._until - began)
+        finally:
+            self.waited = (self.waited or 0.0) + self._now() - began
+
+
 class E2EETransport(httpx.AsyncHTTPTransport):
     """The async transport of a Chutes TEE row's client when the setting is ``record`` or ``enforce``."""
 
@@ -986,21 +1129,37 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             return _error_response(request, self._mode, 502, "transport_error")
 
     async def _choose(self, chute_id: str, api_key: str, turned_away: set[str],
-                      only: Collection[Exchange] | None = None) -> tuple[Ticket, Exchange]:
+                      only: Collection[Exchange] | None = None, patience: Patience | None = None) -> tuple[Ticket, Exchange]:
         """A nonce for one instance, and that instance with the result of its key's evidence check.
 
         ``only``: the instances a client was already told of (``pinned``); no other one is taken, and none that
         has lost the admission it was told of.
+
+        In enforce an admitted instance is taken at once wherever one is known: where the nonces at hand are all of
+        other instances, discovery is asked again, up to ``MAX_TURNS`` times. The request waits for an evidence check
+        (``patience``) only with no admitted instance of the chute known, or, in the last turn, where discovery
+        names none of those that are.
         """
         enforce: Final = self._mode == ENFORCE
+        told: Final = None if only is None else {
+            (exchange.instance.instance_id, exchange.instance.e2e_pubkey) for exchange in only}
+
+        def usable(instance: evidence.Instance) -> bool:
+            return (told is None or (instance.instance_id, instance.e2e_pubkey) in told) and self._admissions.admitted(instance)
+
         unadmitted = False
-        wait = enforce  # a request waits for running evidence checks once
-        for again in (False, True):
-            instances = await self._discovery.instances(chute_id, api_key, again=again)
+        turns: Final = MAX_TURNS if enforce else 2
+        for turn in range(1, turns + 1):
+            serves = enforce and self._admissions.serves(chute_id)
+            instances = await self._discovery.instances(
+                chute_id, api_key, again=turn > 1, admitted=usable if serves else None, without=turned_away)
             candidates = [instance_id for instance_id in instances if instance_id not in turned_away]
-            admissions = await self._admissions.check_many(
-                [instances[instance_id] for instance_id in candidates], wait=wait)
-            wait = False
+            offered = [instances[instance_id] for instance_id in candidates]
+            if patience is not None and not patience.over and (not serves or (turn == turns and only is None)):
+                with patience.waiting() as seconds:
+                    admissions = await self._admissions.check_many(offered, wait=seconds)
+            else:
+                admissions = await self._admissions.check_many(offered, wait=False)
             if only is not None:
                 candidates = [instance_id for instance_id in candidates if any(
                     (named.instance.instance_id, named.instance.e2e_pubkey) == (instance_id, instances[instance_id].e2e_pubkey)
@@ -1043,13 +1202,19 @@ class E2EETransport(httpx.AsyncHTTPTransport):
         turned_away: set[str] = set()
         only: Final = pinned()
         refusal: Refused | None = None
+        patience: Final = None if self._mode != ENFORCE else Patience(
+            min(ROUTE_AWAY_WAIT, self._admissions.limit) if OTHER_PROVIDER.get() else self._admissions.limit)
         for _ in range(MAX_ATTEMPTS):
             try:
-                ticket, exchange = await self._choose(chute_id, api_key, turned_away, only)
+                ticket, exchange = await self._choose(chute_id, api_key, turned_away, only, patience)
             except Refused as error:
-                if refusal is not None and error.outcome == "no_instances":
+                if refusal is not None and error.outcome in ("no_instances", "no_admitted_instance"):
                     raise refusal from None  # every instance turned the request away: say why the last one did
                 raise
+            finally:
+                if patience is not None and patience.waited is not None:
+                    record_wait(model, patience.waited)
+                    patience.waited = None
             response_key = new_response_key()
             if large:  # serialising, compressing and encrypting megabytes would hold the event loop
                 blob = await asyncio.to_thread(seal_request, payload, ticket.e2e_pubkey, response_key)
@@ -1067,6 +1232,8 @@ class E2EETransport(httpx.AsyncHTTPTransport):
             record(model, self._mode, refusal.outcome, refusal.reason)
             if leave_out:
                 turned_away.add(ticket.instance_id)
+            if patience is not None and refusal.outcome != "instance_unavailable":
+                patience.end()  # an admitted instance is there and busy: a check of another one is not waited for
         assert refusal is not None  # noqa: S101 -- MAX_ATTEMPTS is at least one
         raise refusal
 
@@ -1328,11 +1495,7 @@ NAMED_MESSAGE: Final = ("The stream is not continued on another provider or row:
 _CALL_TYPE: Final = re.compile(r"[a-z_]{1,48}")
 
 
-def _api_host(api_base: object) -> str | None:
-    try:
-        return httpx.URL(api_base).host if isinstance(api_base, str) else None
-    except (httpx.InvalidURL, ValueError):
-        return None
+_api_host = kubetee_checks_ahead.host_of
 
 
 def _row_tags(kwargs: Mapping[str, Any]) -> set[str]:
@@ -1359,6 +1522,12 @@ def uncarried_call(kwargs: Mapping[str, Any], call_type: object) -> str | None:
     if tags and "tee" not in tags:
         return None  # a Chutes row the setting does not govern
     return name if _CALL_TYPE.fullmatch(name) else "other"
+
+
+def other_provider(kwargs: Mapping[str, Any]) -> bool:
+    """Whether a refusal of this Chutes call goes on to another provider (``kubetee_checks_ahead.other_provider``)."""
+    return (MODE == ENFORCE and _api_host(kwargs.get("api_base")) == PLAIN_HOST
+            and kubetee_checks_ahead.other_provider(kwargs))
 
 
 def install_guards(build_client: Callable[..., Any], *, mode: str | None = None) -> bool:
@@ -1389,6 +1558,7 @@ def install_guards(build_client: Callable[..., Any], *, mode: str | None = None)
                 raise litellm.BadRequestError(message=NAMED_MESSAGE, model=str(kwargs.get("model") or ""),
                                               llm_provider="openai")
             note_call(kwargs)
+            OTHER_PROVIDER.set(other_provider(kwargs))
             return await original_hook(kwargs, call_type, *args, **more)
         setattr(guarded_hook, GUARD_MARK, True)
         guarded_hook._kubetee_original = original_hook  # type: ignore[attr-defined]
@@ -1414,6 +1584,94 @@ def install_guards(build_client: Callable[..., Any], *, mode: str | None = None)
         guarded_builder._kubetee_original = original  # type: ignore[attr-defined]
         setattr(text, name, guarded_builder)
     return True
+
+
+# --- the checks ahead of requests -----------------------------------------------------------------------------
+
+def chat_rows() -> set[tuple[str, str]]:
+    """The upstream model and key of every Chutes ``tee`` chat row the router holds now and has not blocked."""
+    rows: Final[set[tuple[str, str]]] = set()
+    for model, params, _ in kubetee_checks_ahead.chat_rows(PLAIN_HOST):
+        key = params.get("api_key")
+        if isinstance(key, str) and key.startswith("os.environ/"):
+            key = os.environ.get(key.removeprefix("os.environ/"), "")
+        if isinstance(key, str) and key:
+            rows.add((model, key))
+    return rows
+
+
+class Ahead(kubetee_checks_ahead.Ahead[tuple[str, str]]):
+    """Checks the instances of every Chutes chat model this process serves, beside the requests and before them.
+
+    It looks at a model every ``LOOK_EVERY`` seconds: a discovery call where no request made one lately, and a check
+    of each instance named that has no result yet or whose next try is due. An evidence call is made only for these,
+    so none is made while every instance named is admitted, and never sooner than ``kubetee_chutes_evidence`` allows:
+    after a 429 the look comes when the delay Chutes stated is over. A start is held until each model has an admitted
+    instance or a check that says it has none.
+    """
+
+    name = "chutes e2ee"
+    start_limit = START_LIMIT
+
+    def __init__(self, rows: Callable[[], Collection[tuple[str, str]]] = chat_rows, chute_ids: ChuteIds | None = None,
+                 discovery: Discovery | None = None, admissions: evidence.Admissions | None = None) -> None:
+        super().__init__(rows)
+        self._chute_ids: Final = CHUTE_IDS if chute_ids is None else chute_ids
+        self._discovery: Final = DISCOVERY if discovery is None else discovery
+        self._admissions: Final = evidence.ADMISSIONS if admissions is None else admissions
+        self._chutes: Final[dict[tuple[str, str], str | None]] = {}  # None: Chutes serves no instance for the row
+
+    async def stop(self) -> None:
+        await super().stop()
+        await self._admissions.stop()
+
+    def label(self, row: tuple[str, str]) -> str:
+        return _model_label(row[0])
+
+    def settled(self, row: tuple[str, str]) -> bool:
+        if row not in self._chutes:
+            return False
+        chute_id: Final = self._chutes[row]
+        return chute_id is None or self._admissions.settled(chute_id)
+
+    def left(self, row: tuple[str, str]) -> None:
+        self._chutes.pop(row, None)
+
+    def failed(self, row: tuple[str, str], error: Exception) -> tuple[str, float]:
+        if not isinstance(error, Refused):
+            return type(error).__name__, LOOK_EVERY
+        if (error.outcome in ("no_instances", "upstream_account")
+                or (error.outcome == "chute_unresolved" and self._chute_ids.held)):
+            self._chutes.setdefault(row, None)
+            return error.outcome, LOOK_EVERY
+        return error.outcome, LEARN_EVERY
+
+    async def look(self, row: tuple[str, str]) -> float:
+        model, api_key = row
+        chute_id: Final = await self._chute_ids.resolve(model)
+        instances: Final = await self._discovery.look(
+            chute_id, api_key, LEARN_EVERY / 2 if self._admissions.learning(chute_id) else LOOK_EVERY / 2)
+        self._chutes[row] = chute_id
+        await self._admissions.check_many(list(instances.values()), wait=False)
+        if self._admissions.learning(chute_id):
+            return LEARN_EVERY
+        wait: Final = self._admissions.next_call_in(chute_id)
+        if wait > 0 and not self._admissions.serves(chute_id):  # after a 429 or a failed call: once the next may be made
+            return min(LOOK_EVERY, wait)
+        return LOOK_EVERY
+
+
+def install_checks_ahead(proxy: Any) -> None:
+    """The proxy app checks the instances of its Chutes rows from its start on; in enforce it is ready after the
+    first checks, or ``START_LIMIT``. Off, the app stays as it is."""
+    if MODE != OFF:
+        kubetee_checks_ahead.install(proxy, "chutes", lambda: Ahead(), hold=MODE == ENFORCE)
+
+
+def assert_checks_ahead(app: Any) -> None:
+    """Raise unless the proxy app checks the instances ahead of requests, in ``record`` and ``enforce``."""
+    if MODE != OFF and not kubetee_checks_ahead.installed(app, "chutes"):
+        raise RuntimeError("kubetee_chutes_e2ee: the proxy app does not check the Chutes instances ahead of requests")
 
 
 def assert_guards() -> None:

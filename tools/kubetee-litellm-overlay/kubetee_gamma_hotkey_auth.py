@@ -8,7 +8,8 @@ caller credential header is removed, and then
 
 - ``POST /key/generate|update|block|unblock|delete`` and ``GET /key/list`` are
   forwarded with the verified hotkey to the reconciler, which holds the only
-  management key;
+  management key. For a ``/key/generate`` with ``"agent": true`` the reconciler
+  only says yes or no, and the gateway makes the key (kubetee_gamma_account_key);
 - ``GET /model/info`` and ``GET /v1/model/info`` go to native LiteLLM, which
   lists only the caller's models; other management routes are refused with 403;
 - everything else goes to native LiteLLM with the hotkey's derived btauth key
@@ -45,6 +46,7 @@ from typing import Any, NamedTuple
 
 import bittensor as bt
 import httpx
+import kubetee_gamma_account_key as account_key
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -461,6 +463,7 @@ class GammaHotkeyMiddleware:
         native_credential_headers: NativeCredentialHeaders,
         openapi_source: OpenAPISource,
         clock: Callable[[], float] = time.monotonic,
+        make_key: account_key.MakeKey | None = None,
     ) -> None:
         if not all(
             callable(value)
@@ -490,6 +493,7 @@ class GammaHotkeyMiddleware:
         self.public_base_url = public_base_url.rstrip("/")
         self.native_credential_headers = native_credential_headers
         self.openapi_source = openapi_source
+        self.make_key = make_key
         self._services = json.dumps(
             build_services_document(self.public_base_url, netuid, receiver_hotkey), separators=(",", ":")
         ).encode()
@@ -637,33 +641,44 @@ class GammaHotkeyMiddleware:
     async def _forward_key_admin(self, action: str, hotkey: str, body: bytes, scope: Scope, send: Send) -> None:
         request_id = str(uuid.uuid4())
         payload = b"{}" if action == "list" or not body.strip() else body
-        try:
-            client = self.reconciler_client()
-            response = await client.post(
+
+        async def ask(content: bytes) -> httpx.Response:
+            return await self.reconciler_client().post(
                 f"{self.reconciler_url}/v1/key-admin/{action}",
-                content=payload,
+                content=content,
                 headers={
                     "content-type": "application/json",
                     "x-kubetee-gamma-hotkey": hotkey,
                     "x-kubetee-request-id": request_id,
                 },
             )
-            content = response.content
+
+        try:
+            alias = account_key.requested_alias(payload) if action == "generate" else None
+            if alias is not None:
+                answer = await account_key.account_key(hotkey, alias, ask, self.make_key)
+            else:
+                response = await ask(payload)
+                answer = account_key.Answer(
+                    response.status_code, response.content, response.headers.get("content-type", "application/json")
+                )
+        except account_key.Refused as refused:
+            answer = refused.answer
         except Exception:
             await _failure(503, "unavailable", scope, send)
             return
         await send(
             {
                 "type": "http.response.start",
-                "status": response.status_code,
+                "status": answer.status,
                 "headers": [
-                    (b"content-type", response.headers.get("content-type", "application/json").encode("latin-1")),
-                    (b"content-length", str(len(content)).encode("ascii")),
+                    (b"content-type", answer.content_type.encode("latin-1")),
+                    (b"content-length", str(len(answer.content)).encode("ascii")),
                     (b"x-kubetee-request-id", request_id.encode("ascii")),
                 ],
             }
         )
-        await send({"type": "http.response.body", "body": content})
+        await send({"type": "http.response.body", "body": answer.content})
 
     async def _gamma_route(self, scope: Scope, receive: Receive, send: Send) -> None:
         path, method = scope["path"], scope["method"]

@@ -14,7 +14,8 @@ aliases beside its own TEE models, without a mark in the id: a row there names o
 of a fixed list of ids (``NEAR.models``), every model request forbids aliases, a
 request for another model or for a search the provider would run never leaves the
 client (``pinned_refusal``), and an answer that names another serving provider is a
-failed one (``other_provider_refusal``).
+failed one (``other_provider_refusal``). With ``KUBETEE_NEAR_EVIDENCE`` its machines
+are checked too (``kubetee_near_evidence``, ``NearTransport``).
 
 A row of any of them gives its address in ``api_base`` only: LiteLLM would take a
 ``base_url`` before it, and a ``custom_llm_provider`` before the one the model names.
@@ -40,7 +41,7 @@ import logging
 import os
 import re
 import ssl
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final
@@ -59,6 +60,7 @@ from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
 import kubetee_aci_evidence
+import kubetee_near_evidence
 import kubetee_provider_evidence
 import kubetee_redpill_receipts
 import kubetee_served
@@ -302,6 +304,18 @@ def other_provider_refusal(request: httpx.Request, response: httpx.Response, ups
         "error": {"message": message, "type": "upstream_error", "code": "other_serving_provider"}})
 
 
+CONNECT_SECONDS: Final = 10.0
+
+
+def connect_in_time(request: httpx.Request) -> None:
+    """At most ``CONNECT_SECONDS`` for the connection; every other limit stays the caller's. LiteLLM has one limit for all
+    of them, as long as an answer may take: a host that lets connections time out would hold the request that long."""
+    limits: Final = dict(request.extensions.get("timeout") or {})
+    given: Final = limits.get("connect")
+    limits["connect"] = CONNECT_SECONDS if given is None else min(given, CONNECT_SECONDS)
+    request.extensions = {**request.extensions, "timeout": limits}
+
+
 class PinnedModelTransport(httpx.AsyncHTTPTransport):
     """The transport of a row whose upstream has a list of models (``pinned_refusal``, ``other_provider_refusal``)."""
 
@@ -313,6 +327,7 @@ class PinnedModelTransport(httpx.AsyncHTTPTransport):
         refused: Final = pinned_refusal(request, *self._pin)
         if refused is not None:
             return refused
+        connect_in_time(request)
         response: Final = await super().handle_async_request(request)
         failed: Final = other_provider_refusal(request, response, *self._pin)
         if failed is None:
@@ -338,6 +353,68 @@ class PinnedModelSyncTransport(httpx.HTTPTransport):
             return response
         response.close()
         return failed
+
+
+class NearTransport(PinnedModelTransport):
+    """The transport of a NEAR AI row with ``KUBETEE_NEAR_EVIDENCE=record|enforce`` (``kubetee_near_evidence``). The
+    server's own health checks carry no client's text: they are sent as with ``off``, and so are those a caller starts,
+    except with ``enforce``."""
+
+    def __init__(self, *, api_key: str | None, verify: ssl.SSLContext, **pin: Any) -> None:
+        self._enforce: Final = kubetee_near_evidence.MODE == kubetee_near_evidence.ENFORCE
+        if self._enforce:  # a connection for each request: the handshake compares the key for that request
+            super().__init__(verify=kubetee_near_evidence.checked_tls(verify), limits=httpx.Limits(max_keepalive_connections=0), **pin)
+        else:
+            super().__init__(verify=verify, **pin)
+        self._plain: Final = functools.partial(PinnedModelTransport, **pin)
+        self._exchanges: Final = kubetee_near_evidence.Exchanges(api_key=api_key, note=kubetee_aci_evidence.note_exchange)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if kubetee_redpill_receipts._passes_as_probe(self._enforce):
+            if not self._enforce:
+                return await super().handle_async_request(request)
+            plain: Final = self._plain(verify=ssl.create_default_context(cafile=certifi.where()))
+            try:
+                response: Final = await plain.handle_async_request(request)
+            except BaseException:
+                await plain.aclose()
+                raise
+            response.stream = _ThenClosed(response.stream, plain)  # type: ignore[arg-type]
+            return response
+        refused: Final = pinned_refusal(request, *self._pin)
+        if refused is not None:
+            self._exchanges.refused(request)
+            return refused
+        connect_in_time(request)
+        return await self._exchanges.send(request, super(PinnedModelTransport, self).handle_async_request,
+                                          lambda answer: other_provider_refusal(request, answer, *self._pin))
+
+
+class _ThenClosed(httpx.AsyncByteStream):
+    """A body whose transport is closed with it."""
+
+    def __init__(self, inner: httpx.AsyncByteStream, transport: httpx.AsyncBaseTransport) -> None:
+        self._inner: Final = inner
+        self._transport: Final = transport
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._inner:
+            yield chunk
+
+    async def aclose(self) -> None:
+        try:
+            await self._inner.aclose()
+        finally:
+            await self._transport.aclose()
+
+
+class NearSyncTransport(PinnedModelSyncTransport):
+    """The sync client has no check: with ``enforce`` it sends nothing but the server's own health checks."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if kubetee_near_evidence.MODE == kubetee_near_evidence.ENFORCE and not kubetee_redpill_receipts._passes_as_probe(True):
+            return kubetee_near_evidence.not_sent(request)
+        return super().handle_request(request)
 
 
 AROUND_THE_CLIENT: Final = ("This endpoint is not available for this model: its requests are sent as chat completions "
@@ -404,8 +481,12 @@ def build_public_upstream_client(*, is_async: bool, api_base: str, api_key: str 
             verify=context, api_key=api_key, enforce=False, on_demand=True, note=kubetee_aci_evidence.note_exchange))
     elif upstream.models is not None:
         pin: Final = {"upstream": upstream, "row_model": row_model, "verify": context}
-        http = (httpx.AsyncClient(transport=PinnedModelTransport(**pin)) if is_async
-                else httpx.Client(transport=PinnedModelSyncTransport(**pin)))
+        if upstream is NEAR and kubetee_near_evidence.MODE != kubetee_near_evidence.OFF:
+            http = (httpx.AsyncClient(transport=NearTransport(api_key=api_key, **pin)) if is_async
+                    else httpx.Client(transport=NearSyncTransport(**pin)))
+        else:
+            http = (httpx.AsyncClient(transport=PinnedModelTransport(**pin)) if is_async
+                    else httpx.Client(transport=PinnedModelSyncTransport(**pin)))
     elif is_async:
         transport = httpx.AsyncHTTPTransport(verify=context)
         http = httpx.AsyncClient(transport=transport)
@@ -1010,6 +1091,7 @@ def assert_installed() -> None:
     """
     kubetee_chutes_e2ee.assert_installed(build_public_upstream_client)
     kubetee_aci_evidence.assert_installed(build_public_upstream_client)
+    kubetee_near_evidence.assert_installed(build_public_upstream_client, NearTransport, NearSyncTransport, NEAR.models[0])
     import litellm
     from litellm.litellm_core_utils import get_litellm_params
     from litellm.proxy import health_check
@@ -1536,7 +1618,8 @@ def assert_decisions_installed() -> None:
 class RedPillTee(CustomLogger):
     """Applying the public-PKI transport at callback load, returning the charge as ``usage.cost`` and no cost an
     upstream reports, removing cache marks from chat completions calls of rows tagged origin=saygm, refusing calls
-    that would reach NEAR AI without its client, and forwarding Phala's receipt headers."""
+    that would reach NEAR AI without its client, leaving NEAR AI's rows out of the choice for a request they cannot take
+    (``kubetee_near_evidence.rows_for``), and forwarding Phala's receipt headers."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1546,11 +1629,24 @@ class RedPillTee(CustomLogger):
         stamp_charged_usage_cost(response)
         return without_upstream_cost_fields(response)
 
+    def filters_deployments_for(self, request_kwargs: Mapping[str, object]) -> bool:
+        return kubetee_near_evidence.chooses(request_kwargs)
+
+    async def async_filter_deployments(
+        self, model: str, healthy_deployments: list, messages: Any, request_kwargs: dict | None = None, parent_otel_span: Any = None,
+    ) -> list:
+        """The rows of a group a request can go to: LiteLLM asks for them before it picks one, and again after a failure."""
+        given: Final = request_kwargs or {}
+        if not self.filters_deployments_for(given):
+            return healthy_deployments
+        return kubetee_near_evidence.rows_for(model, healthy_deployments, given)
+
     async def async_pre_call_deployment_hook(self, kwargs: dict, call_type: Any) -> dict | None:
         """Cache marks removed from a chat completions call of a row tagged origin=saygm; a call that would go around
         the client of an upstream with a list of models, or asks that upstream for a search of its own, is refused
         (LiteLLM goes on with the group's next order)."""
         kubetee_served.note_attempt(kwargs)
+        kubetee_near_evidence.note_call(kwargs)
         around: Final = goes_around_the_client(kwargs, call_type)
         if around or (_goes_to_a_list(kwargs) and asks_for_provider_search(kwargs)):
             import litellm

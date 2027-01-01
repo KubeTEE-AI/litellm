@@ -1384,7 +1384,11 @@ class EvidenceError(RuntimeError):
     """The guest returned missing, malformed, or wrong-platform evidence."""
 
 
-_TEE_RUNTIMES = {"tdx": "kata-qemu-tdx-runtime-rs", "snp": "kata-qemu-snp-runtime-rs"}
+# The runtime classes of each platform. The first name is the one the evidence reports, whichever is set.
+_TEE_RUNTIMES = {
+    "tdx": ("kata-qemu-tdx-runtime-rs",),
+    "snp": ("kata-qemu-snp-runtime-rs", "kata-qemu-snp-runtime-rs-guest-pull"),
+}
 
 
 def _tee_type() -> str:
@@ -1394,14 +1398,14 @@ def _tee_type() -> str:
     value = "snp" if value == "sev-snp" else value
     if value not in _TEE_RUNTIMES:
         raise EvidenceError(f"unsupported KUBETEE_TEE: {value!r}")
-    runtime = os.environ.get("KUBETEE_RUNTIME_CLASS", _TEE_RUNTIMES[value])
-    if runtime != _TEE_RUNTIMES[value]:
+    runtime = os.environ.get("KUBETEE_RUNTIME_CLASS", _TEE_RUNTIMES[value][0])
+    if runtime not in _TEE_RUNTIMES[value]:
         raise EvidenceError(f"KUBETEE_RUNTIME_CLASS conflicts with selected {value} platform")
     return value
 
 
 TEE_TYPE = _tee_type()
-RUNTIME_CLASS = os.environ.get("KUBETEE_RUNTIME_CLASS", _TEE_RUNTIMES[TEE_TYPE])
+RUNTIME_CLASS = _TEE_RUNTIMES[TEE_TYPE][0]
 
 
 def _b64_bytes(value: Any, name: str) -> bytes:

@@ -1,0 +1,1259 @@
+{
+  "compose_files": {
+    "020c38f23c3601d50a395084384a40046147496e8432f44dc0009d21aacba429": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/pack-small-models-7gpu.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "02ac9dc94ca1e71ba08c1fa9026e850eb5ad4fa5cb92628cb30d47d8b7fdc563": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c": {
+      "commit": "cfe77767eb3aab82adfb30a6bce8efee1c6ee2e3",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-24T02:10:15Z"
+    },
+    "0ce19dc5414944af942b1b6c6863215f822f4d7014ae52f760c1c6ab078e97ae": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "0d921749e6ede0abf2229bf5e3ddc7f276a76d79c98d5642a8446ab9115cff65": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "0db59eadef3661b4a7d8e0a13a8241bb27a828913d3f2109205c74faddfc08e8": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "0dc16453b285b29d508f9c9cb01bb2c4112477c0c03962561ffa006e63dd5fe7": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/DeepSeek-V4.1-Flash-1017-vLLM-DEP8-Abliterated.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "0f7871ee1dcd0cbc1fdf87e26cef341d1b2a3c4b3cd2890c75439958d38638de": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "141fb40b04f0243a38082f0815c92e364d7c0c16c08df752f69d23c253b2ffae": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/qwen3.8-27b-sglang-tp1.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "1727e664ce618c613d3fc4a246bbf76957aa696d9c1ed48e1da52b5e93ac070b": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "18447492224e2097f5d8f757358dd4c39b9ed087c365d595232b134f0b6dd398": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "1c92e074af96b33f7dd7d12482c79700fd022d515f80860c1d6612c93e6b6e3d": {
+      "commit": "4a1236e4fdf919345b42071597a4c0e907fc544e",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T23:32:00Z"
+    },
+    "1d5a703f1ef3f160f5aea2decbf79f9c671553f104ff00a669fb526bbe2e397a": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "1dd83c87e7646dacba944a44f489fcb85b78e2b0cb9c25b55173049b41a163c0": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/GLM-5.3-Flash-SGL-TP4-W4AFP8-LongContext.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "20105c5a7d4f68a49744cab7757b8c5c747b3d2e836d0ebdb7e2cb6ac2937352": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/GLM-5.3-Flash-SGL-TP2x4-W4AFP8-V12Q8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "22148dfe06ebae7ec23fade8a145261285efadf5fe1f272b9197c6e6049dbf67": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/util-serve-sage.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "22b8198004c0631cd2f8527f547991bb9c630d453a04292150161aaf4530c08d": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/glm-5.3-flash-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "26c66f88a49541284b543e4adb8ab730362be8ad69e617b92fd0391100445a6d": {
+      "commit": "33fbd1426c6ae396590cf4c0b8b58ef290dd859b",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-25T02:09:28Z"
+    },
+    "2862b600facefb3283826232d025c6dd9bf6a0319c0d47a6dbe63265cab311ad": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "2a6cc6f11d4f7d27237f707469b119253071c4c7c05ca24f4d0fafaed262044d": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/GLM-5.3-Flash-SGL-TP4-W4AFP8-LongContext.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "2df6f18a7b8a8c1a6821ac8674cf08fa13bca1e5f68712885ef646e20eea1d33": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/DeepSeek-V4.1-Flash-1017-vLLM-DEP8-Abliterated.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "2e072c50fb70db582ff7129f9a4a07740af2bf4985366e3ae14f47fd11fa0e48": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/kimi-k3.1-pro-vllm-tp8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "32061c62d5487fd4629c65b18bc186b7654ec190a452bb2e4221ee2bf55dd4a8": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/qwen3.8-27b-sglang-tp1.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "344aad858bc958a6dedf4014548c584d308b2bae13949987b899198c7c6cc2e4": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/glm-5.3-flash-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "36a08e9474baed7d52a973d4016897637f143b8e605382d81593ea9520c144e4": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "36dea2c4024c098e7c2f4731629085968a86aa8ac320700bd1efdbd78393166f": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "381ee72a495a7f2e2c9636d5b30b3ff75cbfeb5e7f4196cd391911f5b5ec0fd7": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/qwen3.8-27b-sglang-tp1.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "38f100c2bf7e4386c9b6d48ce81069b28d22f6c0e2706acb249ed714167edaa2": {
+      "commit": "d0db761508734c5238f62e997f73e76fc6b3c132",
+      "path": "prod/deepseek-v4.1-flash-1214-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-19T02:08:35Z"
+    },
+    "3b751cb607d4f35d7165290d0277d3d4bf3af9d38a6f0a8a72aa8aa859a57ccd": {
+      "commit": "cfe77767eb3aab82adfb30a6bce8efee1c6ee2e3",
+      "path": "prod/pack-small-models-7gpu.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-24T02:10:15Z"
+    },
+    "41e5588a246a749a0b0018c42153e226e4d97ee55d48765d015b438130a5016f": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "42a549060f9b3fce5d77811290e8cbeae465296ce689cdaab5deefa1d3f70e9c": {
+      "commit": "33fbd1426c6ae396590cf4c0b8b58ef290dd859b",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-25T02:09:28Z"
+    },
+    "43c29c6a8ba1c70cbedb8187e4f62b6aaa97047121f34726e057a07f9d36b277": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "4571e205f473efa28c171f5d3e7f00e155c7fa6870814352ac2c64062f02402e": {
+      "commit": "a9c047d8d15927a6fb01919ed278a61af03bc324",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T02:09:47Z"
+    },
+    "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "49391737350cf825270d5fdb120aaa4319c67836bf5367d1d7c9661d2fbaea50": {
+      "commit": "955b371a192d46352909002d64f8c75ea3be28c5",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:33:32Z"
+    },
+    "49b99b433b637fcfc4fa575a5faf33b07505caa29445ffb4f299bc1f9138657a": {
+      "commit": "fe817b2ae00c4d72a50f20bfd79798b2e4ef1c2a",
+      "path": "prod/pack-small-models-7gpu.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-31T02:09:47Z"
+    },
+    "4ada605ad79979f32ae382fd77e3494b1f09ef710c7e70ad0c53280b34b3d433": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "50855f42f61ec2dc1e2ee31d4164bcee80b0e8f0bb2651e237cd208a3ddfd734": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "58af54ce84950ebc3fafa24d5e396104d85871f0ba784e3616cc1f6016438eec": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/GLM-5.3-Flash-SGL-TP2x4-W4AFP8-V12Q8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "58e1e1a8e0336bcf33252efe65a4dc88c7936e3e0a592145ac99caab2bb8c0d8": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "5c6d16037d6d604b1c1411fa6cf42efedb947e8a7bb56f930c280d22e4b99161": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/qwen3.8-27b-sglang-tp1.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "5f43df55ac6cec730f5a54981b922c04e18a119025353655fd6fd7ee5e6e97d3": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "62b95fb50a162fb915b87c364330f9fb76cd1907353aa6a378ee90a4bedce447": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/GLM-5.3-Flash-SGL-TP4-W4AFP8-LongContext.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "66616bb8b59894586ae17a2f795e637e13bb8535683cc599d4d8a24447c15226": {
+      "commit": "a9c047d8d15927a6fb01919ed278a61af03bc324",
+      "path": "prod/deepseek-v4.1-flash-1214-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T02:09:47Z"
+    },
+    "6b09bce883a3150d322f7d80bc887c26d542f1c579c087462a40c3c143d05c64": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/glm-5.3-flash-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "6c69b555226154be3ded482b77b176d229c1a45a2b8e63721f54e57402676262": {
+      "commit": "955b371a192d46352909002d64f8c75ea3be28c5",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:33:32Z"
+    },
+    "6fcfadbe13e31c11e80fc7631685e035883207946f0a6b71d8f61e907eb80404": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/DeepSeek-V4.1-Flash-1017-vLLM-DEP8-Abliterated.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "6fdcf1928e22d9599ab8d5522de4b6eb4cff14dd3d877687931585e79edc9aa4": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "73b7672c20abd793d212764a1eb43b0d84df0e7048a396b61850d9c2af7d2748": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "73c77aeabd4f5913e8f817e181c42a7c192d8891fc34cc3ee24f01462cccd21f": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/glm-5.3-flash-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "790e13e04271d28193ca3e462aeef6eebd8f5b29668513840f023cb0c556d2ae": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/rotate-compose-manager-token.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "7b69019f65875533cc01420a87c7723ad6fc797ab65e41bcee80620b401ab2d3": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "7cfccee461bf27bcbbd79b5ec505195f0eb19cbed20b34c561f9bfd73e69096e": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "7e517ba6fc92eada6f7aa90ff5f295392c8ab2628968afd0061e3fb0b17d38fe": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/glm-5.3-flash-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "82cadf1eda6e1cacaa3a29ac76a267e2bb751a0cce0e88563ef3e3a72dc322e9": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/GLM-5.3-Flash-SGL-TP4-W4AFP8-LongContext.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "8475062818195e330cb85314c30976ba1bb75f84ea29ea46dc5808316ba8885d": {
+      "commit": "943ac1202cd4e1c01635a5ef0198c15bef14d1c9",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-20T02:08:55Z"
+    },
+    "8cc2df978660cc8868d5c42e2ccbd2632c19934bc4ba3ea3b4e9c2fc7ee39d57": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "8cd5ed2cb3ce6b51d5c52f50c819969a8cbee2799b925a176e61b6d61c99ffe2": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "8d7ecb53619f34a675257377f1eb0e8cbd104138d154caf51f3ee292e610fc81": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "90672daeb8cd3b888511a59ded975e466b27bd723d931e0c68f990723baf4aa5": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/GLM-5.3-Flash-SGL-TP4-W4AFP8-LongContext.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "90ddc9b38b0649d4b0dc015c5e62e4ce3f18cedc33e1ae1ea310f298f3bf704a": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/util-renew-certificate.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "9819868c8e12c0255e5bfb4227b7a4ae96f62f3f7356d8880344ebeb5bde58d2": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "9bfdebbea22bd3536b0a4998174a872957f69166501f0b0d2623b877c6506af6": {
+      "commit": "955b371a192d46352909002d64f8c75ea3be28c5",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:33:32Z"
+    },
+    "9c9530e3f1329510d51bdd78f9534132f45194018e03bd168e3bbe44c3f58c64": {
+      "commit": "4e11ae03920b19d06ebabacee76b4e725e9da0b6",
+      "path": "prod/qwen3.8-27b-sglang-tp1.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T23:32:00Z"
+    },
+    "9d95217eeb1cb595b831f370bf93a2d136a489d22dc612eda4658ba53bc91387": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/GLM-5.3-Flash-SGL-TP4-W4AFP8-LongContext.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "9dd91e186c5f6df6cb8c1007a1914556959bcf17af4c6f57e76d98b3d427d40a": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/GLM-5.3-Flash-SGL-TP2x4-W4AFP8-V12Q8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "9e391fc8e3daaf2f0d72ef9d8dcc07942814cc78e1099a5292d831250640230b": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/GLM-5.3-Flash-SGL-TP2x4-W4AFP8-V12Q8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "a08263aadb1e47efa5e4c9750f87a6c8369ae2096fa7a1e50141a0b7f2347111": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "abaf3476e87d60b4ead06f6e32c1bcc3bf82d479dd14a37e1143ac00da5ff265": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/GLM-5.3-Flash-SGL-TP2x4-W4AFP8-V12Q8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "abf7f7730d99682eb657f49e88410ae5c03546871b0b4d836ff9f27a0ea16a46": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "aca05ee02c52ec2bf98c7e1b7e1a2f0cd1907bd1c3160e8cf95091fbc81b1c0c": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/glm-5.3-flash-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "b07ef648048f9f7a83ebd689c4c85c7407ec41b13748c9c61ffee15087b7e15a": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/util-empty-volume.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "b29f564e9dadfbd72e04f6e9def9fe31fbf728098df33a09864cd9432ee5e2c7": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "b36684bd0642f00f548fbcda3ef94265206880dede1db08081bc51062d6e23c1": {
+      "commit": "943ac1202cd4e1c01635a5ef0198c15bef14d1c9",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-20T02:08:55Z"
+    },
+    "b417a8f3c580e72ab5a8aa970f6185af5fd444aed94a43029d7f34a429a04ea7": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "b573800c2fbb51d22ffc08841eb1fce928664bad8b25e570ccc05f50d2d94161": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "b624f2344849cc94a3b3235e3ae78dc1389172603740a6b959af4c5ea92c6837": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "bca6e291589d978fd4bc485b660d403aa2826bf79a9da576540b0aaf05bc22ce": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/DeepSeek-V4.1-Flash-1017-vLLM-DEP8-Abliterated.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "bccc0c19a928f0e89b0a0f1a93c6939d7367854adf6e341ed7d52013dca55fb1": {
+      "commit": "4cc89a3b20117acb6a51adef4aca3dfda9bd0dd7",
+      "path": "prod/kimi-k3.1-pro-vllm-tp8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-17T02:09:38Z"
+    },
+    "bee27278338c4c17e67a14e53e67004cbf9e717ede31590c23da67def3fcc370": {
+      "commit": "4cc89a3b20117acb6a51adef4aca3dfda9bd0dd7",
+      "path": "prod/deepseek-v4.1-flash-1214-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-17T02:09:38Z"
+    },
+    "c19925915fab2bf3a33958566b900e53fa42df4a78940988c657c5ad103affa8": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "c2871466d04f680bb0ae96df669bc9080642d08c2bb4bee5f3982088544ad414": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "c4a86e3a5a9d6339806a3f9f6f8a3e7f88beac2af39702872b3702a2a11d56b3": {
+      "commit": "d0db761508734c5238f62e997f73e76fc6b3c132",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-19T02:08:35Z"
+    },
+    "ca204a68abc77b61cd7b92a2d6d020757e0e6d6f07b4156dfebe1c816f697a5c": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/GLM-5.3-Flash-SGL-TP2x4-W4AFP8-V12Q8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "cf65c4d227fcea7b8a016dcefae28bc85383c3b311a26d009bb1090e789e9710": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "d12c8ad86d22a3d33d65e2b7619afdc0aab8b8d4c62059a0d7d177353ce00fa9": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/kimi-k3.1-pro-vllm-tp8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "d5c00a9c136adc13f9acad9267f2cfd89c4068d55a5464938a2f1102ad7f72e1": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/deepseek-v4.1-flash-1214-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "d75228f812147ed934b12b43a3b04e495e8890ff3786cae423649f7a95e8f777": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/glm-5.3-flash-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "d7f81c789410db776e2a9e89ef851187b248018e4d7985ada720c59d12a19543": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/qwen3.8-27b-sglang-tp1.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "d8a23e328e9e00cf8ef2c901362c6c0a3f14613b1410ce56cdb827df0b27dd1f": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-dep4x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "dd7e27f6399058279a7d6f8f9b5988b9639caca07db36f28a7a69ca22af81b52": {
+      "commit": "c56af3d60b41770dd2bcba1e5c4981a9668af731",
+      "path": "prod/kimi-k3.1-pro-vllm-tp8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-15T04:00:57Z"
+    },
+    "e1a3d5582ee4ffce5f49d40c5b4e9d91c36af4667d0c5ab80ae702da74c60e3f": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    },
+    "e3b456139807d574c8aeff7799eb6aedbf7b007037d698b0d1bc5a4e072cf732": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "e6cdbfaac1217049f394f1522ecf0f4cc3a6552d73914b87886bfcf037526a55": {
+      "commit": "d738c3b3023d3daf69e144e88cd884aaf3155775",
+      "path": "prod/deepseek-v4.1-flash-1017-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:30:39Z"
+    },
+    "e9048677c4c4d021d82660d319ec7810be2dee289be635523a27995bd6e220b0": {
+      "commit": "d0db761508734c5238f62e997f73e76fc6b3c132",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-19T02:08:35Z"
+    },
+    "ee89a3640bc28f93f613e76ed60cb67bbc3bae5d7a4c010452a1a2a66b937ca3": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/DeepSeek-V4.1-Flash-1017-vLLM-DEP8-Abliterated.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "ef36e358ffc8327ea25ebe4c1385302d5f8f32a32a01f9895a73a9694c67c04e": {
+      "commit": "a9c047d8d15927a6fb01919ed278a61af03bc324",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T02:09:47Z"
+    },
+    "f08de2eb16181f85878eb8c756e9bbaaa2f57d101c112da82ce796600ca81eaf": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/qwen3.8-27b-sglang-tp1.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "f13675b3f48ac8f6627234962ae1a1c24b42e32e30d6066d95b7a6024e08b6f3": {
+      "commit": "09f74fc1ff0c0b799292e4b1fd85d691de9c0aa2",
+      "path": "prod/kimi-k3.1-pro-vllm-dep8.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-22T02:09:59Z"
+    },
+    "f51ae989d8d8159b383a3a9b2f513b5ab894cb29fa6d2017fb1411c4fbe08b9b": {
+      "commit": "2306fdef0e5b83567bef91e253618056a1be6c40",
+      "path": "prod/sage-pull.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "f78be1655fea4383a47705d61d72d15d092e76c26f00c8e014230f5b3fcb3d73": {
+      "commit": "241a8809cc999e841d79b37a20358599b01aa1a0",
+      "path": "prod/deepseek-v4.1-flash-1214-vllm-pd4.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-23T21:07:49Z"
+    },
+    "f7c38aaf892d8357df1a39afb6daac9a1652bc4f0bbf54e2a3624beb9da699dd": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/pack-glm-53-flash-pd2-long.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "f8a08a62309d2a0f9ba835c334a7684e4cc865b6cfc4302142ee46e3bdf9a45f": {
+      "commit": "14cf1eece7c2c2ec3640f8fb0f7200a5db264aa4",
+      "path": "prod/util-pull-sage.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T02:13:15Z"
+    },
+    "fab3f72b3985d9c162fc82e4c2626980ccdbcd03856c508ee4d8e74e76b961e9": {
+      "commit": "dff91039061de55a224411c735de36a121512818",
+      "path": "prod/pack-small-models.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T01:29:01Z"
+    },
+    "fde5159a0707347dd69b978642c2791aaa042911a60106fddb02efede717ddc0": {
+      "commit": "955b371a192d46352909002d64f8c75ea3be28c5",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-16T11:33:32Z"
+    },
+    "ff58d9a2c86c774099cb9bd0e22ccdc2c452fd44a5cf0198ee7b2f303fe0d20f": {
+      "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+      "path": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-12T21:27:38Z"
+    },
+    "ffc991e5b99dbf739ee2fe5dea952767e46b3ce4c4c379c98ff708276251ab4d": {
+      "commit": "c3a26e27002382372367563766c0b45414bcb525",
+      "path": "prod/glm-5.3-flash-vllm-pd2.yaml",
+      "repo": "https://github.com/nearai/cvm-compose-files",
+      "valid_from": "2026-12-18T02:08:49Z"
+    }
+  },
+  "environment": "prod",
+  "images": {
+    "alpine": {
+      "sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412": {
+        "upstream": true,
+        "valid_from": "2026-12-11T23:32:00Z"
+      },
+      "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "certbot/dns-cloudflare": {
+      "sha256:742dbd2e61c8709b930712c38958386c3cb3928e09eeb1f1e490600c127e2edb": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "curlimages/curl": {
+      "sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "docker": {
+      "sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "ghcr.io/astral-sh/uv": {
+      "sha256:4f5d923c9dcea037f57bda425dd209f3ec643da2f0b74227f68d09dab0b3bb36": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "levantolabs/sage2-hopper-pod": {
+      "sha256:3bfb8d7d8c39a9419b1b33d1a2154d8faa276c09000eb6b5ee3cb0e38be977f9": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "levantolabs/sage2.1-v1": {
+      "sha256:90cd7a654312f99871b72243561e0cb8f85ab44eeafa537a6b85aca9fc69ff45": {
+        "upstream": true,
+        "valid_from": "2026-12-16T02:13:15Z"
+      },
+      "sha256:a1321f49c4907c68437a96fccf21bd61ea8224757ac6c41156bcc0cc53c8aca0": {
+        "upstream": true,
+        "valid_from": "2026-12-19T02:08:35Z"
+      }
+    },
+    "nearaidev/cloud-api": {
+      "sha256:008c1a34e5696c780f0a03dca1fa273ddd93d3d7d389b830bd3ebfc626766a50": {
+        "commit": "6065bcc48f1c8b07097642146f06ef05396c2d73",
+        "repo": "https://github.com/nearai/cloud-api",
+        "valid_from": "2026-12-16T02:13:15Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:1742389d668462b3f11a01958b766934625734459cf20ff29d8c78a21147c1c9": {
+        "commit": "9b16f5ffc82e481a6e1480be8920cf486f9fad0d",
+        "repo": "https://github.com/nearai/cloud-api",
+        "valid_from": "2026-12-19T02:08:35Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:60e0abbc7d01d200341277fc6198280cf3d419f7a4e0a1422472be346e0cbf22": {
+        "commit": "0b9a3756b1f2247f729f3ccc6fab275067422b22",
+        "repo": "https://github.com/nearai/cloud-api",
+        "valid_from": "2026-12-18T02:08:49Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:640a93bd1ef100dbd1be59cae52a812609f19393103dbcb2e580c962d8ab9501": {
+        "commit": "b793778ddfd1bea0c434260caa48563753722838",
+        "repo": "https://github.com/nearai/cloud-api",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:cca18b4f239f3b3213afec17c2becc7395ad0caefe42bc28ae9216feb8b39a5c": {
+        "commit": "c02b2605f6ecd4f6fe3235846e4a7b3751e011a1",
+        "repo": "https://github.com/nearai/cloud-api",
+        "valid_from": "2026-12-29T02:40:26Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      }
+    },
+    "nearaidev/compose-manager": {
+      "sha256:a0c073085684e12e19f31bb279fc8da663a374199bfecc47b04167ae79eaa766": {
+        "commit": "bf97be3eb430e78898622c765a37e22fd40b2d22",
+        "repo": "https://github.com/nearai/compose-manager",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/master"
+      },
+      "sha256:ae4332fdb0bfccf6410bc153a58d0b72a596a989cbb98fd5b6461fe32e079814": {
+        "commit": "77abaec8bd6822462714855e1a39c33bf0ff542d",
+        "repo": "https://github.com/nearai/compose-manager",
+        "valid_from": "2026-12-11T23:32:00Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/master"
+      }
+    },
+    "nearaidev/compose-manager-launcher": {
+      "sha256:079a14b41deb11e0e27f9b69648e8b3d89bd6fb9ccf6071643b8f447fa415085": {
+        "commit": "8e07c3583909c9ab9da94d883e87add1ae90832d",
+        "provenance_subject": "sha256:91fdff3cfa3543d72656b2368c7d8a0a83d95a0f1087378c897aa1537acdba56",
+        "repo": "https://github.com/nearai/compose-manager",
+        "reproducible": false,
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/master"
+      },
+      "sha256:69055bd12da3d2f065768a8551e73750f095662212beb4190f3c16859cd7dd9b": {
+        "commit": "77abaec8bd6822462714855e1a39c33bf0ff542d",
+        "repo": "https://github.com/nearai/compose-manager",
+        "reproducible": false,
+        "valid_from": "2026-12-11T23:32:00Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/master"
+      },
+      "sha256:91fdff3cfa3543d72656b2368c7d8a0a83d95a0f1087378c897aa1537acdba56": {
+        "commit": "8e07c3583909c9ab9da94d883e87add1ae90832d",
+        "repo": "https://github.com/nearai/compose-manager",
+        "reproducible": false,
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/master"
+      }
+    },
+    "nearaidev/compose-manager-otelcol": {
+      "sha256:ac9b349081fc86413c2e25b44558daa14e8b33669f9e50fc0fec92dc77ce768a": {
+        "commit": "77abaec8bd6822462714855e1a39c33bf0ff542d",
+        "repo": "https://github.com/nearai/compose-manager",
+        "reproducible": false,
+        "valid_from": "2026-12-11T23:32:00Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/master"
+      }
+    },
+    "nearaidev/cvm-ingress": {
+      "sha256:9e9aacb7866a06aa6959fe1c6064f4c3ed62609af35e955df1b95e7325578435": {
+        "commit": "5654d298a2d1f8a9e7f42325ac7dfbe8c8824bc9",
+        "repo": "https://github.com/nearai/cvm-ingress",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/build-push.yml@refs/heads/main"
+      }
+    },
+    "nearaidev/sglang": {
+      "sha256:0ca61f6ab34faafa41c220ff5eb64c7026b3ada16a87147a0d75680f91a14b50": {
+        "commit": "feae0581f9b6d8effe8ed85d6ba3d41b115b0041",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main"
+      },
+      "sha256:108786883c74227b4ef03bda5964937851d4c60d357156214c0a21cd6a05bec5": {
+        "commit": "b94e986a2caed6f68faf7a9601fc961d25cabd72",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-18T02:08:49Z",
+        "workflow": ".github/workflows/publish-sglang-v0.5.23-secure-r5.yaml@refs/heads/main"
+      },
+      "sha256:1fd6a3f923253998019e25d6363396ee892436c8547575c33cb70b6876ae6b1e": {
+        "commit": "d1c81f542f1a997450e412b6c5ee611eed0004c4",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-16T02:13:15Z",
+        "workflow": ".github/workflows/publish-sglang-v0.5.23-glm53-r5.yaml@refs/heads/main"
+      },
+      "sha256:2321e3c217f0757fe285187d28553183f051b8d1ceccb0deb6a7459c43ed3a45": {
+        "commit": "75c77e5c2d10f5842cca84a030b59fd135c62671",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main"
+      },
+      "sha256:9c6ddd4319c4ab00e351d8650459e68b8830e36ffcc029d67fa5e19d0ac3ed17": {
+        "commit": "678a6b5ee3e4e7b83340f810c76530958eecc499",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-glm53-admission-reserve.yaml@refs/heads/main"
+      },
+      "sha256:da8d4e4b5ec667499b58a21e56050aae9bcfc4df9669b3ac27e2e20af033d681": {
+        "commit": "79de066bbdce973b442242d44d3046791a059f2e",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-glm53-admission-reserve.yaml@refs/heads/main"
+      },
+      "sha256:e529441ed98530e41f0cd036473b3fc647fe6346d15a9d347472a1e19ff1fdb5": {
+        "commit": "d1c81f542f1a997450e412b6c5ee611eed0004c4",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-16T02:13:15Z",
+        "workflow": ".github/workflows/publish-sglang-v0.5.23-secure-r4.yaml@refs/heads/main"
+      },
+      "sha256:e9d29a1cb1cd65284392c4d62d5f2a36669628057e15c60fe93ea40cfe4fc7e7": {
+        "commit": "0244bab81cc0ec42f0aa24d5de57b804650c9cfa",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-glm53-admission-reserve.yaml@refs/heads/main"
+      }
+    },
+    "nearaidev/vllm": {
+      "sha256:02c3e567b3b2a66b430c1b442f1fce2be1fc18db0d2146663672092d2e9b17c8": {
+        "commit": "023107289e41384882f3afba9160c16c6f20391b",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-12T21:27:38Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-r16.yaml@refs/heads/main"
+      },
+      "sha256:2021af68fad4accd24b3d64d404eda7eb73b24eac2f82e20fe7f26903d296dde": {
+        "commit": "68c4640302e12161d4a34a8a05145c54df8a030a",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-17T02:09:38Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-pd-router-r12.yaml@refs/heads/main"
+      },
+      "sha256:2652c0481ca941da27dc9dea3557a6e671474dd627e78b0a26594b71b84242a2": {
+        "commit": "787a0ae00efaf84db4b1b157428ce21e960cbc55",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-24T02:10:15Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-glm53-e8-r1.yaml@refs/heads/main"
+      },
+      "sha256:2d0f065eff326629b3e8938e36b1b31b1541b8b9b9c0f2ae85da68c12be20f05": {
+        "commit": "75c77e5c2d10f5842cca84a030b59fd135c62671",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.33.0-request-bounds-r1.yaml@refs/heads/main"
+      },
+      "sha256:2fe2385152c450c971ff1ac9262298d9f3ed1a09decd4c65b048a6465c1796ea": {
+        "commit": "494e2854a811ae563c29058c811250b7cc756f8a",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.33.0-dsv41-r3.yaml@refs/heads/main"
+      },
+      "sha256:31b7132522d413e3d5f338511193ca0543613e3ce2a8ba1bb2898c854e117722": {
+        "commit": "e06f0a7d8dc003ed1b316f284ea45a1b8dd5fc74",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-16T11:33:32Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-pd-router-r14.yaml@refs/heads/main"
+      },
+      "sha256:31c5187a659f929a213c1cbbd58618a05b9a2af33498e21360818a986c67a162": {
+        "commit": "230a9d1aa5b072eb3463c7dfc5705fc82d4978f0",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-r5.yaml@refs/heads/main"
+      },
+      "sha256:36ae3079a66ac6fdce2c4a5636c1c4fbf855d731f0f47c9c059737320b7a0435": {
+        "commit": "c56af3d60b41770dd2bcba1e5c4981a9668af731",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-16T02:13:15Z",
+        "workflow": ".github/workflows/publish-vllm-v0.1.0-kimi-k31-r4.yaml@refs/heads/main"
+      },
+      "sha256:43edd86213d507c39757ac7d513c9848386d1f426554cdc6221fba92e444e33a": {
+        "commit": "33fe80a37fac5df3c66f8f82bc93ab7df109c498",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-r3.yaml@refs/heads/main"
+      },
+      "sha256:50b1d0987ebaa796a25cd64a4c016486d8ced29368ff750deb982a761d5e1bf8": {
+        "commit": "1c7fe99449cbf438082793fae970e77543b8f637",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-15T04:00:57Z",
+        "workflow": ".github/workflows/publish-vllm-v0.1.0-kimi-k31-r3.yaml@refs/heads/main"
+      },
+      "sha256:50d68ba008bc45ee43a76f8d066554c875f67e0a4d229d4b77d24da5e13f9d19": {
+        "commit": "484ef073cff04bac01773ab20eb4641dd049b5b6",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-r13.yaml@refs/heads/main"
+      },
+      "sha256:5c7d2d62408e22feddbf58b8beb75f48009d56431f87c485da686950882efe13": {
+        "commit": "ba05ae1ab6569ff90e7dcb427a26164fe6d5671a",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-19T02:08:35Z",
+        "workflow": ".github/workflows/publish-vllm-v0.1.0-kimi-k31-r5.yaml@refs/heads/main"
+      },
+      "sha256:79625e1f04c1bbdfdc98dca41e20de6e2a5f446c6b3ee7595956ec54ab64c0f4": {
+        "commit": "df1fcd7afd8ca44c402472e3d93621c107c32090",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-r2.yaml@refs/heads/main"
+      },
+      "sha256:8546fff84d0c8acfd3c3f1dbbc8167f68ea51178fd18e2bdb85087abe29d21ea": {
+        "commit": "73d558808618aca75af3ade235b6b8dbd488b7a0",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-pd-router-r11.yaml@refs/heads/main"
+      },
+      "sha256:8cc6db5267e309021be32e1f5e985fd8099b87aaa1ff27ba866a1a934ce8f528": {
+        "commit": "c56af3d60b41770dd2bcba1e5c4981a9668af731",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-17T02:09:38Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-b200-r3.yaml@refs/heads/main"
+      },
+      "sha256:b7e44729d177883893fe460c8c203a2f15b72ba679bdd3cfa7d085d286f9083c": {
+        "commit": "9a215a201a5a9aff1184cf92f3c326484f09c31f",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-23T02:09:47Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-b200-r4.yaml@refs/heads/main"
+      },
+      "sha256:b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280": {
+        "commit": "f75831e00c282573918e3e497c352accebfac63e",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-dsv41-r14.yaml@refs/heads/main"
+      },
+      "sha256:c9e19381540cac92fad8569430fb7769fc401a7c385c8d0ee836e82eecdca3e6": {
+        "commit": "96234f281fe591f042793e96b6a75bbf9f6189cc",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-23T02:09:47Z",
+        "workflow": ".github/workflows/publish-vllm-v0.1.0-kimi-k31-r6.yaml@refs/heads/main"
+      },
+      "sha256:cc0066b599ab2d2c75a4b06ed7df4711cb181d110d5448dde894e17661e4c405": {
+        "commit": "230a9d1aa5b072eb3463c7dfc5705fc82d4978f0",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-pd-router-r2.yaml@refs/heads/main"
+      },
+      "sha256:f8e5480cd41f1ef4806ef232dbf49c777e422d12eb1eacd57b27ee20c3e7e9e8": {
+        "commit": "484ef073cff04bac01773ab20eb4641dd049b5b6",
+        "repo": "https://github.com/nearai/cvm-compose-files",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/publish-vllm-v0.34.0-pd-router-r8.yaml@refs/heads/main"
+      }
+    },
+    "nearaidev/vllm-proxy-rs": {
+      "sha256:12616d834c485b3c32a058f788fd8e86763d52d987a6da3a362e7a9911adb072": {
+        "build_env": {
+          "ENABLE_NV_ATTESTATION_SDK": "1"
+        },
+        "commit": "c8010b3d87179d779cbc8b4c40f0af7b04f38c50",
+        "repo": "https://github.com/nearai/inference-proxy",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:5e693c0e712cf2ac463392a6dab5feb826484ca382386fb044ddb59694c0018f": {
+        "build_env": {
+          "ENABLE_NV_ATTESTATION_SDK": "1"
+        },
+        "commit": "dfe2c375ed7c708d9709de9e29e0bdc3501b6560",
+        "repo": "https://github.com/nearai/inference-proxy",
+        "valid_from": "2026-12-12T02:05:08Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:976f147a195ea17e7632a894767fae18201b5cf0732da5a3a3d89887adf01a7c": {
+        "build_env": {
+          "ENABLE_NV_ATTESTATION_SDK": "1"
+        },
+        "commit": "0143b9ed93f6848b21b897d14bd94d8505758e15",
+        "repo": "https://github.com/nearai/inference-proxy",
+        "valid_from": "2026-12-18T02:08:49Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec": {
+        "build_env": {
+          "ENABLE_NV_ATTESTATION_SDK": "1"
+        },
+        "commit": "71ab6d13564af960efd860eee5af53e2d7fb8e3f",
+        "repo": "https://github.com/nearai/inference-proxy",
+        "valid_from": "2026-12-11T20:39:17Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:b1b4ae8e4eb67965b7e29bf96dc5c62feb4838f92d62b8e219eaa4553ec0943b": {
+        "build_env": {
+          "ENABLE_NV_ATTESTATION_SDK": "1"
+        },
+        "commit": "23ab1909f5dc45f4149a71e9ebf9d5d08316a05b",
+        "repo": "https://github.com/nearai/inference-proxy",
+        "valid_from": "2026-12-16T02:13:15Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      },
+      "sha256:da494a7dc83f9e686d1f0d5b3d4fdf493d58e4a9bc8d7a442c74d3635c273a90": {
+        "build_env": {
+          "ENABLE_NV_ATTESTATION_SDK": "1"
+        },
+        "commit": "90369069c17ed643dabe7091c280746721551343",
+        "repo": "https://github.com/nearai/inference-proxy",
+        "valid_from": "2026-12-23T02:09:47Z",
+        "workflow": ".github/workflows/build.yml@refs/heads/main"
+      }
+    },
+    "nginx": {
+      "sha256:9e596d26590907ed433eb53c83c4016038025d4e004b15922786ba85c8957264": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "nvcr.io/nvidia/k8s/dcgm-exporter": {
+      "sha256:613ab03c11d442fd960ff515f547e9921537454a712d08160bc8f677f89f1c35": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      },
+      "sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "otel/opentelemetry-collector-contrib": {
+      "sha256:85ac41c2db88d0df9bd6145e608a3cb023f5d8443868adbfbbf66efb51087917": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      },
+      "sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "prom/node-exporter": {
+      "sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    },
+    "vllm/vllm-openai": {
+      "sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e": {
+        "upstream": true,
+        "valid_from": "2026-12-11T20:39:17Z"
+      }
+    }
+  },
+  "keys": {
+    "accepted_mr_kms": [
+      "22a6652c0ce74e50b549c0f9c21d53c5861598ec4d58cf3286d158104923bc56",
+      "6a64e679539b4cd3588fd7f9434974d95b176d607df6e43ddc432aeb3ca6009e"
+    ],
+    "app_ids": {
+      "cloud_api": "f550fdfb4eb8ad787c1bcd423f091cbb4a4431ae",
+      "inference": "2c0a0c96cb6dbd659bf1446e2f3fce58172ff91b"
+    },
+    "kms_root_k256": "03612c94fef097909fdf3e1a3fc427e79943383f916490211d2fb76d80cb97948f"
+  },
+  "os_images": {
+    "3bb7d262416f47db06855d7b7cf7d380538747206014b3c0adcddfef9b7c4ef2": {
+      "archive": "https://github.com/nearai/dstack-images/releases/download/os-image-mr/mr_3bb7d262416f47db06855d7b7cf7d380538747206014b3c0adcddfef9b7c4ef2.tar.gz",
+      "computed_with": "dstack-mr v0.5.11",
+      "id": "os:dstack-nvidia-0.5.15",
+      "kind": "inference",
+      "shapes": [
+        {
+          "mrtd": "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db663fdf96563b913e9e2471906b26f7aae",
+          "rtmr0": "bc122d143ab768565ba5c3774ff5f03a63c89a4df7c1f5ea38d3bd173409d14f8cbdcc36d40e703cccb996a9d9687590",
+          "rtmr1": "786417fa26b5d90d1289025506055e511ff09fd608f4727bb3cf159279a52af23117b6248024d0b186aceabebf6f86ec",
+          "rtmr2": "41800152afda682372d33b484e357002e2b179f64b7882e0f0529ad2373ad93898a3b4d3ffb9a433f406b986d4f4f291",
+          "vm_config": {
+            "gpus": 8,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 2199023255552,
+            "nvswitches": 4,
+            "ovmf_variant": "pre202505",
+            "pci_hole64_size": 1125899906842624,
+            "qemu": "9.2.1",
+            "vcpus": 64
+          }
+        },
+        {
+          "mrtd": "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db663fdf96563b913e9e2471906b26f7aae",
+          "rtmr0": "aebc82ac0a49277109180dd52284e8f9a7a40f17ba6839cea63562bf00ede039995feeda52211ea6ad93a4239e6235f2",
+          "rtmr1": "786417fa26b5d90d1289025506055e511ff09fd608f4727bb3cf159279a52af23117b6248024d0b186aceabebf6f86ec",
+          "rtmr2": "41800152afda682372d33b484e357002e2b179f64b7882e0f0529ad2373ad93898a3b4d3ffb9a433f406b986d4f4f291",
+          "valid_from": "2026-12-23T21:07:49Z",
+          "vm_config": {
+            "gpus": 7,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 1649267441664,
+            "nvswitches": 4,
+            "ovmf_variant": "pre202505",
+            "pci_hole64_size": 1125899906842624,
+            "qemu": "9.2.1",
+            "vcpus": 48
+          }
+        },
+        {
+          "mrtd": "e107136c99ae1745ab299e9462927890b7b1c984d5ef53fa5830584ad4246db663fdf96563b913e9e2471906b26f7aae",
+          "rtmr0": "c19f63039cca23ec1d32caea139ce1cfba4919a1495447f40cbc7a27e2263b5e16507c9895203b5093110d6cb44cac10",
+          "rtmr1": "786417fa26b5d90d1289025506055e511ff09fd608f4727bb3cf159279a52af23117b6248024d0b186aceabebf6f86ec",
+          "rtmr2": "41800152afda682372d33b484e357002e2b179f64b7882e0f0529ad2373ad93898a3b4d3ffb9a433f406b986d4f4f291",
+          "valid_from": "2026-12-23T21:07:49Z",
+          "vm_config": {
+            "gpus": 1,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 412316860416,
+            "nvswitches": 0,
+            "ovmf_variant": "pre202505",
+            "pci_hole64_size": 1125899906842624,
+            "qemu": "9.2.1",
+            "vcpus": 16
+          }
+        }
+      ],
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca": {
+      "archive": "https://github.com/nearai/dstack-images/releases/download/os-image-mr/mr_4597735f1a38ad8ec9f781356b88737fc052062deb7c9aaa4be89bf1b35643ca.tar.gz",
+      "computed_with": "dstack-mr v0.5.11",
+      "id": "os:dstack-0.5.15",
+      "kind": "cloud_api",
+      "shapes": [
+        {
+          "mrtd": "20038376b145055508e1a8538a864857e8180f989ea8aac4954d432c494872aa48e6946b381fe6bb28d8b9e703ed65d3",
+          "rtmr0": "d090162bff4b1d1dc74dc59dc548838efc4b811b173da8536efa8e2a9c045da70ee092301293ad90afebee448bcd0211",
+          "rtmr1": "786417fa26b5d90d1289025506055e511ff09fd608f4727bb3cf159279a52af23117b6248024d0b186aceabebf6f86ec",
+          "rtmr2": "255b32bf5ea23ac7f1d2b94926a500abb532d6f640d26dd5c07eff7011bac2f271420a433a4c0041cad889009296ffae",
+          "vm_config": {
+            "gpus": 0,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 8589934592,
+            "nvswitches": 0,
+            "ovmf_variant": "pre202505",
+            "pci_hole64_size": 1125899906842624,
+            "qemu": "8.2.2",
+            "vcpus": 4
+          }
+        }
+      ],
+      "valid_from": "2026-12-11T23:32:00Z"
+    },
+    "8db40cb23008d6213668b5816702d100b37b859a8a5bfd18d938ae3a1b3715bd": {
+      "archive": "https://github.com/nearai/dstack-images/releases/download/os-image-mr/mr_8db40cb23008d6213668b5816702d100b37b859a8a5bfd18d938ae3a1b3715bd.tar.gz",
+      "computed_with": "dstack-mr v0.5.11",
+      "id": "os:dstack-0.5.12",
+      "kind": "cloud_api",
+      "shapes": [
+        {
+          "mrtd": "7fe60787222bd394cb516abca2435f22f035ab2cc9c0a4b4b3b148e46297f3d931a237b72f359052c6e657d8c1409173",
+          "rtmr0": "d090162bff4b1d1dc74dc59dc548838efc4b811b173da8536efa8e2a9c045da70ee092301293ad90afebee448bcd0211",
+          "rtmr1": "4ae609807c765916a31d724786ed74bcb97e168a9d937b04936aeef2015c907eba5ac352c6bcd749c246fd62ffb659ec",
+          "rtmr2": "764489f277a8540189761e72b4238ba36d4d647e11bd958d8ab5522af2a4867b0ff63e06b0c4967f1857236244040a5d",
+          "vm_config": {
+            "gpus": 0,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 8589934592,
+            "nvswitches": 0,
+            "ovmf_variant": "pre202505",
+            "pci_hole64_size": 1125899906842624,
+            "qemu": "8.2.2",
+            "vcpus": 4
+          }
+        }
+      ],
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "91fd5d69ccee3e5ea4f2aeb8c9b632c4358c4ecfc29ba1aa6fb1e402af209829": {
+      "archive": "https://github.com/nearai/dstack-images/releases/download/os-image-mr/mr_91fd5d69ccee3e5ea4f2aeb8c9b632c4358c4ecfc29ba1aa6fb1e402af209829.tar.gz",
+      "computed_with": "dstack-mr v0.5.11",
+      "id": "os:dstack-nvidia-0.5.12",
+      "kind": "inference",
+      "shapes": [
+        {
+          "mrtd": "df4d77c857de652bd0fafa343a2026b51071ee03773d076d283abf1a7d36ff91ffa279ee4a617ac664f7e2a2c8d5891b",
+          "rtmr0": "bc122d143ab768565ba5c3774ff5f03a63c89a4df7c1f5ea38d3bd173409d14f8cbdcc36d40e703cccb996a9d9687590",
+          "rtmr1": "4ae609807c765916a31d724786ed74bcb97e168a9d937b04936aeef2015c907eba5ac352c6bcd749c246fd62ffb659ec",
+          "rtmr2": "bd67ab7554dc27ab03a077bc1447a1a67d0624ff547c4c809a8626f12d6a89712f8ec60e781e99b98208574065d21a71",
+          "vm_config": {
+            "gpus": 8,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 2199023255552,
+            "nvswitches": 4,
+            "ovmf_variant": "pre202505",
+            "pci_hole64_size": 1125899906842624,
+            "qemu": "9.2.1",
+            "vcpus": 64
+          }
+        },
+        {
+          "mrtd": "df4d77c857de652bd0fafa343a2026b51071ee03773d076d283abf1a7d36ff91ffa279ee4a617ac664f7e2a2c8d5891b",
+          "rtmr0": "f0f303d15fb7619b87ec60daf0db241e937b30a4e1f2c405b5420f14b27c6e301735094feea9693a33b868d00eeb07f9",
+          "rtmr1": "4ae609807c765916a31d724786ed74bcb97e168a9d937b04936aeef2015c907eba5ac352c6bcd749c246fd62ffb659ec",
+          "rtmr2": "bd67ab7554dc27ab03a077bc1447a1a67d0624ff547c4c809a8626f12d6a89712f8ec60e781e99b98208574065d21a71",
+          "valid_from": "2026-12-12T01:24:20Z",
+          "vm_config": {
+            "gpus": 1,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 214748364800,
+            "nvswitches": 0,
+            "ovmf_variant": "pre202505",
+            "pci_hole64_size": 1125899906842624,
+            "qemu": "9.2.1",
+            "vcpus": 12
+          }
+        }
+      ],
+      "valid_from": "2026-12-11T20:39:17Z"
+    },
+    "c85866a6d545383b7dfd3d8b87196b441a6db420074e7d63ba67bf1b8025785b": {
+      "archive": "https://github.com/nearai/dstack-images/releases/download/os-image-mr/mr_c85866a6d545383b7dfd3d8b87196b441a6db420074e7d63ba67bf1b8025785b.tar.gz",
+      "computed_with": "dstack-mr v0.6.8",
+      "id": "os:dstack-0.6.8",
+      "kind": "inference",
+      "shapes": [
+        {
+          "measurement": "88eb78db63abd0a11b69563da09dd4e9088a73a4c80a6661aae04061c9e7d57f88723640bc6246583c80859f1ff5778e",
+          "vm_config": {
+            "gpus": 8,
+            "guest_features": 1,
+            "hotplug_off": true,
+            "hugepages": false,
+            "memory_bytes": 1288490188800,
+            "nvswitches": 0,
+            "pci_hole64_size": 8796093022208,
+            "qemu": "10.2.1",
+            "vcpu_type": "EPYC-v4",
+            "vcpus": 192
+          }
+        }
+      ],
+      "valid_from": "2026-12-16T02:13:15Z"
+    }
+  },
+  "published_at": "2026-12-30T22:09:47Z",
+  "schema_version": 1,
+  "signing": {
+    "certificate_identity": "https://github.com/nearai/golden-measurements/.github/workflows/publish.yml@refs/heads/main",
+    "oidc_issuer": "https://token.actions.githubusercontent.com"
+  }
+}

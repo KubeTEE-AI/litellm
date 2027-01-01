@@ -1622,6 +1622,12 @@ def test_good_config_holds_every_invariant(tmp_path):
         ),
         (_with("general_settings", "enable_new_chat_ui", True), "enable_new_chat_ui"),
         (_with("general_settings", "artifacts_enabled", True), "artifacts_enabled"),
+        (_with("general_settings", "key_management_settings", {"store_virtual_keys": True}), "store_virtual_keys"),
+        (
+            _with("general_settings", "key_management_settings", {"store_virtual_keys": "os.environ/STORE"}),
+            "store_virtual_keys",
+        ),
+        (_with("general_settings", "key_management_settings", "os.environ/SETTINGS"), "store_virtual_keys"),
         ({**GOOD, "custom_guardrail_classes": ["my_guardrail.MyGuardrail"]}, "custom_guardrail_classes"),
         ({**GOOD, "environment_variables": {"LITELLM_RUST_FIRST": "true"}}, "LITELLM_RUST_FIRST"),
         ({**GOOD, "environment_variables": {"LITELLM_LENS_URL": "https://lens"}}, "LITELLM_LENS_URL"),
@@ -2220,6 +2226,34 @@ def test_settings_stored_in_the_database_cannot_name_a_logging_integration(chang
             proxy_server.proxy_config, section_name="litellm_settings", changed_keys=changed
         )
     assert expected in _refusal(excinfo)
+
+
+def test_only_the_three_measured_guardrail_types_can_be_used():
+    """A type that calls another service gets no request from this gateway; each one more needs a look first."""
+    assert privacy.ALLOWED_GUARDRAILS == {"tool_permission", "litellm_content_filter", "decision_model"}
+    for name in ("generic_guardrail_api", "mcp_end_user_permission", "custom_code"):
+        row = {"guardrail_name": "g", "litellm_params": {"guardrail": name, "mode": "pre_mcp_call"}}
+        assert "is not allowed" in privacy.guardrail_violation(row)
+
+
+@pytest.mark.parametrize("value", [True, "true", 1])
+def test_new_keys_cannot_be_sent_to_a_secret_manager_by_a_database_setting(value):
+    from fastapi import HTTPException
+
+    def write(settings: dict) -> None:
+        proxy_server.ProxyConfig.reject_config_owned_writes(
+            proxy_server.proxy_config, section_name="general_settings", changed_keys=settings
+        )
+
+    with pytest.raises(HTTPException) as excinfo:
+        write({"key_management_settings": {"store_virtual_keys": value}})
+    assert (excinfo.value.status_code, excinfo.value.detail["error"]) == (400, privacy.STORED_KEYS_REFUSED)
+    write({"key_management_settings": {"store_virtual_keys": False}})
+
+
+def test_the_config_may_say_that_new_keys_are_not_stored():
+    config = _with("general_settings", "key_management_settings", {"store_virtual_keys": False})
+    assert privacy.config_violations(config) == []
 
 
 def test_the_config_cannot_name_a_logging_integration_in_key_or_team_defaults():
