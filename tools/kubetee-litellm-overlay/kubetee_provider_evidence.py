@@ -29,13 +29,14 @@ of it against the provider's own evidence.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import importlib
 import inspect
 import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -67,10 +68,26 @@ def assert_from_env() -> str:
     mode: Final = mode_from_env()
     if mode == ON:
         for name, module in SOURCES.items():
-            for needed in ("provider_evidence", "hold_stream"):
+            for needed in ("provider_evidence", "hold_stream", "apart"):
                 if not callable(getattr(importlib.import_module(module), needed, None)):
                     raise RuntimeError(f"kubetee_provider_evidence: {module} has no {needed} for {name}")
     return f"provider evidence {mode}"
+
+
+@contextlib.contextmanager
+def apart() -> Iterator[None]:
+    """A model call the gateway makes for itself while it serves a client's call, such as the check of a tool call.
+
+    The evidence of an answer lists every request of the client's call, those of calls inside it included, and a
+    stream whose headers name machines is held to them. A call made in here is none of these: it is not listed, and
+    it is free to go to the machines of its own model. Nothing else changes for it: what a provider's module checks
+    before a request leaves, and how it encrypts it, is the same for every call.
+    """
+    with contextlib.ExitStack() as sources:
+        if MODE != OFF:
+            for module in sorted(set(SOURCES.values())):
+                sources.enter_context(importlib.import_module(module).apart())
+        yield
 
 
 # The most an envelope's header may take: aiohttp refuses a whole response with a longer header value (its default

@@ -61,7 +61,7 @@ kubetee_metrics_auth.install_on_import()
 
 # Always on: a decision-model guardrail in the config may check MCP tool calls
 # (mode pre_mcp_call), with one question about the whole call and a -tee model
-# only (kubetee_mcp_decision_guard). Without such a guardrail it changes
+# only, a decision model or a chat model (kubetee_mcp_decision_guard). Without such a guardrail it changes
 # nothing. kubetee-entrypoint.sh asserts it.
 import kubetee_mcp_decision_guard  # noqa: E402
 

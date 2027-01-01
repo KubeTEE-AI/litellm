@@ -103,6 +103,15 @@ def test_the_entrypoint_refuses_any_other_value(value):
     assert done.returncode != 0 and "KUBETEE_PROVIDER_EVIDENCE must be off or on" in done.stderr
 
 
+@pytest.mark.parametrize("source", sorted(set(provider.SOURCES.values())))
+def test_the_start_check_wants_every_source_to_keep_a_call_of_the_gateway_apart(monkeypatch, source):
+    monkeypatch.setenv(provider.MODE_ENV, "on")
+    provider.assert_from_env()
+    monkeypatch.delattr(f"{source}.apart")
+    with pytest.raises(RuntimeError, match=f"{source} has no apart"):
+        provider.assert_from_env()
+
+
 # --- the envelope ---------------------------------------------------------------------------------------------
 
 ACI = provider.ProviderEvidence(

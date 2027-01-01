@@ -143,7 +143,7 @@ from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 PRIVACY_INVARIANTS_ID: Final = "kubetee.gateway.privacy-invariants"
-PRIVACY_INVARIANTS_VERSION: Final = 8
+PRIVACY_INVARIANTS_VERSION: Final = 9
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,8 +240,9 @@ INVARIANTS: Final[tuple[Invariant, ...]] = (
         "check on MCP tool calls. Any other type, which would send the request to an outside service, is refused, "
         "and so is a guardrail class loaded from a file (custom_guardrail_classes). The decision model check is "
         "created only with mode pre_mcp_call and a decision_model whose name ends in -tee, and runs only on a tool "
-        "call and only through this gateway's own row of that name, so it sends no chat request anywhere: that model "
-        "receives the tool name and the arguments of a call that is about to leave for the tool server. Its other settings are default_on, checks, unreachable_fallback, timeout, max_input_chars "
+        "call and only through this gateway's own row of that name, so no caller's chat request goes to it: that "
+        "model, a decision model or a chat model, receives the tool name and the arguments of a call that is about "
+        "to leave for the tool server. Its other settings are default_on, checks, unreachable_fallback, timeout, max_input_chars "
         "and max_concurrent_decision_calls; any other is refused. The content filter is created only with mode pre_call and these "
         "settings: default_on, patterns, blocked_words, severity_threshold, and categories (category, enabled, "
         "action, severity_threshold). Any other setting is refused, image_model, the rerouting settings and rule "

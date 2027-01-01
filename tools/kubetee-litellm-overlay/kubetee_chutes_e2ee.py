@@ -1424,6 +1424,16 @@ def note_exchange(exchange: Exchange, *, answered: bool) -> None:
         call.exchanges[exchange] = answered or call.exchanges.get(exchange, False)
 
 
+@contextlib.contextmanager
+def apart() -> Iterator[None]:
+    """A model call made in here is of no call around it (``kubetee_provider_evidence.apart``)."""
+    token: Final = _call_ids.set(())
+    try:
+        yield
+    finally:
+        _call_ids.reset(token)
+
+
 def pinned() -> Collection[Exchange] | None:
     """The instances the client of the current call was told of in a stream's headers; None where it was not.
 

@@ -423,6 +423,21 @@ async def test_a_call_inside_the_call_is_listed_with_it(fake):
     assert len((await evidence_of(served, "outer")).facts["exchanges"]) == 2
 
 
+@pytest.mark.parametrize("seen", [True, False])
+async def test_a_call_of_the_gateway_itself_inside_the_call_is_not_listed(fake, seen):
+    outer, inner = Request(), Request()
+    aci.note_call({"litellm_call_id": "outer", "litellm_logging_obj": outer})
+    with provider.apart():
+        if seen:
+            own = await call(PHALA, call_id="inner", request=inner)
+            assert len((await evidence_of(own, "inner")).facts["exchanges"]) == 1  # it has a record of its own
+        else:
+            attempt(REDPILL, call_id="inner", request=inner)
+    await call(PHALA, call_id="later", request=inner)  # a call inside the call, as before
+    served = await call(PHALA, call_id="outer", request=outer)
+    assert len((await evidence_of(served, "outer")).facts["exchanges"]) == 2
+
+
 async def test_two_requests_never_share_a_record(fake):
     async def one(call_id: str) -> int:
         request = Request()

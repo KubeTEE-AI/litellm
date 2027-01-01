@@ -51,13 +51,14 @@ before. ``follow_stream`` keeps what the last chunk of a stream says instead (``
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import logging
 import time
 import weakref
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -196,6 +197,16 @@ def note_exchange(capture: receipts.Capture, api_key: str) -> None:
     if capture.sent:
         for link in chain:
             link[2].exchanges.append(Exchange(capture, api_key, own=link is chain[-1]))
+
+
+@contextlib.contextmanager
+def apart() -> Iterator[None]:
+    """A model call made in here is of no call around it (``kubetee_provider_evidence.apart``)."""
+    token: Final = _chain.set(())
+    try:
+        yield
+    finally:
+        _chain.reset(token)
 
 
 def hold_stream(call_id: str) -> bool:  # noqa: ARG001 -- the interface of every source

@@ -174,8 +174,8 @@ COPY --chmod=0644 release_pin/site-path.pth /app/.venv/lib/python3.13/site-packa
 #   the cluster's service-account signing keys. No LiteLLM key in a Secret.
 # kubetee_mcp_decision_guard.py: always on; LiteLLM's decision-model guardrail
 #   accepts mode pre_mcp_call and is asked once about the whole MCP tool call
-#   (tool name and all arguments), by a -tee model only. No guardrail in the
-#   config: no change.
+#   (tool name and all arguments), by a -tee model only, which may be a chat
+#   model. No guardrail in the config: no change.
 # kubetee_mcp_started_calls.py: always on; an MCP tool call that was sent to a
 #   priced server runs to its end and its log entry when the caller leaves,
 #   within the server's time limit and fixed limits on how many.
