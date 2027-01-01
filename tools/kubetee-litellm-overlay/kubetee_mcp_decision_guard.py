@@ -40,7 +40,10 @@ This module changes these things, right after the three upstream modules execute
   same time, its other checks wait (``_places_of``). All the keys of a team are one caller;
 * a call of more than ``MAX_CALL_CHARS`` characters is refused: its parts would hold the few
   slots that every caller's check waits for;
-* its log line for a failed model call names the error's type and status, not its text.
+* its log line for a failed model call names the error's type and status, not its text;
+* the model call of a check stands on its own (``kubetee_provider_evidence.apart``), with the
+  same provider checks as any other. The evidence of an answer describes the machines that
+  made the answer; it does not cover the check of its tool calls.
 
 The change sits in the MCP translation handler, not in ``apply_guardrail``, on purpose. A
 chat body can carry ``mcp_tool_name``: a guardrail that looked for that field could be
@@ -512,14 +515,17 @@ def _install_guardrail(module: Any) -> None:
         router = self._router_provider()
         rows = _chat_rows(router, self.decision_model)
         places = _places_of(tool_call.caller, self, semaphore)
-        if rows is None:
-            async with places:
-                return await run(self, text, questions, semaphore, auth)
-        until = asyncio.get_running_loop().time() + (self.timeout or CHAT_SECONDS)
-        async with asyncio.timeout_at(until), places, semaphore:
-            return _as_decisions(
-                self.decision_model, await _ask_chat(router, self.decision_model, rows, questions, text, until)
-            )
+        import kubetee_provider_evidence  # here: it reads its setting at import, which the entrypoint checks first
+
+        with kubetee_provider_evidence.apart():
+            if rows is None:
+                async with places:
+                    return await run(self, text, questions, semaphore, auth)
+            until = asyncio.get_running_loop().time() + (self.timeout or CHAT_SECONDS)
+            async with asyncio.timeout_at(until), places, semaphore:
+                return _as_decisions(
+                    self.decision_model, await _ask_chat(router, self.decision_model, rows, questions, text, until)
+                )
 
     guardrail.__init__ = __init__
     guardrail._run_checks = _run_checks

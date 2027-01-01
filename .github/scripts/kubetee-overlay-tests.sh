@@ -191,7 +191,8 @@ spec() {
         test_kubetee_near_evidence.py | test_kubetee_near_evidence_proxy.py | test_kubetee_near_ahead.py)
           NET=off ;;
         # The real guardrail, MCP server manager and router; the decision model is a loopback server.
-        test_kubetee_mcp_decision_guard.py)
+        # With "_evidence": the real proxy app; the providers are stand-ins in the test's own process.
+        test_kubetee_mcp_decision_guard.py|test_kubetee_mcp_decision_guard_evidence.py)
           NET=off ;;
         # The real proxy app under uvicorn on loopback; the tool server and the model are loopback servers.
         test_kubetee_mcp_started_calls.py|test_kubetee_mcp_caller_key.py|test_kubetee_gamma_account_key.py)

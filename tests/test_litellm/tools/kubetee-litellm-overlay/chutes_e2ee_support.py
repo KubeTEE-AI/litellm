@@ -351,10 +351,11 @@ def issued_nonce() -> str:
 class FakeChutes:
     """llm.chutes.ai and api.chutes.ai: the model list, discovery with nonces, the relay, and evidence."""
 
-    def __init__(self, instances: int = 3) -> None:
-        self.instances = [FakeInstance(f"instance-{index}") for index in range(instances)]
+    def __init__(self, instances: int = 3, *, model: str = MODEL, chute_id: str = CHUTE_ID, name: str = "instance") -> None:
+        self.chute_id = chute_id
+        self.instances = [FakeInstance(f"{name}-{index}") for index in range(instances)]
         self.signer = EvidenceSigner()
-        self.models = {MODEL: CHUTE_ID}
+        self.models = {model: chute_id}
         self.nonces: dict[str, str] = {}  # issued and unused: nonce -> instance id
         self.used: list[str] = []
         self.calls = {"models": 0, "discovery": 0, "invoke": 0, "evidence": 0, "plain": 0, "measurements": 0,
@@ -389,7 +390,7 @@ class FakeChutes:
         self.vm_16 = True  # every instance runs VM image 1.6.0 and its quote binds its workload; False: 1.5.0
         self.measurements: Any = PUBLISHED  # the answer of GET /servers/tdx/measurements
         self.measurements_status = 200
-        self.published_digests: dict[str, dict[str, str]] = {CHUTE_ID: {CHUTE_VERSION: IMAGE_DIGEST}}
+        self.published_digests: dict[str, dict[str, str]] = {chute_id: {CHUTE_VERSION: IMAGE_DIGEST}}
         self.digests_status = 200
         self.streams: list[Chunks] = []
 
@@ -407,11 +408,11 @@ class FakeChutes:
             self.calls["plain"] += 1
             return await self._plain(request)
         assert host == "api.chutes.ai", f"unexpected host {host}"
-        if request.method == "GET" and path == f"/e2e/instances/{CHUTE_ID}":
+        if request.method == "GET" and path == f"/e2e/instances/{self.chute_id}":
             return self._discovery(request)
         if request.method == "POST" and path == "/e2e/invoke":
             return await self._invoke(request)
-        if request.method == "GET" and path == f"/chutes/{CHUTE_ID}/evidence":
+        if request.method == "GET" and path == f"/chutes/{self.chute_id}/evidence":
             return await self._evidence(request)
         if request.method == "GET" and path == "/servers/tdx/measurements":
             self.calls["measurements"] += 1
@@ -462,7 +463,7 @@ class FakeChutes:
     async def _invoke(self, request: httpx.Request) -> httpx.Response:
         self.calls["invoke"] += 1
         headers = request.headers
-        assert headers["authorization"] == f"Bearer {API_KEY}" and headers["x-chute-id"] == CHUTE_ID
+        assert headers["authorization"] == f"Bearer {API_KEY}" and headers["x-chute-id"] == self.chute_id
         assert headers["content-type"] == "application/octet-stream"
         instance_id, nonce = headers["x-instance-id"], headers["x-e2e-nonce"]
         self.invoked.append(instance_id)
@@ -495,7 +496,7 @@ class FakeChutes:
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=chunks, request=request)
 
     def workload_of(self, instance_id: str) -> dict[str, str]:
-        return {"image_digest": IMAGE_DIGEST, "chute_id": CHUTE_ID, "config_id": self.config_ids[instance_id]}
+        return {"image_digest": IMAGE_DIGEST, "chute_id": self.chute_id, "config_id": self.config_ids[instance_id]}
 
     async def _evidence(self, request: httpx.Request) -> httpx.Response:
         """GET /chutes/{chute_id}/evidence: a row for every instance, over one nonce. Public: no key is sent."""
