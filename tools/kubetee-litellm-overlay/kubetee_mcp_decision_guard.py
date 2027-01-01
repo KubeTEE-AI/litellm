@@ -324,6 +324,8 @@ _CARD_IN_TEXT: Final = re.compile(
 )
 # A field that names an id holds ids, whatever they look like: these are left to the model.
 _ID_FIELD: Final = re.compile(r"(?:^|[^A-Za-z])(?i:ids?)$|[a-z0-9]I[dD]s?$")
+# The most characters it can match: one, "ids" and a line end. With fewer, "^" would match inside a longer name.
+_ID_FIELD_CHARS: Final = 5
 _KEYS: Final = re.compile(
     r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60}|(?:AKIA|ASIA)[A-Z2-7]{16}(?![A-Za-z0-9])"
     r"|AIza[A-Za-z0-9_-]{35}|xox[abeoprs]-(?=[A-Za-z-]{0,40}[0-9])[A-Za-z0-9-]{20}|hf_[A-Za-z0-9]{30}"
@@ -349,6 +351,11 @@ def _is_sk_key(body: str) -> bool:
     return bool(mixed) and len(re.findall(r"[_-]", body)) <= 3 + len(body) // 20
 
 
+def _names_an_id(field: str) -> bool:
+    """Reads the end of the name only: this is asked for every value, and a long name can have a long list of them."""
+    return _ID_FIELD.search(field[-_ID_FIELD_CHARS:]) is not None
+
+
 def _text_holds_a_secret(text: str, cards: bool) -> bool:
     return (
         _KEYS.search(text) is not None
@@ -364,10 +371,10 @@ def holds_a_certain_secret(arguments: object) -> bool:
     """
     for field, value in _leaves(arguments):
         if isinstance(value, str):
-            if _text_holds_a_secret(value, cards=not _ID_FIELD.search(field)):
+            if _text_holds_a_secret(value, cards=not _names_an_id(field)):
                 return True
         elif type(value) is int or (isinstance(value, float) and value.is_integer()):
-            if abs(value) < 10**19 and not _ID_FIELD.search(field) and _is_card(str(abs(int(value)))):
+            if abs(value) < 10**19 and not _names_an_id(field) and _is_card(str(abs(int(value)))):
                 return True
     return False
 

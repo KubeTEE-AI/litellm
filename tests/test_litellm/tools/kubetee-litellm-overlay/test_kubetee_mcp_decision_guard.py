@@ -997,21 +997,44 @@ def test_numbers_of_the_tools_are_no_certain_secret():
         assert not mcp_guard.holds_a_certain_secret(arguments), arguments
 
 
-def test_a_long_call_is_read_quickly():
-    for text in (
-        "4111 " * 20_000,
-        "a.b-" * 25_000,
-        "sk-" * 33_000,
-        "4" * 100_000,
-        "-----BEGIN " * 9_000,
-        "x/" * 50_000,
-        "QUJD" * 25_000,
-        "4142" * 25_000,
-    ):
-        started = time.monotonic()
-        mcp_guard.holds_a_certain_secret({"query": text})
-        mcp_guard.decoded_texts({"query": text})
-        assert time.monotonic() - started < 1, text[:12]
+@pytest.mark.parametrize("start", ["", "long_" * 1000], ids=["short", "long"])
+def test_only_a_name_that_ends_as_an_id_leaves_a_number_to_the_model(start):
+    for number in (CARDS["visa"], int(CARDS["visa"])):
+        for name in ("id", "IDs", "post_id", "postIds", "post-ids\n"):
+            assert not mcp_guard.holds_a_certain_secret({start + name: [number]}), name
+        for name in ("paid", "bids", "bids\n", "grids", "id_of"):
+            assert mcp_guard.holds_a_certain_secret({start + name: [number]}), name
+
+
+LONG_NAME = "a" * 49_000
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        *({"query": text} for text in (
+            "4111 " * 20_000,
+            "a.b-" * 25_000,
+            "sk-" * 33_000,
+            "4" * 100_000,
+            "-----BEGIN " * 9_000,
+            "x/" * 50_000,
+            "QUJD" * 25_000,
+            "4142" * 25_000,
+        )),
+        {LONG_NAME: [1] * 16_400},
+        {LONG_NAME: [1.0] * 9_800},
+        {LONG_NAME: ["ab"] * 8_000},
+        {LONG_NAME + "_id": [[1]] * 9_000},
+        {"numbers": [1] * 33_000},
+    ],
+    ids=lambda a: json.dumps(a)[:20] + json.dumps(a)[-20:],
+)  # fmt: skip
+def test_a_long_call_is_read_quickly(arguments):
+    started = time.monotonic()
+    mcp_guard.holds_a_certain_secret(arguments)
+    mcp_guard.decoded_texts(arguments)
+    assert time.monotonic() - started < 1
 
 
 # --- a place for every caller ----------------------------------------------------------------------------------------
