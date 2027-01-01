@@ -35,6 +35,9 @@ This module changes these things, right after the three upstream modules execute
 * a mistake in the settings of a guardrail with that mode stops the start (LiteLLM would log
   one line and start without it), and so do two that LiteLLM accepts in silence: a missing
   ``default_on: true`` and an unknown key in a check;
+* text in base64 or hex is decoded and asked about together with the call (``decoded_texts``);
+* the checks of one caller hold at most a quarter of ``max_concurrent_decision_calls`` at the
+  same time, its other checks wait (``_places_of``). All the keys of a team are one caller;
 * a call of more than ``MAX_CALL_CHARS`` characters is refused: its parts would hold the few
   slots that every caller's check waits for;
 * its log line for a failed model call names the error's type and status, not its text.
@@ -49,10 +52,12 @@ the caller leaves there, nor in a call without arguments, so neither asks the mo
 
 Not covered, because LiteLLM runs no ``pre_mcp_call`` guardrail on them: a client's answer
 to a tool server's follow-up question (``input_responses``), the arguments of
-``prompts/get`` and the address in ``resources/read``; nor on what a tool server gets when
-its own settings (off by default) allow it: ``allow_elicitation``, ``allow_sampling``,
-``forward_client_meta``. A key or team with ``disable_global_guardrails``, which only an
-admin can set, is checked on the servers that list the guardrail and on no other.
+``prompts/get`` and the address in ``resources/read`` (LiteLLM's
+``mcp_disabled_capabilities: [prompts, resources]`` turns both off); nor on what a tool
+server gets when its own settings (off by default) allow it: ``allow_elicitation``,
+``allow_sampling``, ``forward_client_meta``. A key or team with
+``disable_global_guardrails``, which only an admin can set, is checked on the servers that
+list the guardrail and on no other.
 
 Unconditional: sitecustomize installs it in every gateway process, and
 kubetee-entrypoint.sh asserts it on the real modules before LiteLLM starts. Without a
@@ -62,14 +67,16 @@ guardrail in the config it does nothing.
 from __future__ import annotations
 
 import asyncio
+import binascii
 import contextvars
 import functools
 import importlib
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 GUARDRAIL_MODULE: Final = "litellm.proxy.guardrails.guardrail_hooks.decision_model.decision_model"
 HANDLER_MODULE: Final = "litellm.proxy.mcp_server.guardrail_translation.handler"
@@ -79,14 +86,21 @@ MAX_CALL_CHARS: Final = 100_000
 _MARKER: Final = "_kubetee_mcp_decision_guard"
 _TEE_SUFFIX: Final = "-tee"
 _TOOL_CALLS_ONLY: Final = ["pre_mcp_call"]
+
+
+class _ToolCall(NamedTuple):
+    caller: str
+    holds_a_secret: bool  # one that needs no model to be recognised
+
+
 # Set while the MCP handler asks about a tool call; never read from the request, which the caller writes.
-_CHECKING_TOOL_CALL: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
-    "kubetee_checking_tool_call", default=False
-)
-# Set with it when the call holds a secret that needs no model to be recognised.
-_HOLDS_A_SECRET: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
-    "kubetee_call_holds_secret", default=False
-)
+_TOOL_CALL: Final[contextvars.ContextVar[_ToolCall | None]] = contextvars.ContextVar("kubetee_tool_call", default=None)
+# What names the caller, in the fields LiteLLM fills from the key it has verified: the account (a team), a user, a key.
+_CALLER_FIELDS: Final = ("user_api_key_team_id", "user_api_key_user_id", "user_api_key_token")
+# One caller's part of ``max_concurrent_decision_calls``.
+_CALLER_SHARE: Final = 4
+# The places of each caller that has a check running or waiting, for each guardrail (its slots are the key).
+_PLACES: Final[WeakKeyDictionary[asyncio.Semaphore, WeakValueDictionary[str, asyncio.Semaphore]]] = WeakKeyDictionary()
 # The check that a card number or a known key format answers.
 SECRET_CHECK: Final = "secret"
 # The limit for one part of a call when the settings have no ``timeout``: the wait for a slot and both tries.
@@ -119,6 +133,62 @@ class NoUsableAnswer(RuntimeError):
 def mcp_call_text(tool_name: str, arguments: object) -> str:
     """Everything a tool call sends out, as the one text the decision model is asked about."""
     return f"Tool: {tool_name}\nArguments: {json.dumps(arguments, ensure_ascii=False)}"
+
+
+# Base64 in both alphabets and hex, from 12 bytes on: a shorter piece is an ordinary word more often than a text.
+_BASE64: Final = re.compile(r"[A-Za-z0-9+/_-]{16,}")
+_HEX: Final = re.compile(r"[0-9A-Fa-f]{24,}")
+_ONE_ALPHABET: Final = str.maketrans("-_", "+/")
+_READABLE: Final = re.compile(r"[^\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]{4,}")
+_READABLE_BYTES: Final = 12
+# How often a decoded text is looked at again for a text encoded in it.
+_DECODED_AGAIN: Final = 2
+
+
+def _leaves(arguments: object) -> Iterator[tuple[str, object]]:
+    """Every value at any depth with the name of its field, and every field name, with no name of its own."""
+    waiting: list[tuple[str, object]] = [("", arguments)]
+    while waiting:
+        field, value = waiting.pop()
+        if isinstance(value, Mapping):
+            waiting.extend((str(name), item) for name, item in value.items())
+            waiting.extend(("", str(name)) for name in value)
+        elif isinstance(value, (list, tuple)):
+            waiting.extend((field, item) for item in value)
+        else:
+            yield field, value
+
+
+def _encoded_bytes(text: str) -> Iterator[bytes]:
+    """What the pieces of a text are as base64 and as hex. A piece can start with other letters, so at every offset."""
+    for piece in _BASE64.findall(text):
+        for start in range(4):
+            length = len(piece) - start
+            whole = piece[start : len(piece) - (length % 4 == 1)]  # one letter alone is no byte
+            yield binascii.a2b_base64(whole.translate(_ONE_ALPHABET) + "==")
+    for piece in _HEX.findall(text):
+        for start in range(2):
+            yield bytes.fromhex(piece[start : len(piece) - (len(piece) - start) % 2])
+
+
+def decoded_texts(arguments: object) -> list[str]:
+    """The readable texts that stand in the arguments in base64 or in hex, each once.
+
+    A piece that decodes to no readable text (an id, an address, a word, an image) adds nothing.
+    """
+    found: dict[str, None] = {}
+    texts = [value for _, value in _leaves(arguments) if isinstance(value, str)]
+    for _ in range(1 + _DECODED_AGAIN):
+        texts = [
+            run.strip()
+            for text in texts
+            for raw in _encoded_bytes(text)
+            # Without the zero bytes, UTF-16 reads like UTF-8.
+            for run in _READABLE.findall(raw.replace(b"\0", b"").decode("utf-8", "replace"))
+            if len(run.strip().encode()) >= _READABLE_BYTES
+        ]
+        found.update(dict.fromkeys(texts))
+    return list(found)
 
 
 def _answer_shape(names: Iterable[str]) -> str:
@@ -289,21 +359,33 @@ def holds_a_certain_secret(arguments: object) -> bool:
 
     Only what is certain: everything else is the model's to judge, also a card number that is written in another way.
     """
-    waiting: list[tuple[str, object]] = [("", arguments)]
-    while waiting:
-        field, value = waiting.pop()
-        if isinstance(value, Mapping):
-            waiting.extend((str(name), item) for name, item in value.items())
-            waiting.extend(("", str(name)) for name in value)
-        elif isinstance(value, (list, tuple)):
-            waiting.extend((field, item) for item in value)
-        elif isinstance(value, str):
+    for field, value in _leaves(arguments):
+        if isinstance(value, str):
             if _text_holds_a_secret(value, cards=not _ID_FIELD.search(field)):
                 return True
         elif type(value) is int or (isinstance(value, float) and value.is_integer()):
             if abs(value) < 10**19 and not _ID_FIELD.search(field) and _is_card(str(abs(int(value)))):
                 return True
     return False
+
+
+def _caller_of(data: Mapping[str, Any]) -> str:
+    """Whose call it is; "" for every caller LiteLLM knows nothing about, together one caller."""
+    known = data.get("litellm_metadata") or {}
+    return next((f"{field}:{known[field]}" for field in _CALLER_FIELDS if known.get(field)), "")
+
+
+def _places_of(caller: str, guardrail: Any, slots: asyncio.Semaphore) -> asyncio.Semaphore:
+    """The caller's own places. A check takes one before it waits for a slot, so few checks of a caller wait there.
+
+    Kept only as long as a check of the caller holds or waits for one.
+    """
+    callers = _PLACES.setdefault(slots, WeakValueDictionary())
+    places = callers.get(caller)
+    if places is None:
+        places = asyncio.Semaphore(max(1, guardrail._max_concurrent_decision_calls // _CALLER_SHARE))
+        callers[caller] = places
+    return places
 
 
 def _blocks_secrets(guardrail: Any) -> bool:
@@ -357,10 +439,13 @@ async def _check_tool_call(guardrail: Any, data: Mapping[str, Any], logging_obj:
         raise _refused(
             "MCP tool call stopped: its arguments are not plain JSON, so they could not be checked"
         ) from None
+    decoded = decoded_texts(arguments) if len(text) <= MAX_CALL_CHARS else []
+    if decoded:
+        text = f"{text}\nDecoded from the arguments: {json.dumps(decoded, ensure_ascii=False)}"
     if len(text) > MAX_CALL_CHARS:
         raise _refused(f"MCP tool call stopped: it is too long to be checked (over {MAX_CALL_CHARS} characters)")
-    checking = _CHECKING_TOOL_CALL.set(True)
-    secret = _HOLDS_A_SECRET.set(_blocks_secrets(guardrail) and holds_a_certain_secret(arguments))
+    secret = _blocks_secrets(guardrail) and holds_a_certain_secret([arguments, decoded])
+    checking = _TOOL_CALL.set(_ToolCall(_caller_of(data), secret))
     try:
         await guardrail.apply_guardrail(
             inputs={"texts": [text]}, request_data=data, input_type="request", logging_obj=logging_obj
@@ -369,8 +454,7 @@ async def _check_tool_call(guardrail: Any, data: Mapping[str, Any], logging_obj:
         refusal.detail = _for_the_agent(refusal.detail)
         raise
     finally:
-        _HOLDS_A_SECRET.reset(secret)
-        _CHECKING_TOOL_CALL.reset(checking)
+        _TOOL_CALL.reset(checking)
 
 
 def _install_guardrail(module: Any) -> None:
@@ -405,7 +489,7 @@ def _install_guardrail(module: Any) -> None:
 
     @functools.wraps(apply)
     async def apply_guardrail(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if _checks_tool_calls_only(self) and not _CHECKING_TOOL_CALL.get():
+        if _checks_tool_calls_only(self) and _TOOL_CALL.get() is None:
             raise _refused(f"guardrail {self.guardrail_name} checks MCP tool calls only")
         return await apply(self, *args, **kwargs)
 
@@ -419,17 +503,20 @@ def _install_guardrail(module: Any) -> None:
 
     @functools.wraps(run)
     async def _run_checks(self: Any, text: str, questions: Any, semaphore: asyncio.Semaphore, auth: Any = None) -> Any:
-        if not _CHECKING_TOOL_CALL.get():
+        tool_call = _TOOL_CALL.get()
+        if tool_call is None:
             return await run(self, text, questions, semaphore, auth)
-        if _HOLDS_A_SECRET.get():
+        if tool_call.holds_a_secret:
             scores = {question["name"]: 100 if question["name"] == SECRET_CHECK else 0 for question in questions}
             return _as_decisions(self.decision_model, scores)
         router = self._router_provider()
         rows = _chat_rows(router, self.decision_model)
+        places = _places_of(tool_call.caller, self, semaphore)
         if rows is None:
-            return await run(self, text, questions, semaphore, auth)
+            async with places:
+                return await run(self, text, questions, semaphore, auth)
         until = asyncio.get_running_loop().time() + (self.timeout or CHAT_SECONDS)
-        async with asyncio.timeout_at(until), semaphore:
+        async with asyncio.timeout_at(until), places, semaphore:
             return _as_decisions(
                 self.decision_model, await _ask_chat(router, self.decision_model, rows, questions, text, until)
             )

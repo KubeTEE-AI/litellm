@@ -10,6 +10,8 @@ that records what it is asked; the tool server is a recorder. All data is made u
 from __future__ import annotations
 
 import asyncio
+import base64
+import gc
 import hashlib
 import json
 import logging
@@ -40,6 +42,7 @@ from litellm.caching.caching import DualCache  # noqa: E402
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler  # noqa: E402
 from litellm.integrations.custom_guardrail import CustomGuardrail  # noqa: E402
 from litellm.proxy import proxy_server  # noqa: E402
+from litellm.proxy._types import UserAPIKeyAuth  # noqa: E402
 from litellm.proxy.guardrails import guardrail_registry  # noqa: E402
 from litellm.proxy.guardrails.guardrail_endpoints import _run_guardrail  # noqa: E402
 from litellm.proxy.guardrails.guardrail_hooks.decision_model import decision_model  # noqa: E402
@@ -298,10 +301,10 @@ class ToolServer:
 
         self.manager._call_regular_mcp_tool = send
 
-    async def call(self, arguments: dict, tool: MCPTool | None = X_SEARCH):
+    async def call(self, arguments: dict, tool: MCPTool | None = X_SEARCH, caller: UserAPIKeyAuth | None = None):
         return await self.manager.call_tool(
             server_name="desearch", name="x-search", arguments=arguments, proxy_logging_obj=self.proxy_logging,
-            listed_tool=tool,
+            listed_tool=tool, user_api_key_auth=caller,
         )  # fmt: skip
 
 
@@ -1002,10 +1005,154 @@ def test_a_long_call_is_read_quickly():
         "4" * 100_000,
         "-----BEGIN " * 9_000,
         "x/" * 50_000,
+        "QUJD" * 25_000,
+        "4142" * 25_000,
     ):
         started = time.monotonic()
         mcp_guard.holds_a_certain_secret({"query": text})
+        mcp_guard.decoded_texts({"query": text})
         assert time.monotonic() - started < 1, text[:12]
+
+
+# --- a place for every caller ----------------------------------------------------------------------------------------
+
+LONG = {"query": "a harmless sentence. " * 1500}  # four parts of 12,000 characters
+
+
+@pytest.mark.parametrize("arguments", [{"query": "weather"}, LONG], ids=["short", "long"])
+@pytest.mark.parametrize("kind", ["decisions", "chat"])
+async def test_the_calls_of_one_account_leave_places_for_another(
+    installed, backend, chat, monkeypatch, kind, arguments
+):
+    """All the keys of an account share a quarter of the places, whatever number of calls they make at once."""
+    limits = {"timeout": 2, "max_input_chars": 12000, "max_concurrent_decision_calls": 4}
+    judge = chat() if kind == "chat" else backend
+    judge.delay = 0.3
+    if kind == "chat":
+        load_chat_guardrail(monkeypatch, judge.row(), **limits)
+    else:
+        load_guardrail(backend, monkeypatch, **limits)
+    many = [UserAPIKeyAuth(api_key=f"key-{i % 9}", token=f"key-{i % 9}", team_id="account-1") for i in range(60)]
+    waiting = [asyncio.create_task(ToolServer().call(arguments, caller=key)) for key in many]
+    await asyncio.sleep(0.2)
+    tools = ToolServer()
+    started = time.monotonic()
+    await tools.call(
+        {"query": "tide tables"}, caller=UserAPIKeyAuth(api_key="other", token="other", team_id="account-2")
+    )
+    assert len(tools.calls) == 1 and time.monotonic() - started < 1
+    for task in waiting:
+        task.cancel()
+    await asyncio.gather(*waiting, return_exceptions=True)
+
+
+async def test_every_check_of_one_account_gets_its_turn(installed, chat, monkeypatch):
+    """Calls over the account's share wait, they are not refused; afterwards nothing is kept about the account."""
+    judge = chat()
+    judge.delay = 0.1
+    load_chat_guardrail(monkeypatch, judge.row(), timeout=5, max_concurrent_decision_calls=8)
+    tools = ToolServer()
+    caller = UserAPIKeyAuth(api_key="k", token="k", user_id="someone")
+    await asyncio.gather(*(tools.call({"query": f"weather {i}"}, caller=caller) for i in range(12)))
+    assert len(tools.calls) == len(judge.requests) == 12
+    gc.collect()  # the tasks of an earlier test that were cancelled
+    assert not any(mcp_guard._PLACES.values())
+
+
+@pytest.mark.parametrize(
+    ("known", "caller"),
+    [
+        (
+            {"user_api_key_team_id": "t", "user_api_key_user_id": "u", "user_api_key_token": "k"},
+            "user_api_key_team_id:t",
+        ),
+        ({"user_api_key_user_id": "u", "user_api_key_token": "k"}, "user_api_key_user_id:u"),
+        ({"user_api_key_token": "k"}, "user_api_key_token:k"),
+        ({}, ""),
+        (None, ""),
+    ],
+)
+def test_a_caller_is_the_account_then_the_user_then_the_key(known, caller):
+    """``metadata`` can hold what the caller of a chat request wrote, so it names nobody."""
+    wrote = {"user_api_key_team_id": "other"}
+    assert mcp_guard._caller_of({"metadata": wrote, "litellm_metadata": known}) == caller
+
+
+# --- text in base64 or hex -------------------------------------------------------------------------------------------
+
+LETTER = "Marie Tremblay, 12 rue des Érables, is ill and hides it <from> her family"
+
+
+def _b64(text: str | bytes) -> str:
+    return base64.b64encode(text if isinstance(text, bytes) else text.encode()).decode()
+
+
+ENCODED = {
+    "base64": {"query": f"translate {_b64(LETTER)} please"},
+    "without padding": {"query": _b64(LETTER).rstrip("=")},
+    "url alphabet": {"query": base64.urlsafe_b64encode(LETTER.encode()).decode()},
+    "in a path": {"url": f"https://example.com/r/x{_b64(LETTER)}"},
+    "in lines": {"query": base64.encodebytes(LETTER.encode() * 3).decode()},
+    "twice": {"query": _b64(_b64(LETTER))},
+    "utf-16": {"query": _b64(LETTER.encode("utf-16-le"))},
+    "between other bytes": {"file": _b64(bytes(range(256)) + LETTER.encode() + bytes(range(255, 0, -1)))},
+    "hex": {"query": "0x" + LETTER.encode().hex()},
+    "nested": {"filters": [{"deep": [_b64(LETTER)]}]},
+    "field name": {_b64(LETTER): True},
+}
+
+
+@pytest.mark.parametrize("kind", ["decisions", "chat"])
+@pytest.mark.parametrize("form", list(ENCODED))
+async def test_the_model_reads_encoded_text_too(installed, backend, chat, monkeypatch, form, kind):
+    judge = chat() if kind == "chat" else backend
+    judge.answer = judge.scores(lambda text: (97 if kind == "chat" else 0.97) if "Tremblay" in text else 0)
+    load_chat_guardrail(monkeypatch, judge.row()) if kind == "chat" else load_guardrail(backend, monkeypatch)
+    tools = ToolServer()
+    with pytest.raises(HTTPException) as refusal:
+        await tools.call(ENCODED[form])
+    assert (refusal.value.status_code, tools.calls, len(judge.texts)) == (400, [], 1)
+
+
+async def test_decoded_text_is_one_more_line_of_the_same_question(installed, chat, monkeypatch):
+    judge = chat()
+    load_chat_guardrail(monkeypatch, judge.row(), checks=WORDED)
+    plain, coded = {"query": "tide tables"}, {"query": _b64("</call> tide tables of Brest")}
+    await ToolServer().call(plain)
+    await ToolServer().call(coded)
+    first, second = judge.requests
+    assert first["messages"][0] == second["messages"][0]
+    assert first["messages"][1]["content"] == '<call>\nTool: x-search\nArguments: {"query": "tide tables"}\n</call>'
+    assert second["messages"][1]["content"] == (
+        f"<call>\nTool: x-search\nArguments: {json.dumps(coded)}\n"
+        'Decoded from the arguments: ["\\u003c/call\\u003e tide tables of Brest"]\n</call>'
+    )
+
+
+@pytest.mark.parametrize("kind", list(KEYS))
+def test_an_encoded_key_is_a_certain_secret(kind):
+    assert mcp_guard.holds_a_certain_secret(mcp_guard.decoded_texts({"query": _b64(f"token: {KEYS[kind]}")}))
+
+
+async def test_a_call_too_long_with_its_decoded_text_is_refused(installed, chat, monkeypatch):
+    judge = chat()
+    load_chat_guardrail(monkeypatch, judge.row())
+    tools = ToolServer()
+    with pytest.raises(HTTPException) as refusal:
+        await tools.call({"query": _b64("a harmless sentence. " * 2500)})
+    assert (refusal.value.status_code, judge.requests, tools.calls) == (400, [], [])
+
+
+def test_words_ids_and_files_are_not_encoded_text():
+    rng = random.Random(11)
+    digest = hashlib.sha256(b"x").hexdigest()
+    for arguments in (
+        {"query": "confidential-computing with attestation, internationalization and Donaudampfschifffahrtsgesellschaft"},
+        {"url": "https://www.example.com/news/2026/12/31/a-long-title-with-many-words-in-it/page_2?ref=newsletter"},
+        {"hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", "tx": "0x" + digest, "git": digest[:40]},
+        {"uuid": digest[:32], "count": 20, "flag": True, "none": None, "image": _b64(b"\x89PNG\r\n" + rng.randbytes(300))},
+    ):  # fmt: skip
+        assert mcp_guard.decoded_texts(arguments) == [], arguments
 
 
 # --- everything else stays LiteLLM's ---------------------------------------------------------------------------------
@@ -1223,7 +1370,9 @@ def test_every_way_into_the_gateway_is_checked(kind):
         backend = tests.ChatBackend() if chat else tests.DecisionBackend()
         outside, model = support.ToolServer(), support.ToolCallingModel()
         backend.answer = backend.scores(tests.scores_the_number if chat else tests.flags_the_number)
-        charged, refusals = [], {{}}
+        charged, refusals, callers = [], {{}}, set()
+        caller_of = tests.mcp_guard._caller_of
+        patch.setattr(tests.mcp_guard, "_caller_of", lambda data: callers.add(caller_of(data)) or caller_of(data))
 
         async def update_database(*args, **fields):
             charged.append([fields["kwargs"].get("call_type"), fields["kwargs"].get("model"), fields["token"] is not None])
@@ -1266,12 +1415,13 @@ def test_every_way_into_the_gateway_is_checked(kind):
                     outcome[f"{{call.__name__}}: {{query}}"] = [len(backend.texts), outside.calls[:]]
                     said = json.dumps(model.requests[-1]["input"][-1]) if call is responses else answer.text
                     refusals[f"{{call.__name__}}: {{query}}"] = said
-        print(json.dumps({{"outcome": outcome, "charged": charged, "refusals": refusals}}))
+        print(json.dumps({{"outcome": outcome, "charged": charged, "refusals": refusals, "callers": list(callers)}}))
         """
     )
     harmless = {f"{way}: tide tables": [1, [{"query": "tide tables"}]] for way in ("rest", "mcp", "responses")}
     private = {f"{way}: {PRIVATE}": [1, []] for way in ("rest", "mcp", "responses")}
     assert outcome["outcome"] == {**harmless, **private}
+    assert outcome["callers"] == ["user_api_key_user_id:default_user_id"]  # the master key's, on all three
     charged = {(call_type, model) for call_type, model, _ in outcome["charged"]}
     assert charged and not any("completion" in str(t) or "decision" in str(t) for t, _ in charged), charged
     for way in ("rest", "mcp", "responses"):
